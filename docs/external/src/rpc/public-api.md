@@ -112,8 +112,8 @@ Call `SyncChainMmr` on v2. Omit `target_block_num` to select the committed or pr
 below that tip. Zero selects genesis. Authenticate the `SyncChainMmr` target header and its MMR delta first. Keep its
 block number `N` fixed within each request, and reconcile all results to one common target before committing
 synchronization. Delta streams take `SyncRange`: `from_block_exclusive = C` and `to_block_inclusive = N` request
-`(C, N]`. Omit the lower bound to include genesis during bootstrap. An omitted target selects genesis. Equal bounds
-return an empty delta after target validation.
+`(C, N]`. Omit the lower bound to include genesis during bootstrap. An omitted target selects genesis. Equal bounds return an empty
+delta after target validation.
 
 | Method                   | Purpose                                                                           |
 | ------------------------ | --------------------------------------------------------------------------------- |
@@ -128,6 +128,8 @@ Vault, storage-map, and nullifier stream items report the block of their last up
 block number, not a timestamp or the authenticated target.
 
 Use `GetAccountInfos` for public headers at the authenticated target.
+
+Verify the account commitments returned by `GetAccountWitnesses` against the target account root.
 
 `SyncNotes` sends a block frame exactly once before that block's notes. Reject notes before a block frame,
 repeated/backward block frames, and note proofs for another block. Recompute each note ID from its details commitment
