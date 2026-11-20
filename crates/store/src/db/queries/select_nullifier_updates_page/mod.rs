@@ -1,4 +1,5 @@
 //! Bounded target-pinned prefix discovery with partial-block cursors.
+use std::ops::RangeInclusive;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 

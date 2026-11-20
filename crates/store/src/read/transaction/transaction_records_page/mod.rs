@@ -1,3 +1,5 @@
+use miden_protocol::block::BlockNumber;
+use std::ops::RangeInclusive;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 
