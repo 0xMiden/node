@@ -14,7 +14,7 @@ impl ReadTransaction<'_> {
         &self,
         account: AccountId,
         range: RangeInclusive<BlockNumber>,
-        cursor: &Option<AccountVaultCursor>,
+        cursor: Option<&AccountVaultCursor>,
         page_size: NonZeroUsize,
     ) -> Result<AccountVaultValuesPage, DatabaseError> {
         queries::account_vault_updates_page(self.inner, account, range, cursor, page_size)
