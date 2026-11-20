@@ -121,6 +121,7 @@ use crate::{AccountAdmission, PreAuthSubmission, Rpc, RpcMode, ValidatorClients}
 mod allowlist;
 mod error_details;
 mod status;
+mod sync_account;
 mod sync_resumption;
 mod sync_streams;
 mod transaction_logs;
@@ -3461,7 +3462,9 @@ async fn v2_sync_account_vault_accepts_bootstrap_and_empty_delta_ranges() {
 async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets() {
     let (mut client, _, _store, _guard) = start_rpc_v2().await;
     let account_id = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
-    for (from, target, expected_detail) in [(1, 0, 2), (1, 1, 3)] {
+    for (from, target, expected_detail) in
+        [(1, 0, 2), (1, 1, 3)]
+    {
         let request = v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
             range: Some(v2::SyncRange {
@@ -4550,6 +4553,7 @@ async fn v2_service_parity() {
             "SyncNullifiers",
             "SyncTransactions",
             "GetTransactionsById",
+            "GetAccountInfos",
         ]),
     );
     for shared in ["GetNotesById", "SyncNotes", "SyncNullifiers", "SyncTransactions"] {

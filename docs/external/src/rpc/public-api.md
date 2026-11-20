@@ -112,8 +112,8 @@ Call `SyncChainMmr` on v2. Omit `target_block_num` to select the committed or pr
 below that tip. Zero selects genesis. Authenticate the `SyncChainMmr` target header and its MMR delta first. Keep its
 block number `N` fixed within each request, and reconcile all results to one common target before committing
 synchronization. Delta streams take `SyncRange`: `from_block_exclusive = C` and `to_block_inclusive = N` request
-`(C, N]`. Omit the lower bound to include genesis during bootstrap. An omitted target selects genesis. Equal bounds
-return an empty delta after target validation.
+`(C, N]`. Omit the lower bound to include genesis during bootstrap. An omitted target selects genesis. Equal bounds return an empty
+delta after target validation.
 
 | Method                   | Purpose                                                                           |
 | ------------------------ | --------------------------------------------------------------------------------- |
@@ -126,6 +126,8 @@ return an empty delta after target validation.
 
 Vault, storage-map, and nullifier stream items report the block of their last update in `last_updated_at`. This is a
 block number, not a timestamp or the authenticated target.
+
+Use `GetAccountInfos` for public headers at the authenticated target.
 
 `SyncNotes` sends a block frame exactly once before that block's notes. Reject notes before a block frame,
 repeated/backward block frames, and note proofs for another block. Recompute each note ID from its details commitment
@@ -202,10 +204,10 @@ slot is removed and recreated within the range, its previous keys may survive in
 reconstructed root differs from the authenticated root.
 
 Before publishing the synchronization update, bring each required stream to the same authenticated target. A vault or
-map scan already completed at `N` can catch up with `(N, M]`. Refresh account details at the final target. Use these
-details to reconcile storage-slot changes, including removed slots, and verify the reconstructed vault, storage and
-account commitments. Commit the account state and global synchronization height only after the other required
-synchronization work also completes.
+map scan already completed at `N` can catch up with `(N, M]`. Refresh account witnesses and `GetAccountInfos` headers at
+the final target. Use these details to reconcile storage-slot changes, including removed slots, and verify the
+reconstructed vault, storage and account commitments. Commit the account state and global synchronization height only
+after the other required synchronization work also completes.
 
 Use `SyncTransactions` to discover account activity, including transactions that leave the account commitment unchanged.
 Verify each output note's inclusion proof against the note root in the authenticated header of the block that included
