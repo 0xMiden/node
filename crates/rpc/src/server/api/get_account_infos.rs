@@ -14,6 +14,12 @@ use proto::miden::node::v2::{self};
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::{RpcService, check, database_error_to_status};
 
+pub(super) fn required_height(height: Option<u32>) -> tonic::Result<BlockNumber> {
+    height
+        .map(Into::into)
+        .ok_or_else(|| ErrorCode::MissingTarget.invalid_argument("block_num is required"))
+}
+
 /// Maps database failures of a historical account read to its status and detail code.
 pub(super) fn account_read_error_to_status(err: &DatabaseError) -> tonic::Status {
     match err {
