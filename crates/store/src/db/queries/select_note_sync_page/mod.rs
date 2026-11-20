@@ -1,5 +1,6 @@
 //! Bounded note synchronization pages, including continuations within a block.
 
+use std::ops::RangeInclusive;
 use std::num::NonZeroUsize;
 use std::ops::RangeInclusive;
 
