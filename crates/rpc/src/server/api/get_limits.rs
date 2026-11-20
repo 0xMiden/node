@@ -55,6 +55,7 @@ impl RpcLimits {
             endpoints: shared
                 .into_iter()
                 .chain([
+                    ("GetAccountInfos", HashMap::from([limit::<AccountId>()])),
                     ("GetTransactionsById", HashMap::from([limit::<TransactionId>()])),
                     ("GetCodeWitnesses", HashMap::from([limit::<ProcedureRoot>()])),
                 ])

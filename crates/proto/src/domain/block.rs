@@ -194,8 +194,14 @@ mod tests {
 
     #[test]
     fn delta_range_excludes_the_client_block() {
-        assert_eq!(delta_range(Some(0), 1).unwrap().database_range(), Some(1.into()..=1.into()));
-        assert_eq!(delta_range(Some(4), 9).unwrap().database_range(), Some(5.into()..=9.into()));
+        assert_eq!(
+            delta_range(Some(0), 1).unwrap().database_range(),
+            Some(1.into()..=1.into())
+        );
+        assert_eq!(
+            delta_range(Some(4), 9).unwrap().database_range(),
+            Some(5.into()..=9.into())
+        );
     }
 
     #[test]
@@ -210,7 +216,6 @@ mod tests {
     #[test]
     fn delta_range_omitted_target_selects_genesis() {
         use prost::Message;
-
         use crate::DecodeMessage;
 
         let range = proto::miden::node::v2::SyncRange::decode(&[][..]).unwrap();
