@@ -11,7 +11,7 @@ impl ReadTransaction<'_> {
         &self,
         account: AccountId,
         range: ScopedBlockRange,
-        cursor: &Option<StorageMapCursor>,
+        cursor: Option<&StorageMapCursor>,
         page_size: NonZeroUsize,
     ) -> Result<StorageMapUpdatesPage, DatabaseError> {
         crate::db::queries::account_storage_map_updates_page(
