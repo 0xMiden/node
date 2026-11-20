@@ -36,6 +36,7 @@ pub use crate::db::queries::{
     HISTORICAL_BLOCK_RETENTION,
     PrecomputedPublicAccountState,
     PrecomputedPublicAccountStates,
+    TransactionRecordsPage,
 };
 use crate::errors::DatabaseError;
 use crate::genesis::GenesisBlock;
