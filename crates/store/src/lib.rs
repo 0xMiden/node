@@ -32,6 +32,7 @@ pub use accounts::{
 };
 pub use blocks::BlockStore;
 pub use data_directory::DataDirectory;
+pub use db::queries::{StorageMapCursor, StorageMapUpdatesPage};
 pub use db::{
     AccountVaultCursor,
     AccountVaultValue,
@@ -55,7 +56,14 @@ pub use errors::{
     StateSyncError,
 };
 pub use genesis::GenesisState;
-pub use state::{BlockWriter, LoadedState, ProofWriter, State, WriterTask};
+pub use read::StorageMapValue;
+pub use state::{
+    BlockWriter,
+    LoadedState,
+    ProofWriter,
+    State,
+    WriterTask,
+};
 
 /// Returns the store crate version.
 pub fn version() -> &'static str {
