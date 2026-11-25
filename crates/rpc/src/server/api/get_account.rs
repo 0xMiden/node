@@ -25,7 +25,7 @@ use tonic::Status;
 use super::error_codes::GetAccountErrorCode;
 use super::{RpcService, check};
 
-mod read;
+pub(super) mod read;
 #[cfg(test)]
 pub(crate) use read::get_account as read_account;
 
