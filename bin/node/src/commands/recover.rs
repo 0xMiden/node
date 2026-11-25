@@ -204,8 +204,11 @@ async fn recover_from_validators(
     }
     // Report the tip actually restored. A backup can advertise blocks beyond the last height with
     // both a quorum and usable proving inputs.
-    let (tip, _) = state.view().get_block_header(Some(state.committed_tip()), false).await?;
-    let tip = tip.context("missing recovered tip")?;
+    let tip_num = state.committed_tip();
+    let tip = state
+        .read(move |view| view.tx.select_block_header(tip_num))
+        .await?
+        .context("missing recovered tip")?;
     info!(
         "Block and proving input recovery complete",
         tip.number = tip.block_num(),
@@ -251,8 +254,10 @@ async fn restore_range(
     target: u32,
 ) -> anyhow::Result<()> {
     let retained = state.committed_tip();
-    let (parent, _) = state.view().get_block_header(Some(retained), false).await?;
-    let mut parent = parent.context("missing recovery parent")?;
+    let mut parent = state
+        .read(move |view| view.tx.select_block_header(retained))
+        .await?
+        .context("missing recovery parent")?;
     let mut workers = JoinSet::new();
     let mut streams = Vec::new();
     for (url, client, tip) in available {

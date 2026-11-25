@@ -1,5 +1,6 @@
 use miden_node_db::sqlite::ReadTx;
 
+mod filter_network_accounts;
 mod select_account_code;
 mod select_account_header_with_storage_header;
 mod select_block_header;
@@ -8,9 +9,12 @@ mod select_block_header_and_signatures;
 mod select_block_headers;
 mod select_existing_note_ids;
 mod select_note_inclusion_proofs;
+mod select_note_script_by_root;
+mod select_notes_by_id;
 mod select_protocol_config;
 mod select_protocol_config_commitment_at;
 mod select_storage_map_at_block;
+mod select_transaction_logs;
 mod select_vault_at_block;
 
 /// Typed storage queries within a single read-only database snapshot.

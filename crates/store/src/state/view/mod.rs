@@ -22,12 +22,8 @@ pub(in crate::state) use snapshot::PublishedGenerations;
 pub(crate) use snapshot::StateSnapshot;
 
 mod block;
-mod network_accounts;
-mod note;
 mod protocol_config;
 mod sync;
-
-mod transaction_logs;
 
 // STATE VIEW
 // ================================================================================================
