@@ -13,6 +13,7 @@ use crate::db::pagination::{Page, Paginated, key_cursor};
 use crate::db::queries::check_account_history_target;
 use crate::db::{AccountVaultCursor, AccountVaultValue, AccountVaultValuesPage};
 use crate::errors::DatabaseError;
+use crate::state::ScopedBlockRange;
 
 /// Target-state vault updates in block-and-key order, including continuations within a block.
 ///
@@ -27,10 +28,14 @@ pub(crate) struct AccountVaultUpdatesV2 {
 impl AccountVaultUpdatesV2 {
     pub(crate) fn new(
         account_id: AccountId,
-        range: RangeInclusive<BlockNumber>,
+        range: ScopedBlockRange,
         page_size: NonZeroUsize,
     ) -> Self {
-        Self { account_id, range, page_size }
+        Self {
+            account_id,
+            range: range.into_inner(),
+            page_size,
+        }
     }
 
     fn read_page(
@@ -97,7 +102,7 @@ impl Paginated for AccountVaultUpdatesV2 {
 pub fn account_vault_updates_page(
     tx: &ReadTx<'_>,
     account: AccountId,
-    range: RangeInclusive<BlockNumber>,
+    range: ScopedBlockRange,
     cursor: Option<&AccountVaultCursor>,
     page_size: NonZeroUsize,
 ) -> Result<AccountVaultValuesPage, DatabaseError> {
