@@ -100,7 +100,7 @@ use crate::account_state_forest::{
     HISTORICAL_BLOCK_RETENTION,
     TestAccountStateForestExt,
 };
-use crate::db::pagination::{Page, Paginated};
+use crate::db::pagination::Page;
 use crate::db::queries::{
     self,
     PrecomputedPublicAccountState,
@@ -4643,11 +4643,10 @@ fn transaction_records_only_prove_outputs_committed_in_the_transaction_block() {
     let erased_id = erased.id();
     let lookup = db
         .read(move |tx| {
-            queries::TransactionsById::new(vec![erased_id], second, NonZeroUsize::MIN)
-                .page(tx, &None)
+            queries::transactions_by_id_page(tx, vec![erased_id], second, None, NonZeroUsize::MIN)
         })
         .unwrap();
-    assert_eq!(lookup.items, records);
+    assert_eq!(lookup.records, records);
     assert_eq!(select_transactions_records(db, &[bob], first..=first).unwrap().1, records);
     let [early] = records.as_slice() else {
         panic!("expected only the first transaction")
@@ -4727,15 +4726,16 @@ fn select_transactions_records_resolves_consumed_public_note_refs() {
     assert_eq!(record.consumed_note_refs, vec![(nullifier, note_id)]);
     let lookup = db
         .read(move |tx_db| {
-            queries::TransactionsById::new(
+            queries::transactions_by_id_page(
+                tx_db,
                 vec![tx.id()],
                 block_num,
+                None,
                 NonZeroUsize::MIN,
             )
-            .page(tx_db, &None)
         })
         .unwrap();
-    assert_eq!(lookup.items, retrieved.1);
+    assert_eq!(lookup.records, retrieved.1);
     let history = db
         .read(move |tx_db| {
             queries::transaction_records_page(
@@ -5325,22 +5325,23 @@ fn transaction_lookup_stream_returns_only_requested_ids_committed_by_target() {
         let requested = ids.clone();
         let page = db
             .read(move |tx| {
-                queries::TransactionsById::new(
+                queries::transactions_by_id_page(
+                    tx,
                     requested,
                     1.into(),
+                    cursor,
                     NonZeroUsize::MIN,
                 )
-                .page(tx, &cursor)
             })
             .unwrap();
         if let Some(start) = start {
-            assert_eq!(page.items[0].header.id(), start);
+            assert_eq!(page.records[0].header.id(), start);
         }
-        actual.extend(page.items.into_iter().map(|r| {
+        actual.extend(page.records.into_iter().map(|r| {
             assert_eq!(r.block_num, 1.into());
             r.header
         }));
-        match page.next.flatten() {
+        match page.next_cursor {
             Some(next) => cursor = Some(next),
             None => break,
         }
@@ -5351,15 +5352,16 @@ fn transaction_lookup_stream_returns_only_requested_ids_committed_by_target() {
     assert_eq!(actual, expected);
     let page = db
         .read(move |tx| {
-            queries::TransactionsById::new(
-                ids.clone(),
+            queries::transactions_by_id_page(
+                tx,
+                ids,
                 0.into(),
+                None,
                 NonZeroUsize::MIN,
             )
-            .page(tx, &None)
         })
         .unwrap();
-    assert_eq!(page.items, []);
+    assert_eq!(page.records, []);
 }
 
 /// Same-block event pages must remain complete even when stored aggregate byte estimates are large.
@@ -5552,13 +5554,14 @@ fn transaction_stream_pages_respect_byte_budgets_and_make_progress() {
                 let (records, next_history, next_lookup) = db
                     .read(move |tx| -> Result<_> {
                         if lookup {
-                            let page = queries::TransactionsById::new(
+                            let page = queries::transactions_by_id_page(
+                                tx,
                                 requested,
                                 1.into(),
+                                lookup_cursor,
                                 byte_limit,
-                            )
-                            .page(tx, &lookup_cursor)?;
-                            Ok((page.items, None, page.next.flatten()))
+                            )?;
+                            Ok((page.records, None, page.next_cursor))
                         } else {
                             let page = queries::transaction_records_page(
                                 tx,
@@ -5768,24 +5771,25 @@ fn streaming_queries_return_every_page() {
         assert!(empty.records.is_empty() && empty.next_cursor.is_none());
 
         let lookup = |ids, cursor| {
-            queries::TransactionsById::new(
+            queries::transactions_by_id_page(
+                tx,
                 ids,
                 1.into(),
+                cursor,
                 NonZeroUsize::MIN,
             )
-            .page(tx, &cursor)
         };
         let ids: Vec<_> = headers.iter().map(TransactionHeader::id).collect();
         let mut cursor = None;
         for expected in headers {
             let page = lookup(ids.clone(), cursor)?;
-            assert_eq!(page.items.len(), 1);
-            assert_eq!(page.items[0].header, expected);
-            cursor = page.next.flatten();
+            assert_eq!(page.records.len(), 1);
+            assert_eq!(page.records[0].header, expected);
+            cursor = page.next_cursor;
         }
         assert!(cursor.is_none());
         let empty = lookup(vec![], None)?;
-        assert!(empty.items.is_empty() && empty.next.flatten().is_none());
+        assert!(empty.records.is_empty() && empty.next_cursor.is_none());
         Ok(())
     })
     .unwrap();
