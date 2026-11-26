@@ -6,8 +6,6 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::{EMPTY_WORD, Word};
 
 use super::ReadTransaction;
-use crate::db::pagination::Paginated;
-use crate::db::queries::AccountStorageMapValuesPaged;
 use crate::errors::DatabaseError;
 
 impl ReadTransaction<'_> {
@@ -27,11 +25,14 @@ impl ReadTransaction<'_> {
     ) -> Result<AccountStorageMapDetails, DatabaseError> {
         // TODO this remains expensive with a large history until we implement pruning for DB
         // columns
-        let query = AccountStorageMapValuesPaged::new(account_id, block_num, page_limit);
         let mut latest_values = BTreeMap::<StorageMapKey, Word>::new();
         let mut next = Some(BlockNumber::GENESIS);
         while let Some(cursor) = next {
-            let page = match query.page(self.inner, &cursor) {
+            let page = match self.select_account_storage_map_values_paged(
+                account_id,
+                cursor..=block_num,
+                page_limit,
+            ) {
                 Ok(page) => page,
                 // A single block holds more entries than fit in a page, as with genesis accounts
                 // that have large storage maps.

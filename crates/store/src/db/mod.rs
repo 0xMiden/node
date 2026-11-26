@@ -31,7 +31,7 @@ use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::TransactionHeader;
 
 use crate::db::migrations::{migrate_database, verify_latest_schema};
-use crate::db::pagination::{Page, Paginated};
+use crate::db::pagination::Paginated;
 use crate::db::queries::PreparedTransactionLogs;
 pub use crate::db::queries::{
     HISTORICAL_BLOCK_RETENTION,
@@ -41,12 +41,13 @@ pub use crate::db::queries::{
 use crate::errors::DatabaseError;
 use crate::genesis::GenesisBlock;
 use crate::read::ReadTransaction;
-use crate::state::{ScopedBlockNum, ScopedBlockRange};
+use crate::state::ScopedBlockNum;
 
 const STORAGE_MAP_VALUE_PER_ROW_BYTES: usize =
     2 * size_of::<Word>() + size_of::<u32>() + size_of::<u8>();
 
-pub(crate) fn default_storage_map_entries_limit() -> usize {
+/// Returns the maximum number of storage map values that fit in one response page.
+pub fn default_storage_map_entries_limit() -> usize {
     MAX_RESPONSE_PAYLOAD_BYTES / STORAGE_MAP_VALUE_PER_ROW_BYTES
 }
 
@@ -300,40 +301,11 @@ impl Db {
             .await
     }
 
-    /// Returns the earliest validator rotation after the start and through the end of the range.
-    pub(crate) async fn first_validator_transition(
-        &self,
-        range: ScopedBlockRange,
-    ) -> Result<Option<BlockNumber>> {
-        self.reader
-            .read("first validator transition", move |tx| {
-                let rows = tx.query(
-                    include_str!("queries/select_first_validator_transition.sql"),
-                    &[&range.start(), &range.end()],
-                    |row| row.get::<BlockNumber>(0),
-                )?;
-                Ok(rows.into_iter().next())
-            })
-            .await
-    }
-
     /// Applies all pending migrations to an existing DB.
     #[instrument]
     pub fn migrate(database_filepath: impl AsRef<Path>) -> Result<(), DatabaseError> {
         migrate_database(database_filepath.as_ref())?;
         Ok(())
-    }
-
-    /// Reads the page of `query` that starts at `next`.
-    #[instrument(level = "debug", err(level = "debug"))]
-    pub(crate) async fn page<Q: Paginated>(
-        &self,
-        query: Q,
-        next: Q::Cursor,
-    ) -> Result<Page<Q::Item, Q::Cursor>> {
-        self.reader
-            .read(std::any::type_name::<Q>(), move |tx| query.page(tx, &next))
-            .await
     }
 
     /// Streams the items of every non-empty page of `query` in order, starting at `start` and
