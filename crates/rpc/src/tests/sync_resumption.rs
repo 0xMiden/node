@@ -487,18 +487,24 @@ async fn assert_authenticated_account_state(
     maps: MapStage,
     slot: StorageSlotName,
 ) {
-    let view = store.state.view();
-    let (header, _) = view.get_block_header(Some(51.into()), false).await.unwrap();
-    let root = header.unwrap().account_root();
-    let response = view
-        .get_account(GetAccountRequest {
-            account_id,
-            block_num: Some(51.into()),
-            details: Some(AccountDetailRequest {
-                code_commitment: None,
-                vault_request: AccountVaultRequest::None,
-                storage_request: AccountStorageRequest::None,
-            }),
+    let (root, response) = store
+        .state
+        .read(move |view| {
+            let block = 51.into();
+            let root = view.tx.select_block_header(block)?.unwrap().account_root();
+            crate::server::api::read_account(
+                &view,
+                GetAccountRequest {
+                    account_id,
+                    block_num: Some(block),
+                    details: Some(AccountDetailRequest {
+                        code_commitment: None,
+                        vault_request: AccountVaultRequest::None,
+                        storage_request: AccountStorageRequest::None,
+                    }),
+                },
+            )
+            .map(|response| (root, response))
         })
         .await
         .unwrap();
