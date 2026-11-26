@@ -136,8 +136,6 @@ mod check_account_history_target;
 use check_account_history_target::check_account_history_target;
 
 mod select_account_vault_updates_v2;
-#[cfg(test)]
-pub(crate) use select_account_vault_updates_v2::AccountVaultUpdatesV2;
 pub(crate) use select_account_vault_updates_v2::account_vault_updates_page;
 
 mod select_account;

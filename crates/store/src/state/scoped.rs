@@ -49,20 +49,10 @@ impl ScopedBlockRange {
         Self(range)
     }
 
-    /// Returns the start of the validated range.
-    pub(crate) fn start(&self) -> BlockNumber {
-        *self.0.start()
-    }
-
-    /// Returns the end of the validated range.
-    pub(crate) fn end(&self) -> BlockNumber {
-        *self.0.end()
-    }
-
     /// Returns the end of the validated range as a scoped block number.
     ///
     /// Sound because the range's upper bound is exactly what its proof covers.
-    pub(crate) fn scoped_end(&self) -> ScopedBlockNum {
+    pub fn scoped_end(&self) -> ScopedBlockNum {
         ScopedBlockNum(*self.0.end())
     }
 
