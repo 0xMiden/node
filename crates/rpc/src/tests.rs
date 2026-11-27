@@ -2592,6 +2592,14 @@ async fn next_block_with_protocol_config(
     store: &TestStore,
     config: &ProtocolConfig,
 ) -> SignedBlock {
+    next_sync_test_block(store, config, None).await
+}
+
+async fn next_sync_test_block(
+    store: &TestStore,
+    config: &ProtocolConfig,
+    validators: Option<ValidatorConfig>,
+) -> SignedBlock {
     use miden_protocol::block::{BlockBody, BlockHeader};
     use miden_protocol::crypto::merkle::mmr::Mmr;
     use miden_protocol::transaction::OrderedTransactionHeaders;
@@ -2616,13 +2624,131 @@ async fn next_block_with_protocol_config(
         parent.nullifier_root(),
         body.compute_block_note_tree().root(),
         body.transaction_commitment(),
-        parent.validator_config().clone(),
+        validators.unwrap_or_else(|| parent.validator_config().clone()),
         parent.fee_parameters().clone(),
         config.to_commitment(),
         None,
         parent.timestamp() + 1,
     );
     SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![]).unwrap())
+}
+
+/// Commits five signed blocks with validator rotations at heights two and three.
+async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig) {
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+
+    let a = SigningKey::read_from_bytes(&[7; 32]).unwrap();
+    let b = SigningKey::read_from_bytes(&[8; 32]).unwrap();
+    for (signer, next) in [(&a, &a), (&a, &b), (&b, &a), (&a, &a), (&a, &a)] {
+        let validators = ValidatorConfig::new(vec![next.public_key()], 1).unwrap();
+        let (header, body, _) =
+            next_sync_test_block(store, config, Some(validators)).await.into_parts();
+        let signatures = BlockSignatures::new(vec![signer.sign(header.commitment())]).unwrap();
+        let block = SignedBlock::new(header, body, signatures).unwrap();
+        store.writer.apply_block(block, None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_chain_mmr_v2_verifies_consecutive_checkpoints_at_a_pinned_target() {
+    use miden_protocol::block::BlockHeader;
+    use miden_protocol::crypto::merkle::mmr::PartialMmr;
+    use proto::miden::node::v1::{FinalityLevel, SyncChainMmrV2Request};
+
+    let (mut client, _, mut store, _server) = start_rpc().await;
+    let genesis = store.state.view().get_block_header(None, false).await.unwrap().0.unwrap();
+    let config = store
+        .state
+        .view()
+        .get_protocol_config(genesis.protocol_config_commitment())
+        .await
+        .unwrap()
+        .unwrap();
+    commit_sync_checkpoints(&mut store, &config).await;
+    let request = |start, target, finality: FinalityLevel| SyncChainMmrV2Request {
+        current_client_block_height: start,
+        target_height: target,
+        finality_level: finality.into(),
+    };
+    let mut pinned = None;
+    let mut trusted = genesis.validator_config().clone();
+    let mut mmr = PartialMmr::default();
+    mmr.add(genesis.commitment(), false).unwrap();
+    for (start, end) in [(0, 2), (2, 3), (3, 5)] {
+        let response = client
+            .sync_chain_mmr_v2(request(start, pinned, FinalityLevel::Committed))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.target_height, 5);
+        pinned = Some(response.target_height);
+        let range = response.block_range.unwrap();
+        assert_eq!((range.block_from, range.block_to), (start, end));
+        let header: BlockHeader = response
+            .block_header
+            .unwrap()
+            .decode_fields()
+            .unwrap()
+            .build_unchecked()
+            .unwrap();
+        assert_eq!(header.block_num(), end.into());
+        let signatures = response
+            .block_signatures
+            .into_iter()
+            .map(|signature| signature.decode_fields().unwrap().verify().unwrap())
+            .collect();
+        BlockSignatures::new(signatures)
+            .unwrap()
+            .verify_against(header.commitment(), &trusted)
+            .unwrap();
+        let delta = response.mmr_delta.unwrap().decode_fields().unwrap().verify().unwrap();
+        mmr.apply(delta).unwrap();
+        assert_eq!(mmr.peaks().hash_peaks(), header.chain_commitment());
+        mmr.add(header.commitment(), false).unwrap();
+        trusted = header.validator_config().clone();
+        assert_eq!(response.protocol_config.is_some(), start == 0);
+        if start == 0 {
+            let later = next_sync_test_block(&store, &config, None).await;
+            store.writer.apply_block(later, None).await.unwrap();
+        }
+    }
+    for (start, target, finality, end) in [
+        (0, Some(0), FinalityLevel::Committed, 0),
+        (0, None, FinalityLevel::Proven, 0),
+        (1, Some(2), FinalityLevel::Committed, 2),
+        (3, Some(3), FinalityLevel::Committed, 3),
+    ] {
+        let response = client
+            .sync_chain_mmr_v2(request(start, target, finality))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.block_range.unwrap().block_to, end);
+        assert_eq!(response.target_height, end);
+        if start == end {
+            let delta = response.mmr_delta.unwrap();
+            assert_eq!(delta.forest, u64::from(start));
+            assert_eq!(delta.update_data, []);
+            let trusted_header = store
+                .state
+                .view()
+                .get_block_header(Some(start.into()), false)
+                .await
+                .unwrap()
+                .0
+                .unwrap();
+            assert_eq!(response.block_header.unwrap(), trusted_header.into());
+        }
+    }
+    for invalid in [
+        request(2, Some(1), FinalityLevel::Committed),
+        request(0, Some(1), FinalityLevel::Proven),
+    ] {
+        assert_eq!(
+            client.sync_chain_mmr_v2(invalid).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
