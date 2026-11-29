@@ -297,6 +297,11 @@ fn reflow_block(block: &[CommentLine], width: usize) -> Option<Replacement> {
 }
 
 fn safe_comment_text(content: &str) -> Option<&str> {
+    // Detect Markdown hard line breaks before trimming trailing whitespace.
+    if content.ends_with("  ") || content.ends_with('\\') {
+        return None;
+    }
+
     let text = content.strip_prefix(' ').unwrap_or(content).trim_end();
 
     if text.starts_with(char::is_whitespace) || has_intentional_spacing(text) {
@@ -464,6 +469,20 @@ fn main() {}
 ";
 
         assert_eq!(reflow(source, 30), source);
+    }
+
+    #[test]
+    fn skips_markdown_hard_breaks_with_spaces() {
+        let source = "/// First line.  \n/// Second line.\nfn main() {}\n";
+
+        assert_eq!(reflow(source, 80), source);
+    }
+
+    #[test]
+    fn skips_markdown_hard_breaks_with_backslashes() {
+        let source = "/// First line.\\\n/// Second line.\nfn main() {}\n";
+
+        assert_eq!(reflow(source, 80), source);
     }
 
     #[test]
