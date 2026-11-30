@@ -409,7 +409,7 @@ async fn ordinary_database_open_preserves_inputs_until_retention_is_selected() {
 }
 
 #[tokio::test]
-async fn confirmed_backup_survives_restart_and_rejects_a_sibling() {
+async fn recovered_tip_survives_restart_and_accepts_a_sibling() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("validator.sqlite3");
     let config = test_protocol_config();
@@ -453,11 +453,11 @@ async fn confirmed_backup_survives_restart_and_rejects_a_sibling() {
         .unwrap();
     let sibling = sign(sibling);
     let wrong_config = protocol_config_history::config(9);
-    assert!(db.store_confirmed_block(sibling.clone(), Some(wrong_config)).await.is_err());
+    assert!(db.store_recovered_block(sibling.clone(), Some(wrong_config)).await.is_err());
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
     assert_eq!(backup.block, local);
     assert!(backup.proving_inputs.is_some());
-    db.store_confirmed_block(sibling.clone(), None).await.unwrap();
+    db.store_recovered_block(sibling.clone(), None).await.unwrap();
     drop(db);
     let db = load(path).await.unwrap();
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
@@ -492,6 +492,7 @@ async fn confirmed_backup_survives_restart_and_rejects_a_sibling() {
     assert_eq!(page.transactions[0].block_tx_index, 0);
     assert_eq!(backup.block, sibling);
     assert!(backup.proving_inputs.is_none());
-    assert!(db.store_confirmed_block(sign(local), None).await.is_err());
-    assert_eq!(db.load_chain_tip().await.unwrap().unwrap(), *sibling.header());
+    let replacement = sign(local);
+    db.store_recovered_block(replacement.clone(), None).await.unwrap();
+    assert_eq!(db.load_chain_tip().await.unwrap().unwrap(), *replacement.header());
 }

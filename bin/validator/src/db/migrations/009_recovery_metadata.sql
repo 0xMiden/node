@@ -1,7 +1,3 @@
--- Heights imported before this validator signed a block at that height.
-ALTER TABLE recovery_confirmation
-ADD COLUMN missed_heights INTEGER NOT NULL DEFAULT 0 CHECK (missed_heights >= 0);
-
 -- A recovered block can include transactions that this validator has yet to validate.
 -- This migration removes the foreign reference on `validated_transactions(id)` to
 -- support that.

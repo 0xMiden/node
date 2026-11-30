@@ -69,9 +69,10 @@ If registration returns a conflict, run `status` again. The active quorum may ha
 pending. Once enough validators have registered the change, the sequencer operator can
 [register it on the sequencer](./sequencer.md#changing-the-chains-validator-quorum).
 
-The latest signed block can be replaced. While it contains the transition, `status` keeps the previous quorum under
-`active` and the registered change under `pending`. Signing a valid child confirms the transition, moves its quorum to
-`active`, and clears `pending`. Check with the sequencer to confirm the transition block was committed.
+The latest non-genesis block can be replaced, including after catch-up. While it contains the transition, `status` keeps
+the previous quorum under `active` and the registered change under `pending`. Signing or importing a valid child
+confirms the transition, moves its quorum to `active`, and clears any change registered against the previous quorum.
+Check with the sequencer to confirm the transition block was committed.
 
 ### Cancel a pending change
 
@@ -200,7 +201,8 @@ advertised at the start of that subscription. A block it missed can contain tran
 new proposal still requires all its transactions to have been validated locally.
 
 If catch-up is interrupted, check the recovery endpoint and the validator log. Verified blocks survive restart, and a
-later signing request can resume catch-up. Bootstrap works with the endpoint offline.
+later signing request can resume catch-up. The recovered tip stays replaceable until the validator signs or imports its
+child. Bootstrap works with the endpoint offline.
 
 ## Administration API
 

@@ -139,9 +139,9 @@ pub(super) async fn apply_stream(
             "inconsistent committed stream tip {tip} at {height}"
         );
         parent = block.header().clone();
-        db.store_confirmed_block(block, config)
+        db.store_recovered_block(block, config)
             .await
-            .with_context(|| format!("storing confirmed block {height}"))?;
+            .with_context(|| format!("storing recovered block {height}"))?;
         if height == target {
             info!(
                 "Validator catch-up complete",

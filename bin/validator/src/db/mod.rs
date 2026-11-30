@@ -45,9 +45,9 @@ pub struct BlockBackup {
     pub proving_inputs: Option<BlockProofRequest>,
 }
 
-/// The confirmed tip and its replaceable signed child.
+/// The confirmed tip and its replaceable child.
 ///
-/// Genesis is confirmed at bootstrap. Signing and persisting a child confirms its parent and
+/// Genesis is confirmed at bootstrap. Persisting a signed or recovered child confirms its parent and
 /// makes the child pending.
 pub(crate) struct ChainState {
     pub tip: BlockHeader,
@@ -245,12 +245,12 @@ impl std::ops::Deref for ValidatorDbWriter {
 
 impl ValidatorDbWriter {
     /// Persists a block selected by the configured full node and verified against local history.
-    pub async fn store_confirmed_block(
+    pub async fn store_recovered_block(
         &self,
         block: SignedBlock,
         config: Option<ProtocolConfig>,
     ) -> anyhow::Result<()> {
-        self.write("confirm_block", move |tx| tx.confirm_block(&block, config)).await
+        self.write("import_block", move |tx| tx.import_block(&block, config)).await
     }
 
     /// Commits the caller's writes together when the closure succeeds.
@@ -368,6 +368,11 @@ fn persist_signed_block(
 ) -> Result<(), DatabaseError> {
     let header = block.header();
     queries::insert_block(tx, block, proving_inputs)?;
+    tx.execute(
+        "UPDATE signing_progress SET last_signed_height = ?1, signed_non_genesis_heights = signed_non_genesis_heights + 1
+         WHERE last_signed_height < ?1",
+        &[&header.block_num()],
+    )?;
     queries::link_block_transactions(tx, header.block_num(), transactions)
 }
 

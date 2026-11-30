@@ -134,7 +134,7 @@ async fn invalid_configs_preserve_existing_history() {
 }
 
 #[tokio::test]
-async fn confirmed_replacement_reuses_pending_activation() {
+async fn recovered_replacement_reuses_pending_activation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("validator.sqlite3");
     let first = test_protocol_config();
@@ -167,7 +167,7 @@ async fn confirmed_replacement_reuses_pending_activation() {
         body,
         miden_protocol::block::BlockSignatures::new(vec![sig]).unwrap(),
     );
-    db.store_confirmed_block(block.clone(), None).await.unwrap();
+    db.store_recovered_block(block.clone(), None).await.unwrap();
     assert_eq!(db.load_block(1.into()).await.unwrap().unwrap(), block);
     assert_eq!(db.load_protocol_config(second.to_commitment()).await.unwrap(), Some(second));
 }

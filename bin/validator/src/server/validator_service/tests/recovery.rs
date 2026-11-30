@@ -21,6 +21,9 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     let config =
         |k| ValidatorConfig::new(keys.iter().map(SigningKey::public_key).collect(), k).unwrap();
     let (_dir, db, genesis, _) = setup_db_with_validators(config(2)).await;
+    db.write("register a different quorum", |tx| tx.insert_pending_validator_quorum(1))
+        .await
+        .unwrap();
     let mut chain = PartialBlockchain::default();
     let (first, body) = empty_block_at(&genesis, &chain, genesis.timestamp() + 1)
         .with_next_validator_config(config(3))
@@ -46,9 +49,13 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     };
     let stop = CancellationToken::new();
     let wait = Duration::from_secs(1);
-    let stream = tokio_stream::iter([event(block, 2), event(child(2), 3)]);
-    assert!(apply_stream(stream, &db, genesis, &stop, wait).await.is_err());
+    let transition = block;
+    let stream = tokio_stream::iter([event(transition.clone(), 2), event(child(2), 3)]);
+    assert!(apply_stream(stream, &db, genesis.clone(), &stop, wait).await.is_err());
     assert_eq!(db.load_chain_tip().await.unwrap(), Some(first.clone()));
+
+    let pending_quorum = || db.read("pending quorum", |tx| tx.select_pending_validator_quorum());
+    assert_eq!(pending_quorum().await.unwrap(), Some(1));
 
     // A growing remote tip cannot extend the target once a session starts.
     chain.add_block(&first, false);
@@ -56,7 +63,57 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
         .into_header_and_body()
         .unwrap();
     let block = SignedBlock::new_unchecked(third.clone(), body, signatures(third.commitment(), 3));
-    let stream = tokio_stream::iter([event(child(3), 3), event(block, 4)]);
-    apply_stream(stream, &db, first, &stop, wait).await.unwrap();
-    assert_eq!(db.load_chain_tip().await.unwrap(), Some(third));
+    let stream = tokio_stream::iter([event(transition, 3), event(child(3), 3), event(block, 4)]);
+    apply_stream(stream, &db, genesis, &stop, wait).await.unwrap();
+    let state = db.read("chain state", |tx| tx.select_chain_state()).await.unwrap().unwrap();
+    assert_eq!(state.tip, second);
+    assert_eq!(state.pending, Some(third));
+    assert_eq!(pending_quorum().await.unwrap(), None);
+    assert_eq!(db.read("progress", |tx| tx.signing_progress()).await.unwrap(), Some((3, 1)));
+}
+
+#[tokio::test]
+async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
+    let mut validator = super::TestValidator::new().await;
+    let parent = validator.chain_tip.clone();
+    let proposal = empty_block_at(&parent, &validator.chain, parent.timestamp() + 1);
+    let (header, body) = proposal.into_header_and_body().unwrap();
+    let signature = validator.server.signer.sign_commitment(header.commitment()).await.unwrap();
+    let block =
+        SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![signature]).unwrap());
+    validator.server.db.store_recovered_block(block, None).await.unwrap();
+    assert_eq!(validator.call_status().await.signed_blocks_count, 1);
+
+    let replacement = empty_block_at(&parent, &validator.chain, parent.timestamp() + 2);
+    validator.apply_block(replacement.clone()).await;
+    assert_eq!(validator.call_status().await.signed_blocks_count, 2);
+    let replacement_backup =
+        validator.server.db.load_block_backup(1.into()).await.unwrap().unwrap();
+    assert!(replacement_backup.proving_inputs.is_some());
+    validator
+        .server
+        .db
+        .store_recovered_block(replacement_backup.block, None)
+        .await
+        .unwrap();
+    assert!(
+        validator
+            .server
+            .db
+            .load_block_backup(1.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .proving_inputs
+            .is_some()
+    );
+    assert_eq!(validator.call_status().await.signed_blocks_count, 2);
+
+    let child = validator.propose_empty_block();
+    validator.apply_block(child).await;
+    assert_eq!(
+        validator.call_sign_block(&replacement).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(validator.call_status().await.signed_blocks_count, 3);
 }

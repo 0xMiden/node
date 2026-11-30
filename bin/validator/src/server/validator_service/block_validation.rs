@@ -62,11 +62,7 @@ impl ValidatorService {
 
         let prev = if proposed_header.block_num() == latest.block_num() {
             if chain.pending.is_none() {
-                return Err(if latest.block_num().as_u32() == 0 {
-                    ValidatorError::CannotReplaceGenesis
-                } else {
-                    ValidatorError::CannotReplaceConfirmedBlock
-                });
+                return Err(ValidatorError::CannotReplaceGenesis);
             }
             &chain.tip
         } else {
@@ -125,7 +121,6 @@ impl ValidatorError {
             | Self::BlockNumberMismatch { .. }
             | Self::UnregisteredValidatorQuorum
             | Self::ValidatorKeySetChange
-            | Self::CannotReplaceConfirmedBlock
             | Self::CannotReplaceGenesis
             | Self::PrevBlockCommitmentMismatch
             | Self::ValidatorKeyNotInSet { .. } => tonic::Status::invalid_argument(message),
