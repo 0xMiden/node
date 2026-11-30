@@ -14,14 +14,13 @@ use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::asset::AssetId;
 use miden_protocol::batch::BatchId;
-use miden_protocol::block::BlockNumber;
+use miden_protocol::block::{BlockNumber, SignatureVerificationError};
 use miden_protocol::errors::{ProposedBatchError, ProposedBlockError, ProvenBatchError};
 use miden_protocol::note::{NoteId, Nullifier};
 use miden_protocol::transaction::TransactionId;
 use thiserror::Error;
 
 use crate::mempool::MempoolPoisonError;
-use crate::validator::ValidatorError;
 
 // Proof scheduler errors
 // =================================================================================================
@@ -196,19 +195,8 @@ pub enum BuildBlockError {
     },
     #[error("failed to propose block")]
     ProposeBlockFailed(#[source] ProposedBlockError),
-    #[error("failed to validate block")]
-    ValidateBlockFailed(#[source] Box<ValidatorError>),
     #[error("block signatures are invalid")]
-    InvalidSignature,
-    #[error(
-        "no signature received for the validator key at position {position} of the parent's validator set"
-    )]
-    MissingValidatorSignature { position: usize },
-    #[error(
-        "block commitment signed by a validator {validator} does not match the block proposed by the sequencer {sequencer}"
-    )]
-    BlockCommitmentMismatch { validator: Word, sequencer: Word },
-
+    InvalidSignature(#[source] SignatureVerificationError),
     #[error("mempool lock is poisoned")]
     MempoolPoisoned(#[source] MempoolPoisonError),
 

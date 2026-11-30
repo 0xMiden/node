@@ -71,3 +71,40 @@ async fn quorum_proposals_preserve_the_parent_validator_keys() {
     assert_eq!(header.validator_config().quorum(), 2);
     writer.stop(task).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_a_transition_requires_the_parent_quorum() {
+    let (_directory, state, writer, task, config) = start_store().await;
+    let inputs = BlockBuilder::get_block_inputs(
+        &state,
+        SelectedBlock {
+            block_number: BlockNumber::from(1),
+            batches: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let proposed = ProposedBlock::new(inputs.inputs.clone(), Vec::new())
+        .unwrap()
+        .with_next_validator_config(ValidatorConfig::new(config.keys().to_vec(), 2).unwrap());
+
+    let error = BlockBuilder::build_and_validate_block(
+        &state,
+        &[],
+        ProposedBlockAndInputs {
+            proposed_block: proposed,
+            block_inputs: inputs.inputs,
+        },
+    )
+    .await
+    .err()
+    .expect("the parent quorum must sign the transition");
+
+    assert!(matches!(
+        error,
+        BuildBlockError::InvalidSignature(
+            miden_protocol::block::SignatureVerificationError::QuorumNotMet { quorum, actual: 0 }
+        ) if quorum == config.quorum()
+    ));
+    writer.stop(task).await;
+}

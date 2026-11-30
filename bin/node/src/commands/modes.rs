@@ -251,10 +251,9 @@ pub struct SequencerExternalServiceOptions {
     )]
     pub validator_urls: Vec<Url>,
 
-    /// Request timeout for calls to the validator service.
+    /// Total timeout for a validator operation, including retries.
     ///
-    /// Bounds the sequencer's `sign_block` call so a dropped validator connection fails fast and
-    /// retries, rather than stalling block production until the OS-level TCP timeout.
+    /// Block signing waits for every validator to respond or reach this deadline.
     #[arg(
         long = "validator.timeout",
         env = "MIDEN_NODE_VALIDATOR_TIMEOUT",

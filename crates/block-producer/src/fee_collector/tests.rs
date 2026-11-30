@@ -15,19 +15,20 @@ use miden_node_store::state::State;
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::genesis::GenesisBlock;
 use miden_node_utils::shutdown::CancellationToken;
-use miden_protocol::Word;
 use miden_protocol::asset::AssetId;
-use miden_protocol::block::{FeeParameters, ValidatorConfig};
+use miden_protocol::block::{BlockNumber, FeeParameters, ValidatorConfig};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
 use miden_protocol::crypto::ies::{SealedMessage, UnsealingKey};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{TransactionId, TransactionInputs, TransactionVerifier};
 use miden_protocol::utils::serde::{Deserializable, Serializable};
+use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::http::Extensions;
 use tonic::metadata::MetadataMap;
+use url::Url;
 
 use super::*;
 use crate::test_utils::{mock_collection_account, mock_native_faucet};
@@ -36,13 +37,14 @@ use crate::test_utils::{mock_collection_account, mock_native_faucet};
 async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
     let directory = tempfile::tempdir().unwrap();
     let signer = SigningKey::new();
-    let genesis = genesis_with_faucet(&signer);
+    let genesis = genesis_with_faucet(std::slice::from_ref(&signer), 1);
     let validator = Validator {
         signer,
         genesis: genesis.inner().header().commitment(),
         encryption_secret: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap(),
         transactions: Arc::new(Mutex::new(BTreeSet::new())),
         reject_transaction: Arc::new(AtomicBool::new(true)),
+        unavailable: false,
     };
     State::bootstrap(genesis, directory.path()).await.unwrap();
     let shutdown = CancellationToken::new();
@@ -136,14 +138,72 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
     writer.stop(writer_task).await;
 }
 
-fn genesis_with_faucet(signer: &SigningKey) -> GenesisBlock {
+#[tokio::test(flavor = "multi_thread")]
+async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable() {
+    let directory = tempfile::tempdir().unwrap();
+    let signers = [SigningKey::new(), SigningKey::new(), SigningKey::new()];
+    let genesis = genesis_with_faucet(&signers, 2);
+    let commitment = genesis.inner().header().commitment();
+    let config = genesis.inner().header().validator_config().clone();
+    State::bootstrap(genesis, directory.path()).await.unwrap();
+    let shutdown = CancellationToken::new();
+    let (state, mut writer, mut proof_writer, writer_task) =
+        State::load(directory.path(), StorageOptions::default())
+            .await
+            .unwrap()
+            .start(shutdown.clone());
+    let mut urls = Vec::new();
+    let mut servers = Vec::new();
+    let mut validators = Vec::new();
+    for (index, signer) in signers.into_iter().enumerate() {
+        let mut validator = Validator::new(signer, commitment);
+        validator.unavailable = index == 0;
+        let (url, server) = validator.clone().serve(shutdown.clone()).await;
+        urls.push(url);
+        servers.push(server);
+        validators.push(validator);
+    }
+
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        Box::pin(deploy_fee_collector(
+            &state,
+            &mut writer,
+            &mut proof_writer,
+            mock_collection_account(),
+            urls,
+            Duration::from_secs(1),
+            miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+        )),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(state.committed_tip(), BlockNumber::from(1));
+    assert_eq!(state.proven_tip(), BlockNumber::from(1));
+    let (_, header, signatures) = state.view().sync_chain_mmr(1.into()..=1.into()).await.unwrap();
+    assert_eq!(signatures.len(), 2);
+    signatures.verify_against(header.commitment(), &config).unwrap();
+    assert!(validators[0].transactions.lock().unwrap().is_empty());
+    assert_eq!(validators[1].transactions.lock().unwrap().len(), 1);
+    assert_eq!(validators[2].transactions.lock().unwrap().len(), 1);
+
+    shutdown.cancel();
+    for server in servers {
+        server.await.unwrap();
+    }
+    writer.stop(writer_task).await;
+}
+
+fn genesis_with_faucet(signers: &[SigningKey], quorum: u16) -> GenesisBlock {
     let faucet = mock_native_faucet();
     let config = ProtocolConfig::current(AssetId::new_fungible(faucet.id())).unwrap();
     GenesisState::new(
         vec![faucet],
         FeeParameters::new(1),
         1,
-        ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
+        ValidatorConfig::new(signers.iter().map(SigningKey::public_key).collect(), quorum).unwrap(),
         config,
     )
     .into_block()
@@ -158,9 +218,21 @@ struct Validator {
     encryption_secret: KeyExchangeKey,
     transactions: Arc<Mutex<BTreeSet<TransactionId>>>,
     reject_transaction: Arc<AtomicBool>,
+    unavailable: bool,
 }
 
 impl Validator {
+    fn new(signer: SigningKey, genesis: Word) -> Self {
+        Self {
+            signer,
+            genesis,
+            encryption_secret: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap(),
+            transactions: Arc::new(Mutex::new(BTreeSet::new())),
+            reject_transaction: Arc::new(AtomicBool::new(false)),
+            unavailable: false,
+        }
+    }
+
     async fn serve(self, shutdown: CancellationToken) -> (Url, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -201,6 +273,9 @@ impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for Valid
         _metadata: &MetadataMap,
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
+        if self.unavailable {
+            return Err(tonic::Status::unavailable("validator is unavailable"));
+        }
         let mut key = proto::submission::TransactionEncryptionKey {
             scheme: TransactionEncryptionScheme::X25519XChaCha20Poly1305.as_i32(),
             key_id: vec![1],
@@ -247,6 +322,9 @@ impl miden_validator_v1_validator_service::SubmitProvenTransaction for Validator
         _metadata: &MetadataMap,
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
+        if self.unavailable {
+            return Err(tonic::Status::unavailable("validator is unavailable"));
+        }
         if self.reject_transaction.load(Ordering::SeqCst) {
             return Err(tonic::Status::invalid_argument("transaction rejected"));
         }
@@ -297,6 +375,9 @@ impl miden_validator_v1_validator_service::SignBlock for Validator {
         _metadata: &MetadataMap,
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
+        if self.unavailable {
+            return Err(tonic::Status::unavailable("validator is unavailable"));
+        }
         let proposal = input.decode_fields().unwrap().build_unchecked().unwrap();
         let transactions = self.transactions.lock().unwrap();
         let txs = proposal
