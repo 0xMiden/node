@@ -5,8 +5,8 @@
     "node": ">=22.18.0"
   },
   "devDependencies": {
-    "cspell": "10.5.1",
-    "markdownlint-cli2": "0.24.1",
+    "cspell": "10.5.2",
+    "markdownlint-cli2": "0.24.2",
     "prettier": "3.10.1"
   },
   "overrides": {
