@@ -887,8 +887,12 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
         }))
         .await
         .unwrap_err();
-    // The stub rejects submissions after it records them.
-    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+    // The stub records the submission, then rejects it, leaving admission below quorum.
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    assert_eq!(
+        status.message(),
+        "transaction validation requires 3 validator acknowledgements, received 0"
+    );
     {
         let submissions = submissions.lock().unwrap();
         assert_eq!(submissions.len(), 1);

@@ -92,7 +92,7 @@ fn check_validator_responses(
     quorum: u16,
     responses: impl IntoIterator<Item = tonic::Result<()>>,
 ) -> tonic::Result<()> {
-    let accepted = responses.into_iter().filter(Result::is_ok).count();
+    let accepted = responses.into_iter().flatten().count();
     if accepted >= usize::from(quorum) {
         Ok(())
     } else {

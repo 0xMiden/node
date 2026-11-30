@@ -256,7 +256,7 @@ async fn validator_submission_retries_only_the_failed_transaction() {
             .collect::<Vec<_>>();
         assert_eq!(healthy.calls(), expected);
         let mut retried = expected;
-        retried.push(submission.encoded(if batch { 1 } else { 0 }));
+        retried.push(submission.encoded(usize::from(batch)));
         assert_eq!(failing.calls(), retried);
         healthy.stop().await;
         failing.stop().await;
@@ -323,7 +323,7 @@ async fn transaction_quorum_tolerates_an_unavailable_validator_and_still_submits
         assert_eq!(first.calls(), expected);
         assert_eq!(second.calls(), expected);
         let calls = stalled.calls();
-        assert!(!calls.is_empty());
+        assert_ne!(calls, Vec::<Vec<u8>>::new());
         if stalls {
             assert!(calls.iter().all(|call| *call == submission.encoded(0)));
         } else {
