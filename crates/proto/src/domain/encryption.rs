@@ -386,8 +386,7 @@ fn attestation_commitment(
 ) -> Word {
     let genesis_commitment = genesis_commitment.to_bytes();
     let next_key_size = next_key
-        .map(|next| 3 * size_of::<u32>() + next.key_id.len() + next.public_key.len())
-        .unwrap_or_default();
+        .map_or_default(|next| 3 * size_of::<u32>() + next.key_id.len() + next.public_key.len());
     let mut payload = Vec::with_capacity(
         ATTESTATION_DOMAIN.len()
             + 3 * size_of::<u32>()
