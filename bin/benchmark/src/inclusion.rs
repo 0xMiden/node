@@ -41,30 +41,30 @@ pub(crate) struct InclusionResult {
     pub(crate) inclusion_latencies: Vec<Duration>,
     /// Number of blocks the inclusion scan successfully read headers for.
     pub(crate) scanned_block_count: u32,
-    /// Header timestamps of the first and last successfully scanned blocks (unix seconds). Together
-    /// with `scanned_block_count`, used to derive the block interval at print time.
+    /// Heights of the first and last successfully scanned blocks.
+    scanned_first_block: u32,
+    scanned_last_block: u32,
+    /// Header timestamps of the first and last successfully scanned blocks (unix seconds).
     pub(crate) scanned_first_ts: u32,
     pub(crate) scanned_last_ts: u32,
 }
 
 impl InclusionResult {
-    /// Derive the average block interval from the scan span. Returns `None` when the scan touched
-    /// fewer than two blocks or when all scanned headers share the same 1-second-resolution
-    /// timestamp (sub-second cadence), in which case the bench cannot determine the interval from
-    /// headers alone.
+    /// Derive the average block interval between the first and last successfully scanned blocks.
+    ///
+    /// The height difference counts block intervals across gaps in the scan. Returns `None` when
+    /// fewer than two blocks were read or either endpoint value did not increase.
     pub(crate) fn derived_block_interval(&self) -> Option<Duration> {
-        if self.scanned_block_count < 2 || self.scanned_last_ts <= self.scanned_first_ts {
+        if self.scanned_block_count < 2 {
             return None;
         }
-        let span_secs = u64::from(self.scanned_last_ts - self.scanned_first_ts);
-        let intervals = u64::from(self.scanned_block_count - 1);
-        // f64 keeps the fractional seconds when the cadence is finer than 1s *and* the scan crosses
-        // enough one-second boundaries.
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "block counts and timestamp deltas are tiny in practice"
-        )]
-        let interval_secs = (span_secs as f64) / (intervals as f64);
+        let intervals = self.scanned_last_block.checked_sub(self.scanned_first_block)?;
+        let span_secs = self.scanned_last_ts.checked_sub(self.scanned_first_ts)?;
+        if intervals == 0 || span_secs == 0 {
+            return None;
+        }
+
+        let interval_secs = f64::from(span_secs) / f64::from(intervals);
         Some(Duration::from_secs_f64(interval_secs))
     }
 }
@@ -91,6 +91,8 @@ pub(crate) async fn scan_with_drain(
     let mut per_block_hits: Vec<BlockHit> = Vec::new();
     let mut inclusion_latencies: Vec<Duration> = Vec::new();
     let mut scanned_block_count: u32 = 0;
+    let mut scanned_first_block: u32 = 0;
+    let mut scanned_last_block: u32 = 0;
     let mut scanned_first_ts: u32 = 0;
     let mut scanned_last_ts: u32 = 0;
 
@@ -150,8 +152,10 @@ pub(crate) async fn scan_with_drain(
 
             // Track scan span so we can derive the block interval at print time.
             if scanned_block_count == 0 {
+                scanned_first_block = next_block;
                 scanned_first_ts = block_ts;
             }
+            scanned_last_block = next_block;
             scanned_last_ts = block_ts;
             scanned_block_count += 1;
 
@@ -214,6 +218,8 @@ pub(crate) async fn scan_with_drain(
         per_block_hits,
         inclusion_latencies,
         scanned_block_count,
+        scanned_first_block,
+        scanned_last_block,
         scanned_first_ts,
         scanned_last_ts,
     };
@@ -237,4 +243,40 @@ pub(crate) async fn current_block_height(mut client: RpcClient) -> u32 {
         .decode_and_build_unchecked()
         .expect("failed to build block header");
     header.block_num().as_u32()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_block_interval_from_scan_endpoints() {
+        let two_seconds = Some(Duration::from_secs(2));
+        let cases = [
+            ("continuous scan", 4, (100, 10), (103, 16), two_seconds),
+            ("skipped block", 3, (100, 10), (103, 16), two_seconds),
+            ("one block", 1, (100, 10), (100, 10), None),
+            ("same timestamp", 2, (100, 10), (101, 10), None),
+            ("reversed timestamps", 2, (100, 10), (101, 9), None),
+            ("same height", 2, (100, 10), (100, 12), None),
+            ("reversed heights", 2, (100, 10), (99, 12), None),
+        ];
+
+        for (name, scanned_block_count, (first_block, first_ts), (last_block, last_ts), expected) in
+            cases
+        {
+            let result = InclusionResult {
+                submitted_count: 0,
+                included_count: 0,
+                per_block_hits: Vec::new(),
+                inclusion_latencies: Vec::new(),
+                scanned_block_count,
+                scanned_first_block: first_block,
+                scanned_last_block: last_block,
+                scanned_first_ts: first_ts,
+                scanned_last_ts: last_ts,
+            };
+            assert_eq!(result.derived_block_interval(), expected, "{name}");
+        }
+    }
 }

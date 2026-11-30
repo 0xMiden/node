@@ -152,7 +152,7 @@ fn print_inclusion_summary(inclusion: &InclusionResult) {
         first_block.block_num, last_block.block_num,
     );
 
-    // Derive the block interval from consecutive scanned timestamps.
+    // Derive the block interval from the scan span.
     let Some(block_interval) = inclusion.derived_block_interval() else {
         println!(
             "  block interval: could not derive from {} scanned block(s) \
