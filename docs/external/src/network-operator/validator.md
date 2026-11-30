@@ -198,9 +198,9 @@ Use a trusted full node on the same network. It supplies the committed branch wh
 signatures. The validator verifies each block against its parent and the quorum active at that height.
 
 A signing request that reveals a missing parent starts catch-up. The validator reports `RECOVERING`, returns
-`UNAVAILABLE` for signing, and continues accepting proven transactions. It resumes signing after reaching the tip
-advertised at the start of that subscription. A block it missed can contain transactions it never received. Signing a
-new proposal still requires all its transactions to have been validated locally.
+`UNAVAILABLE` for signing, and continues accepting proven transactions. If the full node advances during catch-up, the
+validator keeps importing blocks until it reaches the latest advertised tip. A block it missed can contain transactions
+it never received. Signing a new proposal still requires all its transactions to have been validated locally.
 
 If catch-up is interrupted, check the recovery endpoint and the validator log. Verified blocks survive restart, and a
 later signing request can resume catch-up. The recovered tip stays replaceable until the validator signs or imports its

@@ -79,13 +79,13 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     let pending_quorum = || db.read("pending quorum", |tx| tx.select_pending_validator_quorum());
     assert_eq!(pending_quorum().await.unwrap(), Some(1));
 
-    // A growing remote tip cannot extend the target once a session starts.
     chain.add_block(&first, false);
     let (third, body) = empty_block_at(&second, &chain, second.timestamp() + 1)
         .into_header_and_body()
         .unwrap();
     let block = SignedBlock::new_unchecked(third.clone(), body, signatures(third.commitment(), 3));
-    let stream = tokio_stream::iter([event(transition, 3), event(child(3), 3), event(block, 4)]);
+    // At height two the full node advertises a third block to import before resuming signing.
+    let stream = tokio_stream::iter([event(transition, 2), event(child(3), 3), event(block, 3)]);
     apply_stream(stream, &db, genesis, &stop, wait).await.unwrap();
     let state = db.read("chain state", |tx| tx.select_chain_state()).await.unwrap().unwrap();
     assert_eq!(state.tip, second);

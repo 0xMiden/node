@@ -113,7 +113,7 @@ async fn catch_up(
     apply_stream(stream, &db, parent, &stop, wait).await
 }
 
-/// Persists the verified prefix up to the tip advertised by the first response.
+/// Persists verified blocks until a block reaches the tip advertised in its response.
 pub(super) async fn apply_stream(
     mut stream: impl Stream<Item = tonic::Result<BlockSubscriptionResponse>> + Unpin,
     db: &ValidatorDbWriter,
@@ -121,7 +121,7 @@ pub(super) async fn apply_stream(
     stop: &CancellationToken,
     wait: Duration,
 ) -> anyhow::Result<()> {
-    let mut target = None;
+    let mut previous_tip = parent.block_num();
     loop {
         let event = tokio::select! {
             biased;
@@ -133,17 +133,17 @@ pub(super) async fn apply_stream(
         };
         let (block, tip, config) = event.decode_and_verify_with(&parent)?;
         let height = block.header().block_num();
-        let target = *target.get_or_insert(tip);
         ensure!(
-            tip >= target && tip >= height,
+            tip >= previous_tip && tip >= height,
             "inconsistent committed stream tip {tip} at {height}"
         );
+        previous_tip = tip;
         let expected_parent = parent.commitment();
         parent = block.header().clone();
         db.store_verified_block(expected_parent, block, config)
             .await
             .with_context(|| format!("storing recovered block {height}"))?;
-        if height == target {
+        if height == tip {
             info!(
                 "Validator catch-up complete",
                 block.number = height,
