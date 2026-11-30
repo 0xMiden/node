@@ -52,7 +52,7 @@ pub struct ValidatorServer {
     /// Database handle for persisting signed blocks and validated transactions.
     pub db: ValidatorDbWriter,
 
-    /// Held while signing a block or updating the pending validator configuration.
+    /// Serializes signing, catch-up, backup streams, and pending validator configuration updates.
     pub signing_lock: Arc<Mutex<()>>,
 }
 

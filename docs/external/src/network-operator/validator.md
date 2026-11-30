@@ -14,7 +14,9 @@ should not be exposed publicly.
 
 A validator stores the blocks it signs and can fetch missed blocks from a full node. These backups can help recover
 committed block data if the sequencer or full-node replicas lose data. A block imported during catch-up can supply
-signatures for recovery. At least one backup must also have retained the proving inputs for that block.
+signatures for recovery. At least one backup must also have retained the proving inputs for that block. While streaming
+a backup, the validator continues accepting proven transactions. Block signing, catch-up, and changes to the pending
+validator quorum resume after the stream closes.
 
 The validator is also a temporary training-wheels layer while the proof and VM systems mature. It receives the private
 inputs needed to independently check proposed blocks, which gives the network another place to detect bugs before a

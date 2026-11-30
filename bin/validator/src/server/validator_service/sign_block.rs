@@ -10,7 +10,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
-use super::{StatusResultExt, ValidatorError, ValidatorService};
+use super::{SigningPause, StatusResultExt, ValidatorError, ValidatorService};
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SignBlock for ValidatorService {
@@ -20,8 +20,8 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
     type Output = (Signature, Word, PublicKey);
 
     fn check_admission(&self) -> tonic::Result<()> {
-        if self.recovery.as_ref().is_some_and(|recovery| *recovery.running.borrow()) {
-            return Err(tonic::Status::unavailable("validator is recovering"));
+        if let Some(pause) = *self.signing_pause.borrow() {
+            return Err(pause.error());
         }
         Ok(())
     }
@@ -67,23 +67,16 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
-        // Reject requests while a backup subscription is streaming.
-        let serve_guard = self.serve_lock.clone().try_read_owned().map_err(|_| {
-            tonic::Status::resource_exhausted("validator is busy streaming a backup")
-        })?;
-
         let lock = Arc::clone(&self.signing_lock)
             .lock_owned()
             .instrument(info_span!("acquire_signing_lock"));
-        let signing_guard = if let Some(recovery) = &self.recovery {
-            let mut running = recovery.running.subscribe();
-            tokio::select! {
-                biased;
-                _ = running.wait_for(|active| *active) => return Err(tonic::Status::unavailable("validator is recovering")),
-                guard = lock => guard,
+        let mut pause = self.signing_pause.subscribe();
+        let signing_guard = tokio::select! {
+            biased;
+            Ok(reason) = pause.wait_for(Option::is_some) => {
+                return Err(reason.expect("wait_for returned an active signing pause").error());
             }
-        } else {
-            lock.await
+            guard = lock => guard,
         };
         let header = &proving_inputs.block_header;
         super::block_validation::validate_timestamp(header.timestamp())
@@ -104,7 +97,8 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             let recovery = self.recovery.as_ref().ok_or_else(|| tonic::Status::failed_precondition(
                 "block number mismatch or unknown previous block commitment; configure --recovery.url for validator catch-up"
             ))?;
-            recovery.start(self.db.clone(), chain.tip, signing_guard, serve_guard);
+            let guard = self.pause_signing(SigningPause::Recovery, signing_guard);
+            recovery.start(self.db.clone(), chain.tip, guard);
             return Err(tonic::Status::unavailable("validator is recovering"));
         }
         let confirms_validator_quorum = self

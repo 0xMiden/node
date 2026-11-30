@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use miden_node_proto::generated as grpc;
 
-use super::{StatusResultExt, ValidatorService};
+use super::{SigningPause, StatusResultExt, ValidatorService};
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::Status for ValidatorService {
@@ -13,16 +13,10 @@ impl grpc::server::miden_validator_v1_validator_service::Status for ValidatorSer
         &self,
         _request: tonic::Request<grpc::miden::validator::v1::StatusRequest>,
     ) -> tonic::Result<grpc::miden::validator::v1::StatusResponse> {
-        // Unlike the other RPCs, status stays available during a backup so operators can observe
-        // the validator. A failed read means a backup subscription holds the exclusive lock.
-        let status = match self.serve_lock.try_read() {
-            Ok(_guard)
-                if self.recovery.as_ref().is_some_and(|recovery| *recovery.running.borrow()) =>
-            {
-                "RECOVERING"
-            },
-            Ok(_guard) => "OK",
-            Err(_) => "BACKUP",
+        let status = match *self.signing_pause.borrow() {
+            Some(SigningPause::Backup) => "BACKUP",
+            Some(SigningPause::Recovery) => "RECOVERING",
+            None => "OK",
         };
 
         let (chain_tip, signed_blocks_count) = self

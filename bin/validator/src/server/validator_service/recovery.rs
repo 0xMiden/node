@@ -13,19 +13,17 @@ use miden_node_tracing::{info, warn};
 use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::BlockHeader;
-use tokio::sync::{OwnedMutexGuard, OwnedRwLockReadGuard, watch};
 use tokio::time::timeout;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::task::TaskTracker;
 use url::Url;
 
-use super::ValidatorService;
+use super::{SigningPauseGuard, ValidatorService};
 use crate::db::ValidatorDbWriter;
 
 pub(super) struct Recovery {
     client: RpcClient,
     timeout: Duration,
-    pub(super) running: watch::Sender<bool>,
     stop: CancellationToken,
     tasks: TaskTracker,
 }
@@ -54,7 +52,6 @@ impl ValidatorService {
         self.recovery = Some(Recovery {
             client,
             timeout: grpc.request_timeout,
-            running: watch::channel(false).0,
             stop,
             tasks,
         });
@@ -68,29 +65,17 @@ impl Recovery {
         &self,
         db: ValidatorDbWriter,
         parent: BlockHeader,
-        signing: OwnedMutexGuard<()>,
-        serving: OwnedRwLockReadGuard<()>,
+        guard: SigningPauseGuard,
     ) {
         let client = self.client.clone();
         let stop = self.stop.clone();
         let timeout = self.timeout;
-        self.running.send_replace(true);
-        let active = ActiveRecovery(self.running.clone());
         self.tasks.spawn(async move {
-            let _ownership = (active, serving, signing);
+            let _guard = guard;
             if let Err(error) = catch_up(client, db, parent, stop, timeout).await {
                 warn!(error, "Validator catch-up interrupted");
             }
         });
-    }
-}
-
-/// Wakes sign callers when the worker exits, including during unwinding.
-struct ActiveRecovery(watch::Sender<bool>);
-
-impl Drop for ActiveRecovery {
-    fn drop(&mut self) {
-        self.0.send_replace(false);
     }
 }
 

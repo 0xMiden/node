@@ -1291,13 +1291,8 @@ async fn protocol_config_transition_is_streamed_and_used_for_next_signature() {
         .expect("the validator must sign with the transitioned active config");
 }
 
-// SERVE LOCK TESTS
+// BACKUP CONCURRENCY TESTS
 // ================================================================================================
-//
-// A backup subscription holds the exclusive write side of `serve_lock` for the lifetime of the
-// returned stream; every other RPC takes the read side. The two are therefore mutually exclusive:
-// a backup cannot start while requests are in flight, and requests are rejected while a backup is
-// streaming. Both sides fail fast with `resource_exhausted` rather than blocking.
 
 /// While a backup subscription is streaming, `sign_block` is rejected, and it succeeds again once
 /// the subscription is dropped and the lock released.
@@ -1323,8 +1318,7 @@ async fn backup_stream_blocks_sign_block_until_dropped() {
         .expect("sign_block should succeed once the backup stream is dropped");
 }
 
-/// Unlike other RPCs, `status` stays available during a backup and reports `BACKUP` instead of
-/// `OK`, reverting to `OK` once the subscription is dropped.
+/// Status reports `BACKUP` until the subscription is dropped.
 #[tokio::test]
 async fn status_reports_backup_while_streaming() {
     let mut tv = TestValidator::new().await;
@@ -1347,21 +1341,19 @@ async fn status_reports_backup_while_streaming() {
     );
 }
 
-/// A backup subscription cannot start while another request holds the read side of the lock,
-/// modelling an in-flight RPC. Once that reader is released, the backup opens successfully.
 #[tokio::test]
-async fn in_flight_request_blocks_backup() {
+async fn transaction_submission_succeeds_during_backup() {
+    let fixture = deferred_transaction_fixture().await;
     let tv = TestValidator::new().await;
+    let stream = tv.call_block_subscription(0).await;
 
-    // Simulate an in-flight RPC by holding the read side of the lock, exactly as the RPC handlers
-    // do for their duration.
-    let read_guard = tv.server.serve_lock.try_read().expect("read side should be available");
-
-    tv.assert_backup_rejected(0).await;
-
-    // Releasing the reader lets a backup start.
-    drop(read_guard);
-    let _stream = tv.call_block_subscription(0).await;
+    let tx = &fixture.transaction;
+    tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+        .await
+        .unwrap();
+    assert!(tv.transaction_exists(tx.id()).await);
+    assert_eq!(tv.call_status().await.status, "BACKUP");
+    drop(stream);
 }
 
 /// Only one backup subscription can run at a time: opening a second while the first is live is
@@ -1377,28 +1369,6 @@ async fn concurrent_backups_rejected() {
     // The slot frees up once the first subscription is dropped.
     drop(first);
     let _stream = tv.call_block_subscription(0).await;
-}
-
-/// Ordinary requests share the read side of the lock and so run concurrently with one another; only
-/// a backup is exclusive.
-#[tokio::test]
-async fn requests_run_concurrently() {
-    let tv = TestValidator::new().await;
-
-    // Multiple readers may hold the lock at once, so requests are not serialized against each
-    // other.
-    let first = tv.server.serve_lock.try_read().expect("first reader should acquire");
-    let second = tv
-        .server
-        .serve_lock
-        .try_read()
-        .expect("second reader should acquire concurrently");
-
-    // A backup is still excluded while any reader is held.
-    tv.assert_backup_rejected(0).await;
-
-    drop(first);
-    drop(second);
 }
 
 // TRANSACTION ENCRYPTION KEY
@@ -1533,8 +1503,7 @@ async fn response_key_seals_for_the_validator_set() {
     );
 }
 
-/// Like `status`, the encryption key stays available while a backup subscription holds the
-/// exclusive serve lock.
+/// The encryption key stays available while a backup subscription is open.
 #[tokio::test]
 async fn encryption_key_available_during_backup() {
     let mut tv = TestValidator::new().await;
