@@ -3,7 +3,7 @@ edition      = "2024"
 license      = "MIT"
 name         = "xtask"
 publish      = false
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 version      = "0.1.0"
 
 [workspace]
