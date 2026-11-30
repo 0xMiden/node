@@ -445,14 +445,13 @@ async fn recovered_tip_survives_restart_and_accepts_a_sibling() {
         3,
         miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET,
     );
-    let (sibling, sibling_inputs) =
+    let (sibling, _) =
         block_pair(genesis.header(), PartialBlockchain::default(), 5, vec![unknown, known]);
     let known_id = sibling.body().transactions().as_slice()[1].id();
     db.insert_validated_private_transaction(private_record(known_id, 3))
         .await
         .unwrap();
     let sibling = sign(sibling);
-    assert!(store_block(&db, sibling.clone(), None, sibling_inputs).await.is_err());
     let wrong_config = protocol_config_history::config(9);
     assert!(db.store_recovered_block(sibling.clone(), Some(wrong_config)).await.is_err());
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();

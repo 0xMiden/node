@@ -387,7 +387,7 @@ fn persist_block(
         BlockSource::Recovered => None,
     };
     queries::insert_block(tx, block, inputs)?;
-    queries::link_block_transactions(tx, height, transactions, source)
+    queries::link_block_transactions(tx, height, transactions)
 }
 
 /// Clears inputs that have reached the retention age relative to the stored signed tip.
@@ -1172,24 +1172,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![transaction_ids[3], transaction_ids[0]],
         );
-    }
-
-    /// A locally signed block can only include transactions this validator has validated.
-    #[tokio::test]
-    async fn insert_signed_block_rejects_unvalidated_transactions() {
-        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
-        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
-        let header = BlockHeader::mock(1, None, None, &[]);
-        let unknown = TransactionId::from_raw(Word::from([1u32, 0, 0, 0]));
-
-        let result = db
-            .insert_legacy_signed_block(
-                block_with_header(header),
-                ProtocolConfig::mock(),
-                vec![unknown],
-            )
-            .await;
-        assert!(result.is_err(), "linking an unvalidated transaction must fail");
     }
 
     #[tokio::test]

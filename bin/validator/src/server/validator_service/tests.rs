@@ -963,7 +963,6 @@ async fn sign_block_links_transactions_to_the_signed_block() {
             b"private transaction inputs",
         )
         .unwrap();
-    tv.server.db.insert_validated_private_transaction(record).await.unwrap();
 
     // Build a block containing the transaction and have the validator sign it.
     let proposal = ProposedBatch::new_unverified(
@@ -993,21 +992,26 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     }
     .into();
 
+    let sign = |request| {
+        miden_validator_v1_validator_service::SignBlock::full(
+            &tv.server,
+            tonic::Request::new(request),
+        )
+    };
     let mut invalid = request.clone();
     invalid.batches[0].proof = Some(miden_protocol::testing::dummy_execution_proof().into());
-    let status = miden_validator_v1_validator_service::SignBlock::full(
-        &tv.server,
-        tonic::Request::new(invalid),
-    )
-    .await
-    .unwrap_err();
+    let status = sign(invalid).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(status.message().contains("invalid batch proof"), "{status}");
     assert!(tv.server.db.load_block(1.into()).await.unwrap().is_none());
 
-    miden_validator_v1_validator_service::SignBlock::full(&tv.server, tonic::Request::new(request))
-        .await
-        .expect("block should be signed");
+    let error = sign(request.clone()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains(&tx_id.to_string()), "{error}");
+    assert!(tv.server.db.load_block(1.into()).await.unwrap().is_none());
+    tv.server.db.insert_validated_private_transaction(record).await.unwrap();
+
+    sign(request).await.expect("block should be signed");
 
     // Backup streaming retains the ordered nonempty batches and the original state witnesses.
     let mut backup = tv.call_block_subscription(1).await;
