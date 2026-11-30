@@ -381,11 +381,7 @@ fn persist_block(
     let height = block.header().block_num();
     let inputs = match source {
         BlockSource::Signed(inputs) => {
-            tx.execute(
-                "UPDATE signing_progress SET last_signed_height = ?1, signed_non_genesis_heights = signed_non_genesis_heights + 1
-                 WHERE last_signed_height < ?1",
-                &[&height],
-            )?;
+            queries::record_signed_height(tx, height)?;
             inputs
         },
         BlockSource::Recovered => None,
