@@ -160,6 +160,7 @@ and decode it back to the original bytes before loading it.
 
 ```bash
 miden-validator start \
+  --recovery.url https://your-full-node.example:57291 \
   --listen 0.0.0.0:50101 \
   --data-directory validator-data \
   --storage-key.file storage-key.bundle \
@@ -192,7 +193,7 @@ Use `miden-validator start --help` for the complete current option list.
 
 ## Catch up after missing blocks
 
-Set `--recovery.url https://your-full-node.example:57291` or `MIDEN_VALIDATOR_RECOVERY_URL` when starting the validator.
+Validator startup requires `--recovery.url` or `MIDEN_VALIDATOR_RECOVERY_URL`. The endpoint can be offline at startup.
 Use a trusted full node on the same network. It supplies the committed branch when more than one block has enough
 signatures. The validator verifies each block against its parent and the quorum active at that height.
 

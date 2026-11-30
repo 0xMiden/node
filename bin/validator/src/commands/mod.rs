@@ -165,7 +165,7 @@ pub enum ValidatorCommand {
     Start {
         /// Public full-node RPC endpoint serving the committed chain used for validator catch-up.
         #[arg(long = "recovery.url", env = "MIDEN_VALIDATOR_RECOVERY_URL", value_name = "URL", value_parser = |s: &str| s.parse::<url::Url>().map(Box::new))]
-        recovery_url: Option<Box<url::Url>>,
+        recovery_url: Box<url::Url>,
 
         /// Socket address at which to serve the gRPC API.
         #[arg(long = "listen", env = ENV_LISTEN, value_name = "IP:PORT")]
@@ -293,7 +293,7 @@ impl ValidatorCommand {
                 start::start(
                     address,
                     admin.listen,
-                    recovery_url.map(|url| *url),
+                    *recovery_url,
                     grpc_options,
                     start::ValidatorKeys { signer, decrypter, operator_key },
                     start::ValidatorDatabaseOptions {
@@ -495,10 +495,14 @@ mod tests {
         "--storage-key.file",
         "/tmp/storage-key.bundle",
     ];
+    const RECOVERY_URL_ARGS: [&str; 2] = ["--recovery.url", "http://127.0.0.1:57291"];
     const ENCRYPTION_KEY_ARGS: [&str; 2] = ["--encryption-key.hex", TEST_ENCRYPTION_KEY_HEX];
     fn parse_start(extra: &[&str]) -> Result<ValidatorCommand, clap::Error> {
         ValidatorCommand::try_parse_from(
-            BASE_START_ARGS.iter().copied().chain(extra.iter().copied()),
+            BASE_START_ARGS
+                .into_iter()
+                .chain(RECOVERY_URL_ARGS)
+                .chain(extra.iter().copied()),
         )
     }
 
@@ -635,6 +639,7 @@ mod tests {
         let Err(error) = ValidatorCommand::try_parse_from(
             ["miden-validator", "start", "--listen", "127.0.0.1:50101"]
                 .into_iter()
+                .chain(RECOVERY_URL_ARGS)
                 .chain(["--data-directory", "/tmp/validator-data"])
                 .chain(["--storage-key.file", "/tmp/storage-key.bundle"])
                 .chain(ENCRYPTION_KEY_ARGS),
@@ -697,6 +702,8 @@ mod tests {
             "start",
             "--listen",
             "127.0.0.1:0",
+            "--recovery.url",
+            "http://127.0.0.1:57291",
             "--data-directory",
             root.path().to_str().unwrap(),
             "--signing-key.hex",
