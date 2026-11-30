@@ -113,8 +113,14 @@ impl TestValidator {
     /// same key that is designated as the `validator_key` in the genesis block.
     async fn new() -> Self {
         let key = random_secret_key();
-        let signer = ValidatorSigner::new_local(key.clone());
-        let (temp_dir, db, genesis_header, protocol_config) = setup_db_with_genesis(&key).await;
+        let validators = ValidatorConfig::new(vec![key.public_key()], 1).unwrap();
+        Self::with_validators(key, validators).await
+    }
+
+    async fn with_validators(key: SigningKey, validators: ValidatorConfig) -> Self {
+        let signer = ValidatorSigner::new_local(key);
+        let (temp_dir, db, genesis_header, protocol_config) =
+            setup_db_with_validators(validators).await;
 
         Self {
             server: ValidatorService::new(

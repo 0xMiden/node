@@ -117,3 +117,62 @@ async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
     );
     assert_eq!(validator.call_status().await.signed_blocks_count, 3);
 }
+
+#[tokio::test]
+async fn signing_a_confirming_child_requires_a_fresh_registration_for_the_next_transition() {
+    let key = random_secret_key();
+    let keys = vec![
+        key.public_key(),
+        random_secret_key().public_key(),
+        random_secret_key().public_key(),
+    ];
+    let config = |quorum| ValidatorConfig::new(keys.clone(), quorum).unwrap();
+    let mut tv = super::TestValidator::with_validators(key.clone(), config(1)).await;
+    tv.register_pending_quorum(3).await;
+
+    let (header, body) = tv
+        .propose_empty_block()
+        .with_next_validator_config(config(2))
+        .into_header_and_body()
+        .unwrap();
+    let signatures = BlockSignatures::new(vec![key.sign(header.commitment())]).unwrap();
+    tv.server
+        .db
+        .store_recovered_block(SignedBlock::new_unchecked(header.clone(), body, signatures), None)
+        .await
+        .unwrap();
+    tv.chain.add_block(&tv.chain_tip, false);
+    tv.chain_tip = header;
+
+    let child = tv.propose_empty_block();
+    let stale = child.clone().with_next_validator_config(config(3));
+    assert_eq!(
+        tv.call_sign_block(&stale).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        tv.server
+            .db
+            .read("pending quorum", |tx| tx.select_pending_validator_quorum())
+            .await
+            .unwrap(),
+        Some(3)
+    );
+
+    tv.apply_block(child).await;
+    assert_eq!(
+        tv.server
+            .db
+            .read("pending quorum", |tx| tx.select_pending_validator_quorum())
+            .await
+            .unwrap(),
+        None
+    );
+    let next = tv.propose_empty_block().with_next_validator_config(config(3));
+    assert_eq!(
+        tv.call_sign_block(&next).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    tv.register_pending_quorum(3).await;
+    tv.call_sign_block(&next).await.unwrap();
+}

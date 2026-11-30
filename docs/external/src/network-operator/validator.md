@@ -72,7 +72,8 @@ pending. Once enough validators have registered the change, the sequencer operat
 The latest non-genesis block can be replaced, including after catch-up. While it contains the transition, `status` keeps
 the previous quorum under `active` and the registered change under `pending`. Signing or importing a valid child
 confirms the transition, moves its quorum to `active`, and clears any change registered against the previous quorum.
-Check with the sequencer to confirm the transition block was committed.
+Check with the sequencer to confirm the transition block was committed. Register any subsequent change after the new
+quorum appears under `active`.
 
 ### Cancel a pending change
 

@@ -87,7 +87,14 @@ impl ValidatorService {
             return Err(ValidatorError::ValidatorKeySetChange);
         }
 
-        if proposed_header.validator_config().quorum() != prev.validator_config().quorum() {
+        let parent_quorum = prev.validator_config().quorum();
+        let confirms_quorum_change = parent_quorum != chain.tip.validator_config().quorum();
+        if proposed_header.validator_config().quorum() != parent_quorum {
+            // A registration applies to the confirmed quorum. The child confirming its parent's
+            // transition cannot use that registration to authorize a second transition.
+            if confirms_quorum_change {
+                return Err(ValidatorError::UnregisteredValidatorQuorum);
+            }
             let pending = self
                 .db
                 .read("pending_validator_quorum", |tx| tx.select_pending_validator_quorum())
@@ -108,7 +115,7 @@ impl ValidatorService {
             return Err(ValidatorError::ValidatorKeyNotInSet { actual: signing_key });
         }
 
-        Ok(prev.validator_config().quorum() != chain.tip.validator_config().quorum())
+        Ok(confirms_quorum_change)
     }
 }
 
