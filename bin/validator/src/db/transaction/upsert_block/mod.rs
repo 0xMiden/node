@@ -44,11 +44,7 @@ impl WriteTransaction<'_> {
         let header = block.header();
         let transactions = block.body().transactions().as_slice().iter().map(TransactionHeader::id);
         persist_block(self.inner, block, transactions, source)?;
-        // Signing supplies a configuration only on activation. Legacy databases may have no
-        // activation row for an inherited configuration.
-        if config.is_some() || matches!(source, BlockSource::Recovered) {
-            record_protocol_config_activation(self.inner, header, config)?;
-        }
+        record_protocol_config_activation(self.inner, header, config)?;
         prune_expired_proving_inputs(self.inner, self.proving_input_retention_blocks)
     }
 }
