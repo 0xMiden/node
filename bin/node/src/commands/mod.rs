@@ -74,8 +74,8 @@ pub enum Command {
     /// Use this during emergency recovery, or before promoting a full node to sequencer,
     /// to fill any committed blocks that the node did not receive from the sequencer.
     ///
-    /// Recovery verifies backup signatures and proving inputs and restores the highest reachable
-    /// chain extending the local committed tip. Check the restored height and any incomplete
+    /// Recovery verifies backup signatures and proving inputs and extends the local committed tip until it
+    /// encounters conflicting quorum-signed blocks or runs out of recoverable blocks. Check the restored height and any incomplete
     /// source warnings before promotion.
     Recover(RecoverCommand),
 }

@@ -1,7 +1,6 @@
 //! Recovers blocks and their proving inputs from validator backups.
 //!
-//! Recovery repairs gaps in the retained chain's proving inputs before extending its tip along
-//! the highest branch supported by the available backups.
+//! Recovery repairs gaps in the retained chain's proving inputs before extending its tip one block at a time.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -192,7 +191,7 @@ impl RecoverCommand {
     }
 }
 
-/// Restores the deepest verified chain available from the configured backups.
+/// Restores the unambiguous prefix verified from the configured backups.
 async fn recover_from_validators(
     state: &State,
     writer: &mut BlockWriter,
@@ -243,8 +242,7 @@ async fn restore(
     restore_range(state, writer, available, start, target).await
 }
 
-/// Repairs retained inputs and restores the highest recoverable continuation in the advertised
-/// range.
+/// Repairs retained inputs and restores the unambiguous continuation in the advertised range.
 async fn restore_range(
     state: &State,
     writer: &mut BlockWriter,
@@ -254,8 +252,7 @@ async fn restore_range(
 ) -> anyhow::Result<()> {
     let retained = state.committed_tip();
     let (parent, _) = state.view().get_block_header(Some(retained), false).await?;
-    let parent = parent.context("missing recovery parent")?;
-    let mut parents = BTreeMap::from([(parent.commitment(), parent)]);
+    let mut parent = parent.context("missing recovery parent")?;
     let mut workers = JoinSet::new();
     let mut streams = Vec::new();
     for (url, client, tip) in available {
@@ -263,7 +260,6 @@ async fn restore_range(
         workers.spawn(sources::read(client, url.clone(), start.as_u32(), tip, tx));
         streams.push(BackupStream { endpoint: url, last_height: tip, entries });
     }
-    let mut branches = branches::Branches::default();
     let mut progressed = false;
     for height in start.as_u32()..=target {
         // Account for every backup covering this height before choosing candidates. Signatures and
@@ -300,67 +296,82 @@ async fn restore_range(
             continue;
         }
 
-        let mut candidates = Vec::new();
-        let mut only_partial_quorums = !groups.is_empty();
-        for (id, entries) in groups {
-            let header = entries[0].1.block.header();
-            let Some(parent) = parents.get(&header.prev_block_commitment()) else {
-                only_partial_quorums = false;
-                continue;
-            };
-            match reconstruct(entries, parent) {
-                Ok(candidate) => candidates.push(candidate),
-                Err(error) => {
-                    only_partial_quorums &= error
-                        .downcast_ref::<InsufficientSignatures>()
-                        .is_some_and(|e| e.actual > 0);
-                    warn!(
-                        error,
-                        "Unrecoverable backup candidate",
-                        block.number = height,
-                        block.commitment = id
-                    );
-                },
-            }
-        }
-
-        // Even before any progress, the retained tip can stand if every observed child has valid
-        // inputs and some authorized signatures but falls short of quorum.
-        if candidates.is_empty() {
-            anyhow::ensure!(
-                progressed || only_partial_quorums,
-                "no recoverable block at height {height}"
-            );
-            warn!("No recoverable continuation", block.number = height);
+        let Some(recovered) = recover_child(groups, &parent, progressed)? else {
             break;
-        }
-
-        parents = candidates
-            .iter()
-            .map(|c| (c.block.header().commitment(), c.block.header().clone()))
-            .collect();
-        // Apply the prefix shared by all surviving branches. Competing suffixes stay staged on disk
-        // until one extends farther or finish resolves a tie at the deepest height.
-        for selected in branches.advance(candidates).await? {
-            selected.apply(state, writer).await?;
-        }
+        };
+        parent = recovered.block.header().clone();
+        inputs::apply_recovered(state, writer, recovered).await?;
         progressed = true;
-    }
-
-    for selected in branches.finish().await? {
-        selected.apply(state, writer).await?;
     }
     Ok(())
 }
 
-/// Decodes a backup entry received from a validator or read from a staged fork.
-///
-/// A malformed proving request from a validator can be discarded while retaining its signatures.
-/// Staged entries already passed reconstruction, so a decoding error there fails recovery.
-fn decode_entry(
-    event: BlockSubscriptionResponse,
-    source: Option<&Url>,
-) -> anyhow::Result<RecoveredBlock> {
+/// Selects the unique quorum-signed child before reconstructing its proving inputs.
+fn recover_child(
+    groups: BTreeMap<Word, Vec<(Url, RecoveredBlock)>>,
+    parent: &BlockHeader,
+    progressed: bool,
+) -> anyhow::Result<Option<RecoveredBlock>> {
+    let height = parent.block_num().child().as_u32();
+    let mut candidate: Option<(Word, _, _)> = None;
+    let mut only_partial_quorums = !groups.is_empty();
+    for (id, entries) in groups {
+        if entries[0].1.block.header().prev_block_commitment() != parent.commitment() {
+            only_partial_quorums = false;
+            continue;
+        }
+        match verify_quorum(&entries, parent) {
+            Ok(signatures) => {
+                if let Some((other, ..)) = candidate {
+                    anyhow::bail!(
+                        "conflicting quorum-signed blocks at height {height}: {other} and {id}; recovery stopped at common parent {} ({})",
+                        parent.block_num(),
+                        parent.commitment()
+                    );
+                }
+                candidate = Some((id, entries, signatures));
+            },
+            Err(error) => {
+                // A partial quorum alone permits stopping at the initial tip only when the backups
+                // have everything else needed to restore the block.
+                if !progressed && only_partial_quorums {
+                    only_partial_quorums = error
+                        .downcast_ref::<InsufficientSignatures>()
+                        .is_some_and(|e| e.actual > 0)
+                        && entries.iter().any(|(_, entry)| {
+                            entry.proving_inputs.as_ref().is_some_and(|request| {
+                                request.validate_against(&entry.block).is_ok()
+                            })
+                        });
+                }
+                warn!(error, "Invalid backup quorum", block.number = height, block.commitment = id);
+            },
+        }
+    }
+
+    let Some((_, entries, signatures)) = candidate else {
+        anyhow::ensure!(
+            progressed || only_partial_quorums,
+            "no recoverable block at height {height}"
+        );
+        warn!("No recoverable continuation", block.number = height);
+        return Ok(None);
+    };
+    let recovered = match reconstruct(entries, signatures, parent) {
+        Ok(recovered) => recovered,
+        Err(error) if progressed => {
+            warn!(error, "No recoverable continuation", block.number = height);
+            return Ok(None);
+        },
+        Err(error) => {
+            return Err(error.context(format!("no recoverable block at height {height}")));
+        },
+    };
+    Ok(Some(recovered))
+}
+
+/// Decodes a validator backup, retaining its signatures even if its proving request is malformed.
+fn decode_entry(event: BlockSubscriptionResponse, source: &Url) -> anyhow::Result<RecoveredBlock> {
     // SAFETY: Backups can carry partial signatures. The recovery reader authenticates the
     // reconstructed block against its parent before forwarding it to the writer.
     let block: SignedBlock =
@@ -374,18 +385,31 @@ fn decode_entry(
         .map(DecodeMessageExt::decode_and_build_unchecked)
         .transpose()
     {
-        Err(error) if let Some(url) = source => {
+        Err(error) => {
             warn!(
                 error,
                 "Malformed backup proving inputs",
-                sync.block_source.endpoint = url.as_str(),
+                sync.block_source.endpoint = source.as_str(),
                 block.number = block.header().block_num()
             );
             None
         },
-        result => result?,
+        Ok(request) => request,
     };
     Ok(RecoveredBlock { block, protocol_config, proving_inputs })
+}
+
+/// Authenticates a candidate header before proving-input availability can affect fork detection.
+fn verify_quorum(
+    entries: &[(Url, RecoveredBlock)],
+    parent: &BlockHeader,
+) -> anyhow::Result<BlockSignatures> {
+    let header = entries[0].1.block.header();
+    let contributions = entries
+        .iter()
+        .map(|(url, entry)| (url.clone(), entry.block.signatures().as_signatures().to_vec()))
+        .collect();
+    coalesce_signatures(contributions, header.commitment(), parent.validator_config())
 }
 
 /// Assembles a candidate from backup copies and verifies it against its reachable parent.
@@ -394,14 +418,13 @@ fn decode_entry(
 /// and body is enough, even when the other validators learned the block through catch-up.
 fn reconstruct(
     entries: Vec<(Url, RecoveredBlock)>,
+    signatures: BlockSignatures,
     parent: &BlockHeader,
 ) -> anyhow::Result<RecoveredBlock> {
-    let mut signatures = Vec::new();
     let mut config = None;
     let mut payload = None;
     for (url, entry) in entries {
         let RecoveredBlock { block, protocol_config, proving_inputs } = entry;
-        signatures.push((url.clone(), block.signatures().as_signatures().to_vec()));
         if let Some(supplied) = protocol_config {
             anyhow::ensure!(
                 supplied.to_commitment() == block.header().protocol_config_commitment(),
@@ -426,8 +449,6 @@ fn reconstruct(
     let (block, proving_inputs) =
         payload.context("no valid proving inputs for backup candidate")?;
     let (header, body, _) = block.into_parts();
-    let signatures =
-        coalesce_signatures(signatures, header.commitment(), parent.validator_config())?;
     let block = SignedBlock::new_unchecked(header, body, signatures);
     block.validate(Some(parent)).context("coalesced block failed validation")?;
     Ok(RecoveredBlock {
@@ -488,7 +509,6 @@ struct InsufficientSignatures {
     quorum: usize,
 }
 
-mod branches;
 mod inputs;
 mod sources;
 

@@ -29,7 +29,8 @@ async fn next_coalesced_block(
     for (url, stream) in streams {
         entries.push((url.clone(), stream.recv().await.unwrap()?));
     }
-    super::reconstruct(entries, parent)
+    let signatures = super::verify_quorum(&entries, parent)?;
+    super::reconstruct(entries, signatures, parent)
 }
 
 fn signers(count: usize) -> Vec<SigningKey> {
@@ -759,58 +760,95 @@ fn recover_selects_optional_offline_prover() {
 mod failover;
 mod support;
 
-#[tokio::test]
-async fn fork_selection_releases_only_the_shared_prefix_and_breaks_ties() {
-    // The selector consumes preverified candidates. Distinct timestamps identify the siblings.
-    fn child(parent: &BlockHeader, chain: &PartialBlockchain, timestamp: u32) -> RecoveredBlock {
-        let inputs = miden_protocol::block::BlockInputs::new(
-            parent.clone(),
-            chain.clone(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-            BTreeMap::new(),
-        );
-        let (header, body) =
-            miden_protocol::block::ProposedBlock::new_at(inputs.clone(), vec![], timestamp)
-                .unwrap()
-                .into_header_and_body()
-                .unwrap();
-        let signatures =
-            BlockSignatures::new(vec![SigningKey::new().sign(header.commitment())]).unwrap();
-        RecoveredBlock {
-            proving_inputs: Some(BlockProofRequest {
-                block_inputs: inputs,
-                block_header: header.clone(),
-                tx_batches: miden_protocol::batch::OrderedBatches::new(vec![]),
-            }),
-            block: SignedBlock::new_unchecked(header, body, signatures),
-            protocol_config: None,
-        }
-    }
-    let (genesis, ..) = empty_recovery_fixture();
-    let genesis = genesis.into_block().unwrap();
-    let parent = genesis.inner().header();
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_stops_at_common_parent_even_when_only_the_longer_fork_has_inputs()
+-> anyhow::Result<()> {
+    use miden_node_proto::clients::Builder;
+
+    use super::BlockSubscriptionResponse;
+
+    let key = SigningKey::new();
+    let config = miden_node_utils::fee::test_protocol_config();
+    let genesis = miden_node_store::GenesisState::new(
+        vec![],
+        miden_node_utils::fee::test_fee_params(),
+        0,
+        validator_config(std::slice::from_ref(&key)),
+        config.clone(),
+    );
+    let genesis_header = genesis.clone().into_block()?.inner().header().clone();
     let mut chain = PartialBlockchain::default();
-    let mut branches = super::branches::Branches::default();
-    let common = child(parent, &chain, 2);
-    chain.add_block(parent, false);
-    let left = child(common.block.header(), &chain, 3);
-    let right = child(common.block.header(), &chain, 4);
-    let winner = right.block.header().commitment();
-    chain.add_block(common.block.header(), false);
-    let first = child(right.block.header(), &chain, 5);
-    let second = child(right.block.header(), &chain, 6);
-    let tie = first.block.header().commitment().min(second.block.header().commitment());
-    assert_eq!(branches.advance(vec![common]).await.unwrap().len(), 1);
-    assert!(branches.advance(vec![left, right]).await.unwrap().is_empty());
-    let mut selected = branches.advance(vec![second, first]).await.unwrap();
-    assert_eq!(selected.len(), 1);
-    let restored = selected.pop().unwrap().load().await.unwrap();
-    assert_eq!(restored.block.header().commitment(), winner);
-    assert!(restored.proving_inputs.is_some());
-    let mut selected = branches.finish().await.unwrap();
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected.pop().unwrap().load().await.unwrap().block.header().commitment(), tie);
+    let (common, request) = proposal_pair(&genesis_header, chain.clone(), None, &key);
+    let event =
+        |block: &SignedBlock, request: Option<&BlockProofRequest>| BlockSubscriptionResponse {
+            committed_chain_tip: 3,
+            protocol_config: Some((&config).into()),
+            block: Some(block.clone().into()),
+            proving_inputs: request.map(Into::into),
+        };
+    let common_entry = event(&common, Some(&request));
+    chain.add_block(&genesis_header, false);
+    let (left, request) = proposal_pair(common.header(), chain.clone(), None, &key);
+    let (header, body) = miden_protocol::block::ProposedBlock::new_at(
+        request.block_inputs.clone(),
+        vec![],
+        left.header().timestamp() + 1,
+    )?
+    .into_header_and_body()?;
+    let sig = key.sign(header.commitment());
+    let right = SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![sig])?);
+    chain.add_block(common.header(), false);
+    let (child, child_request) = proposal_pair(left.header(), chain, None, &key);
+    let histories = [
+        vec![
+            common_entry.clone(),
+            event(&left, Some(&request)),
+            event(&child, Some(&child_request)),
+        ],
+        vec![common_entry, event(&right, None)],
+    ];
+    let mut backups = Vec::new();
+    for history in histories {
+        let unused = Builder::new(Url::parse("http://127.0.0.1:1")?)
+            .without_tls()
+            .without_metadata_version()
+            .without_metadata_genesis()
+            .without_otel_context_injection()
+            .connect_lazy();
+        backups.push(support::start_proxy(unused, support::Fault::History(history)).await?);
+    }
+    let (_directory, state, mut writer, task) = store_for(genesis).await;
+    for _ in 0..2 {
+        let error = super::recover_from_validators(
+            &state,
+            &mut writer,
+            backups.iter().map(|p| (p.url.clone(), p.client())).collect(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("conflicting quorum-signed blocks at height 2"), "{error}");
+        for block in [&left, &right] {
+            assert!(error.contains(&block.header().commitment().to_string()), "{error}");
+        }
+        assert_eq!(state.committed_tip(), common.header().block_num());
+        assert_eq!(
+            state
+                .view()
+                .get_block_header(Some(state.committed_tip()), false)
+                .await?
+                .0
+                .as_ref(),
+            Some(common.header())
+        );
+        assert!(state.load_proving_inputs(2.into()).await?.is_none());
+    }
+    for backup in backups {
+        backup.stop().await?;
+    }
+    writer.stop(task).await;
+    Ok(())
 }
 
 #[test]
@@ -824,7 +862,7 @@ fn malformed_optional_request_preserves_the_backup_signature() {
         ..Default::default()
     };
     let recovered =
-        super::decode_entry(event, Some(&Url::parse("http://validator.test").unwrap())).unwrap();
+        super::decode_entry(event, &Url::parse("http://validator.test").unwrap()).unwrap();
     assert_eq!(recovered.block, block);
     assert!(recovered.proving_inputs.is_none());
 }

@@ -80,7 +80,7 @@ pub(super) async fn read(
                 // The source may advance after discovery. A lower tip would leave part of its
                 // advertised range unaccounted for.
                 anyhow::ensure!(event.committed_chain_tip >= tip, "backup tip regressed");
-                let item = decode_entry(event, Some(&url))?;
+                let item = decode_entry(event, &url)?;
                 config.accept(
                     item.block.header().protocol_config_commitment(),
                     item.protocol_config.is_some(),

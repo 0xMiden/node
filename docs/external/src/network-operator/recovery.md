@@ -26,10 +26,10 @@ For recovery, you need:
 - Proving inputs for every unproven block, either in the replacement's local storage or in validator backups. If neither
   has usable inputs, you need the original sequencer inputs or a surviving source of that block's proof.
 
-Recovery verifies each candidate against its parent and follows the highest chain for which it can obtain all required
-signatures and proving inputs. It preserves the replacement's committed history. If two equally long branches qualify,
-it chooses the tip with the lower block commitment. Provide temporary disk space for competing blocks and their inputs
-from the first unresolved fork onward.
+Recovery preserves the replacement's committed history and verifies each new block against its parent. If the backups
+establish a quorum for two different children of that parent, recovery exits with an error identifying the height and
+both commitments. The common parent remains the committed tip. Keep the replacement stopped and coordinate with the
+validator operators to establish which block the old sequencer committed before promotion.
 
 ## Choose when to prove
 
