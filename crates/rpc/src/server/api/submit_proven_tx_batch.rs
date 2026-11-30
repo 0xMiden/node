@@ -101,7 +101,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
                     validators.as_slice(),
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
-                    self.validator_quorum().await?,
+                    self.state.validator_quorum(),
                 )
                 .await?;
                 block_producer
@@ -158,7 +158,7 @@ impl RpcService {
             validators,
             &proposed_batch,
             sealed_transaction_inputs,
-            self.validator_quorum().await?,
+            self.state.validator_quorum(),
         )
         .await?;
 

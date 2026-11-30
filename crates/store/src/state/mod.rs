@@ -38,7 +38,7 @@ use crate::proven_tip::ProvenTipWriter;
 /// [`LoadedState::start`]; every holder of this type can only query and subscribe.
 ///
 /// All tree and database reads go through a request-scoped [`StateView`] obtained from
-/// [`State::view`]; this type itself only exposes chain-tip queries, subscriptions, and
+/// [`State::view`]; this type itself exposes chain-tip and quorum queries, subscriptions, and
 /// block-store access.
 pub struct State {
     /// Root directory containing the store's on-disk data.

@@ -148,7 +148,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
                 submit_tx_to_validators(
                     validators.as_slice(),
                     &request,
-                    self.validator_quorum().await?,
+                    self.state.validator_quorum(),
                 )
                 .await?;
                 block_producer
@@ -211,7 +211,7 @@ impl RpcService {
         let authenticated_tx = TransactionCandidate::new_unchecked(rebuilt_tx.into(), tx_inputs)
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
-        submit_tx_to_validators(validators, &request, self.validator_quorum().await?).await?;
+        submit_tx_to_validators(validators, &request, self.state.validator_quorum()).await?;
 
         // Submit to sequencer.
         let mut sequencer = sequencer;
