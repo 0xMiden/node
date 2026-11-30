@@ -281,10 +281,8 @@ impl BlockProducerApi {
         state: Arc<State>,
         shutdown: CancellationToken,
     ) -> Self {
-        let cached_mempool_stats = mempool
-            .lock()
-            .map(|mempool| MempoolStats::from_mempool(&mempool))
-            .unwrap_or_default();
+        let cached_mempool_stats =
+            mempool.lock().map_or_default(|mempool| MempoolStats::from_mempool(&mempool));
         let api = Self {
             mempool: Arc::new(Mutex::new(mempool)),
             state,

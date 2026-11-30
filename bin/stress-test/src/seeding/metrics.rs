@@ -288,7 +288,6 @@ fn get_store_size(dump_file: &Path) -> u64 {
         .inspect_err(|_err| {
             eprintln!("No WAL file found: {wal_file}");
         })
-        .map(|m| m.len())
-        .unwrap_or_default();
+        .map_or_default(|m| m.len());
     store_file_size + wal_file_size
 }

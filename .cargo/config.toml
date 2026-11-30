@@ -11,6 +11,9 @@ LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS
 # Keep Clippy's config grouped with the other tool configs.
 CLIPPY_CONF_DIR = { relative = true, value = ".config" }
 
+[registry]
+global-min-publish-age = "7 days"
+
 [profile.release]
 debug = true
 
