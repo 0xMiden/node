@@ -149,7 +149,7 @@ async fn store_block(
     proving_inputs: BlockProofRequest,
 ) -> Result<(), DatabaseError> {
     db.write("upsert_signed_block", move |tx| {
-        tx.upsert_block(&block, protocol_config, BlockSource::Signed(Some(&proving_inputs)))
+        tx.upsert_signed_block(&block, protocol_config, &proving_inputs)
     })
     .await
 }

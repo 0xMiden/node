@@ -11,7 +11,6 @@ use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
 use super::{StatusResultExt, ValidatorError, ValidatorService};
-use crate::db::BlockSource;
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SignBlock for ValidatorService {
@@ -140,11 +139,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let _guard_until_commit = self
             .db
             .write("upsert_signed_block", move |tx| {
-                tx.upsert_block(
-                    &signed_block,
-                    protocol_config,
-                    BlockSource::Signed(Some(&proving_inputs)),
-                )?;
+                tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
                 if confirms_validator_quorum {
                     tx.delete_pending_validator_quorum()?;
                 }
