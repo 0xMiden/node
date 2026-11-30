@@ -164,10 +164,10 @@ pub(in crate::state) struct GenerationsStatus {
 /// itself continues. A pinned snapshot also holds back SQLite history pruning (see
 /// [`PublishedGenerations::advance`]).
 ///
-/// The writer and lifecycle can *construct* snapshots via [`Self::new`], but the fields are only
-/// readable within the view module tree: every read outside it must go through
-/// [`StateView`](super::StateView).
+/// The writer and lifecycle construct snapshots via [`Self::new`]. Tree fields are read through
+/// [`StateView`](super::StateView); [`State`](crate::state::State) can read chain metadata directly.
 pub(in crate::state) struct StateSnapshot {
+    pub(in crate::state) validator_quorum: u16,
     pub(super) nullifier_tree: NullifierTree<LargeSmt<TreeStorageReader>>,
     pub(super) blockchain: Blockchain,
     pub(super) account_tree: AccountTreeWithHistory<TreeStorageReader>,
@@ -181,8 +181,10 @@ impl StateSnapshot {
         blockchain: Blockchain,
         account_tree: AccountTreeWithHistory<TreeStorageReader>,
         forest: AccountStateForest<AccountStateForestBackendReader>,
+        validator_quorum: u16,
     ) -> Self {
         Self {
+            validator_quorum,
             nullifier_tree,
             blockchain,
             account_tree,

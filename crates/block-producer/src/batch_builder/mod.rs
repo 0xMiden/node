@@ -428,14 +428,7 @@ impl BatchJob {
                 .map(|validator| validator.submit_transaction(transaction, &sealed)),
         )
         .await;
-        let header = self
-            .state
-            .view()
-            .get_block_header(None, false)
-            .await?
-            .0
-            .context("chain tip is missing")?;
-        let quorum = header.validator_config().quorum();
+        let quorum = self.state.validator_quorum();
         let accepted = responses.iter().filter(|response| response.is_ok()).count();
         anyhow::ensure!(
             accepted >= usize::from(quorum),

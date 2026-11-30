@@ -192,13 +192,6 @@ impl RpcService {
         header.context("genesis block header is missing")
     }
 
-    /// Returns the validator quorum in the latest locally committed header.
-    async fn validator_quorum(&self) -> tonic::Result<u16> {
-        self.get_block_header(self.state.committed_tip())
-            .await
-            .map(|header| header.validator_config().quorum())
-    }
-
     /// Returns the given block's onchain header.
     ///
     /// This is retrieved from the local LRU cache, or otherwise from the store on cache miss.
