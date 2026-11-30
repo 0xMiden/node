@@ -4,12 +4,19 @@ use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use futures::TryFutureExt;
+use miden_node_proto::clients::ValidatorClient;
+use miden_node_proto::domain::encryption::{
+    TransactionInputsSealer,
+    TrustedTransactionEncryptionState,
+};
 use miden_node_store::state::{State, StateView};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, Span, error, instrument, miden_span_record};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_objects::account_file::AccountFile;
+use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::account::AccountId;
 use miden_protocol::batch::{BatchId, ProposedBatch, ProvenBatch};
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -19,15 +26,15 @@ use miden_protocol::transaction::{
     PartialBlockchain,
     ProvenTransaction,
     TransactionId,
+    TransactionInputs,
 };
-use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
+use miden_protocol::utils::serde::Serializable;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::domain::batch::{SelectedBatch, SelectedBatchId};
 use crate::errors::{BuildBatchError, StoreError};
 use crate::fee_collector::FeeCollectorTransactionBuilder;
 use crate::mempool::{MempoolTransaction, SharedMempool};
-use crate::validator::BlockProducerValidatorClient;
 
 mod prover;
 mod scheduler;
@@ -50,12 +57,12 @@ pub struct BatchBuilder {
     batch_interval: Duration,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
-    validator: BlockProducerValidatorClient,
+    validators: Vec<ValidatorClient>,
     state: Arc<State>,
 }
 
 impl BatchBuilder {
-    /// Creates a new [`BatchBuilder`] with the given maximum number of concurrent workers.
+    /// Creates a batch builder with the given worker limit and validator clients.
     pub async fn new(
         state: Arc<State>,
         num_workers: NonZeroUsize,
@@ -63,7 +70,7 @@ impl BatchBuilder {
         batch_prover: BatchProver,
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
-        validator: BlockProducerValidatorClient,
+        validators: Vec<ValidatorClient>,
     ) -> anyhow::Result<Self> {
         let fee_collector = FeeCollectorTransactionBuilder::new(
             builder_account_id,
@@ -72,13 +79,15 @@ impl BatchBuilder {
         )
         .await?;
 
+        anyhow::ensure!(!validators.is_empty(), "transaction validation requires a validator");
+
         Ok(Self {
             active_jobs: JoinSet::new(),
             num_workers,
             batch_interval,
             batch_prover,
             fee_collector,
-            validator,
+            validators,
             state,
         })
     }
@@ -135,7 +144,7 @@ impl BatchBuilder {
             mempool,
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
-            validator: self.validator.clone(),
+            validators: self.validators.clone(),
         };
 
         self.active_jobs.spawn(
@@ -194,7 +203,7 @@ struct BatchJob {
     state: Arc<State>,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
-    validator: BlockProducerValidatorClient,
+    validators: Vec<ValidatorClient>,
     mempool: SharedMempool,
 }
 
@@ -286,9 +295,8 @@ impl BatchJob {
             .map(|tx| tx.proven_transaction())
             .collect();
 
-        if let Some((executed, genesis)) = executed_fee_collection {
-            let fee_collection_tx =
-                self.prove_fee_collection(executed, genesis, &reference_block_header).await?;
+        if let Some(executed) = executed_fee_collection {
+            let fee_collection_tx = self.prove_fee_collection(executed).await?;
             transactions.push(Arc::new(fee_collection_tx));
         }
 
@@ -337,29 +345,18 @@ impl BatchJob {
     }
 
     /// Executes the transaction that collects the fee notes.
-    ///
-    /// Returns the executed transaction and the genesis block commitment.
     async fn execute_fee_collection(
         &self,
         view: &StateView,
         fee_notes: Vec<Note>,
         inputs: &BatchInputs,
-    ) -> Result<(ExecutedTransaction, Word), BuildBatchError> {
+    ) -> Result<ExecutedTransaction, BuildBatchError> {
         let protocol_config = view
             .get_protocol_config(inputs.reference_block_header.protocol_config_commitment())
             .await
             .map_err(StoreError::GetProtocolConfigFailed)
             .map_err(BuildBatchError::FetchBatchInputsFailed)?
             .expect("the reference block's protocol configuration should exist");
-        let genesis = view
-            .get_block_header(Some(BlockNumber::GENESIS), false)
-            .await
-            .map_err(StoreError::GetBlockHeaderFailed)
-            .map_err(BuildBatchError::FetchBatchInputsFailed)?
-            .0
-            .expect("the genesis block header should exist")
-            .commitment();
-
         let executed = self
             .fee_collector
             .execute(
@@ -372,15 +369,13 @@ impl BatchJob {
             .await
             .map_err(BuildBatchError::BuildBatchFeeTransaction)?;
 
-        Ok((executed, genesis))
+        Ok(executed)
     }
 
     /// Proves the fee collection transaction and submits the proof to the validator.
     async fn prove_fee_collection(
         &self,
         executed: ExecutedTransaction,
-        genesis: Word,
-        reference_block_header: &BlockHeader,
     ) -> Result<ProvenTransaction, BuildBatchError> {
         let inputs = executed.tx_inputs().clone();
         let fee_collection_tx =
@@ -388,17 +383,65 @@ impl BatchJob {
                 .await
                 .map_err(BuildBatchError::JoinError)?
                 .map_err(BuildBatchError::BuildBatchFeeTransaction)?;
-        self.validator
-            .validate_transaction(
-                &fee_collection_tx,
-                &inputs,
-                genesis,
-                reference_block_header.validator_config(),
-            )
+        self.validate_transaction(&fee_collection_tx, &inputs)
             .await
             .map_err(BuildBatchError::ValidateBatchFeeTransaction)?;
 
         Ok(fee_collection_tx)
+    }
+
+    /// Seals transaction inputs and requires the current validator quorum to validate the
+    /// transaction.
+    #[instrument(name = "validate_transaction", err)]
+    async fn validate_transaction(
+        &self,
+        transaction: &ProvenTransaction,
+        inputs: &TransactionInputs,
+    ) -> anyhow::Result<()> {
+        let (genesis, tip) = {
+            let view = self.state.view();
+            let genesis = view
+                .get_block_header(Some(BlockNumber::GENESIS), false)
+                .await?
+                .0
+                .context("genesis block header is missing")?;
+            let tip =
+                view.get_block_header(None, false).await?.0.context("chain tip is missing")?;
+            (genesis, tip)
+        };
+        let trusted = TrustedTransactionEncryptionState::new(
+            genesis.commitment(),
+            tip.validator_config().keys(),
+        );
+        let (key, _) = futures::future::select_ok(
+            self.validators
+                .iter()
+                .map(|validator| Box::pin(validator.transaction_encryption_key(trusted))),
+        )
+        .await
+        .context("failed to fetch the transaction encryption key")?;
+        let sealed =
+            TransactionInputsSealer::new(key).seal(transaction.id(), &inputs.to_bytes())?;
+        let responses = futures::future::join_all(
+            self.validators
+                .iter()
+                .map(|validator| validator.submit_transaction(transaction, &sealed)),
+        )
+        .await;
+        let header = self
+            .state
+            .view()
+            .get_block_header(None, false)
+            .await?
+            .0
+            .context("chain tip is missing")?;
+        let quorum = header.validator_config().quorum();
+        let accepted = responses.iter().filter(|response| response.is_ok()).count();
+        anyhow::ensure!(
+            accepted >= usize::from(quorum),
+            "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
+        );
+        Ok(())
     }
 
     #[instrument(name = "commit_batch")]
@@ -536,11 +579,7 @@ mod tests {
             state,
             batch_prover: BatchProver::new(),
             fee_collector,
-            validator: BlockProducerValidatorClient::new(
-                Vec::new(),
-                Duration::from_secs(1),
-                miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
-            )?,
+            validators: Vec::new(),
             mempool,
         };
 

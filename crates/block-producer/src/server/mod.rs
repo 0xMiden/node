@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::sequencer::{TransactionCandidate, TransactionInputs};
 use miden_node_store::state::{BlockWriter, ProofWriter, State};
 use miden_node_tracing::{debug, error, info, instrument};
@@ -25,7 +26,6 @@ use crate::domain::batch::BatchParameters;
 use crate::errors::{MempoolSubmissionError, StateConflict};
 use crate::mempool::{BatchBudget, BlockBudget, Mempool, MempoolConfig, SharedMempool};
 use crate::store::get_tx_inputs;
-use crate::validator::BlockProducerValidatorClient;
 use crate::{CACHED_MEMPOOL_STATS_UPDATE_INTERVAL, proof_scheduler};
 
 #[cfg(test)]
@@ -121,15 +121,17 @@ impl Sequencer {
         let fee_collector_account =
             crate::fee_collector::load_deployed_collector(&state, self.fee_collector_account)
                 .await?;
-        let validator = BlockProducerValidatorClient::new(
-            self.validator_urls.clone(),
-            self.validator_timeout,
-            self.max_decoding_message_size,
-        )?;
+        let validators = self
+            .validator_urls
+            .into_iter()
+            .map(|url| {
+                ValidatorClient::new(url, self.validator_timeout, self.max_decoding_message_size)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let block_builder = BlockBuilder::new(
             Arc::clone(&state),
             self.block_writer,
-            validator.clone(),
+            validators.clone(),
             self.block_interval,
         );
         let validator_config = block_builder.validator_config.clone();
@@ -144,7 +146,7 @@ impl Sequencer {
             batch_prover,
             self.builder_account_id,
             fee_collector_account,
-            validator,
+            validators,
         )
         .await?;
         let api_config = BlockProducerApiConfig {
