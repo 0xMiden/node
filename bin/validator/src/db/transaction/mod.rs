@@ -10,7 +10,7 @@ mod pending_validator_quorum;
 mod select_chain_state;
 mod select_chain_tip;
 mod select_chain_tip_height;
-mod upsert_signed_block;
+mod upsert_block;
 
 /// Read queries against one database snapshot.
 pub(crate) struct ReadTransaction<'tx> {

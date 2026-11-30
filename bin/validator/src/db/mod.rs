@@ -45,6 +45,14 @@ pub struct BlockBackup {
     pub proving_inputs: Option<BlockProofRequest>,
 }
 
+/// A locally signed block can carry proving inputs. A recovered block carries the source's
+/// signatures.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockSource<'a> {
+    Signed(Option<&'a BlockProofRequest>),
+    Recovered,
+}
+
 /// The confirmed tip and its replaceable child.
 ///
 /// Genesis is confirmed at bootstrap. Persisting a signed or recovered child confirms its parent and
@@ -307,7 +315,7 @@ impl ValidatorDbWriter {
     /// The write replaces the header row. If the height holds a block, the `ON DELETE CASCADE` on
     /// `block_transactions` deletes the links of that block, and this method does not link the
     /// transactions of the new block. Only tests use this method. Server code uses
-    /// [`WriteTransaction::upsert_signed_block`].
+    /// [`WriteTransaction::upsert_block`].
     #[cfg(test)]
     #[instrument()]
     pub(crate) async fn upsert_block_header_with_protocol_config(
@@ -335,7 +343,7 @@ impl ValidatorDbWriter {
         self.writer
             .write("insert_legacy_signed_block", move |tx| {
                 record_protocol_config_activation(tx, block.header(), Some(protocol_config))?;
-                persist_signed_block(tx, &block, transactions, None)
+                persist_block(tx, &block, transactions, BlockSource::Signed(None))
             })
             .await
     }
@@ -352,28 +360,34 @@ impl ValidatorDbWriter {
             .write("replace_legacy_signed_block", move |tx| {
                 queries::delete_block(tx, block.header().block_num())?;
                 record_protocol_config_activation(tx, block.header(), Some(protocol_config))?;
-                persist_signed_block(tx, &block, transactions, None)
+                persist_block(tx, &block, transactions, BlockSource::Signed(None))
             })
             .await
     }
 }
 
-/// Persists a signed block, any proving request, and transaction links within the caller's database
-/// transaction.
-fn persist_signed_block(
+/// Inserts a block and its ordered transaction links, recording local signing progress when
+/// applicable.
+fn persist_block(
     tx: &miden_node_db::sqlite::WriteTx<'_>,
     block: &SignedBlock,
     transactions: impl IntoIterator<Item = TransactionId>,
-    proving_inputs: Option<&BlockProofRequest>,
+    source: BlockSource<'_>,
 ) -> Result<(), DatabaseError> {
-    let header = block.header();
-    queries::insert_block(tx, block, proving_inputs)?;
-    tx.execute(
-        "UPDATE signing_progress SET last_signed_height = ?1, signed_non_genesis_heights = signed_non_genesis_heights + 1
-         WHERE last_signed_height < ?1",
-        &[&header.block_num()],
-    )?;
-    queries::link_block_transactions(tx, header.block_num(), transactions)
+    let height = block.header().block_num();
+    let inputs = match source {
+        BlockSource::Signed(inputs) => {
+            tx.execute(
+                "UPDATE signing_progress SET last_signed_height = ?1, signed_non_genesis_heights = signed_non_genesis_heights + 1
+                 WHERE last_signed_height < ?1",
+                &[&height],
+            )?;
+            inputs
+        },
+        BlockSource::Recovered => None,
+    };
+    queries::insert_block(tx, block, inputs)?;
+    queries::link_block_transactions(tx, height, transactions, source)
 }
 
 /// Clears inputs that have reached the retention age relative to the stored signed tip.
@@ -500,7 +514,7 @@ pub async fn bootstrap(
     db.writer
         .write("bootstrap", move |tx| {
             record_protocol_config_activation(tx, genesis_block.header(), Some(protocol_config))?;
-            persist_signed_block(tx, &genesis_block, [], None)
+            persist_block(tx, &genesis_block, [], BlockSource::Signed(None))
         })
         .await
 }

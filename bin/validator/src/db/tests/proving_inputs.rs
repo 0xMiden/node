@@ -149,7 +149,7 @@ async fn store_block(
     proving_inputs: BlockProofRequest,
 ) -> Result<(), DatabaseError> {
     db.write("upsert_signed_block", move |tx| {
-        tx.upsert_signed_block(&block, protocol_config.as_ref(), &proving_inputs)
+        tx.upsert_block(&block, protocol_config, BlockSource::Signed(Some(&proving_inputs)))
     })
     .await
 }
@@ -326,7 +326,7 @@ async fn pruning_failure_rolls_back_the_block_and_is_retryable_on_startup() {
     // Seed an expired backlog to exercise the cleanup used during startup.
     db.writer
         .write("seed backlog", move |tx| {
-            persist_signed_block(tx, &next, [transaction_id], Some(&retained_inputs))
+            persist_block(tx, &next, [transaction_id], BlockSource::Signed(Some(&retained_inputs)))
         })
         .await
         .unwrap();
@@ -429,7 +429,7 @@ async fn recovered_tip_survives_restart_and_accepts_a_sibling() {
         .await
         .unwrap();
     let db = load(path.clone()).await.unwrap();
-    let (local, _) = append_empty_block(&db).await;
+    let (local, local_inputs) = append_empty_block(&db).await;
     let sign = |block: SignedBlock| {
         let (header, body, _) = block.into_parts();
         let sig = key.sign(header.commitment());
@@ -445,18 +445,26 @@ async fn recovered_tip_survives_restart_and_accepts_a_sibling() {
         3,
         miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_FUNGIBLE_FAUCET,
     );
-    let (sibling, _) =
+    let (sibling, sibling_inputs) =
         block_pair(genesis.header(), PartialBlockchain::default(), 5, vec![unknown, known]);
     let known_id = sibling.body().transactions().as_slice()[1].id();
     db.insert_validated_private_transaction(private_record(known_id, 3))
         .await
         .unwrap();
     let sibling = sign(sibling);
+    assert!(store_block(&db, sibling.clone(), None, sibling_inputs).await.is_err());
     let wrong_config = protocol_config_history::config(9);
     assert!(db.store_recovered_block(sibling.clone(), Some(wrong_config)).await.is_err());
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
     assert_eq!(backup.block, local);
-    assert!(backup.proving_inputs.is_some());
+    let replay = sign(local.clone());
+    db.store_recovered_block(replay.clone(), None).await.unwrap();
+    let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
+    assert_eq!(backup.block, replay);
+    assert_eq!(
+        miden_node_persistence::encode(&backup.proving_inputs.unwrap()),
+        miden_node_persistence::encode(&local_inputs)
+    );
     db.store_recovered_block(sibling.clone(), None).await.unwrap();
     drop(db);
     let db = load(path).await.unwrap();
