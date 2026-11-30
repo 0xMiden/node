@@ -1,14 +1,17 @@
 # syntax=docker/dockerfile:1
 
 ARG RUST_VERSION=1.100.1
+ARG NODE_RUST_VERSION=${RUST_VERSION}
 ARG DEBIAN_RELEASE=trixie
 ARG BIN
 ARG PORT
 
-FROM rust:${RUST_VERSION}-slim-${DEBIAN_RELEASE} AS build-base
+FROM rust:1-slim-${DEBIAN_RELEASE} AS build-base
+ARG NODE_RUST_VERSION
 ARG TARGETARCH
 # Code generation requires rustfmt.
-RUN rustup component add rustfmt
+RUN rustup toolchain install "${NODE_RUST_VERSION}" --profile minimal --component rustfmt && \
+    rustup default "${NODE_RUST_VERSION}"
 # Install build dependencies. RocksDB is compiled from source by librocksdb-sys.
 #
 # Require a CA bundle that distrusts the compromised eMudhra certificate authorities.
