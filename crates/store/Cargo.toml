@@ -47,10 +47,10 @@ tokio             = { features = ["fs", "rt-multi-thread"], workspace = true }
 toml              = { workspace = true }
 
 [build-dependencies]
-build-rs        = { workspace = true }
-fs-err          = { workspace = true }
-miden-node-db   = { workspace = true }
-miden-protocol  = { features = ["std"], workspace = true }
+build-rs       = { workspace = true }
+fs-err         = { workspace = true }
+miden-node-db  = { workspace = true }
+miden-protocol = { features = ["std"], workspace = true }
 
 [dev-dependencies]
 assert_matches        = { workspace = true }
