@@ -259,9 +259,7 @@ impl FundingWallet {
             account_id: Some(account_id.into()),
             block_num: Some(block_num.into()),
             details: Some(AccountDetailRequest {
-                code_commitment: Some(
-                    cached_code.map(AccountCode::commitment).unwrap_or_default().into(),
-                ),
+                code_commitment: Some(cached_code.map_or_default(AccountCode::commitment).into()),
                 vault_request: Some(VaultRequest::AssetVaultCommitment(dummy)),
                 storage_request: Some(StorageRequest::AllStorageMaps(true)),
             }),
