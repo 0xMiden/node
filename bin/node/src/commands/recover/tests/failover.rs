@@ -354,7 +354,7 @@ async fn replicate(
                 downstream.proven_tip()
             )
         })??;
-        let (header, _) = downstream.view().get_block_header(Some(1.into()), false).await?;
+        let header = downstream.read(|view| view.tx.select_block_header(1.into())).await?;
         ensure!(header.as_ref() == Some(block.header()));
         ensure!(downstream.load_proof(1.into()).await? == Some(proof));
         anyhow::Ok(())
