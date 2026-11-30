@@ -138,8 +138,9 @@ pub(super) async fn apply_stream(
             tip >= target && tip >= height,
             "inconsistent committed stream tip {tip} at {height}"
         );
+        let expected_parent = parent.commitment();
         parent = block.header().clone();
-        db.store_recovered_block(block, config)
+        db.store_verified_block(expected_parent, block, config)
             .await
             .with_context(|| format!("storing recovered block {height}"))?;
         if height == target {

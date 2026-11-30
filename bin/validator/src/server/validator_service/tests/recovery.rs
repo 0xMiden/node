@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use miden_node_proto::generated::miden::node::v1::BlockSubscriptionResponse;
 use miden_node_utils::shutdown::CancellationToken;
+use miden_protocol::block::BlockHeader;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 
 use super::{
@@ -13,7 +14,28 @@ use super::{
     random_secret_key,
     setup_db_with_validators,
 };
+use crate::db::ValidatorDbWriter;
 use crate::server::validator_service::recovery::apply_stream;
+
+async fn import_one(
+    db: &ValidatorDbWriter,
+    parent: &BlockHeader,
+    block: SignedBlock,
+) -> anyhow::Result<()> {
+    let event = BlockSubscriptionResponse {
+        committed_chain_tip: block.header().block_num().as_u32(),
+        block: Some(block.into()),
+        protocol_config: None,
+    };
+    apply_stream(
+        tokio_stream::iter([Ok(event)]),
+        db,
+        parent.clone(),
+        &CancellationToken::new(),
+        Duration::from_secs(1),
+    )
+    .await
+}
 
 #[tokio::test]
 async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
@@ -81,7 +103,7 @@ async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
     let signature = validator.server.signer.sign_commitment(header.commitment()).await.unwrap();
     let block =
         SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![signature]).unwrap());
-    validator.server.db.store_recovered_block(block, None).await.unwrap();
+    import_one(&validator.server.db, &parent, block).await.unwrap();
     assert_eq!(validator.call_status().await.signed_blocks_count, 1);
 
     let replacement = empty_block_at(&parent, &validator.chain, parent.timestamp() + 2);
@@ -90,10 +112,7 @@ async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
     let replacement_backup =
         validator.server.db.load_block_backup(1.into()).await.unwrap().unwrap();
     assert!(replacement_backup.proving_inputs.is_some());
-    validator
-        .server
-        .db
-        .store_recovered_block(replacement_backup.block, None)
+    import_one(&validator.server.db, &parent, replacement_backup.block)
         .await
         .unwrap();
     assert!(
@@ -136,11 +155,13 @@ async fn signing_a_confirming_child_requires_a_fresh_registration_for_the_next_t
         .into_header_and_body()
         .unwrap();
     let signatures = BlockSignatures::new(vec![key.sign(header.commitment())]).unwrap();
-    tv.server
-        .db
-        .store_recovered_block(SignedBlock::new_unchecked(header.clone(), body, signatures), None)
-        .await
-        .unwrap();
+    import_one(
+        &tv.server.db,
+        &tv.chain_tip,
+        SignedBlock::new_unchecked(header.clone(), body, signatures),
+    )
+    .await
+    .unwrap();
     tv.chain.add_block(&tv.chain_tip, false);
     tv.chain_tip = header;
 
@@ -175,4 +196,27 @@ async fn signing_a_confirming_child_requires_a_fresh_registration_for_the_next_t
     );
     tv.register_pending_quorum(3).await;
     tv.call_sign_block(&next).await.unwrap();
+}
+
+#[tokio::test]
+async fn catch_up_rejects_a_verified_child_of_a_superseded_parent() {
+    let key = random_secret_key();
+    let (_dir, db, genesis, _) = super::setup_db_with_genesis(&key).await;
+    let signed = |parent: &BlockHeader, chain: &PartialBlockchain, timestamp| {
+        let (header, body) =
+            empty_block_at(parent, chain, timestamp).into_header_and_body().unwrap();
+        let signature = key.sign(header.commitment());
+        SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![signature]).unwrap())
+    };
+    let mut chain = PartialBlockchain::default();
+    let original = signed(&genesis, &chain, genesis.timestamp() + 1);
+    let replacement = signed(&genesis, &chain, genesis.timestamp() + 2);
+    for block in [&original, &replacement] {
+        import_one(&db, &genesis, block.clone()).await.unwrap();
+    }
+    chain.add_block(&genesis, false);
+    let stale_child = signed(original.header(), &chain, genesis.timestamp() + 3);
+    let error = import_one(&db, original.header(), stale_child).await.unwrap_err();
+    assert!(format!("{error:#}").contains("verified parent does not match"), "{error:#}");
+    assert_eq!(db.load_chain_tip().await.unwrap().as_ref(), Some(replacement.header()));
 }

@@ -7,6 +7,7 @@ use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{DbReader, DbWriter};
 use miden_node_proto::BlockProofRequest;
 use miden_node_tracing::{info, instrument};
+use miden_protocol::Word;
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::TransactionId;
@@ -252,13 +253,16 @@ impl std::ops::Deref for ValidatorDbWriter {
 }
 
 impl ValidatorDbWriter {
-    /// Persists a block selected by the configured full node and verified against local history.
-    pub async fn store_recovered_block(
+    /// Persists a verified stream block if the parent used for verification still matches local
+    /// history.
+    pub(crate) async fn store_verified_block(
         &self,
+        expected_parent: Word,
         block: SignedBlock,
         config: Option<ProtocolConfig>,
     ) -> anyhow::Result<()> {
-        self.write("import_block", move |tx| tx.import_block(&block, config)).await
+        self.write("import_block", move |tx| tx.import_block(expected_parent, &block, config))
+            .await
     }
 
     /// Commits the caller's writes together when the closure succeeds.

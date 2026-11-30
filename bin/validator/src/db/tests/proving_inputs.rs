@@ -451,20 +451,25 @@ async fn recovered_tip_survives_restart_and_accepts_a_sibling() {
     db.insert_validated_private_transaction(private_record(known_id, 3))
         .await
         .unwrap();
+    let parent = genesis.header().commitment();
     let sibling = sign(sibling);
     let wrong_config = protocol_config_history::config(9);
-    assert!(db.store_recovered_block(sibling.clone(), Some(wrong_config)).await.is_err());
+    assert!(
+        db.store_verified_block(parent, sibling.clone(), Some(wrong_config))
+            .await
+            .is_err()
+    );
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
     assert_eq!(backup.block, local);
     let replay = sign(local.clone());
-    db.store_recovered_block(replay.clone(), None).await.unwrap();
+    db.store_verified_block(parent, replay.clone(), None).await.unwrap();
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
     assert_eq!(backup.block, replay);
     assert_eq!(
         miden_node_persistence::encode(&backup.proving_inputs.unwrap()),
         miden_node_persistence::encode(&local_inputs)
     );
-    db.store_recovered_block(sibling.clone(), None).await.unwrap();
+    db.store_verified_block(parent, sibling.clone(), None).await.unwrap();
     drop(db);
     let db = load(path).await.unwrap();
     let backup = db.load_block_backup(1.into()).await.unwrap().unwrap();
@@ -500,6 +505,6 @@ async fn recovered_tip_survives_restart_and_accepts_a_sibling() {
     assert_eq!(backup.block, sibling);
     assert!(backup.proving_inputs.is_none());
     let replacement = sign(local);
-    db.store_recovered_block(replacement.clone(), None).await.unwrap();
+    db.store_verified_block(parent, replacement.clone(), None).await.unwrap();
     assert_eq!(db.load_chain_tip().await.unwrap().unwrap(), *replacement.header());
 }

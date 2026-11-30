@@ -161,13 +161,14 @@ async fn recovered_replacement_reuses_pending_activation() {
         .unwrap();
     let replacement = header_with_next_timestamp(&pending);
     let sig = key.sign(replacement.commitment());
+    let parent = genesis.header().commitment();
     let (_, body, _) = genesis.into_parts();
     let block = SignedBlock::new_unchecked(
         replacement,
         body,
         miden_protocol::block::BlockSignatures::new(vec![sig]).unwrap(),
     );
-    db.store_recovered_block(block.clone(), None).await.unwrap();
+    db.store_verified_block(parent, block.clone(), None).await.unwrap();
     assert_eq!(db.load_block(1.into()).await.unwrap().unwrap(), block);
     assert_eq!(db.load_protocol_config(second.to_commitment()).await.unwrap(), Some(second));
 }

@@ -1,4 +1,5 @@
 use anyhow::{Context, ensure};
+use miden_protocol::Word;
 use miden_protocol::block::SignedBlock;
 use miden_protocol::protocol_config::ProtocolConfig;
 
@@ -9,6 +10,7 @@ impl WriteTransaction<'_> {
     /// Installs a full node's block after verification against the local reconciliation anchor.
     pub(crate) fn import_block(
         &self,
+        expected_parent: Word,
         block: &SignedBlock,
         config: Option<ProtocolConfig>,
     ) -> anyhow::Result<()> {
@@ -19,7 +21,12 @@ impl WriteTransaction<'_> {
             Some(pending) if height > pending.block_num() => pending,
             _ => &chain.tip,
         };
-        block.validate(Some(parent))?;
+        ensure!(
+            height.parent() == Some(parent.block_num())
+                && expected_parent == parent.commitment()
+                && header.prev_block_commitment() == expected_parent,
+            "verified parent does not match the stored parent for block {height}"
+        );
 
         let config = if config.is_none()
             && header.protocol_config_commitment() != parent.protocol_config_commitment()
