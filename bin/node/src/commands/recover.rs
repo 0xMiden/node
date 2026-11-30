@@ -296,11 +296,13 @@ async fn restore_range(
             continue;
         }
 
-        let Some(recovered) = recover_child(groups, &parent, progressed)? else {
+        let local_inputs = inputs::load_local_inputs(state, height.into()).await?;
+        let Some(recovered) = recover_child(groups, &parent, local_inputs.as_ref(), progressed)?
+        else {
             break;
         };
         parent = recovered.block.header().clone();
-        inputs::apply_recovered(state, writer, recovered).await?;
+        inputs::apply_recovered(state, writer, recovered, local_inputs.as_ref()).await?;
         progressed = true;
     }
     Ok(())
@@ -310,6 +312,7 @@ async fn restore_range(
 fn recover_child(
     groups: BTreeMap<Word, Vec<(Url, RecoveredBlock)>>,
     parent: &BlockHeader,
+    local_inputs: Option<&BlockProofRequest>,
     progressed: bool,
 ) -> anyhow::Result<Option<RecoveredBlock>> {
     let height = parent.block_num().child().as_u32();
@@ -339,9 +342,10 @@ fn recover_child(
                         .downcast_ref::<InsufficientSignatures>()
                         .is_some_and(|e| e.actual > 0)
                         && entries.iter().any(|(_, entry)| {
-                            entry.proving_inputs.as_ref().is_some_and(|request| {
-                                request.validate_against(&entry.block).is_ok()
-                            })
+                            local_inputs
+                                .into_iter()
+                                .chain(entry.proving_inputs.as_ref())
+                                .any(|request| request.validate_against(&entry.block).is_ok())
                         });
                 }
                 warn!(error, "Invalid backup quorum", block.number = height, block.commitment = id);
@@ -357,7 +361,7 @@ fn recover_child(
         warn!("No recoverable continuation", block.number = height);
         return Ok(None);
     };
-    let recovered = match reconstruct(entries, signatures, parent) {
+    let recovered = match reconstruct(entries, signatures, parent, local_inputs) {
         Ok(recovered) => recovered,
         Err(error) if progressed => {
             warn!(error, "No recoverable continuation", block.number = height);
@@ -420,6 +424,7 @@ fn reconstruct(
     entries: Vec<(Url, RecoveredBlock)>,
     signatures: BlockSignatures,
     parent: &BlockHeader,
+    local_inputs: Option<&BlockProofRequest>,
 ) -> anyhow::Result<RecoveredBlock> {
     let mut config = None;
     let mut payload = None;
@@ -432,10 +437,13 @@ fn reconstruct(
             );
             config = Some(supplied);
         }
-        if let Some(request) = proving_inputs {
+        // A matching local request is already durable, even if its block was never committed.
+        if local_inputs.is_some_and(|request| request.validate_against(&block).is_ok()) {
+            payload = Some((block, None));
+        } else if let Some(request) = proving_inputs {
             match request.validate_against(&block) {
                 Ok(()) => {
-                    payload.get_or_insert((block, request));
+                    payload.get_or_insert((block, Some(request)));
                 },
                 Err(error) => warn!(
                     error,
@@ -454,7 +462,7 @@ fn reconstruct(
     Ok(RecoveredBlock {
         block,
         protocol_config: config,
-        proving_inputs: Some(proving_inputs),
+        proving_inputs,
     })
 }
 

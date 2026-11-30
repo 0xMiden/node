@@ -26,6 +26,9 @@ For recovery, you need:
 - Proving inputs for every unproven block, either in the replacement's local storage or in validator backups. If neither
   has usable inputs, you need the original sequencer inputs or a surviving source of that block's proof.
 
+If the sequencer stopped after saving proving inputs but before committing the block, recovery can reuse that local file
+when it reconstructs the block supplied by the backups.
+
 Recovery preserves the replacement's committed history and verifies each new block against its parent. If the backups
 establish a quorum for two different children of that parent, recovery exits with an error identifying the height and
 both commitments. The common parent remains the committed tip. Keep the replacement stopped and coordinate with the

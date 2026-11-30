@@ -30,7 +30,7 @@ async fn next_coalesced_block(
         entries.push((url.clone(), stream.recv().await.unwrap()?));
     }
     let signatures = super::verify_quorum(&entries, parent)?;
-    super::reconstruct(entries, signatures, parent)
+    super::reconstruct(entries, signatures, parent, None)
 }
 
 fn signers(count: usize) -> Vec<SigningKey> {
@@ -303,6 +303,7 @@ async fn committed_tip_match_still_recovers_missing_inputs() {
             protocol_config: None,
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -351,6 +352,7 @@ async fn recovery_repairs_corrupt_local_inputs() {
             protocol_config: None,
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -376,6 +378,7 @@ async fn recovery_preserves_valid_local_inputs() {
             protocol_config: None,
             proving_inputs: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -385,7 +388,7 @@ async fn recovery_preserves_valid_local_inputs() {
     writer.stop(task).await;
 }
 
-fn wrong_timestamp(request: BlockProofRequest) -> BlockProofRequest {
+fn wrong_timestamp(request: &BlockProofRequest) -> BlockProofRequest {
     let (header, _) = miden_protocol::block::ProposedBlock::new_at(
         request.block_inputs.clone(),
         vec![],
@@ -394,7 +397,11 @@ fn wrong_timestamp(request: BlockProofRequest) -> BlockProofRequest {
     .unwrap()
     .into_header_and_body()
     .unwrap();
-    BlockProofRequest { block_header: header, ..request }
+    BlockProofRequest {
+        block_header: header,
+        block_inputs: request.block_inputs.clone(),
+        tx_batches: request.tx_batches.clone(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -412,8 +419,9 @@ async fn recovery_rejects_wrong_inputs_before_writing() {
             RecoveredBlock {
                 block,
                 protocol_config: None,
-                proving_inputs: Some(wrong_timestamp(request))
-            }
+                proving_inputs: Some(wrong_timestamp(&request))
+            },
+            None,
         )
         .await
         .is_err()
@@ -443,6 +451,7 @@ async fn recovery_rejects_local_chain_divergence() {
             protocol_config: None,
             proving_inputs: Some(other_request),
         },
+        None,
     )
     .await
     .unwrap_err();
@@ -467,6 +476,7 @@ async fn recovery_requires_inputs_before_applying_new_block() {
             protocol_config: None,
             proving_inputs: None,
         },
+        None,
     )
     .await
     .unwrap_err();
@@ -525,7 +535,7 @@ async fn input_streams(
             block_inputs,
         };
         let request = if index == 1 && bad_second {
-            wrong_timestamp(request)
+            wrong_timestamp(&request)
         } else {
             request
         };
@@ -619,6 +629,7 @@ async fn recovery_preserves_scheduled_protocol_transition() {
             protocol_config: Some(first.clone()),
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -632,6 +643,7 @@ async fn recovery_preserves_scheduled_protocol_transition() {
             protocol_config: None,
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -704,6 +716,7 @@ async fn recovery_uses_active_configuration_after_legacy_activation() {
             protocol_config: Some(second.clone()),
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -759,6 +772,69 @@ fn recover_selects_optional_offline_prover() {
 
 mod failover;
 mod support;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_uses_matching_uncommitted_inputs_and_replaces_sibling_inputs()
+-> anyhow::Result<()> {
+    use miden_node_proto::clients::Builder;
+
+    let (genesis, request, block) = empty_recovery_fixture();
+    let height = block.header().block_num();
+    let (_directory, state, mut writer, task) = store_for(genesis.clone()).await;
+    let sibling = wrong_timestamp(&request);
+    let client = Builder::new(Url::parse("http://127.0.0.1:1")?)
+        .without_tls()
+        .without_metadata_version()
+        .without_metadata_genesis()
+        .without_otel_context_injection()
+        .connect_lazy::<super::ValidatorClient>();
+    let event = super::BlockSubscriptionResponse {
+        committed_chain_tip: height.as_u32(),
+        block: Some(block.clone().into()),
+        protocol_config: Some((&miden_node_utils::fee::test_protocol_config()).into()),
+        proving_inputs: None,
+    };
+    let backup =
+        support::start_proxy(client.clone(), support::Fault::History(vec![event.clone()])).await?;
+    writer.save_proving_inputs(height, &sibling).await?;
+    let sources = |backup: &support::RunningProxy| vec![(backup.url.clone(), backup.client())];
+    let err = super::recover_from_validators(
+        &state,
+        &mut writer,
+        sources(&backup),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("no valid proving inputs"), "{err:#}");
+    assert_eq!(state.committed_tip(), BlockNumber::GENESIS);
+
+    writer.save_proving_inputs(height, &request).await?;
+    super::recover_from_validators(&state, &mut writer, sources(&backup), CancellationToken::new())
+        .await?;
+    assert_eq!(state.committed_tip(), height);
+    inputs::load_valid_local_inputs(&state, &block).await?.unwrap();
+    backup.stop().await?;
+    writer.stop(task).await;
+
+    let (_directory, state, mut writer, task) = store_for(genesis).await;
+    writer.save_proving_inputs(height, &sibling).await?;
+    let backup = support::start_proxy(
+        client,
+        support::Fault::History(vec![super::BlockSubscriptionResponse {
+            proving_inputs: Some((&request).into()),
+            ..event
+        }]),
+    )
+    .await?;
+    super::recover_from_validators(&state, &mut writer, sources(&backup), CancellationToken::new())
+        .await?;
+    assert_eq!(state.committed_tip(), height);
+    inputs::load_valid_local_inputs(&state, &block).await?.unwrap();
+    backup.stop().await?;
+    writer.stop(task).await;
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_stops_at_common_parent_even_when_only_the_longer_fork_has_inputs()

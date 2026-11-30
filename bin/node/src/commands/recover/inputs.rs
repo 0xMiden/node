@@ -17,15 +17,25 @@ pub(super) async fn load_valid_local_inputs(
     block: &SignedBlock,
 ) -> anyhow::Result<Option<BlockProofRequest>> {
     let height = block.header().block_num();
+    let Some(request) = load_local_inputs(state, height).await? else {
+        return Ok(None);
+    };
+    if let Err(error) = request.validate_against(block) {
+        warn!(error, "Local proving inputs require recovery", block.number = height);
+        return Ok(None);
+    }
+    Ok(Some(request))
+}
+
+/// Reads the proving request at a height. The caller must match it to a block before use.
+pub(super) async fn load_local_inputs(
+    state: &State,
+    height: BlockNumber,
+) -> anyhow::Result<Option<BlockProofRequest>> {
     let Some(bytes) = state.load_proving_inputs(height).await? else {
         return Ok(None);
     };
-    let decoded = (|| -> anyhow::Result<BlockProofRequest> {
-        let request = miden_node_persistence::decode::<BlockProofRequest>(&bytes)?;
-        request.validate_against(block)?;
-        Ok(request)
-    })();
-    match decoded {
+    match miden_node_persistence::decode(&bytes) {
         Ok(request) => Ok(Some(request)),
         Err(error) => {
             warn!(error, "Local proving inputs require recovery", block.number = height);
@@ -75,6 +85,7 @@ pub(super) async fn apply_recovered(
     state: &State,
     writer: &mut BlockWriter,
     recovered: RecoveredBlock,
+    local_inputs: Option<&BlockProofRequest>,
 ) -> anyhow::Result<()> {
     let height = recovered.block.header().block_num();
     let is_existing = height <= state.committed_tip();
@@ -95,12 +106,12 @@ pub(super) async fn apply_recovered(
     if let Some(request) = &recovered.proving_inputs {
         request.validate_against(&recovered.block)?;
     }
-    let local_inputs = if let Some(local) = &local {
-        load_valid_local_inputs(state, local).await?
+    let has_local_inputs = if let Some(local) = &local {
+        load_valid_local_inputs(state, local).await?.is_some()
     } else {
-        None
+        local_inputs.is_some_and(|request| request.validate_against(&recovered.block).is_ok())
     };
-    if local_inputs.is_none() {
+    if !has_local_inputs {
         let request = recovered.proving_inputs.context(format!(
             "no proving inputs available for block {height}; restore original sequencer inputs or sync an existing proof before promotion",
         ))?;
