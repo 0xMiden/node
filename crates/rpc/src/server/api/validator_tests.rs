@@ -50,7 +50,12 @@ impl ValidatorService for Service {
         }
         let code = self.responses.lock().unwrap().pop_front().unwrap_or(Code::Ok);
         if code != Code::Ok {
-            return Err(Status::new(code, "connection closed"));
+            let message = match code {
+                Code::InvalidArgument => "invalid transaction inputs",
+                Code::FailedPrecondition => "re-fetch the encryption key and seal the inputs again",
+                _ => "connection closed",
+            };
+            return Err(Status::new(code, message));
         }
         Ok(Response::new(SubmitProvenTransactionResponse {}))
     }
@@ -266,7 +271,7 @@ async fn validator_submission_retries_only_the_failed_transaction() {
 #[tokio::test]
 async fn validator_application_errors_do_not_retry_and_report_missing_quorum() {
     let submission = Submission::new();
-    for code in [Code::Cancelled, Code::Internal, Code::Unknown, Code::InvalidArgument] {
+    for code in [Code::Cancelled, Code::Internal, Code::Unknown] {
         for batch in [false, true] {
             let server = Server::new(vec![code], None).await;
             let error = submission
@@ -349,11 +354,8 @@ async fn transaction_submission_fails_below_quorum() {
 
         let error = submission.submit_with_quorum(&clients, batch, 2).await.unwrap_err();
 
-        assert_eq!(error.code(), Code::Unavailable);
-        assert_eq!(
-            error.message(),
-            "transaction validation requires 2 validator acknowledgements, received 1"
-        );
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.message(), "invalid transaction inputs");
         assert_eq!(healthy.calls().len(), if batch { 2 } else { 1 });
         assert_eq!(first.calls(), vec![submission.encoded(0)]);
         assert_eq!(second.calls(), vec![submission.encoded(0)]);
@@ -379,15 +381,79 @@ async fn batch_quorum_requires_the_same_validators_to_validate_every_transaction
         .await
         .unwrap_err();
 
-    assert_eq!(error.code(), Code::Unavailable);
-    assert_eq!(
-        error.message(),
-        "transaction validation requires 2 validator acknowledgements, received 1"
-    );
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "invalid transaction inputs");
     assert_eq!(first.calls(), vec![submission.encoded(0), submission.encoded(1)]);
     assert_eq!(second.calls(), vec![submission.encoded(0), submission.encoded(1)]);
     assert_eq!(third.calls(), vec![submission.encoded(0)]);
     first.stop().await;
     second.stop().await;
     third.stop().await;
+}
+
+#[tokio::test]
+async fn submission_rejections_preserve_the_validator_status_and_message() {
+    let submission = Submission::new();
+    for batch in [false, true] {
+        for codes in [
+            [Code::InvalidArgument, Code::InvalidArgument],
+            [Code::FailedPrecondition, Code::FailedPrecondition],
+            [Code::FailedPrecondition, Code::InvalidArgument],
+        ] {
+            let first = Server::new(vec![codes[0]], None).await;
+            let second = Server::new(vec![codes[1]], None).await;
+            let error = submission
+                .submit_with_quorum(&[first.client.clone(), second.client.clone()], batch, 2)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), codes[0]);
+            assert_eq!(
+                error.message(),
+                match codes[0] {
+                    Code::FailedPrecondition =>
+                        "re-fetch the encryption key and seal the inputs again",
+                    _ => "invalid transaction inputs",
+                }
+            );
+            assert_eq!(first.calls(), vec![submission.encoded(0)]);
+            assert_eq!(second.calls(), vec![submission.encoded(0)]);
+            first.stop().await;
+            second.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rejection_does_not_override_a_possible_or_successful_quorum() {
+    let submission = Submission::new();
+    for (batch, code) in [
+        (false, Code::InvalidArgument),
+        (true, Code::InvalidArgument),
+        (false, Code::FailedPrecondition),
+        (true, Code::FailedPrecondition),
+    ] {
+        for available in [false, true] {
+            let rejecting = Server::new(vec![code], None).await;
+            let healthy = Server::new(vec![], None).await;
+            let mut other = Server::new(vec![], None).await;
+            other.service.stalled.store(!available, Ordering::SeqCst);
+            other.client = other.client.clone().with_timeout(Duration::from_millis(100));
+            let result = submission
+                .submit_with_quorum(
+                    &[rejecting.client.clone(), healthy.client.clone(), other.client.clone()],
+                    batch,
+                    2,
+                )
+                .await;
+            if available {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+            }
+            rejecting.stop().await;
+            healthy.stop().await;
+            other.shutdown.cancel();
+            other.task.abort();
+        }
+    }
 }

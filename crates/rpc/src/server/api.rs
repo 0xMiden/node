@@ -49,7 +49,7 @@ pub(crate) async fn submit_tx_to_validators(
             .await
     }))
     .await;
-    check_validator_responses(quorum, responses)
+    check_validator_responses(quorum, &responses)
 }
 
 /// Submits a batch to every validator and waits for every result. At least `quorum` validators must
@@ -67,7 +67,7 @@ pub(crate) async fn submit_batch_to_validators(
             .await
     }))
     .await;
-    check_validator_responses(quorum, responses)
+    check_validator_responses(quorum, &responses)
 }
 
 /// Logs a validator's response when its request completes.
@@ -87,21 +87,34 @@ fn log_validator_response(endpoint: &str, response: &tonic::Result<()>) {
     }
 }
 
-/// Checks whether enough validators accepted the submission.
-fn check_validator_responses(
-    quorum: u16,
-    responses: impl IntoIterator<Item = tonic::Result<()>>,
-) -> tonic::Result<()> {
-    let accepted = responses.into_iter().flatten().count();
+/// Checks whether a quorum accepted the submission.
+///
+/// Input and precondition errors are preserved when their rejections prevent quorum even if
+/// every other validator recovers. Otherwise, a missing quorum is reported as unavailable.
+fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> tonic::Result<()> {
+    let accepted = responses.iter().flatten().count();
     if accepted >= usize::from(quorum) {
-        Ok(())
-    } else {
-        Err(Status::unavailable(format!(
-            "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-        )))
+        return Ok(());
     }
+    warn!(
+        "Transaction validation requires {quorum} validator acknowledgements, received {accepted}"
+    );
+    let rejections: Vec<_> = responses
+        .iter()
+        .filter_map(|response| response.as_ref().err())
+        .filter(|error| {
+            matches!(error.code(), tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition)
+        })
+        .collect();
+    if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
+        return Err(rejections[0].clone());
+    }
+    Err(Status::unavailable(format!(
+        "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
+    )))
 }
 
+// ================================================================================================
 // API METHODS
 // ================================================================================================
 
