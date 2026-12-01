@@ -7,14 +7,8 @@ async fn transaction_logs_are_queryable_over_grpc_by_native_account() {
     use miden_node_proto::generated::miden::node::v1::GetTransactionLogsRequest;
     use miden_node_proto::generated::transaction::transaction_log_details::Visibility;
     let (mut client, _, mut store, _server) = start_rpc().await;
-    let (parent, _) = store.state.view().get_block_header(None, false).await.unwrap();
-    let config = store
-        .state
-        .view()
-        .get_protocol_config(parent.unwrap().protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.block_header(None).await;
+    let config = store.protocol_config(parent.protocol_config_commitment()).await.unwrap();
     let template = next_block_with_protocol_config(&store, &config).await;
     let block = block_with_mixed_logs(&template);
     let expected = &block.body().public_logs().entries()[0].1;

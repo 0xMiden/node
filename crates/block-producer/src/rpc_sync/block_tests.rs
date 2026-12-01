@@ -162,7 +162,10 @@ async fn sync_blocks_with_log_mutation(
     let result = tokio::time::timeout(Duration::from_secs(10), sync.sync(shutdown.clone()))
         .await
         .expect("block sync should finish");
-    let (tip, _) = state.view().get_block_header(None, false).await.unwrap();
+    let tip = state
+        .read(|view| view.tx.select_block_header(view.snapshot.block_num))
+        .await
+        .unwrap();
 
     shutdown.cancel();
     server.await.unwrap();

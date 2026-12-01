@@ -643,6 +643,7 @@ mod tests {
         BlockAccountUpdate,
         BlockBody,
         BlockHeader,
+        BlockNumber,
         BlockSignatures,
         SignedBlock,
         ValidatorConfig,
@@ -695,13 +696,17 @@ mod tests {
     }
 
     async fn empty_block(state: &State, protocol_config: &ProtocolConfig) -> SignedBlock {
-        let view = state.view();
-        let (parent, _) = view.get_block_header(None, false).await.unwrap();
-        let parent = parent.expect("chain should have a parent block");
+        let headers = state
+            .read(|view| {
+                let chain_tip = view.snapshot.block_num.as_u32();
+                view.tx.select_block_headers((0..=chain_tip).map(BlockNumber::from))
+            })
+            .await
+            .unwrap();
+        let parent = headers.last().expect("chain should have a parent block").clone();
         let mut mmr = Mmr::new();
-        for height in 0..=parent.block_num().as_u32() {
-            let (header, _) = view.get_block_header(Some(height.into()), false).await.unwrap();
-            mmr.add(header.expect("block header should exist").commitment()).unwrap();
+        for header in &headers {
+            mmr.add(header.commitment()).unwrap();
         }
         let body = BlockBody::new(
             Vec::new(),
@@ -738,8 +743,12 @@ mod tests {
         writer.apply_block(block, Some(protocol_config.clone())).await.unwrap();
 
         assert_eq!(state.committed_tip(), 1.into());
+        let commitment = protocol_config.to_commitment();
         assert_eq!(
-            state.view().get_protocol_config(protocol_config.to_commitment()).await.unwrap(),
+            state
+                .read(move |view| view.tx.select_protocol_config(commitment))
+                .await
+                .unwrap(),
             Some(protocol_config)
         );
         writer.stop(writer_task).await;
@@ -909,25 +918,19 @@ mod tests {
         );
 
         assert_eq!(state.committed_tip(), 0.into());
-        assert_eq!(state.view().get_protocol_config(commitment).await.unwrap(), None);
-        assert_eq!(
-            state
-                .db
-                .select_protocol_config_commitment_at(crate::state::ScopedBlockNum::new_unchecked(
-                    1.into()
-                ),)
-                .await
-                .unwrap(),
-            Some(genesis_config.to_commitment())
-        );
-        assert_eq!(
-            state
-                .db
-                .select_block_header(crate::state::ScopedBlockNum::new_unchecked(1.into()))
-                .await
-                .unwrap(),
-            None
-        );
+        let (stored_config, active_commitment, header) = state
+            .read(move |view| {
+                Ok::<_, DatabaseError>((
+                    view.tx.select_protocol_config(commitment)?,
+                    view.tx.select_protocol_config_commitment_at(1.into())?,
+                    view.tx.select_block_header(1.into())?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_config, None);
+        assert_eq!(active_commitment, Some(genesis_config.to_commitment()));
+        assert_eq!(header, None);
         writer.stop(writer_task).await;
     }
 

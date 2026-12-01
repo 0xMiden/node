@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use miden_node_store::DatabaseError;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::asset::AssetId;
@@ -585,17 +586,21 @@ async fn recovery_preserves_scheduled_protocol_transition() {
     for block in [&block, &second_block] {
         let request = inputs::load_valid_local_inputs(&state, block).await.unwrap().unwrap();
         assert_eq!(request.block_header.next_protocol_config(), Some(&next));
+        let block_num = block.header().block_num();
         assert_eq!(
             state
-                .view()
-                .get_protocol_config_commitment_at(block.header().block_num())
+                .read(move |view| view.tx.select_protocol_config_commitment_at(block_num))
                 .await
                 .unwrap(),
             Some(first.to_commitment())
         );
     }
+    let commitment = first.to_commitment();
     assert_eq!(
-        state.view().get_protocol_config(first.to_commitment()).await.unwrap(),
+        state
+            .read(move |view| view.tx.select_protocol_config(commitment))
+            .await
+            .unwrap(),
         Some(first)
     );
     assert_eq!(state.committed_tip(), 2.into());
@@ -656,14 +661,18 @@ async fn recovery_uses_active_configuration_after_legacy_activation() {
     .await
     .unwrap();
     inputs::load_valid_local_inputs(&state, &block).await.unwrap().unwrap();
-    assert_eq!(
-        state.view().get_protocol_config(second.to_commitment()).await.unwrap(),
-        Some(second.clone())
-    );
-    assert_eq!(
-        state.view().get_protocol_config_commitment_at(2.into()).await.unwrap(),
-        Some(second.to_commitment())
-    );
+    let commitment = second.to_commitment();
+    let (stored_config, active_commitment) = state
+        .read(move |view| {
+            Ok::<_, DatabaseError>((
+                view.tx.select_protocol_config(commitment)?,
+                view.tx.select_protocol_config_commitment_at(2.into())?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored_config, Some(second.clone()));
+    assert_eq!(active_commitment, Some(commitment));
     assert_eq!(state.committed_tip(), 2.into());
     assert_eq!(state.proven_tip(), BlockNumber::GENESIS);
     writer.stop(task).await;

@@ -171,13 +171,8 @@ async fn cached_upstream_status_does_not_cache_the_local_chain_tip() {
     let rpc = full_node(&store, client);
     let before = status(&rpc).await;
 
-    let view = store.state.view();
-    let (genesis, _) = view.get_block_header(None, false).await.unwrap();
-    let config = view
-        .get_protocol_config(genesis.unwrap().protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let genesis = store.block_header(None).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     let block = next_block_with_protocol_config(&store, &config).await;
     store.writer.apply_block(block, Some(config)).await.unwrap();
     let after = status(&rpc).await;

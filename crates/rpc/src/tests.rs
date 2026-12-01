@@ -165,13 +165,30 @@ impl TestStore {
     }
 
     async fn fee_asset_id(&self) -> AssetId {
-        let view = self.state.view();
-        let header = view.get_block_header(Some(0.into()), false).await.unwrap().0.unwrap();
-        view.get_protocol_config(header.protocol_config_commitment())
+        let header = self.block_header(Some(BlockNumber::GENESIS)).await;
+        self.protocol_config(header.protocol_config_commitment())
             .await
             .unwrap()
-            .unwrap()
             .fee_asset_id()
+    }
+
+    /// Returns the header stored at `block_num`, or the latest header when `block_num` is `None`.
+    async fn block_header(&self, block_num: Option<BlockNumber>) -> BlockHeader {
+        self.state
+            .read(move |view| {
+                view.tx.select_block_header(block_num.unwrap_or(view.snapshot.block_num))
+            })
+            .await
+            .unwrap()
+            .expect("block header should be stored")
+    }
+
+    /// Returns the protocol configuration stored under `commitment`, if any.
+    async fn protocol_config(&self, commitment: Word) -> Option<ProtocolConfig> {
+        self.state
+            .read(move |view| view.tx.select_protocol_config(commitment))
+            .await
+            .unwrap()
     }
 
     fn data_directory_path(&self) -> &std::path::Path {
@@ -2633,13 +2650,18 @@ async fn next_block_with_protocol_config(
     use miden_protocol::block::{BlockBody, BlockHeader};
     use miden_protocol::crypto::merkle::mmr::Mmr;
 
-    let view = store.state.view();
-    let (parent, _) = view.get_block_header(None, false).await.unwrap();
-    let parent = parent.unwrap();
+    let headers = store
+        .state
+        .read(|view| {
+            let chain_tip = view.snapshot.block_num.as_u32();
+            view.tx.select_block_headers((0..=chain_tip).map(BlockNumber::from))
+        })
+        .await
+        .unwrap();
+    let parent = headers.last().expect("chain should have a parent block").clone();
     let mut mmr = Mmr::new();
-    for height in 0..=parent.block_num().as_u32() {
-        let (header, _) = view.get_block_header(Some(height.into()), false).await.unwrap();
-        mmr.add(header.unwrap().commitment()).unwrap();
+    for header in &headers {
+        mmr.add(header.commitment()).unwrap();
     }
     let body = BlockBody::new(vec![], vec![], vec![], Vec::new(), PublicTransactionLogs::default())
         .unwrap();
@@ -2669,15 +2691,8 @@ async fn protocol_config_transitions_follow_response_headers() {
     use miden_protocol::protocol_config::KernelConfig;
 
     let (mut client, _, mut store, _server) = start_rpc().await;
-    let (genesis, _) = store.state.view().get_block_header(Some(0.into()), false).await.unwrap();
-    let genesis = genesis.unwrap();
-    let a = store
-        .state
-        .view()
-        .get_protocol_config(genesis.protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let a = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     let b = ProtocolConfig::new(
         a.fee_asset_id(),
         KernelConfig::new(Word::from([42u32, 0, 0, 0]), vec![]).unwrap(),
@@ -2775,15 +2790,8 @@ async fn invalid_protocol_config_does_not_advance_store() {
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
 
     let mut store = TestStore::start().await;
-    let (header, _) = store.state.view().get_block_header(None, false).await.unwrap();
-    let header = header.unwrap();
-    let initial = store
-        .state
-        .view()
-        .get_protocol_config(header.protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let header = store.block_header(None).await;
+    let initial = store.protocol_config(header.protocol_config_commitment()).await.unwrap();
     let config = ProtocolConfig::current(AssetId::new_fungible(
         ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1.try_into().unwrap(),
     ))
@@ -2797,23 +2805,12 @@ async fn invalid_protocol_config_does_not_advance_store() {
     assert!(store.writer.apply_block(block.clone(), Some(initial)).await.is_err());
     assert_eq!(store.state.committed_tip(), 0.into());
     assert!(store.state.load_block(1.into()).await.unwrap().is_none());
-    assert!(
-        store
-            .state
-            .view()
-            .get_protocol_config(config.to_commitment())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(store.protocol_config(config.to_commitment()).await.is_none());
 
     // Then apply with the matching protocol config
     store.writer.apply_block(block, Some(config.clone())).await.unwrap();
     assert_eq!(store.state.committed_tip(), 1.into());
-    assert_eq!(
-        store.state.view().get_protocol_config(config.to_commitment()).await.unwrap(),
-        Some(config)
-    );
+    assert_eq!(store.protocol_config(config.to_commitment()).await, Some(config));
 }
 
 /// All paginated sync endpoints must reject a `block_to` that is greater than the chain tip.
@@ -2992,15 +2989,8 @@ async fn append_empty_blocks(store: &mut TestStore, previous: &BlockHeader, mut 
 async fn block_subscription_preserves_public_logs_and_enforces_message_size() {
     use miden_node_proto::prost::Message;
     let (client, _, mut store, _server) = start_rpc().await;
-    let (parent, _) = store.state.view().get_block_header(None, false).await.unwrap();
-    let parent = parent.unwrap();
-    let config = store
-        .state
-        .view()
-        .get_protocol_config(parent.protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let parent = store.block_header(None).await;
+    let config = store.protocol_config(parent.protocol_config_commitment()).await.unwrap();
     let template = next_block_with_protocol_config(&store, &config).await;
     let (expected, logs) = block_with_many_empty_logs(&template);
     let start = expected.header().block_num().as_u32();
@@ -3188,21 +3178,8 @@ async fn v2_chain_target() {
     use miden_protocol::protocol_config::KernelConfig;
     use v2::FinalityLevel::{Committed, Proven};
     let (mut client, _, mut store, _guard) = start_rpc_v2().await;
-    let genesis = store
-        .state
-        .view()
-        .get_block_header(Some(BlockNumber::GENESIS), false)
-        .await
-        .unwrap()
-        .0
-        .unwrap();
-    let original = store
-        .state
-        .view()
-        .get_protocol_config(genesis.protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let original = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     let changed = ProtocolConfig::new(
         original.fee_asset_id(),
         KernelConfig::new(Word::from([42u32, 0, 0, 0]), vec![]).unwrap(),
@@ -3225,14 +3202,7 @@ async fn v2_chain_target() {
         (Some(1), Committed, 1),
     ] {
         let response = client.sync_chain_mmr(request(0, target, level)).await.unwrap().into_inner();
-        let expected_header = store
-            .state
-            .view()
-            .get_block_header(Some(expected.into()), false)
-            .await
-            .unwrap()
-            .0
-            .unwrap();
+        let expected_header = store.block_header(Some(expected.into())).await;
         if expected > 0 {
             assert_eq!(response.block_signatures, [signatures[expected as usize - 1].clone()]);
         }

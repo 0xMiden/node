@@ -458,12 +458,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_view_returns_genesis_protocol_config() {
+    async fn loaded_state_reads_the_genesis_protocol_config() {
         let temp_dir = tempfile::tempdir().unwrap();
         let commitment = bootstrap_store(temp_dir.path()).await;
 
         let loaded = State::load(temp_dir.path(), StorageOptions::default()).await.unwrap();
-        let protocol_config = loaded.state.view().get_protocol_config(commitment).await.unwrap();
+        let protocol_config = loaded
+            .state
+            .read(move |view| view.tx.select_protocol_config(commitment))
+            .await
+            .unwrap();
 
         assert_eq!(protocol_config, Some(test_protocol_config()));
     }
