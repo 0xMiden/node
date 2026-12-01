@@ -887,8 +887,12 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
         }))
         .await
         .unwrap_err();
-    // The stub rejects submissions after it records them.
-    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+    // The stub records the submission, then rejects it, leaving admission below quorum.
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    assert_eq!(
+        status.message(),
+        "transaction validation requires 3 validator acknowledgements, received 0"
+    );
     {
         let submissions = submissions.lock().unwrap();
         assert_eq!(submissions.len(), 1);
@@ -1145,12 +1149,12 @@ async fn start_source_rpc(
     ntx_builder: NtxBuilderClient,
     validator: ValidatorClient,
 ) -> (RpcClient, TestStore, TestServerGuard) {
-    start_source_rpc_with_genesis(ntx_builder, validator, None).await
+    start_source_rpc_with_genesis(ntx_builder, vec![validator], None).await
 }
 
 async fn start_source_rpc_with_genesis(
     ntx_builder: NtxBuilderClient,
-    validator: ValidatorClient,
+    validators: Vec<ValidatorClient>,
     genesis_block: Option<(&ProvenBlock, &ProtocolConfig)>,
 ) -> (RpcClient, TestStore, TestServerGuard) {
     let store = match genesis_block {
@@ -1194,7 +1198,7 @@ async fn start_source_rpc_with_genesis(
                 state,
                 RpcBackend::sequencer(
                     block_producer,
-                    ValidatorClients::new(vec![validator]).unwrap(),
+                    ValidatorClients::new(validators).unwrap(),
                     AccountAdmission::enabled(allowlist),
                 ),
                 Some(ntx_builder),
@@ -1661,11 +1665,18 @@ async fn full_node_preserves_original_accept_metadata_when_forwarding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] include_fee: bool) {
     let fixture = build_valid_batch_fixture(include_fee).await;
-    let (validator, _validator_call_count, _last_accept, _validator_server) =
+    let (validator, _validator_call_count, _last_accept, validator_server) =
         start_validator(test_encryption_key(), None).await;
+    let mut validators = vec![validator];
+    let mut validator_servers = vec![validator_server];
+    for _ in 1..fixture.genesis_block.header().validator_config().quorum() {
+        let (validator, _, _, server) = start_validator(test_encryption_key(), None).await;
+        validators.push(validator);
+        validator_servers.push(server);
+    }
     let (source_rpc, _source_store, _source_server) = start_source_rpc_with_genesis(
         dummy_client::<NtxBuilderClient>(),
-        validator,
+        validators,
         Some((&fixture.genesis_block, &fixture.protocol_config)),
     )
     .await;

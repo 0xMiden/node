@@ -285,6 +285,7 @@ impl State {
             forest
                 .reader()
                 .map_err(|e| StateInitializationError::AccountStateForestIoError(e.as_report()))?,
+            latest_header.validator_config().quorum(),
         ));
         let latest_snapshot = Arc::new(ArcSwap::from(initial_snapshot));
 

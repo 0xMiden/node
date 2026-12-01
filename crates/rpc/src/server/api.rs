@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as AnyhowContext;
+use futures::FutureExt;
 use miden_node_block_producer::BlockProducerApi;
 use miden_node_proto::clients::NtxBuilderClient;
 use miden_node_proto::domain::block::InvalidBlockRange;
@@ -9,7 +10,7 @@ use miden_node_proto::generated::miden::node::v1::MempoolStats as ProtoMempoolSt
 use miden_node_proto::generated::{self as proto};
 use miden_node_store::state::State;
 use miden_node_store::{DatabaseError, GetBlockHeaderError};
-use miden_node_tracing::instrument;
+use miden_node_tracing::{debug, instrument, warn};
 use miden_node_utils::limiter::{
     QueryParamAccountIdLimit,
     QueryParamLimiter,
@@ -21,7 +22,6 @@ use miden_node_utils::limiter::{
     QueryParamVaultAssetLimit,
 };
 use miden_node_utils::lru_cache::LruCache;
-use miden_node_utils::retry::RetryableGrpc;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -35,55 +35,86 @@ use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend};
 // VALIDATOR FAN-OUT
 // ================================================================================================
 
-/// Submits the proven transaction to every validator concurrently, retrying transient failures
-/// independently for each validator.
-///
-/// Every validator must observe every transaction, since a validator only signs blocks whose
-/// transactions it has previously validated. A single failed submission therefore fails the whole
-/// call.
+/// Submits a transaction to every validator and waits for every result. Admission requires
+/// successful validation by at least `quorum` validators.
 pub(crate) async fn submit_tx_to_validators(
     validators: &[miden_node_proto::clients::ValidatorClient],
     request: &proto::submission::ProvenTransactionSubmission,
+    quorum: u16,
 ) -> tonic::Result<()> {
-    futures::future::try_join_all(validators.iter().map(|validator| {
-        let validator = validator.clone();
-        let request = request.clone();
-        async move {
-            (|| async {
-                validator
-                    .clone()
-                    .submit_proven_transaction(
-                        proto::miden::validator::v1::SubmitProvenTransactionRequest {
-                            submission: Some(request.clone()),
-                        },
-                    )
-                    .await
-            })
-            .retry_transient()
+    let responses = futures::future::join_all(validators.iter().map(async |validator| {
+        validator
+            .submit_transaction_submission(request)
+            .inspect(|response| log_validator_response(validator.endpoint(), response))
             .await
-        }
     }))
-    .await?;
-    Ok(())
+    .await;
+    check_validator_responses(quorum, &responses)
 }
 
-/// Submits each transaction in the batch to every validator concurrently.
-///
-/// See [`submit_tx_to_validators`] for why every validator must receive the submission.
+/// Submits a batch to every validator and waits for every result. At least `quorum` validators must
+/// each validate the entire batch.
 pub(crate) async fn submit_batch_to_validators(
     validators: &[miden_node_proto::clients::ValidatorClient],
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
+    quorum: u16,
 ) -> tonic::Result<()> {
-    futures::future::try_join_all(
-        validators
-            .iter()
-            .map(|validator| validator.submit_batch(proposed_batch, sealed_transaction_inputs)),
-    )
-    .await?;
-    Ok(())
+    let responses = futures::future::join_all(validators.iter().map(async |validator| {
+        validator
+            .submit_batch(proposed_batch, sealed_transaction_inputs)
+            .inspect(|response| log_validator_response(validator.endpoint(), response))
+            .await
+    }))
+    .await;
+    check_validator_responses(quorum, &responses)
 }
 
+/// Logs a validator's response when its request completes.
+fn log_validator_response(endpoint: &str, response: &tonic::Result<()>) {
+    match response {
+        Ok(()) => debug!(
+            "Validator accepted submission",
+            dependency.name = "validator",
+            dependency.endpoint = endpoint
+        ),
+        Err(error) => warn!(
+            error,
+            "Validator did not accept submission",
+            dependency.name = "validator",
+            dependency.endpoint = endpoint
+        ),
+    }
+}
+
+/// Checks whether a quorum accepted the submission.
+///
+/// Input and precondition errors are preserved when their rejections prevent quorum even if
+/// every other validator recovers. Otherwise, a missing quorum is reported as unavailable.
+fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> tonic::Result<()> {
+    let accepted = responses.iter().flatten().count();
+    if accepted >= usize::from(quorum) {
+        return Ok(());
+    }
+    warn!(
+        "Transaction validation requires {quorum} validator acknowledgements, received {accepted}"
+    );
+    let rejections: Vec<_> = responses
+        .iter()
+        .filter_map(|response| response.as_ref().err())
+        .filter(|error| {
+            matches!(error.code(), tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition)
+        })
+        .collect();
+    if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
+        return Err(rejections[0].clone());
+    }
+    Err(Status::unavailable(format!(
+        "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
+    )))
+}
+
+// ================================================================================================
 // API METHODS
 // ================================================================================================
 
