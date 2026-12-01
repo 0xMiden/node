@@ -42,8 +42,8 @@ pub(crate) struct InclusionResult {
     /// Number of blocks the inclusion scan successfully read headers for.
     pub(crate) scanned_block_count: u32,
     /// Heights of the first and last successfully scanned blocks.
-    scanned_first_block: u32,
-    scanned_last_block: u32,
+    pub(crate) scanned_first_block: u32,
+    pub(crate) scanned_last_block: u32,
     /// Header timestamps of the first and last successfully scanned blocks (unix seconds).
     pub(crate) scanned_first_ts: u32,
     pub(crate) scanned_last_ts: u32,
@@ -255,6 +255,7 @@ mod tests {
         let cases = [
             ("continuous scan", 4, (100, 10), (103, 16), two_seconds),
             ("skipped block", 3, (100, 10), (103, 16), two_seconds),
+            ("sub-second interval", 3, (100, 10), (104, 12), Some(Duration::from_millis(500))),
             ("one block", 1, (100, 10), (100, 10), None),
             ("same timestamp", 2, (100, 10), (101, 10), None),
             ("reversed timestamps", 2, (100, 10), (101, 9), None),
