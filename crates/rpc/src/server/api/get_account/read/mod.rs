@@ -37,10 +37,6 @@ pub(crate) fn get_account(
 ) -> Result<GetAccountResponse, GetAccountError> {
     let GetAccountRequest { block_num, account_id, details } = get_account_request;
 
-    if details.is_some() && !account_id.is_public() {
-        return Err(GetAccountError::AccountNotPublic(account_id));
-    }
-
     let (block_num, witness) = get_account_witness(view, block_num, account_id)?;
 
     let details = if let Some(request) = details {
@@ -172,10 +168,6 @@ fn fetch_public_account_details(
         storage_request,
     } = detail_request;
 
-    if !account_id.is_public() {
-        return Err(GetAccountError::AccountNotPublic(account_id));
-    }
-
     // Query account header and storage header together in a single DB call
     let (account_header, storage_header) = view
         .tx
@@ -221,65 +213,28 @@ fn fetch_public_account_details(
             })?,
     };
 
-    // Split storage map requests into two categories:
-    // - slots with explicit keys (including proofs)
-    // - slots with "all entries"
-    let mut storage_map_details =
-        Vec::<AccountStorageMapDetails>::with_capacity(storage_requests.len());
-    let mut map_keys_requests = Vec::new();
-    let mut all_entries_requests = Vec::new();
-    let mut storage_request_slots = Vec::with_capacity(storage_requests.len());
-
-    for (index, StorageMapRequest { slot_name, slot_data }) in
-        storage_requests.into_iter().enumerate()
-    {
-        storage_request_slots.push(slot_name.clone());
-        match slot_data {
-            SlotData::MapKeys(keys) => {
-                map_keys_requests.push((index, slot_name, keys));
-            },
+    let mut storage_map_details = Vec::with_capacity(storage_requests.len());
+    for StorageMapRequest { slot_name, slot_data } in storage_requests {
+        let details = match slot_data {
+            SlotData::MapKeys(keys) => view
+                .snapshot
+                .get_storage_map_details_for_keys(account_id, slot_name.clone(), block_num, keys)
+                .ok_or_else(|| DatabaseError::StorageRootNotFound {
+                    account_id,
+                    slot_name: slot_name.to_string(),
+                    block_num,
+                })?
+                .map_err(DatabaseError::MerkleError)?,
             SlotData::All => {
-                all_entries_requests.push((index, slot_name));
+                match get_storage_map_details_from_forest(view, account_id, &slot_name, block_num)?
+                {
+                    Some(details) => details,
+                    None => reconstruct_storage_map_details_from_db(
+                        view, account_id, slot_name, block_num,
+                    )?,
+                }
             },
-        }
-    }
-
-    let mut storage_map_details_by_index = vec![None; storage_request_slots.len()];
-
-    // Handle slots with explicit key requests
-    for (index, slot_name, keys) in map_keys_requests {
-        let details = view
-            .snapshot
-            .get_storage_map_details_for_keys(account_id, slot_name.clone(), block_num, keys)
-            .ok_or_else(|| DatabaseError::StorageRootNotFound {
-                account_id,
-                slot_name: slot_name.to_string(),
-                block_num,
-            })?
-            .map_err(DatabaseError::MerkleError)?;
-        storage_map_details_by_index[index] = Some(details);
-    }
-
-    // Handle slots with "all entries" requests
-    for (index, slot_name) in all_entries_requests {
-        let details =
-            match get_storage_map_details_from_forest(view, account_id, &slot_name, block_num)? {
-                Some(details) => details,
-                None => {
-                    reconstruct_storage_map_details_from_db(view, account_id, slot_name, block_num)?
-                },
-            };
-        storage_map_details_by_index[index] = Some(details);
-    }
-
-    for (details, slot_name) in
-        storage_map_details_by_index.into_iter().zip(storage_request_slots.iter())
-    {
-        let details = details.ok_or_else(|| DatabaseError::StorageRootNotFound {
-            account_id,
-            slot_name: slot_name.to_string(),
-            block_num,
-        })?;
+        };
         storage_map_details.push(details);
     }
 
@@ -295,7 +250,6 @@ fn fetch_public_account_details(
             vault_details,
             storage_header,
             storage_map_details,
-            storage_request_slots,
             MAX_ALL_STORAGE_MAPS_RESPONSE_PAYLOAD_WITH_BUDGET_RESERVED_FOR_LIMIT_EXCEEDED_SLOTS,
         ));
     }
@@ -400,7 +354,7 @@ mod tests {
         StorageSlotName::new("test::map").unwrap()
     }
 
-    /// Returns a public account with one value slot and one map slot.
+    /// Returns a public account with a value slot and two map slots.
     fn account_with_value_and_map_slots() -> Account {
         let storage_map = StorageMap::with_entries(vec![(
             StorageMapKey::from_index(1),
@@ -409,7 +363,8 @@ mod tests {
         .unwrap();
         let component_storage = vec![
             StorageSlot::with_value(value_slot_name(), Word::from([5u32, 6, 7, 8])),
-            StorageSlot::with_map(map_slot_name(), storage_map),
+            StorageSlot::with_map(map_slot_name(), storage_map.clone()),
+            StorageSlot::with_map(StorageSlotName::new("test::other_map").unwrap(), storage_map),
         ];
         let component_code = CodeBuilder::default()
             .compile_component_code(
@@ -461,6 +416,47 @@ mod tests {
                 storage_request: AccountStorageRequest::Explicit(vec![request]),
             }),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mixed_storage_map_results_follow_request_order() {
+        let account = account_with_value_and_map_slots();
+        let account_id = account.id();
+        let directory = tempfile::tempdir().unwrap();
+        bootstrap_store(directory.path(), account).await;
+        let (state, _writer, _proof_writer) = State::for_tests(directory.path()).await;
+        let other_map = StorageSlotName::new("test::other_map").unwrap();
+        let request = GetAccountRequest {
+            account_id,
+            block_num: None,
+            details: Some(AccountDetailRequest {
+                code_commitment: None,
+                vault_request: AccountVaultRequest::None,
+                storage_request: AccountStorageRequest::Explicit(vec![
+                    StorageMapRequest {
+                        slot_name: other_map.clone(),
+                        slot_data: SlotData::All,
+                    },
+                    StorageMapRequest {
+                        slot_name: map_slot_name(),
+                        slot_data: SlotData::MapKeys(vec![StorageMapKey::from_index(1)]),
+                    },
+                ]),
+            }),
+        };
+        let details = state
+            .read(move |view| get_account(&view, request))
+            .await
+            .unwrap()
+            .details
+            .unwrap();
+        let [all, keys] = details.storage_details.map_details.as_slice() else {
+            panic!("expected both requested storage maps");
+        };
+        assert_eq!(all.slot_name, other_map);
+        assert!(matches!(all.entries, StorageMapEntries::AllEntries(_)));
+        assert_eq!(keys.slot_name, map_slot_name());
+        assert!(matches!(keys.entries, StorageMapEntries::PartialMap { .. }));
     }
 
     /// A storage request that names a missing slot, or a value slot, is a client error. It must not

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use miden_node_tracing::OpenTelemetry;
 use seeding::seed_store;
 use store::{
-    bench_get_account,
+    bench_account_vault_and_map,
     bench_sync_chain_mmr,
     bench_sync_notes,
     bench_sync_nullifiers,
@@ -154,8 +154,9 @@ pub enum Endpoint {
         #[arg(long, value_name = "LOAD_ITERATIONS", default_value = "3")]
         load_iterations: NonZeroUsize,
     },
-    #[command(name = "get-account")]
-    GetAccount {
+    /// Read the full vault and one storage map of a public account.
+    #[command(name = "account-vault-and-map")]
+    AccountVaultAndMap {
         /// Storage slot name to request with all entries.
         #[arg(long, value_name = "SLOT_NAME", default_value = seeding::BENCHMARK_STORAGE_MAP_SLOT_NAME)]
         storage_map_slot: String,
@@ -236,8 +237,14 @@ async fn main() {
             Endpoint::LoadState { load_iterations } => {
                 load_state(&data_directory, load_iterations.get()).await;
             },
-            Endpoint::GetAccount { storage_map_slot } => {
-                bench_get_account(data_directory, iterations, concurrency, storage_map_slot).await;
+            Endpoint::AccountVaultAndMap { storage_map_slot } => {
+                bench_account_vault_and_map(
+                    data_directory,
+                    iterations,
+                    concurrency,
+                    storage_map_slot,
+                )
+                .await;
             },
         },
     }

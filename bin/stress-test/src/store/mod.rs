@@ -36,16 +36,11 @@ const ACCOUNTS_PER_SYNC_NOTES: usize = 15;
 /// Number of note IDs used in each `sync_nullifiers` call.
 const NOTE_IDS_PER_NULLIFIERS_CHECK: usize = 20;
 
-// GET ACCOUNT
+// ACCOUNT VAULT AND MAP
 // ================================================================================================
 
-/// Reads the vault and a storage map of many public accounts, as `GetAccount` does, and prints the
-/// performance.
-///
-/// Each read asks for the full vault and all entries in `storage_map_slot`, which is intended to
-/// exercise the vault and storage-map reconstruction paths for public accounts seeded by this
-/// stress-test tool.
-pub async fn bench_get_account(
+/// Measures reads of a public account’s full vault and one storage map from the same snapshot.
+pub async fn bench_account_vault_and_map(
     data_directory: PathBuf,
     iterations: usize,
     concurrency: usize,
@@ -77,7 +72,9 @@ pub async fn bench_get_account(
         let state = Arc::clone(&store_state);
         let account_id = account_ids.next().expect("cycled public account ids never end");
         let storage_map_slot = storage_map_slot.clone();
-        tokio::spawn(async move { get_account(&state, account_id, storage_map_slot).await })
+        tokio::spawn(
+            async move { measure_vault_and_map(&state, account_id, storage_map_slot).await },
+        )
     };
 
     let results = stream::iter(0..iterations)
@@ -107,7 +104,7 @@ pub async fn bench_get_account(
         0.0
     };
 
-    println!("GetAccount statistics:");
+    println!("Full vault and storage map read statistics:");
     println!("  Total runs: {total_runs}");
     println!("  Storage map limit exceeded responses: {storage_map_limit_exceeded}");
     println!("  Average returned storage map entries: {average_storage_map_entries:.2}");
@@ -116,7 +113,7 @@ pub async fn bench_get_account(
 }
 
 #[derive(Clone)]
-struct GetAccountRun {
+struct VaultAndMapRun {
     duration: Duration,
     storage_map_entries: usize,
     storage_map_limit_exceeded: bool,
@@ -124,11 +121,11 @@ struct GetAccountRun {
     vault_limit_exceeded: bool,
 }
 
-async fn get_account(
+async fn measure_vault_and_map(
     state: &Arc<State>,
     account_id: AccountId,
     storage_map_slot: String,
-) -> GetAccountRun {
+) -> VaultAndMapRun {
     let slot_name =
         StorageSlotName::new(storage_map_slot).expect("benchmark storage map slot should be valid");
 
@@ -150,7 +147,7 @@ async fn get_account(
         AccountVaultDetails::Partial { .. } => (0, false),
     };
 
-    GetAccountRun {
+    VaultAndMapRun {
         duration,
         storage_map_entries,
         storage_map_limit_exceeded,
@@ -159,11 +156,8 @@ async fn get_account(
     }
 }
 
-/// Reads the full vault of `account_id` and every entry of its storage map at `slot_name`, as
-/// `GetAccount` does for a request that asks for both.
-///
-/// Each comes from the forest when the reverse-key caches hold every raw key, and from the
-/// database otherwise. A database read records the raw keys in the caches, like `GetAccount`.
+/// Reads the full vault and the named storage map from the forest. On a reverse-key cache miss,
+/// reconstructs the requested data from SQLite and caches the recovered keys.
 fn read_vault_and_storage_map(
     view: &ReadView<'_>,
     account_id: AccountId,

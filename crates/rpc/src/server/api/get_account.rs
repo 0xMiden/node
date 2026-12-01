@@ -41,8 +41,6 @@ pub(crate) enum GetAccountError {
     DeserializationFailed(#[from] ConversionError),
     #[error("account {0} not found at block {1}")]
     AccountNotFound(AccountId, BlockNumber),
-    #[error("account {0} is not public")]
-    AccountNotPublic(AccountId),
     #[error("block {0} is unknown")]
     UnknownBlock(BlockNumber),
     #[error("block {0} has been pruned")]
@@ -98,14 +96,16 @@ impl proto::server::miden_node_v1_node_service::GetAccount for RpcService {
         if let Some(details) = &request.details {
             let _span = info_span!("validate_account_details").entered();
             check_duplicate_slots(&details.storage_request)?;
+            if !request.account_id.is_public() {
+                return Err(GetAccountErrorCode::AccountNotPublic
+                    .invalid_argument(format!("account {} is not public", request.account_id)));
+            }
         }
 
-        let account_data = self
-            .state
+        self.state
             .read(move |view| read::get_account(&view, request))
             .await
-            .map_err(get_account_error_to_status)?;
-        Ok(account_data)
+            .map_err(get_account_error_to_status)
     }
 }
 
@@ -159,9 +159,6 @@ fn get_account_error_to_status(err: GetAccountError) -> Status {
         },
         GetAccountError::AccountNotFound(..) => {
             GetAccountErrorCode::AccountNotFound.invalid_argument(message)
-        },
-        GetAccountError::AccountNotPublic(_) => {
-            GetAccountErrorCode::AccountNotPublic.invalid_argument(message)
         },
         GetAccountError::UnknownBlock(_) => {
             GetAccountErrorCode::UnknownBlock.invalid_argument(message)
