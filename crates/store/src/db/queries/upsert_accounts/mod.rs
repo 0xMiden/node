@@ -159,7 +159,7 @@ fn upsert_account(
     }
 
     // Close the previous row's validity interval and insert the NEW account row.
-    tx.execute(SQL_CLOSE_ACCOUNT_VALIDITY, &[&block_num, &account_id, &VALID_FOREVER])?;
+    tx.execute(SQL_CLOSE_ACCOUNT_VALIDITY, &[&block_num, &account_id])?;
 
     let row = AccountRow::new(
         account_id,

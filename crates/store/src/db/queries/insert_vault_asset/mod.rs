@@ -32,8 +32,7 @@ pub(crate) fn insert_vault_asset(
     let vault_key = Word::from(vault_key);
 
     // Close the previous version's validity interval at the new row's block.
-    let mut count =
-        tx.execute(SQL_CLOSE, &[&block_num, &account_id, &vault_key, &VALID_FOREVER])?;
+    let mut count = tx.execute(SQL_CLOSE, &[&block_num, &account_id, &vault_key])?;
 
     count +=
         tx.execute(SQL_INSERT, &[&account_id, &block_num, &vault_key, &asset, &VALID_FOREVER])?;
