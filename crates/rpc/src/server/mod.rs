@@ -23,7 +23,6 @@ use miden_node_utils::grpc;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::tasks::Tasks;
 use miden_protocol::block::BlockNumber;
-use rand::RngExt;
 use tokio::net::TcpListener;
 use tonic::metadata::AsciiMetadataValue;
 use tonic_reflection::server;
@@ -154,13 +153,6 @@ impl ValidatorClients {
     pub fn new(validators: Vec<ValidatorClient>) -> anyhow::Result<Self> {
         anyhow::ensure!(!validators.is_empty(), "at least one validator is required");
         Ok(Self(validators))
-    }
-
-    /// Returns a randomly chosen validator; use for state that any single validator can serve, so
-    /// the load spreads across the set.
-    pub(crate) fn random(&self) -> &ValidatorClient {
-        let index = rand::rng().random_range(0..self.0.len());
-        &self.0[index]
     }
 
     pub(crate) fn as_slice(&self) -> &[ValidatorClient] {

@@ -1163,6 +1163,16 @@ async fn start_source_rpc_with_genesis(
         },
         None => TestStore::start().await,
     };
+    start_source_rpc_with_store(ntx_builder, validators, store, genesis_block).await
+}
+
+async fn start_source_rpc_with_store(
+    ntx_builder: NtxBuilderClient,
+    validators: Vec<ValidatorClient>,
+    store: TestStore,
+    genesis_block: Option<(&ProvenBlock, &ProtocolConfig)>,
+) -> (RpcClient, TestStore, TestServerGuard) {
+    let genesis = store.genesis_commitment();
     let allowlist = store.bootstrap_allowlist();
     let block_producer_dir = new_tempdir();
     match genesis_block {
@@ -1194,7 +1204,7 @@ async fn start_source_rpc_with_genesis(
                 BlockProducerApiConfig::default(),
                 shutdown.clone(),
             );
-            let source_rpc = RpcService::new(
+            let mut source_rpc = RpcService::new(
                 state,
                 RpcBackend::sequencer(
                     block_producer,
@@ -1206,6 +1216,7 @@ async fn start_source_rpc_with_genesis(
                 None,
             );
 
+            source_rpc.set_genesis_commitment(genesis).unwrap();
             tonic::transport::Server::builder()
                 .add_service(miden_node_v1_node_service::service(source_rpc))
                 .serve_with_incoming_shutdown(
@@ -1429,46 +1440,67 @@ async fn start_validator(
     (client, call_count, last_accept, TestServerGuard(shutdown))
 }
 
-/// A fixed transaction encryption key response for forwarding tests. The values only need to
-/// survive the passthrough unchanged.
 fn test_encryption_key() -> proto::submission::TransactionEncryptionKey {
+    signed_encryption_key(Word::default())
+}
+
+fn signed_encryption_key(genesis: Word) -> proto::submission::TransactionEncryptionKey {
+    use miden_node_proto::domain::encryption::{
+        TransactionEncryptionKeyInfo,
+        TransactionEncryptionScheme,
+    };
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+    use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
+    use miden_protocol::utils::serde::Serializable;
+    let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
+    let info = TransactionEncryptionKeyInfo {
+        scheme: TransactionEncryptionScheme::X25519XChaCha20Poly1305,
+        key_id: vec![1],
+        public_key: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap().public_key().to_bytes(),
+        next_key: None,
+    };
+    let signature = signer.sign(info.attestation_commitment(genesis));
     proto::submission::TransactionEncryptionKey {
-        scheme: proto::submission::IesScheme::X25519Xchacha20Poly1305 as i32,
-        key_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
-        public_key: vec![7; 32],
+        scheme: info.scheme.as_i32(),
+        key_id: info.key_id,
+        public_key: info.public_key,
         attestations: vec![proto::submission::ValidatorKeyAttestation {
-            validator_public_key: Some(proto::primitives::PublicKey {
-                key: Some(proto::primitives::public_key::Key::EcdsaK256Keccak(vec![8; 33])),
-            }),
-            signature: Some(proto::primitives::Signature {
-                signature: Some(proto::primitives::signature::Signature::EcdsaK256Keccak(vec![
-                    9;
-                    65
-                ])),
-            }),
+            validator_public_key: Some(signer.public_key().into()),
+            signature: Some(signature.into()),
         }],
-        next_key: Some(proto::submission::NextTransactionEncryptionKey {
-            scheme: proto::submission::IesScheme::X25519Xchacha20Poly1305 as i32,
-            key_id: vec![0xFE, 0xED],
-            public_key: vec![6; 32],
-            rotation_block_num: 42,
-        }),
+        next_key: None,
     }
 }
 
 #[tokio::test]
+async fn encryption_key_rejects_invalid_attestation() {
+    let (validator, _, _, _server) = start_validator(test_encryption_key(), None).await;
+    let (mut rpc, _store, _source) = start_source_rpc(dummy_client(), validator).await;
+    let status = rpc
+        .get_transaction_encryption_key(
+            proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
 async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
-    let expected = test_encryption_key();
+    let local_store = TestStore::start().await;
+    let expected = signed_encryption_key(local_store.genesis_commitment());
     let (validator, validator_call_count, _last_accept, _validator_server) =
         start_validator(expected.clone(), None).await;
-    let local_store = TestStore::start().await;
-    let full_node = RpcService::new(
+    let mut full_node = RpcService::new(
         Arc::clone(&local_store.state),
         RpcBackend::full_node(
             dummy_client::<RpcClient>(),
             Some(
-                PreAuthSubmission::new(vec![validator], dummy_client::<SequencerClient>())
-                    .expect("one validator is configured"),
+                PreAuthSubmission::new(
+                    vec![dummy_client(), validator],
+                    dummy_client::<SequencerClient>(),
+                )
+                .unwrap(),
             ),
         ),
         None,
@@ -1476,6 +1508,7 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
         None,
     );
 
+    full_node.set_genesis_commitment(local_store.genesis_commitment()).unwrap();
     let response = full_node
         .get_transaction_encryption_key(Request::new(
             proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
@@ -1504,11 +1537,17 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
 
 #[tokio::test]
 async fn full_node_forwards_get_transaction_encryption_key_to_source_rpc() {
-    let expected = test_encryption_key();
+    let key_store = TestStore::start().await;
+    let expected = signed_encryption_key(key_store.genesis_commitment());
     let (validator, validator_call_count, _last_accept, _validator_server) =
         start_validator(expected.clone(), None).await;
-    let (source_rpc, _source_store, _source_server) =
-        start_source_rpc(dummy_client::<NtxBuilderClient>(), validator).await;
+    let (source_rpc, _source_store, _source_server) = start_source_rpc_with_store(
+        dummy_client(),
+        vec![dummy_client(), validator],
+        key_store,
+        None,
+    )
+    .await;
     let local_store = TestStore::start().await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
@@ -1534,11 +1573,17 @@ async fn full_node_forwards_get_transaction_encryption_key_to_source_rpc() {
 
 #[tokio::test]
 async fn full_node_preserves_original_accept_metadata_when_forwarding_encryption_key() {
-    let expected = test_encryption_key();
+    let key_store = TestStore::start().await;
+    let expected = signed_encryption_key(key_store.genesis_commitment());
     let (validator, _validator_call_count, last_accept, _validator_server) =
         start_validator(expected.clone(), None).await;
-    let (source_rpc, source_store, _source_server) =
-        start_source_rpc(dummy_client::<NtxBuilderClient>(), validator).await;
+    let (source_rpc, source_store, _source_server) = start_source_rpc_with_store(
+        dummy_client(),
+        vec![dummy_client(), validator],
+        key_store,
+        None,
+    )
+    .await;
     let local_store = TestStore::start().await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
