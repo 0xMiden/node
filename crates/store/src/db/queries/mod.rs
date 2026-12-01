@@ -18,11 +18,9 @@ use miden_node_db::sqlite::{DbValue, DbValueRef, FromSqlValue, ToSqlValue};
 
 /// Sentinel `valid_until` value marking a row as the current, open-ended version of its key.
 ///
-/// Versioned rows (`accounts`, `account_vault_assets`, `account_storage_map_values`) are
-/// applicable for blocks in `[block_num, valid_until)`; updating a key closes the previous row's
-/// interval by setting its `valid_until` to the new row's `block_num`. The open end is `i64::MAX`
-/// rather than NULL so every validity predicate is a single range comparison that partial indexes
-/// can serve.
+/// Account, vault asset, and storage-map inserts bind this value when opening a new validity
+/// interval. Account upserts spell it out in predicates that require a current-row partial index
+/// so SQLite can match the index when preparing the statement.
 pub(crate) const VALID_FOREVER: i64 = i64::MAX;
 
 /// Classifies accounts for database storage based on whether they are network accounts.
