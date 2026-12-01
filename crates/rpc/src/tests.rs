@@ -1527,11 +1527,11 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
             proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
         ))
         .await
-        .expect("each encryption key request should reach the validator");
+        .expect("a fresh cached key should remain available");
     assert_eq!(
         validator_call_count.load(Ordering::SeqCst),
-        2,
-        "the public RPC must not cache transaction encryption keys",
+        1,
+        "a fresh cache entry serves the second request",
     );
 }
 
@@ -1956,6 +1956,7 @@ async fn start_rpc_with_allowlist(
                     account_admission,
                 ),
                 ntx_builder: None,
+                transaction_encryption_key_refresh_interval: Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
                 grpc_options,
                 network_tx_auth: None,
             }

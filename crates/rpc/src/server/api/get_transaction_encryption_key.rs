@@ -7,6 +7,8 @@ use tonic::metadata::AsciiMetadataValue;
 
 use super::{Request, RpcBackend, RpcService};
 
+pub(super) mod cache;
+
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for RpcService {
     type Input = ();
@@ -55,7 +57,12 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
                         });
                 },
             };
-        self.fetch_encryption_key(validators.as_slice(), original_accept_header).await
+        self.encryption_key_cache
+            .get_or_refresh(
+                |_| true,
+                |_| self.fetch_encryption_key(validators.as_slice(), original_accept_header),
+            )
+            .await
     }
 }
 

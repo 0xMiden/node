@@ -141,6 +141,10 @@ impl SequencerCommand {
                 account_admission.clone(),
             ),
             ntx_builder: Some(ntx_builder_client),
+            transaction_encryption_key_refresh_interval: self
+                .runtime
+                .rpc
+                .transaction_encryption_key_refresh_interval,
             grpc_options: runtime.grpc_options,
             network_tx_auth,
         };
@@ -410,6 +414,10 @@ impl FullNodeCommand {
                 proof_writer,
             ),
             ntx_builder: None,
+            transaction_encryption_key_refresh_interval: self
+                .runtime
+                .rpc
+                .transaction_encryption_key_refresh_interval,
             grpc_options: runtime.grpc_options,
             network_tx_auth,
         };

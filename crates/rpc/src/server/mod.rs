@@ -48,6 +48,7 @@ pub struct Rpc {
     pub mode: RpcMode,
     pub ntx_builder: Option<NtxBuilderClient>,
     pub grpc_options: GrpcOptions,
+    pub transaction_encryption_key_refresh_interval: std::time::Duration,
     pub network_tx_auth: Option<AsciiMetadataValue>,
 }
 
@@ -254,6 +255,9 @@ impl RpcMode {
 }
 
 impl Rpc {
+    pub const DEFAULT_KEY_REFRESH_INTERVAL: std::time::Duration =
+        std::time::Duration::from_secs(60);
+
     /// Serves the RPC API.
     ///
     /// In full-node mode, also runs the block/proof sync loop concurrently. Either component
@@ -270,6 +274,11 @@ impl Rpc {
             self.ntx_builder.clone(),
             NonZeroUsize::new(1_000_000).unwrap(),
             self.network_tx_auth.map(NetworkTxAuth),
+        );
+
+        api.configure_encryption_key_cache(
+            self.transaction_encryption_key_refresh_interval,
+            self.grpc_options.request_timeout,
         );
 
         let genesis =
