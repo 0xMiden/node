@@ -10,7 +10,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
-use super::{StatusResultExt, ValidatorError, ValidatorService};
+use super::{SigningPause, StatusResultExt, ValidatorError, ValidatorService};
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SignBlock for ValidatorService {
@@ -18,6 +18,13 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
 
     type Input = BlockSigningInputs;
     type Output = (Signature, Word, PublicKey);
+
+    fn check_admission(&self) -> tonic::Result<()> {
+        if let Some(pause) = *self.signing_pause.borrow() {
+            return Err(pause.error());
+        }
+        Ok(())
+    }
 
     #[instrument(err)]
     fn decode(request: grpc::miden::validator::v1::SignBlockRequest) -> tonic::Result<Self::Input> {
@@ -60,19 +67,42 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
-        // Reject requests while a backup subscription is streaming.
-        let _guard = self.serve_lock.try_read().map_err(|_| {
-            tonic::Status::resource_exhausted("validator is busy streaming a backup")
-        })?;
-
-        let signing_guard = Arc::clone(&self.signing_lock)
+        let lock = Arc::clone(&self.signing_lock)
             .lock_owned()
-            .instrument(info_span!("acquire_signing_lock"))
-            .await;
-
+            .instrument(info_span!("acquire_signing_lock"));
+        let mut pause = self.signing_pause.subscribe();
+        let signing_guard = tokio::select! {
+            biased;
+            Ok(reason) = pause.wait_for(Option::is_some) => {
+                return Err(reason.expect("wait_for returned an active signing pause").error());
+            }
+            guard = lock => guard,
+        };
         let header = &proving_inputs.block_header;
+        super::block_validation::validate_timestamp(header.timestamp())
+            .map_err(ValidatorError::into_validation_status)?;
+        let chain = self
+            .db
+            .read("chain_state", |tx| tx.select_chain_state())
+            .await
+            .or_internal("failed to load validator chain state")?
+            .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;
+        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        let proposed_parent = header.block_num().parent();
+        if proposed_parent.is_some_and(|height| height > latest.block_num())
+            || (chain.pending.is_some()
+                && proposed_parent == Some(latest.block_num())
+                && header.prev_block_commitment() != latest.commitment())
+        {
+            let recovery = self.recovery.as_ref().ok_or_else(|| tonic::Status::failed_precondition(
+                "block number mismatch or unknown previous block commitment; configure --recovery.url for validator catch-up"
+            ))?;
+            let guard = self.pause_signing(SigningPause::Recovery, signing_guard);
+            recovery.start(self.db.clone(), chain.tip, guard);
+            return Err(tonic::Status::unavailable("validator is recovering"));
+        }
         let confirms_validator_quorum = self
-            .validate_block(header, &body)
+            .validate_block(header, &body, &chain)
             .await
             .map_err(ValidatorError::into_validation_status)?;
 
@@ -103,7 +133,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let _guard_until_commit = self
             .db
             .write("upsert_signed_block", move |tx| {
-                tx.upsert_signed_block(&signed_block, protocol_config.as_ref(), &proving_inputs)?;
+                tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
                 if confirms_validator_quorum {
                     tx.delete_pending_validator_quorum()?;
                 }

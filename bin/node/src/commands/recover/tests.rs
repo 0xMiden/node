@@ -1,3 +1,5 @@
+//! Recovery tests for quorum signatures, proving inputs, and branch selection.
+
 use std::collections::BTreeMap;
 
 use miden_protocol::Word;
@@ -17,7 +19,19 @@ use miden_protocol::transaction::{OrderedTransactionHeaders, PartialBlockchain};
 use tokio::sync::mpsc;
 use url::Url;
 
-use super::{ProtocolConfigStreamState, RecoveredBlock, coalesce_signatures, next_coalesced_block};
+use super::{ProtocolConfigStreamState, RecoveredBlock, coalesce_signatures};
+
+async fn next_coalesced_block(
+    streams: &mut [(Url, mpsc::Receiver<anyhow::Result<RecoveredBlock>>)],
+    parent: &BlockHeader,
+) -> anyhow::Result<RecoveredBlock> {
+    let mut entries = Vec::new();
+    for (url, stream) in streams {
+        entries.push((url.clone(), stream.recv().await.unwrap()?));
+    }
+    let signatures = super::verify_quorum(&entries, parent)?;
+    super::reconstruct(entries, signatures, parent, None)
+}
 
 fn signers(count: usize) -> Vec<SigningKey> {
     (0..count).map(|_| SigningKey::new()).collect()
@@ -46,16 +60,26 @@ fn protocol_configs() -> (ProtocolConfig, ProtocolConfig) {
 }
 
 #[test]
-fn signatures_are_ordered_against_the_validator_set() {
+fn signatures_from_overlapping_backups_can_form_a_quorum() {
     let commitment = Word::from([1u32, 2, 3, 4]);
     let signers = signers(3);
-    let keys = validator_config(&signers);
-
-    // Reversed validator order exercises signature ordering in the recovered block.
-    let shuffled = signers.iter().rev().map(|signer| signer.sign(commitment)).collect();
-
-    let coalesced = coalesce_signatures(shuffled, commitment, &keys).unwrap();
-    coalesced.verify_against(commitment, &keys).unwrap();
+    let keys =
+        ValidatorConfig::new(signers.iter().map(SigningKey::public_key).collect(), 2).unwrap();
+    for pair in [[2, 0], [1, 2], [0, 1]] {
+        let backups = vec![
+            signers[pair[0]].sign(commitment),
+            signers[pair[0]].sign(commitment),
+            signers[pair[1]].sign(commitment),
+        ];
+        let merged = coalesce_signatures(
+            vec![("http://backup".parse().unwrap(), backups)],
+            commitment,
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(merged.len(), 2);
+        merged.verify_against(commitment, &keys).unwrap();
+    }
 }
 
 #[test]
@@ -66,8 +90,13 @@ fn signature_count_mismatch_is_rejected() {
 
     let missing_one = signers.iter().take(2).map(|signer| signer.sign(commitment)).collect();
 
-    let err = coalesce_signatures(missing_one, commitment, &keys).unwrap_err();
-    assert!(err.to_string().contains("collected 2 signatures"), "{err}");
+    let err = coalesce_signatures(
+        vec![("http://backup".parse().unwrap(), missing_one)],
+        commitment,
+        &keys,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("2 distinct"), "{err}");
 }
 
 #[test]
@@ -84,8 +113,13 @@ fn duplicate_validator_signature_is_rejected() {
         signers[1].sign(commitment),
     ];
 
-    let err = coalesce_signatures(duplicated, commitment, &keys).unwrap_err();
-    assert!(err.to_string().contains("no unmatched signature verifies"), "{err}");
+    let err = coalesce_signatures(
+        vec![("http://backup".parse().unwrap(), duplicated)],
+        commitment,
+        &keys,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("2 distinct"), "{err}");
 }
 
 #[test]
@@ -101,8 +135,13 @@ fn foreign_signature_is_rejected() {
         SigningKey::new().sign(commitment),
     ];
 
-    let err = coalesce_signatures(with_foreign, commitment, &keys).unwrap_err();
-    assert!(err.to_string().contains("no unmatched signature verifies"), "{err}");
+    let err = coalesce_signatures(
+        vec![("http://backup".parse().unwrap(), with_foreign)],
+        commitment,
+        &keys,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("2 distinct"), "{err}");
 }
 
 #[test]
@@ -264,6 +303,7 @@ async fn committed_tip_match_still_recovers_missing_inputs() {
             protocol_config: None,
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -312,6 +352,7 @@ async fn recovery_repairs_corrupt_local_inputs() {
             protocol_config: None,
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -337,6 +378,7 @@ async fn recovery_preserves_valid_local_inputs() {
             protocol_config: None,
             proving_inputs: None,
         },
+        None,
     )
     .await
     .unwrap();
@@ -346,7 +388,7 @@ async fn recovery_preserves_valid_local_inputs() {
     writer.stop(task).await;
 }
 
-fn wrong_timestamp(request: BlockProofRequest) -> BlockProofRequest {
+fn wrong_timestamp(request: &BlockProofRequest) -> BlockProofRequest {
     let (header, _) = miden_protocol::block::ProposedBlock::new_at(
         request.block_inputs.clone(),
         vec![],
@@ -355,7 +397,11 @@ fn wrong_timestamp(request: BlockProofRequest) -> BlockProofRequest {
     .unwrap()
     .into_header_and_body()
     .unwrap();
-    BlockProofRequest { block_header: header, ..request }
+    BlockProofRequest {
+        block_header: header,
+        block_inputs: request.block_inputs.clone(),
+        tx_batches: request.tx_batches.clone(),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -373,8 +419,9 @@ async fn recovery_rejects_wrong_inputs_before_writing() {
             RecoveredBlock {
                 block,
                 protocol_config: None,
-                proving_inputs: Some(wrong_timestamp(request))
-            }
+                proving_inputs: Some(wrong_timestamp(&request))
+            },
+            None,
         )
         .await
         .is_err()
@@ -404,6 +451,7 @@ async fn recovery_rejects_local_chain_divergence() {
             protocol_config: None,
             proving_inputs: Some(other_request),
         },
+        None,
     )
     .await
     .unwrap_err();
@@ -428,6 +476,7 @@ async fn recovery_requires_inputs_before_applying_new_block() {
             protocol_config: None,
             proving_inputs: None,
         },
+        None,
     )
     .await
     .unwrap_err();
@@ -486,7 +535,7 @@ async fn input_streams(
             block_inputs,
         };
         let request = if index == 1 && bad_second {
-            wrong_timestamp(request)
+            wrong_timestamp(&request)
         } else {
             request
         };
@@ -514,12 +563,11 @@ async fn recovery_uses_one_validator_input_copy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recovery_rejects_a_bad_supplied_copy() {
+async fn recovery_discards_a_bad_copy_when_another_reconstructs_the_block() {
     // Recovery checks every supplied proving request, even after finding a valid one.
     let (parent, mut streams) = input_streams(true, true).await;
-    let error = next_coalesced_block(&mut streams, &parent).await.unwrap_err();
-    assert!(error.to_string().contains("validator-1.test"), "{error}");
-    assert!(error.to_string().contains("block 1"), "{error}");
+    let result = next_coalesced_block(&mut streams, &parent).await.unwrap();
+    result.proving_inputs.unwrap().validate_against(&result.block).unwrap();
 }
 
 fn proposal_pair(
@@ -581,6 +629,7 @@ async fn recovery_preserves_scheduled_protocol_transition() {
             protocol_config: Some(first.clone()),
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -594,6 +643,7 @@ async fn recovery_preserves_scheduled_protocol_transition() {
             protocol_config: None,
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -666,6 +716,7 @@ async fn recovery_uses_active_configuration_after_legacy_activation() {
             protocol_config: Some(second.clone()),
             proving_inputs: Some(request),
         },
+        None,
     )
     .await
     .unwrap();
@@ -721,3 +772,173 @@ fn recover_selects_optional_offline_prover() {
 
 mod failover;
 mod support;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_uses_matching_uncommitted_inputs_and_replaces_sibling_inputs()
+-> anyhow::Result<()> {
+    use miden_node_proto::clients::Builder;
+
+    let (genesis, request, block) = empty_recovery_fixture();
+    let height = block.header().block_num();
+    let (_directory, state, mut writer, task) = store_for(genesis.clone()).await;
+    let sibling = wrong_timestamp(&request);
+    let client = Builder::new(Url::parse("http://127.0.0.1:1")?)
+        .without_tls()
+        .without_metadata_version()
+        .without_metadata_genesis()
+        .without_otel_context_injection()
+        .connect_lazy::<super::ValidatorClient>();
+    let event = super::BlockSubscriptionResponse {
+        committed_chain_tip: height.as_u32(),
+        block: Some(block.clone().into()),
+        protocol_config: Some((&miden_node_utils::fee::test_protocol_config()).into()),
+        proving_inputs: None,
+    };
+    let backup =
+        support::start_proxy(client.clone(), support::Fault::History(vec![event.clone()])).await?;
+    writer.save_proving_inputs(height, &sibling).await?;
+    let sources = |backup: &support::RunningProxy| vec![(backup.url.clone(), backup.client())];
+    let err = super::recover_from_validators(
+        &state,
+        &mut writer,
+        sources(&backup),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("no valid proving inputs"), "{err:#}");
+    assert_eq!(state.committed_tip(), BlockNumber::GENESIS);
+
+    writer.save_proving_inputs(height, &request).await?;
+    super::recover_from_validators(&state, &mut writer, sources(&backup), CancellationToken::new())
+        .await?;
+    assert_eq!(state.committed_tip(), height);
+    inputs::load_valid_local_inputs(&state, &block).await?.unwrap();
+    backup.stop().await?;
+    writer.stop(task).await;
+
+    let (_directory, state, mut writer, task) = store_for(genesis).await;
+    writer.save_proving_inputs(height, &sibling).await?;
+    let backup = support::start_proxy(
+        client,
+        support::Fault::History(vec![super::BlockSubscriptionResponse {
+            proving_inputs: Some((&request).into()),
+            ..event
+        }]),
+    )
+    .await?;
+    super::recover_from_validators(&state, &mut writer, sources(&backup), CancellationToken::new())
+        .await?;
+    assert_eq!(state.committed_tip(), height);
+    inputs::load_valid_local_inputs(&state, &block).await?.unwrap();
+    backup.stop().await?;
+    writer.stop(task).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_stops_at_common_parent_even_when_only_the_longer_fork_has_inputs()
+-> anyhow::Result<()> {
+    use miden_node_proto::clients::Builder;
+
+    use super::BlockSubscriptionResponse;
+
+    let key = SigningKey::new();
+    let config = miden_node_utils::fee::test_protocol_config();
+    let genesis = miden_node_store::GenesisState::new(
+        vec![],
+        miden_node_utils::fee::test_fee_params(),
+        0,
+        validator_config(std::slice::from_ref(&key)),
+        config.clone(),
+    );
+    let genesis_header = genesis.clone().into_block()?.inner().header().clone();
+    let mut chain = PartialBlockchain::default();
+    let (common, request) = proposal_pair(&genesis_header, chain.clone(), None, &key);
+    let event =
+        |block: &SignedBlock, request: Option<&BlockProofRequest>| BlockSubscriptionResponse {
+            committed_chain_tip: 3,
+            protocol_config: Some((&config).into()),
+            block: Some(block.clone().into()),
+            proving_inputs: request.map(Into::into),
+        };
+    let common_entry = event(&common, Some(&request));
+    chain.add_block(&genesis_header, false);
+    let (left, request) = proposal_pair(common.header(), chain.clone(), None, &key);
+    let (header, body) = miden_protocol::block::ProposedBlock::new_at(
+        request.block_inputs.clone(),
+        vec![],
+        left.header().timestamp() + 1,
+    )?
+    .into_header_and_body()?;
+    let sig = key.sign(header.commitment());
+    let right = SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![sig])?);
+    chain.add_block(common.header(), false);
+    let (child, child_request) = proposal_pair(left.header(), chain, None, &key);
+    let histories = [
+        vec![
+            common_entry.clone(),
+            event(&left, Some(&request)),
+            event(&child, Some(&child_request)),
+        ],
+        vec![common_entry, event(&right, None)],
+    ];
+    let mut backups = Vec::new();
+    for history in histories {
+        let unused = Builder::new(Url::parse("http://127.0.0.1:1")?)
+            .without_tls()
+            .without_metadata_version()
+            .without_metadata_genesis()
+            .without_otel_context_injection()
+            .connect_lazy();
+        backups.push(support::start_proxy(unused, support::Fault::History(history)).await?);
+    }
+    let (_directory, state, mut writer, task) = store_for(genesis).await;
+    for _ in 0..2 {
+        let error = super::recover_from_validators(
+            &state,
+            &mut writer,
+            backups.iter().map(|p| (p.url.clone(), p.client())).collect(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("conflicting quorum-signed blocks at height 2"), "{error}");
+        for block in [&left, &right] {
+            assert!(error.contains(&block.header().commitment().to_string()), "{error}");
+        }
+        assert_eq!(state.committed_tip(), common.header().block_num());
+        assert_eq!(
+            state
+                .view()
+                .get_block_header(Some(state.committed_tip()), false)
+                .await?
+                .0
+                .as_ref(),
+            Some(common.header())
+        );
+        assert!(state.load_proving_inputs(2.into()).await?.is_none());
+    }
+    for backup in backups {
+        backup.stop().await?;
+    }
+    writer.stop(task).await;
+    Ok(())
+}
+
+#[test]
+fn malformed_optional_request_preserves_the_backup_signature() {
+    let (_, _, block) = empty_recovery_fixture();
+    let event = super::BlockSubscriptionResponse {
+        block: Some(block.clone().into()),
+        proving_inputs: Some(
+            miden_node_proto::generated::block_proving::BlockProofRequest::default(),
+        ),
+        ..Default::default()
+    };
+    let recovered =
+        super::decode_entry(event, &Url::parse("http://validator.test").unwrap()).unwrap();
+    assert_eq!(recovered.block, block);
+    assert!(recovered.proving_inputs.is_none());
+}
