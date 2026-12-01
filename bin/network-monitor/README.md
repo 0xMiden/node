@@ -17,6 +17,7 @@ monitor:
 - named validator services;
 - the Agglayer bridge, through the status endpoint of an agglayer-monitor instance;
 - the USDCx bridge, through the native faucet on Miden and the Circle xReserve contract that holds its collateral;
+- the tokens bridged through the Agglayer, through their faucets on Miden and the bridge contract on L1;
 - an end-to-end network transaction flow using temporary in-memory accounts.
 
 The monitor serves a web dashboard and can emit OpenTelemetry traces when standard OTLP environment variables are
@@ -138,6 +139,24 @@ The card also counts the deposits and withdrawals the faucet processed in the la
 latest one. The monitor keeps these counts in memory and rebuilds them from chain history after a restart, which can
 take a few checks on a busy network; the card shows the block it has caught up to until then. A failure to read this
 history is shown as a warning and does not change the card status.
+
+The Agglayer tokens card checks every token registered in the Agglayer bridge on Miden, which has one faucet per bridged
+token, and compares each faucet's supply with the balance the bridge contract on L1 holds of that token. The card shows
+how many tokens are registered, how many tokens from L1 are backed, and how many reads failed. The supply and L1 balance
+of each token are in a collapsed list, with the tokens that have a problem first, so the card keeps its size as tokens
+are registered. It is separate from the Agglayer bridge card above and does not depend on the agglayer-monitor. Enable
+it by setting all three of `MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID`, the bridge account on Miden in hex,
+`MIDEN_MONITOR_AGGLAYER_L1_RPC_URL`, a JSON-RPC endpoint of L1, and `MIDEN_MONITOR_AGGLAYER_L1_BRIDGE_ADDRESS`, the
+bridge contract on L1. The RPC URL is never displayed or logged, so it may carry a provider API key. Each check reads
+every token from L1, so the card is checked every `MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL`, which defaults to
+`30s`.
+
+Only tokens that come from L1 have an L1 balance to compare. Tokens native to Miden, which the bridge locks instead of
+burning, and tokens from other Agglayer networks show their Miden supply only. The card is healthy when every read
+succeeds and the L1 balance of each token from L1 covers its supply. Deposits reach the L1 bridge before they are minted
+on Miden and withdrawals are burned on Miden before the L1 bridge releases them, so a supply above the balance points to
+a bridge fault. The L1 bridge contract can also hold tokens deposited into other Agglayer networks, so the difference
+between balance and supply can exceed Miden's in-flight transfers.
 
 Use the binary help output for the current command and configuration surface. The help output is the source of truth for
 flags and environment variables.

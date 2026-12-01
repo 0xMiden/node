@@ -29,11 +29,13 @@ miden_node_tracing::declare_targets! {
 
 // Module declarations
 pub mod agglayer;
+pub mod agglayer_tokens;
 mod cli;
 pub mod commands;
 pub mod config;
 pub mod counter;
 mod deploy;
+mod evm_rpc;
 pub mod explorer;
 pub mod faucet;
 pub mod frontend;

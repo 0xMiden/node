@@ -1,18 +1,15 @@
 //! Read-only client for the Circle xReserve contract that holds the collateral for `USDCx`.
 //!
-//! The client sends `eth_call` requests to a JSON-RPC endpoint of the chain that hosts the
-//! contract. Errors never include the endpoint URL, because provider URLs often embed an API key.
+//! The client reads the contract through a JSON-RPC endpoint of the chain that hosts it. Errors
+//! never include the endpoint URL, because provider URLs often embed an API key.
 
 use std::time::Duration;
 
 use alloy_primitives::{Address, U256};
-use alloy_sol_types::SolCall;
 use anyhow::{Context, Result};
-use reqwest::Client;
-use serde::Deserialize;
-use serde_json::{Value, json};
 use url::Url;
 
+use crate::evm_rpc::EvmRpcClient;
 use crate::status::XReserveDetails;
 
 /// Contract functions read by the monitor.
@@ -27,16 +24,11 @@ mod abi {
     }
 }
 
-/// Maximum number of bytes of an unsuccessful response body included in an error.
-const MAX_ERROR_BODY_LEN: usize = 256;
-
 /// Reads the xReserve contract through a JSON-RPC endpoint.
 pub struct XReserveClient {
-    http: Client,
-    url: Url,
+    rpc: EvmRpcClient,
     address: Address,
     local_token: Address,
-    timeout: Duration,
     /// Chain ID and collateral token decimals, which do not change once read.
     chain: Option<(u64, u8)>,
 }
@@ -44,11 +36,9 @@ pub struct XReserveClient {
 impl XReserveClient {
     pub fn new(url: Url, address: Address, local_token: Address, timeout: Duration) -> Self {
         Self {
-            http: Client::new(),
-            url,
+            rpc: EvmRpcClient::new(url, timeout),
             address,
             local_token,
-            timeout,
             chain: None,
         }
     }
@@ -63,6 +53,7 @@ impl XReserveClient {
     /// precedes this call.
     pub async fn read(&mut self, domain: u32) -> Result<XReserveDetails> {
         let collateral = self
+            .rpc
             .call(
                 self.address,
                 &abi::balanceOfNativeCollateralCall {
@@ -74,14 +65,17 @@ impl XReserveClient {
             .context("failed to read the collateral")?;
         let collateral = collateral_to_u64(collateral)?;
         let paused = self
+            .rpc
             .call(self.address, &abi::pausedCall {})
             .await
             .context("failed to read the global pause flag")?;
         let deposits_paused = self
+            .rpc
             .call(self.address, &abi::domainDepositsPausedCall { domain })
             .await
             .context("failed to read the deposit pause flag")?;
         let withdrawals_paused = self
+            .rpc
             .call(self.address, &abi::domainWithdrawalsPausedCall { domain })
             .await
             .context("failed to read the withdrawal pause flag")?;
@@ -102,103 +96,22 @@ impl XReserveClient {
         if let Some(chain) = self.chain {
             return Ok(chain);
         }
-        let chain_id = self.request("eth_chainId", json!([])).await?;
-        let chain_id = parse_quantity(&chain_id).context("failed to read the chain ID")?;
+        let chain_id = self.rpc.chain_id().await?;
         let decimals = self
+            .rpc
             .call(self.local_token, &abi::decimalsCall {})
             .await
             .context("failed to read the collateral token decimals")?;
         self.chain = Some((chain_id, decimals));
         Ok((chain_id, decimals))
     }
-
-    /// Calls a view function of the contract at `to` on the latest block.
-    async fn call<C: SolCall>(&self, to: Address, call: &C) -> Result<C::Return> {
-        let data = format!("0x{}", hex::encode(call.abi_encode()));
-        let result = self
-            .request("eth_call", json!([{ "to": to.to_string(), "data": data }, "latest"]))
-            .await?;
-        let bytes = parse_data(&result)?;
-        anyhow::ensure!(!bytes.is_empty(), "the call returned no data; is {to} a contract?");
-        C::abi_decode_returns(&bytes).context("failed to decode the call result")
-    }
-
-    /// Sends a JSON-RPC request and returns its string result.
-    async fn request(&self, method: &str, params: Value) -> Result<String> {
-        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-        let response = self
-            .http
-            .post(self.url.clone())
-            .timeout(self.timeout)
-            .json(&body)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
-        let status = response.status();
-        let body = response.text().await.map_err(reqwest::Error::without_url)?;
-        anyhow::ensure!(status.is_success(), "HTTP {status}: {}", truncate(&body));
-
-        let response: JsonRpcResponse = serde_json::from_str(&body)
-            .with_context(|| format!("invalid JSON-RPC response: {}", truncate(&body)))?;
-        match (response.result, response.error) {
-            (_, Some(error)) => Err(error.into()),
-            (Some(Value::String(result)), None) => Ok(result),
-            (Some(result), None) => anyhow::bail!("unexpected JSON-RPC result: {result}"),
-            (None, None) => anyhow::bail!("the JSON-RPC response has no result"),
-        }
-    }
 }
-
-#[derive(Deserialize)]
-struct JsonRpcResponse {
-    result: Option<Value>,
-    error: Option<JsonRpcError>,
-}
-
-#[derive(Debug, Deserialize)]
-struct JsonRpcError {
-    code: i64,
-    message: String,
-    data: Option<Value>,
-}
-
-impl std::fmt::Display for JsonRpcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "JSON-RPC error {}: {}", self.code, self.message)?;
-        if let Some(data) = &self.data {
-            write!(f, " ({data})")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for JsonRpcError {}
 
 /// Converts the collateral to `u64`, the integer type of Miden asset amounts.
 fn collateral_to_u64(collateral: U256) -> Result<u64> {
     u64::try_from(collateral).map_err(|_| {
         anyhow::anyhow!("the collateral {collateral} does not fit in a Miden asset amount")
     })
-}
-
-/// Decodes a `0x`-prefixed hex data string.
-fn parse_data(value: &str) -> Result<Vec<u8>> {
-    let hex = value.strip_prefix("0x").context("the call result is not 0x-prefixed")?;
-    hex::decode(hex).context("the call result is not valid hex")
-}
-
-/// Decodes a `0x`-prefixed hex quantity.
-fn parse_quantity(value: &str) -> Result<u64> {
-    let hex = value.strip_prefix("0x").context("the quantity is not 0x-prefixed")?;
-    u64::from_str_radix(hex, 16).context("the quantity is not a valid hex number")
-}
-
-fn truncate(body: &str) -> &str {
-    let mut end = body.len().min(MAX_ERROR_BODY_LEN);
-    while !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    &body[..end]
 }
 
 // TESTS
@@ -209,13 +122,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use alloy_primitives::address;
+    use alloy_sol_types::SolCall;
     use axum::Router;
     use axum::extract::State;
     use axum::http::StatusCode;
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::evm_rpc::parse_data;
 
     const XRESERVE: Address = address!("0x008888878f94C0d87defdf0B07f46B93C1934442");
     const USDC: Address = address!("0x3600000000000000000000000000000000000000");

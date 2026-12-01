@@ -182,6 +182,7 @@ fn render_details(service: &ServiceStatus, rpc_chain_tip: Option<u32>) -> Markup
         ServiceDetails::ValidatorStatus(_) => html! {},
         ServiceDetails::AgglayerStatus(d) => cards::render_agglayer(d),
         ServiceDetails::UsdcxBridge(d) => cards::render_usdcx_bridge(d),
+        ServiceDetails::AgglayerTokens(d) => cards::render_agglayer_tokens(d),
         ServiceDetails::Error => html! {},
     }
 }
@@ -749,6 +750,94 @@ mod tests {
         ] {
             assert!(html.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn renders_agglayer_tokens_card() {
+        use crate::status::{
+            AgglayerTokenDetails,
+            AgglayerTokenOrigin,
+            AgglayerTokenSupply,
+            AgglayerTokensDetails,
+        };
+
+        fn token(
+            faucet_id: &str,
+            origin: AgglayerTokenOrigin,
+            supply: Option<(&str, u8, u64)>,
+            l1_balance: Option<u128>,
+        ) -> AgglayerTokenDetails {
+            AgglayerTokenDetails {
+                faucet_id: faucet_id.to_string(),
+                origin,
+                origin_token_address: "0x0000000000000000000000000000000000000000".to_string(),
+                supply: supply.map(|(symbol, decimals, amount)| AgglayerTokenSupply {
+                    symbol: symbol.to_string(),
+                    decimals,
+                    amount,
+                }),
+                l1_balance,
+            }
+        }
+
+        let details = AgglayerTokensDetails {
+            bridge_account_id: "0xbridge".to_string(),
+            l1_bridge_address: "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582".to_string(),
+            block_num: Some(42),
+            l1_chain_id: Some(11_155_111),
+            tokens: vec![
+                token(
+                    "0xethfaucet",
+                    AgglayerTokenOrigin::L1,
+                    Some(("ETH", 8, 150_000_000)),
+                    Some(212_345_678),
+                ),
+                token(
+                    "0xpolfaucet",
+                    AgglayerTokenOrigin::Network(3),
+                    Some(("POL", 8, 700_000_000)),
+                    None,
+                ),
+                token(
+                    "0xusdcfaucet",
+                    AgglayerTokenOrigin::L1,
+                    Some(("USDC", 6, 3_250_000)),
+                    Some(2_750_000),
+                ),
+                token("0xnativefaucet", AgglayerTokenOrigin::Miden, None, None),
+            ],
+        };
+        let html = render(vec![ServiceStatus::unhealthy(
+            "Agglayer Tokens",
+            "the USDC supply exceeds the L1 bridge balance",
+            ServiceDetails::AgglayerTokens(details),
+        )]);
+        // Amounts carry a line break opportunity after their decimal point.
+        let html = html.replace("<wbr>", "");
+
+        for expected in [
+            "0xbridge".to_string(),
+            "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582".to_string(),
+            "11155111".to_string(),
+            helpers::metric_row("Registered:", "4").into_string(),
+            r#"<span class="metric-value unhealthy">1 of 2</span>"#.to_string(),
+            r#"<span class="metric-value unhealthy">1</span>"#.to_string(),
+            "View 4 tokens".to_string(),
+            "0xethfaucet".to_string(),
+            "1.5".to_string(),
+            "2.12345678".to_string(),
+            r#"<td class="unhealthy">2.75</td>"#.to_string(),
+            "From network\u{a0}3".to_string(),
+            "N/A".to_string(),
+            "0xnativefaucet".to_string(),
+        ] {
+            assert!(html.contains(&expected), "missing {expected}");
+        }
+        // Tokens with a deficit or a failed read come before the others.
+        let row = |name: &str| html.find(&format!(r#"class="token-name">{name}"#)).unwrap();
+        assert!(row("USDC") < row("ETH"));
+        assert!(row("Unknown") < row("ETH"));
+        assert!(row("Unknown") < row("POL"));
     }
 
     #[test]
