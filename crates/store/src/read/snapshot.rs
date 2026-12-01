@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use miden_crypto::merkle::smt::RocksDbSnapshotStorage;
 use miden_node_proto::domain::account::{AccountStorageMapDetails, AccountVaultDetails};
 use miden_protocol::account::{AccountId, StorageMapKey, StorageSlotName};
@@ -14,6 +16,8 @@ use crate::account_state_forest::{
     AccountStorageMapResult,
     WitnessError,
 };
+use crate::db::HISTORICAL_BLOCK_RETENTION;
+use crate::errors::{DatabaseError, RangeBelowRetention, RangeBeyondTip};
 
 /// Immutable chain state at the block selected when a read is acquired.
 ///
@@ -33,6 +37,27 @@ pub struct StateSnapshot<'a> {
 }
 
 impl StateSnapshot<'_> {
+    /// Checks that `block_range` ends at or below the snapshot block.
+    pub fn check_range_within_tip(
+        &self,
+        block_range: &RangeInclusive<BlockNumber>,
+    ) -> Result<(), RangeBeyondTip> {
+        check_range_within_tip(block_range, self.block_num)
+    }
+
+    /// Checks that an account history range ends at or below the snapshot block and inside the
+    /// account history retention window.
+    ///
+    /// The store deletes account history rows that stop being valid at or below
+    /// `block_num - HISTORICAL_BLOCK_RETENTION`. A range that ends below that block can miss
+    /// updates, so account state syncs reject it instead of answering.
+    pub fn check_account_history_range(
+        &self,
+        block_range: &RangeInclusive<BlockNumber>,
+    ) -> Result<(), DatabaseError> {
+        check_account_history_range(block_range, self.block_num)
+    }
+
     /// Opens `key` in the storage map at `slot_name` of `account_id` as of `block_num`.
     ///
     /// Returns `None` if `block_num` is after the snapshot block, or if no map is tracked for that
@@ -139,5 +164,73 @@ impl StateSnapshot<'_> {
     /// later reads.
     pub fn cache_storage_map_keys(&self, keys: impl IntoIterator<Item = StorageMapKey>) {
         self.forest.cache_storage_map_keys(keys);
+    }
+}
+
+// RANGE CHECKS
+// ================================================================================================
+
+/// Checks that `block_range` ends at or below `chain_tip`.
+fn check_range_within_tip(
+    block_range: &RangeInclusive<BlockNumber>,
+    chain_tip: BlockNumber,
+) -> Result<(), RangeBeyondTip> {
+    let block_to = *block_range.end();
+    if block_to > chain_tip {
+        return Err(RangeBeyondTip { chain_tip, block_to });
+    }
+    Ok(())
+}
+
+/// Checks that `block_range` ends at or below `chain_tip` and inside the account history retention
+/// window at `chain_tip`.
+///
+/// The tip is a parameter so that tests can cover the window without applying
+/// `HISTORICAL_BLOCK_RETENTION` blocks.
+fn check_account_history_range(
+    block_range: &RangeInclusive<BlockNumber>,
+    chain_tip: BlockNumber,
+) -> Result<(), DatabaseError> {
+    check_range_within_tip(block_range, chain_tip)?;
+    let oldest_retained =
+        BlockNumber::from(chain_tip.as_u32().saturating_sub(HISTORICAL_BLOCK_RETENTION));
+    let block_to = *block_range.end();
+    if block_to < oldest_retained {
+        return Err(RangeBelowRetention { oldest_retained, block_to }.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Account history rows are pruned once they fall out of the retention window. A sync range
+    /// that ends below the window can miss updates, so it must be rejected instead of answered.
+    #[rstest::rstest]
+    #[case::below_the_window(HISTORICAL_BLOCK_RETENTION + 10, 9, Some(10))]
+    #[case::at_the_oldest_retained_block(HISTORICAL_BLOCK_RETENTION + 10, 10, None)]
+    #[case::tip_inside_the_window(HISTORICAL_BLOCK_RETENTION - 1, 0, None)]
+    fn account_history_ranges_must_end_inside_the_retention_window(
+        #[case] chain_tip: u32,
+        #[case] block_to: u32,
+        #[case] oldest_retained: Option<u32>,
+    ) {
+        let block_range = BlockNumber::GENESIS..=BlockNumber::from(block_to);
+        let result = check_account_history_range(&block_range, chain_tip.into());
+
+        match oldest_retained {
+            None => result.expect("a range that ends inside the retention window is accepted"),
+            Some(oldest_retained) => assert!(
+                matches!(
+                    result,
+                    Err(DatabaseError::RangeBelowRetention(RangeBelowRetention {
+                        oldest_retained: oldest,
+                        block_to: rejected,
+                    })) if oldest == oldest_retained.into() && rejected == block_to.into()
+                ),
+                "a range that ends below the retention window must fail, got {result:?}"
+            ),
+        }
     }
 }

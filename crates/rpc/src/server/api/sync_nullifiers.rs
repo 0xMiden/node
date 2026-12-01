@@ -4,13 +4,7 @@ use miden_node_tracing::{debug, instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamNullifierPrefixLimit;
 
 use super::error_codes::SyncNullifiersErrorCode;
-use super::{
-    RpcService,
-    check,
-    check_range_within_tip,
-    database_error_to_status,
-    invalid_block_range_to_status,
-};
+use super::{RpcService, check, database_error_to_status, invalid_block_range_to_status};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SyncNullifiers for RpcService {
@@ -85,7 +79,7 @@ impl proto::server::miden_node_v1_node_service::SyncNullifiers for RpcService {
             .state
             .read(move |view| {
                 let chain_tip = view.snapshot.block_num;
-                check_range_within_tip(&block_range, chain_tip)?;
+                view.snapshot.check_range_within_tip(&block_range)?;
                 let page = view.tx.select_nullifiers_by_prefix(&nullifier_prefixes, block_range)?;
                 Ok::<_, DatabaseError>((chain_tip, page))
             })

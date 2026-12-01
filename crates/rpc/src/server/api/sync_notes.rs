@@ -5,7 +5,7 @@ use miden_node_utils::limiter::{MAX_RESPONSE_PAYLOAD_BYTES, QueryParamNoteTagLim
 use tonic::Status;
 
 use super::error_codes::{SyncErrorCode, SyncNotesErrorCode, log_internal_error};
-use super::{RpcService, check, check_range_within_tip, invalid_block_range_to_status};
+use super::{RpcService, check, invalid_block_range_to_status};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SyncNotes for RpcService {
@@ -53,7 +53,7 @@ impl proto::server::miden_node_v1_node_service::SyncNotes for RpcService {
             .state
             .read(move |view| {
                 let chain_tip = view.snapshot.block_num;
-                check_range_within_tip(&block_range, chain_tip)?;
+                view.snapshot.check_range_within_tip(&block_range)?;
                 let block_to = *block_range.end();
                 let page = view.tx.select_note_sync_updates(
                     &note_tags,

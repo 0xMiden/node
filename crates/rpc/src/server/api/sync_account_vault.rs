@@ -5,12 +5,7 @@ use miden_node_tracing::{debug, instrument, miden_span_record};
 use miden_protocol::Word;
 
 use super::error_codes::SyncAccountVaultErrorCode;
-use super::{
-    RpcService,
-    check_account_sync_range,
-    database_error_to_status,
-    invalid_block_range_to_status,
-};
+use super::{RpcService, database_error_to_status, invalid_block_range_to_status};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SyncAccountVault for RpcService {
@@ -66,7 +61,7 @@ impl proto::server::miden_node_v1_node_service::SyncAccountVault for RpcService 
             .state
             .read(move |view| {
                 let chain_tip = view.snapshot.block_num;
-                check_account_sync_range(&block_range, chain_tip)?;
+                view.snapshot.check_account_history_range(&block_range)?;
                 let page = view.tx.select_account_vault_assets(account_id, block_range)?;
                 Ok::<_, DatabaseError>((chain_tip, page))
             })

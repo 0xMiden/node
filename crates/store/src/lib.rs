@@ -36,7 +36,6 @@ pub use db::{
     AccountVaultValue,
     DatabaseOptions,
     Db,
-    HISTORICAL_BLOCK_RETENTION,
     NoteRecord,
     NoteSyncRecord,
     NoteSyncUpdate,
