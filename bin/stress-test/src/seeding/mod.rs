@@ -381,10 +381,15 @@ fn report_read_latencies(
     elapsed: std::time::Duration,
 ) {
     println!("Concurrent read statistics ({readers} readers during seeding):");
-    println!("  Total reads: {}", latencies.len());
-    println!("  Reads per second: {:.0}", latencies.len() as f64 / elapsed.as_secs_f64());
+    println!("  Successful reads: {}", latencies.len());
+    println!(
+        "  Successful reads per second: {:.0}",
+        latencies.len() as f64 / elapsed.as_secs_f64()
+    );
     println!("  Reads without a published snapshot: {unavailable}");
-    crate::store::metrics::print_summary(latencies);
+    if !latencies.is_empty() {
+        crate::store::metrics::print_summary(latencies);
+    }
 }
 
 /// Generates batches of transactions to be inserted into the store.

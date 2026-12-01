@@ -25,7 +25,7 @@ use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::domain::batch::{SelectedBatch, SelectedBatchId};
-use crate::errors::{BuildBatchError, StoreError};
+use crate::errors::BuildBatchError;
 use crate::fee_collector::FeeCollectorTransactionBuilder;
 use crate::mempool::{MempoolTransaction, SharedMempool};
 use crate::store::{ChainInputs, read_chain_inputs, read_fee_collection_inputs};
@@ -250,31 +250,32 @@ impl BatchJob {
             .flat_map(MempoolTransaction::unauthenticated_note_ids)
             .collect();
 
-        // A deployed collector must consume at least one note to prevent replay.
-        let fee_faucet = (!fee_notes.is_empty()).then(|| self.fee_collector.fee_faucet().clone());
+        let has_fee_notes = !fee_notes.is_empty();
+        let faucet = self.fee_collector.fee_faucet().clone();
         let (inputs, fee_collection_inputs) = self
             .state
             .read(move |view| {
                 let inputs = read_chain_inputs(&view, reference_block, block_numbers, &note_ids)?;
-                let fee_collection_inputs = fee_faucet
-                    .map(|fee_faucet| {
-                        let (protocol_config, genesis) =
-                            read_fee_collection_inputs(&view, &inputs.reference_block_header)?;
-                        // A native faucet that cannot be read fails the fee transaction, not the
-                        // batch inputs.
-                        let fee_faucet_inputs = fee_faucet.account_inputs(&view, reference_block);
-                        Ok::<_, StoreError>((protocol_config, genesis, fee_faucet_inputs))
-                    })
-                    .transpose()?;
-                Ok((inputs, fee_collection_inputs))
+                // Skip fee collection if there are no fee notes to collect.
+                //
+                // Such a transaction would have no effect, and the protocol would reject it.
+                if !has_fee_notes {
+                    return Ok((inputs, None));
+                }
+                let (config, genesis) =
+                    read_fee_collection_inputs(&view, &inputs.reference_block_header)?;
+                let fee_inputs = faucet
+                    .account_inputs(&view, reference_block)
+                    .map(|account| (config, genesis, account));
+                Ok((inputs, Some(fee_inputs)))
             })
             .await
             .map_err(BuildBatchError::FetchBatchInputsFailed)?;
         let executed_fee_collection = match fee_collection_inputs {
             None => None,
-            Some((protocol_config, genesis, fee_faucet_inputs)) => {
-                let fee_faucet_inputs =
-                    fee_faucet_inputs.map_err(BuildBatchError::BuildBatchFeeTransaction)?;
+            Some(fee_inputs) => {
+                let (protocol_config, genesis, fee_faucet_inputs) =
+                    fee_inputs.map_err(BuildBatchError::BuildBatchFeeTransaction)?;
                 let executed = self
                     .execute_fee_collection(fee_notes, &inputs, protocol_config, fee_faucet_inputs)
                     .await?;

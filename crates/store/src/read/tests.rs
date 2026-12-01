@@ -107,14 +107,13 @@ async fn reads_header_and_configuration_from_the_snapshot() {
 async fn storage_map_keys_open_only_up_to_the_snapshot_block() {
     let slot_name = StorageSlotName::mock(0);
     let key = StorageMapKey::from_index(1);
+    let value = Word::from([1u32, 0, 0, 0]);
+    let map = StorageMap::with_entries([(key, value)]).unwrap();
+    let root = map.root();
     let account = Account::new_existing(
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap(),
         AssetVault::default(),
-        AccountStorage::new(vec![StorageSlot::with_map(
-            slot_name.clone(),
-            StorageMap::with_entries([(key, Word::from([1u32, 0, 0, 0]))]).unwrap(),
-        )])
-        .unwrap(),
+        AccountStorage::new(vec![StorageSlot::with_map(slot_name.clone(), map)]).unwrap(),
         AccountCode::mock(),
         Felt::ONE,
     );
@@ -123,9 +122,11 @@ async fn storage_map_keys_open_only_up_to_the_snapshot_block() {
     state
         .read(move |view| -> Result<(), DatabaseError> {
             let snapshot = &view.snapshot;
-            assert!(
-                snapshot.open_storage_map_key(id, &slot_name, snapshot.block_num, key).is_some()
-            );
+            let proof = snapshot
+                .open_storage_map_key(id, &slot_name, snapshot.block_num, key)
+                .expect("the snapshot contains the map")
+                .expect("the key has a proof");
+            proof.verify_presence(&key.hash().as_word(), &value, &root).unwrap();
             assert!(
                 snapshot
                     .open_storage_map_key(id, &slot_name, snapshot.block_num.child(), key)
