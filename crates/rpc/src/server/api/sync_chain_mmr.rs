@@ -112,7 +112,7 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
             block_header: response.block_header,
             block_signatures: response.block_signatures,
             protocol_config: response.protocol_config,
-            target_height: target.as_u32(),
+            chain_tip: tip.as_u32(),
         })
     }
 }

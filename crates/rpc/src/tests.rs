@@ -2686,14 +2686,14 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     let mut trusted = genesis.validator_config().clone();
     let mut mmr = PartialMmr::default();
     mmr.add(genesis.commitment(), false).unwrap();
-    for (start, end) in [(0, 2), (2, 3), (3, 5)] {
+    for (start, end, tip) in [(0, 2, 5), (2, 3, 6), (3, 5, 6)] {
         let response = client
             .sync_chain_mmr_v2(request(start, pinned, FinalityLevel::Unspecified))
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(response.target_height, 5);
-        pinned = Some(response.target_height);
+        assert_eq!(response.chain_tip, tip);
+        pinned.get_or_insert(response.chain_tip);
         let range = response.block_range.unwrap();
         assert_eq!((range.block_from, range.block_to), (start, end));
         let header: BlockHeader = response
@@ -2724,11 +2724,12 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
             store.writer.apply_block(later, None).await.unwrap();
         }
     }
-    for (start, target, finality, end) in [
-        (0, Some(0), FinalityLevel::Committed, 0),
-        (0, None, FinalityLevel::Proven, 0),
-        (1, Some(2), FinalityLevel::Committed, 2),
-        (3, Some(3), FinalityLevel::Committed, 3),
+    for (start, target, finality, end, tip) in [
+        (0, Some(0), FinalityLevel::Committed, 0, 6),
+        (0, None, FinalityLevel::Proven, 0, 0),
+        (1, Some(2), FinalityLevel::Committed, 2, 6),
+        (3, Some(3), FinalityLevel::Committed, 3, 6),
+        (3, None, FinalityLevel::Committed, 6, 6),
     ] {
         let response = client
             .sync_chain_mmr_v2(request(start, target, finality))
@@ -2736,7 +2737,7 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
             .unwrap()
             .into_inner();
         assert_eq!(response.block_range.unwrap().block_to, end);
-        assert_eq!(response.target_height, end);
+        assert_eq!(response.chain_tip, tip);
         if start == end {
             let delta = response.mmr_delta.unwrap();
             assert_eq!(delta.forest, u64::from(start));
