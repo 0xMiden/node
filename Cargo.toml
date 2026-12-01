@@ -105,6 +105,7 @@ libsqlite3-sys     = { features = ["bundled"], version = "0.39" }
 lru                = { default-features = false, version = "0.18" }
 miette             = { version = "7.6" }
 opentelemetry      = { version = "0.32" }
+opentelemetry_sdk  = { version = "0.32.1" }
 pretty_assertions  = { version = "1.4" }
 proc-macro2        = { version = "1.0" }
 # prost and protox are from different authors and are _not_ released in
@@ -154,10 +155,6 @@ zeroize               = { version = "1.8" }
 [workspace.metadata.cargo-shear]
 # libsqlite3-sys is kept to control the bundled SQLite linkage.
 ignored = ["libsqlite3-sys"]
-
-[workspace.metadata.inheritance-check]
-# The normal and dev entries enable different SDK features in the tracing crate.
-ignore = [{ dependency = "opentelemetry_sdk", member = "crates/tracing" }]
 
 # Lints are set to warn for development, which are promoted to errors in CI.
 [workspace.lints.clippy]
