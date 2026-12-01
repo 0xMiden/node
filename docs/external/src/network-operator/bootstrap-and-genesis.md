@@ -9,11 +9,10 @@ import Tabs from "@theme/Tabs"; import TabItem from "@theme/TabItem";
 
 # Bootstrap and Genesis
 
-The genesis block is the trust anchor for every service that joins a network. It is not signed: it simply commits to the
-full validator set in its header, and that set must sign every block after genesis. Because nothing signs the genesis
-block, it must always be obtained from a trusted source. One of the network's operators is responsible for building it
-from the required account files and network parameters. On official networks, the validators are operated by separate
-entities from the network operator.
+The genesis block is the trust anchor for every service that joins a network. Its header commits to the initial
+validator set and the signing quorum. Because the genesis block is unsigned, obtain it from a trusted source. One of the
+network's operators is responsible for building it from the required account files and network parameters. On official
+networks, the validators are operated by separate entities from the network operator.
 
 The genesis block is subsequently made available for official networks at
 
@@ -32,15 +31,14 @@ Before starting the sequencer, create and deploy its [fee collector account](./s
 <Tabs groupId="network-operator-genesis-source" defaultValue="official">
   <TabItem value="official" label="Official network">
 
-The genesis block is the chain's trust root: its header commits to the full validator set, which must sign every block
-after genesis. Each validator operator first prints their public key and sends it to the bootstrapping operator:
+Each validator operator first prints their public key and sends it to the bootstrapping operator:
 
 ```bash
 miden-validator pubkey --signing-key.kms-id <validator-N-kms-key-id>
 ```
 
-The full validator set is passed on the command line, as one `--validator.key` flag per validator. There is no default
-set: the flag is required.
+Pass one `--validator.key` per validator. Set `--validator.quorum` to the number of validators required to sign a block
+at launch. Omitting it requires signatures from all listed validators.
 
 **One** operator then runs `miden-genesis build` with the required accounts and collected keys. Building the genesis
 block requires no signing key:
@@ -55,7 +53,8 @@ miden-genesis build \
   --timestamp <unix-seconds> \
   --validator.key <validator-1-public-key-hex> \
   --validator.key <validator-2-public-key-hex> \
-  --validator.key <validator-3-public-key-hex>
+  --validator.key <validator-3-public-key-hex> \
+  --validator.quorum 2
 ```
 
 The native faucet and public funding account must be prepared before genesis. The same `miden-genesis` binary builds
@@ -107,9 +106,9 @@ Each validator operator's own KMS key ID must be used when that operator starts 
   </TabItem>
   <TabItem value="unofficial" label="Unofficial network">
 
-**One** operator builds the genesis block; no signing key is needed. The genesis header commits to the full validator
-set, passed as one `--validator.key` flag per validator; there is no default set. Each validator operator generates a
-key-pair with `miden-validator keygen` (or prints the public key of an existing secret with
+**One** operator builds the unsigned genesis block. Pass one `--validator.key` per validator and use
+`--validator.quorum` to set the initial signing quorum. It defaults to the number of listed validators. Each validator
+operator generates a key-pair with `miden-validator keygen` (or prints the public key of an existing secret with
 `miden-validator pubkey --signing-key.hex <validator-N-key-hex>`) and sends the public key to the bootstrapping
 operator.
 
@@ -123,7 +122,8 @@ miden-genesis build \
   --timestamp <unix-seconds> \
   --validator.key <validator-1-public-key-hex> \
   --validator.key <validator-2-public-key-hex> \
-  --validator.key <validator-3-public-key-hex>
+  --validator.key <validator-3-public-key-hex> \
+  --validator.quorum 2
 ```
 
 Distribute `genesis-data/genesis.dat` to the validator operators, who each seed their own database from it — including

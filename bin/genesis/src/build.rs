@@ -22,6 +22,7 @@ const ENV_FUNDING_ACCOUNT: &str = "MIDEN_GENESIS_FUNDING_ACCOUNT";
 const ENV_VERIFICATION_BASE_FEE: &str = "MIDEN_GENESIS_VERIFICATION_BASE_FEE";
 const ENV_TIMESTAMP: &str = "MIDEN_GENESIS_TIMESTAMP";
 const ENV_VALIDATOR_KEYS: &str = "MIDEN_GENESIS_VALIDATOR_KEYS";
+const ENV_VALIDATOR_QUORUM: &str = "MIDEN_GENESIS_VALIDATOR_QUORUM";
 
 // BUILD COMMAND
 // ================================================================================================
@@ -62,6 +63,10 @@ pub struct BuildCommand {
         value_parser = PublicKey::from_hex
     )]
     pub validator_keys: Vec<PublicKey>,
+    /// Number of validators required to sign a block at network launch. Defaults to all genesis
+    /// validators.
+    #[arg(long = "validator.quorum", env = ENV_VALIDATOR_QUORUM, value_name = "COUNT")]
+    pub validator_quorum: Option<u16>,
 }
 
 impl BuildCommand {
@@ -76,14 +81,17 @@ impl BuildCommand {
             verification_base_fee,
             timestamp,
             validator_keys,
+            validator_quorum,
         } = self;
         for directory in [&genesis_block_directory, &accounts_directory] {
             ensure_empty_directory(directory)?;
         }
 
-        let quorum = u16::try_from(validator_keys.len()).context("too many genesis validators")?;
-        let validator_config = ValidatorConfig::new(validator_keys, quorum)
-            .context("invalid genesis validator set")?;
+        let validator_count =
+            u16::try_from(validator_keys.len()).context("too many genesis validators")?;
+        let validator_config =
+            ValidatorConfig::new(validator_keys, validator_quorum.unwrap_or(validator_count))
+                .context("invalid genesis validator set")?;
 
         let config = accounts_config
             .as_ref()
