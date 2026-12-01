@@ -4,10 +4,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use miden_node_proto::clients::ValidatorClient;
-use miden_node_proto::domain::encryption::{
-    TransactionInputsSealer,
-    TrustedTransactionEncryptionState,
-};
+use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::{BlockWriter, ProofWriter, State};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{info, instrument, miden_span_record};
@@ -15,7 +12,6 @@ use miden_objects::account_file::AccountFile;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::transaction::{PartialBlockchain, ProvenTransaction, TransactionInputs};
-use miden_protocol::utils::serde::Serializable;
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, ONE, Word};
 use url::Url;
 
@@ -123,33 +119,18 @@ impl DeploymentTransaction {
 
     /// Seals the execution inputs and requires a validator quorum to accept the deployment.
     async fn validate(&self, validators: &[ValidatorClient]) -> anyhow::Result<()> {
-        anyhow::ensure!(!validators.is_empty(), "transaction validation requires a validator");
         let trusted = TrustedTransactionEncryptionState::new(
             self.genesis,
             self.header.validator_config().keys(),
         );
-        let (key, _) = futures::future::select_ok(
-            validators
-                .iter()
-                .map(|validator| Box::pin(validator.transaction_encryption_key(trusted))),
+        crate::transaction_validation::validate_transaction(
+            validators,
+            &self.transaction,
+            &self.inputs,
+            trusted,
+            || self.header.validator_config().quorum(),
         )
         .await
-        .context("failed to fetch the transaction encryption key")?;
-        let sealed = TransactionInputsSealer::new(key)
-            .seal(self.transaction.id(), &self.inputs.to_bytes())?;
-        let responses = futures::future::join_all(
-            validators
-                .iter()
-                .map(|validator| validator.submit_transaction(&self.transaction, &sealed)),
-        )
-        .await;
-        let quorum = self.header.validator_config().quorum();
-        let accepted = responses.iter().filter(|response| response.is_ok()).count();
-        anyhow::ensure!(
-            accepted >= usize::from(quorum),
-            "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-        );
-        Ok(())
     }
 
     /// Builds and proves a batch containing only the deployment transaction.

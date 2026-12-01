@@ -7,10 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use futures::TryFutureExt;
 use miden_node_proto::clients::ValidatorClient;
-use miden_node_proto::domain::encryption::{
-    TransactionInputsSealer,
-    TrustedTransactionEncryptionState,
-};
+use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::{State, StateView};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, Span, error, instrument, miden_span_record};
@@ -28,7 +25,6 @@ use miden_protocol::transaction::{
     TransactionId,
     TransactionInputs,
 };
-use miden_protocol::utils::serde::Serializable;
 use tokio::task::{JoinError, JoinSet};
 
 use crate::domain::batch::{SelectedBatch, SelectedBatchId};
@@ -413,28 +409,14 @@ impl BatchJob {
             genesis.commitment(),
             tip.validator_config().keys(),
         );
-        let (key, _) = futures::future::select_ok(
-            self.validators
-                .iter()
-                .map(|validator| Box::pin(validator.transaction_encryption_key(trusted))),
+        crate::transaction_validation::validate_transaction(
+            &self.validators,
+            transaction,
+            inputs,
+            trusted,
+            || self.state.validator_quorum(),
         )
         .await
-        .context("failed to fetch the transaction encryption key")?;
-        let sealed =
-            TransactionInputsSealer::new(key).seal(transaction.id(), &inputs.to_bytes())?;
-        let responses = futures::future::join_all(
-            self.validators
-                .iter()
-                .map(|validator| validator.submit_transaction(transaction, &sealed)),
-        )
-        .await;
-        let quorum = self.state.validator_quorum();
-        let accepted = responses.iter().filter(|response| response.is_ok()).count();
-        anyhow::ensure!(
-            accepted >= usize::from(quorum),
-            "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-        );
-        Ok(())
     }
 
     #[instrument(name = "commit_batch")]

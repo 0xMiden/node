@@ -29,6 +29,7 @@ mod mempool;
 mod proof_scheduler;
 mod rpc_sync;
 pub mod store;
+mod transaction_validation;
 pub mod validator_config;
 
 #[cfg(feature = "testing")]
