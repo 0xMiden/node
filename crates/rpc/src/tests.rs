@@ -2633,24 +2633,36 @@ async fn next_sync_test_block(
     SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![]).unwrap())
 }
 
-/// Commits five signed blocks with validator rotations at heights two and three.
+/// Adds a second validator at height two and raises the quorum to two at height three.
 async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig) {
     use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 
     let a = SigningKey::read_from_bytes(&[7; 32]).unwrap();
     let b = SigningKey::read_from_bytes(&[8; 32]).unwrap();
-    for (signer, next) in [(&a, &a), (&a, &b), (&b, &a), (&a, &a), (&a, &a)] {
-        let validators = ValidatorConfig::new(vec![next.public_key()], 1).unwrap();
+    let single = ValidatorConfig::new(vec![a.public_key()], 1).unwrap();
+    let validators = vec![a.public_key(), b.public_key()];
+    let one_of_two = ValidatorConfig::new(validators.clone(), 1).unwrap();
+    let two_of_two = ValidatorConfig::new(validators, 2).unwrap();
+    let a_only: &[_] = &[&a];
+    let both: &[_] = &[&a, &b];
+    for (signers, validators) in [
+        (a_only, single),
+        (a_only, one_of_two),
+        (a_only, two_of_two.clone()),
+        (both, two_of_two.clone()),
+        (both, two_of_two),
+    ] {
         let (header, body, _) =
             next_sync_test_block(store, config, Some(validators)).await.into_parts();
-        let signatures = BlockSignatures::new(vec![signer.sign(header.commitment())]).unwrap();
+        let signatures = signers.iter().map(|key| key.sign(header.commitment())).collect();
+        let signatures = BlockSignatures::new(signatures).unwrap();
         let block = SignedBlock::new(header, body, signatures).unwrap();
         store.writer.apply_block(block, None).await.unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn sync_chain_mmr_v2_verifies_consecutive_checkpoints_at_a_pinned_target() {
+async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     use miden_protocol::block::BlockHeader;
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
     use proto::miden::node::v1::{FinalityLevel, SyncChainMmrV2Request};
