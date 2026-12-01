@@ -68,6 +68,12 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
     type Output = v1::SyncChainMmrV2Response;
 
     fn decode(request: v1::SyncChainMmrV2Request) -> tonic::Result<Self::Input> {
+        v1::FinalityLevel::try_from(request.finality_level).map_err(|_| {
+            tonic::Status::invalid_argument(format!(
+                "unknown finality level {}",
+                request.finality_level
+            ))
+        })?;
         Ok(request)
     }
 

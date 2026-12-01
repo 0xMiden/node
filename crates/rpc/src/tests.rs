@@ -2676,7 +2676,7 @@ async fn sync_chain_mmr_v2_verifies_consecutive_checkpoints_at_a_pinned_target()
     mmr.add(genesis.commitment(), false).unwrap();
     for (start, end) in [(0, 2), (2, 3), (3, 5)] {
         let response = client
-            .sync_chain_mmr_v2(request(start, pinned, FinalityLevel::Committed))
+            .sync_chain_mmr_v2(request(start, pinned, FinalityLevel::Unspecified))
             .await
             .unwrap()
             .into_inner();
@@ -2741,6 +2741,7 @@ async fn sync_chain_mmr_v2_verifies_consecutive_checkpoints_at_a_pinned_target()
         }
     }
     for invalid in [
+        SyncChainMmrV2Request { finality_level: 99, ..Default::default() },
         request(2, Some(1), FinalityLevel::Committed),
         request(0, Some(1), FinalityLevel::Proven),
     ] {
