@@ -121,6 +121,15 @@ service NodeService {
     // Returns MMR delta needed to synchronize the chain MMR within the requested block range.
     rpc SyncChainMmr(SyncChainMmrRequest) returns (SyncChainMmrResponse) {}
 
+    // Returns a chain MMR checkpoint at the first validator configuration change after the
+    // starting height, or at the sync target if no configuration change occurs before it.
+    //
+    // The previous quorum signs the block that introduces the new configuration. After verifying
+    // a checkpoint, continue from its height using its validator configuration. When following
+    // the tip, stop when block_range.block_to equals chain_tip. When syncing to a fixed height,
+    // stop when block_range.block_to equals the requested target_height.
+    rpc SyncChainMmrV2(SyncChainMmrV2Request) returns (SyncChainMmrV2Response) {}
+
     // Streams committed blocks starting from the given block number (inclusive).
     //
     // Replays historical blocks first, then streams live blocks as they are committed.
@@ -763,6 +772,47 @@ message SyncChainMmrResponse {
     // the starting and target headers have different configuration commitments.
     // Verify its commitment against the target header.
     optional protocol_config.ProtocolConfig protocol_config = 5;
+}
+
+// Starts or continues chain MMR sync toward the selected tip or a caller-specified height.
+message SyncChainMmrV2Request {
+    // Block number from which to synchronize. Set this to the last block
+    // already present in the caller's MMR so the delta begins at the next block.
+    fixed32 current_client_block_height = 1;
+
+    // Selects the committed or proven tip. Defaults to committed.
+    FinalityLevel finality_level = 2;
+
+    // Omit to follow the selected tip on each call. To sync to a fixed height, pass that height
+    // on each call. It must be between current_client_block_height and the selected tip, inclusive.
+    optional fixed32 target_height = 3;
+}
+
+// Represents the result of syncing the chain MMR to the checkpoint block.
+message SyncChainMmrV2Response {
+    // Block range for which the MMR delta is returned. Ends at the checkpoint block.
+    BlockRange block_range = 1;
+
+    // Data needed to update the partial MMR from `request.current_client_block_height + 1` to
+    // the checkpoint block.
+    primitives.MmrDelta mmr_delta = 2;
+
+    // Block header for the checkpoint block.
+    blockchain.BlockHeader block_header = 3;
+
+    // Validator signatures for the checkpoint block under the validator configuration committed
+    // to by its parent block's header. For an advancing range, verify these signatures with the
+    // starting validator configuration. For an empty range, compare the checkpoint block header
+    // to the already trusted starting header. Genesis has no signatures.
+    repeated primitives.Signature block_signatures = 4;
+
+    // The checkpoint block's active protocol configuration. Included when the client starts at
+    // genesis or the starting and checkpoint block headers have different configuration
+    // commitments. Verify its commitment against the checkpoint block header.
+    optional protocol_config.ProtocolConfig protocol_config = 5;
+
+    // Height of the selected tip when this request was served, even if target_height is lower.
+    fixed32 chain_tip = 6;
 }
 
 // SYNC ACCOUNT STORAGE MAP

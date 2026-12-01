@@ -223,7 +223,8 @@ impl WriteWorker {
             block.transaction.count = num_transactions
         );
 
-        let previous_config_commitment = self.validate_block_header(header).await?;
+        let parent = self.validate_block_header(header).await?;
+        let validator_transition = parent.validator_config() != header.validator_config();
 
         let commitment = header.protocol_config_commitment();
         if let Some(config) = protocol_config.as_ref() {
@@ -241,7 +242,7 @@ impl WriteWorker {
         if stored.is_none() && protocol_config.is_none() {
             return Err(crate::errors::DatabaseError::ProtocolConfigNotFound(commitment).into());
         }
-        let activated_protocol_config = if previous_config_commitment == commitment {
+        let activated_protocol_config = if parent.protocol_config_commitment() == commitment {
             None
         } else {
             stored.or(protocol_config)
@@ -295,6 +296,7 @@ impl WriteWorker {
             .apply_block(
                 signed_block,
                 activated_protocol_config,
+                validator_transition,
                 notes,
                 precomputed_public_states,
                 new_account_ids,
@@ -463,7 +465,10 @@ impl WriteWorker {
     /// Consistency between the header and the block body is checked in
     /// [`Self::prepare_block_update`], where the hashing runs on the apply-block pool.
     #[instrument(err)]
-    async fn validate_block_header(&self, header: &BlockHeader) -> Result<Word, ApplyBlockError> {
+    async fn validate_block_header(
+        &self,
+        header: &BlockHeader,
+    ) -> Result<BlockHeader, ApplyBlockError> {
         let block_num = header.block_num();
 
         // Validate that the applied block is the next block in sequence.
@@ -484,7 +489,7 @@ impl WriteWorker {
             return Err(InvalidBlockError::NewBlockInvalidPrevCommitment.into());
         }
 
-        Ok(prev_block.protocol_config_commitment())
+        Ok(prev_block)
     }
 
     /// Computes nullifier and account tree mutations, validating roots against the block header.
@@ -777,6 +782,59 @@ mod tests {
                 .unwrap()
                 .start(CancellationToken::new());
         assert_eq!(state.validator_quorum(), 2);
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validator_transition_tracks_consecutive_rotations() {
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        let first = next_validator_config();
+        let second = ValidatorConfig::new(first.keys().to_vec(), 1).unwrap();
+        for validators in [Some(first.clone()), Some(second), Some(first), None] {
+            let block = empty_block_with_config(&state, &config, validators).await;
+            writer.apply_block(block, None).await.unwrap();
+        }
+        let view = state.view();
+        for (start, target, expected) in
+            [(0, 4, Some(1)), (1, 4, Some(2)), (2, 3, Some(3)), (3, 4, None)]
+        {
+            assert_eq!(
+                view.first_validator_transition(start.into(), target.into()).await.unwrap(),
+                expected.map(Into::into)
+            );
+        }
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_validator_transition_rolls_back_its_block() {
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        state
+            .db
+            .writer()
+            .write::<_, DatabaseError, _>("reject transition", |tx| {
+                tx.execute(
+                    "CREATE TRIGGER reject_transition AFTER INSERT ON validator_transitions
+                 BEGIN SELECT RAISE(ABORT, 'reject transition'); END",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        assert_matches!(
+            writer.apply_block(block, None).await,
+            Err(ApplyBlockError::DbUpdateTaskFailed(_))
+        );
+        assert_eq!(state.committed_tip(), 0.into());
+        let other = alternate_protocol_config();
+        let replacement = empty_block(&state, &other).await;
+        writer.apply_block(replacement, Some(other)).await.unwrap();
+        assert_eq!(
+            state.view().first_validator_transition(0.into(), 1.into()).await.unwrap(),
+            None
+        );
         writer.stop(task).await;
     }
 
