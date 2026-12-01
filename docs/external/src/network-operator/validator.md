@@ -300,15 +300,13 @@ a transaction that is not in a signed block.
 
 ### Issue a Decryption Share
 
-To open a record, collect decryption shares from a threshold of validators. Each validator stores its own ciphertext for
-a transaction, and a share over the ciphertext of one validator does not combine with a share over the ciphertext of
-another validator. Read the record from one validator, then send the `encrypted_record_key` of that record as
-`ciphertext`, with its `decryption_context`, to each validator. A validator therefore issues a share over a ciphertext
-that it does not store.
+Read the stored record from one validator. Send its `encrypted_record_key` as `ciphertext`, together with its
+`decryption_context`, to a threshold of distinct validators from the same key setup and epoch. Use the same record for
+every request because each share is bound to its ciphertext. Validators that missed the transaction can contribute
+shares.
 
-A validator issues a share only when the `decryption_context` names a transaction that it validated. Otherwise it
-returns `404`. It returns `400` when the context is not a canonical record context, or when the context names a key
-epoch other than the `--storage-key.epoch` of the validator.
+The endpoint returns `400` for a malformed context, a key epoch different from the validator's `--storage-key.epoch`, or
+a ciphertext that does not match the supplied context.
 
 ### Decrypt a Stored Record
 

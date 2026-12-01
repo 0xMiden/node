@@ -27,26 +27,11 @@ pub(super) async fn issue_decryption_share(
     let ciphertext = decode_hex("ciphertext", &request.ciphertext)?;
     let decryption_context = decode_hex("decryption_context", &request.decryption_context)?;
 
-    // Only issue shares over transactions this validator itself validated. The context is
-    // cryptographically bound to the ciphertext, so an attacker cannot smuggle an arbitrary
-    // ciphertext under a validated transaction's context; and because every validator in the quorum
-    // validated the transaction, cross-validator recovery (combining shares over one validator's
-    // ciphertext) keeps working.
     let context = PrivateRecordContext::try_from_bytes(&decryption_context)
         .map_err(|error| map_share_error(&error))?;
     // A share from this validator's key opens only records sealed under the same key epoch.
     if context.key_epoch() != service.operator_key.key_epoch() {
         return Err(map_share_error(&PrivateRecordError::KeyEpochMismatch));
-    }
-    let validated = service
-        .reader
-        .transaction_exists(context.transaction_id())
-        .await
-        .map_err(|error| ApiError::internal("failed to look up the transaction", &error))?;
-    if !validated {
-        return Err(ApiError::not_found(
-            "decryption context references a transaction this validator has not validated",
-        ));
     }
 
     let decryption_share = service
