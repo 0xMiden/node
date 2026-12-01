@@ -189,20 +189,16 @@ Pagination statistics:
   Average pages per run: 1.00
 ```
 
-#### get-account
+#### account-vault-and-map
 
-```text
-Average request latency: 937.969us
-P50 request latency: 688.332us
-P95 request latency: 932.549us
-P99 request latency: 1.119977ms
-P99.9 request latency: 42.992839ms
-GetAccount statistics:
-  Total runs: 10000
-  Storage map limit exceeded responses: 0
-  Average returned storage map entries: 64.00
-  Vault limit exceeded responses: 0
-  Average returned vault assets: 2.00
+Each iteration reads a public account’s full vault and one storage map from a single store snapshot. The timer includes
+SQLite reconstruction on a reverse-key cache miss. The earlier `get-account` benchmark also retrieved the account
+witness and header and converted the response to protobuf. Use a fresh baseline for this command.
+
+```sh
+cargo run --release --locked -p miden-node-stress-test -- \
+  benchmark-store --data-directory /tmp/miden-large-storage-map --iterations 100 \
+  account-vault-and-map
 ```
 
 ## License
