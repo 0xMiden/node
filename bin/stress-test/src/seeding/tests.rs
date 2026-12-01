@@ -4,6 +4,11 @@ use rand::rngs::StdRng;
 
 use super::*;
 
+#[test]
+fn reports_read_statistics_when_every_read_times_out() {
+    report_read_latencies(&[], 2, 1, std::time::Duration::from_secs(1));
+}
+
 fn benchmark_fungible_faucet_ids(vault_entries: usize) -> Vec<AccountId> {
     create_benchmark_faucets(vault_entries)
         .into_iter()
