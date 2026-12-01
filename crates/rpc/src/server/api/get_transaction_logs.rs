@@ -10,13 +10,13 @@ use miden_node_proto::generated::miden::node::v1::{
     GetTransactionLogsResponse as ProtoResponse,
 };
 use miden_node_proto::generated::server::miden_node_v1_node_service::GetTransactionLogs;
-use miden_node_tracing::{error, instrument};
+use miden_node_tracing::instrument;
 use tonic::codegen::http::Extensions;
 use tonic::metadata::MetadataMap;
 use tonic::{Code, Result as TonicResult, Status};
 
-use super::RpcService;
-use super::error_codes::{GetTransactionLogsErrorCode, internal_error};
+use super::error_codes::GetTransactionLogsErrorCode;
+use super::{RpcService, database_error_to_status};
 
 pub(super) const MAX_ACTIVE_REQUESTS: usize = 32;
 
@@ -53,10 +53,7 @@ impl GetTransactionLogs for RpcService {
                     .select_transaction_logs(request.native_account_id, request.transaction_id)
             })
             .await
-            .map_err(|err| {
-                error!(err, "Failed to read transaction logs");
-                internal_error("Failed to read transaction logs")
-            })?;
+            .map_err(|err| database_error_to_status(&err))?;
         result.ok_or_else(|| {
             Status::with_details(
                 Code::NotFound,

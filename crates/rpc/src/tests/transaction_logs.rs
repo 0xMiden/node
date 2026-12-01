@@ -64,7 +64,7 @@ async fn transaction_logs_are_queryable_over_grpc_by_native_account() {
     let error = client.get_transaction_logs(request.clone()).await.unwrap_err();
     assert_eq!(error.code(), Code::Internal);
     assert_eq!(error.details(), &[0]);
-    assert_eq!(error.message(), "Failed to read transaction logs");
+    assert_eq!(error.message(), "database error");
     Connection::open(&db_path)
         .unwrap()
         .execute("ALTER TABLE unavailable_transaction_logs RENAME TO transaction_logs", [])
