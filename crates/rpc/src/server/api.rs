@@ -153,6 +153,8 @@ const NETWORK_TX_AUTH_HEADER_NAME: &str = "x-miden-network-tx-auth";
 // RPC SERVICE
 // ================================================================================================
 
+use get_transaction_encryption_key::cache::EncryptionKeyCache;
+
 pub struct RpcService {
     state: Arc<State>,
     backend: RpcBackend,
@@ -160,7 +162,7 @@ pub struct RpcService {
     network_tx_auth: Option<NetworkTxAuth>,
     genesis_commitment: Option<Word>,
     block_header_cache: LruCache<BlockNumber, BlockHeader>,
-    encryption_key_cache: get_transaction_encryption_key::cache::EncryptionKeyCache,
+    encryption_key_cache: EncryptionKeyCache,
     upstream_status: status::UpstreamStatusCache,
 }
 
@@ -179,7 +181,7 @@ impl RpcService {
             network_tx_auth,
             genesis_commitment: None,
             block_header_cache: LruCache::new(commitment_cache_capacity),
-            encryption_key_cache: Default::default(),
+            encryption_key_cache: EncryptionKeyCache::default(),
             upstream_status: status::UpstreamStatusCache::default(),
         }
     }
@@ -189,8 +191,7 @@ impl RpcService {
         interval: std::time::Duration,
         timeout: std::time::Duration,
     ) {
-        self.encryption_key_cache =
-            get_transaction_encryption_key::cache::EncryptionKeyCache::new(interval, timeout);
+        self.encryption_key_cache = EncryptionKeyCache::new(interval, timeout);
     }
 
     /// Sets the genesis commitment, returning an error if it is already set.

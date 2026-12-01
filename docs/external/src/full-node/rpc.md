@@ -15,12 +15,21 @@ Read queries are served from the full node's local state. This includes account,
 
 Two endpoints are exceptions because they depend on state that is not replicated. The network-note debugging endpoint,
 `GetNetworkNoteStatus`, depends on NTX builder state, so full nodes forward it to the configured upstream RPC source.
-`GetTransactionEncryptionKey` depends on a validator: full nodes with a validator connected forward it there, and full
-nodes without one forward it to the upstream RPC source. Responses are cached briefly, since every submitting client
-must fetch the key first and a validator's answer does not change while it is running.
 
-Because sealing transaction inputs is mandatory, this endpoint is on the critical path for submission: a full node that
-cannot reach a validator or its upstream source can no longer serve submitting clients at all, not merely the key query.
+### Transaction encryption keys
+
+Clients use `GetTransactionEncryptionKey` to seal transaction inputs. Full nodes without validator connections forward
+this lookup to their upstream RPC. Sequencers and validator-connected full nodes cache the signed response for 60
+seconds by default. The first request after expiry queries the configured validators concurrently. One reachable
+validator with an eligible, trusted attestation is sufficient. Set `--rpc.transaction-encryption-key-refresh-interval`
+or `MIDEN_NODE_RPC_TRANSACTION_ENCRYPTION_KEY_REFRESH_INTERVAL` to change the interval. Use `0s` to refresh on every
+request.
+
+When the committed tip reaches an announced rotation height, the RPC needs a validator to serve the announced key as
+current. If a refresh returns `UNAVAILABLE`, check validator connectivity and confirm that the validators serve the
+expected key for this network and height. The next request retries. If the RPC was idle across multiple rotations and
+every validator has already retired the announced replacement, confirm the current key with the validator operators
+before restarting the affected RPC process. Its first lookup then verifies a new attestation against the local chain.
 
 ## Account Registration
 

@@ -98,12 +98,12 @@ async fn lookup(rpc: &RpcService) -> tonic::Result<proto::submission::Transactio
     .map(|response| response.into_inner().key.unwrap())
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encryption_key_discovers_and_preserves_a_new_announcement() {
-    let store = TestStore::start().await;
+    let mut store = TestStore::start().await;
     let genesis = store.genesis_commitment();
     let original = signed_key_at(genesis, 7, 1, None);
-    let announced = signed_key_at(genesis, 7, 1, Some((2, 42)));
+    let announced = signed_key_at(genesis, 7, 1, Some((2, 1)));
     let (tx, keys) = tokio::sync::watch::channel(Some(original.clone()));
     let (validator, _, _, _server) = start_key_validator(keys, None).await;
     let mut rpc = full_node(&store, vec![validator]);
@@ -111,10 +111,16 @@ async fn encryption_key_discovers_and_preserves_a_new_announcement() {
     assert_eq!(lookup(&rpc).await.unwrap(), original);
     tx.send_replace(Some(announced.clone()));
     assert_eq!(lookup(&rpc).await.unwrap(), announced);
-    tx.send_replace(Some(original));
+    tx.send_replace(Some(original.clone()));
     assert_eq!(lookup(&rpc).await.unwrap_err().code(), tonic::Code::Unavailable);
     tx.send_replace(Some(announced.clone()));
     assert_eq!(lookup(&rpc).await.unwrap(), announced);
+    advance_tip(&mut store, 7, 7).await;
+    let replacement = signed_key_at(genesis, 7, 2, None);
+    tx.send_replace(Some(replacement.clone()));
+    assert_eq!(lookup(&rpc).await.unwrap(), replacement);
+    tx.send_replace(Some(original));
+    assert_eq!(lookup(&rpc).await.unwrap_err().code(), tonic::Code::Unavailable);
 }
 
 #[tokio::test]
@@ -134,4 +140,34 @@ async fn encryption_key_skips_past_activation_on_cold_lookup() {
         tx.send_replace(Some(expected.clone()));
     });
     assert_eq!(result.unwrap(), expected);
+}
+
+pub(crate) async fn service_after_signer_change()
+-> (RpcService, proto::submission::TransactionEncryptionKey, ValidatorConfig) {
+    let mut store = TestStore::start().await;
+    let stale = signed_key_at(store.genesis_commitment(), 7, 1, None);
+    let validators = store
+        .state
+        .view()
+        .get_block_header(None, false)
+        .await
+        .unwrap()
+        .0
+        .unwrap()
+        .validator_config()
+        .clone();
+    advance_tip(&mut store, 7, 8).await;
+    (full_node(&store, vec![dummy_client()]), stale, validators)
+}
+
+#[tokio::test]
+async fn stalled_encryption_key_refresh_returns_unavailable_on_public_rpc() {
+    let (_tx, keys) = tokio::sync::watch::channel(None);
+    let (validator, _, _, _server) = start_key_validator(keys, None).await;
+    let options = GrpcOptions {
+        request_timeout: Duration::from_millis(250),
+        ..GrpcOptions::test()
+    };
+    let (mut client, _, _store, _rpc) = start_rpc_with_validator(false, options, validator).await;
+    assert_eq!(get(&mut client).await.unwrap_err().code(), tonic::Code::Unavailable);
 }

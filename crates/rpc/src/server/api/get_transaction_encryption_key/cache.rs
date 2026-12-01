@@ -69,11 +69,12 @@ impl Default for EncryptionKeyCache {
 }
 
 impl EncryptionKeyCache {
-    pub(in crate::server) fn new(interval: Duration, timeout: Duration) -> Self {
+    pub(in crate::server) fn new(interval: Duration, request_timeout: Duration) -> Self {
         Self {
             state: Mutex::default(),
             interval,
-            timeout,
+            // Leave time in the public request budget for reading the tip and returning the status.
+            timeout: request_timeout.saturating_sub(request_timeout / 4),
         }
     }
 
@@ -206,6 +207,21 @@ mod tests {
         let status = cache.get_or_refresh(|_| true, |_| std::future::pending()).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::Unavailable);
         cache.get_or_refresh(|_| true, |_| async { Ok(key()) }).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_encryption_key_refresh_leaves_time_to_send_its_status() {
+        let request_timeout = Duration::from_secs(2);
+        let cache = EncryptionKeyCache::new(Duration::ZERO, request_timeout);
+        let status = tokio::time::timeout(request_timeout, async {
+            // The public deadline starts before the handler reads the committed header.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cache.get_or_refresh(|_| true, |_| std::future::pending()).await
+        })
+        .await
+        .expect("the handler should finish before the transport deadline")
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
     }
 
     #[tokio::test]

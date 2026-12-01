@@ -82,10 +82,12 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
                 .await?;
             // A waiter may resume after the chain has advanced past the lookup's trust state.
             let latest = self.state.committed_tip();
-            if latest == tip
-                || (entry.is_current(genesis, &self.get_block_header(latest).await?)
-                    && latest == self.state.committed_tip())
-            {
+            let latest_header = if latest == tip {
+                header
+            } else {
+                self.get_block_header(latest).await?
+            };
+            if entry.is_current(genesis, &latest_header) && latest == self.state.committed_tip() {
                 return Ok(entry.response);
             }
         }
@@ -148,10 +150,11 @@ impl RpcService {
                     genesis,
                     header.validator_config().keys(),
                 );
+                let attested = key.clone().verify_with(trusted).is_ok();
                 if height != self.state.committed_tip() {
                     continue;
                 }
-                if key.clone().verify_with(trusted).is_ok() {
+                if attested {
                     return Ok(AttestedKey {
                         response: key,
                         validators: header.validator_config().clone(),
@@ -172,4 +175,34 @@ fn with_accept<T>(message: T, accept: Option<AsciiMetadataValue>) -> Request<T> 
         request.metadata_mut().insert(http::header::ACCEPT.as_str(), accept);
     }
     request
+}
+
+#[cfg(test)]
+mod tests {
+    use proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn encryption_key_waiter_rechecks_a_refresh_from_before_its_tip() {
+        let (rpc, response, validators) =
+            crate::tests::encryption_key::service_after_signer_change().await;
+        rpc.get_block_header(rpc.state.committed_tip()).await.unwrap();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut earlier = Box::pin(rpc.encryption_key_cache.get_or_refresh(
+            |_| false,
+            |_| async {
+                gate.await.unwrap();
+                Ok(AttestedKey { response, validators })
+            },
+        ));
+        assert!(futures::poll!(&mut earlier).is_pending());
+        let metadata = tonic::metadata::MetadataMap::new();
+        let extensions = http::Extensions::new();
+        let mut waiter = Box::pin(rpc.handle((), &metadata, &extensions));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        release.send(()).unwrap();
+        earlier.await.unwrap();
+        assert_eq!(waiter.await.unwrap_err().code(), tonic::Code::Unavailable);
+    }
 }
