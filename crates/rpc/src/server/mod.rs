@@ -142,9 +142,8 @@ impl RpcBackend {
 
 /// A non-empty set of validator clients.
 ///
-/// Every submission is re-executed through every validator, and state shared by the validator set
-/// (such as the transaction encryption key) can be served by any single member, so an empty set is
-/// rejected at construction.
+/// Submissions are sent to every validator and require a quorum of acknowledgements. Shared
+/// state, such as the transaction encryption key, can be served by any member.
 #[derive(Clone, Debug)]
 pub struct ValidatorClients(Vec<ValidatorClient>);
 
@@ -171,7 +170,7 @@ impl ValidatorClients {
 
 /// Validator and sequencer clients for the full-node pre-authenticated submission path.
 ///
-/// The two are only meaningful together: submissions are re-executed through every validator and
+/// The two are only meaningful together: submissions are re-executed by a validator quorum and
 /// the authenticated result is submitted to the sequencer's internal API, so a full node is
 /// configured with both or neither.
 #[derive(Clone, Debug)]

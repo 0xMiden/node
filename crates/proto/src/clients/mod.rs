@@ -37,7 +37,6 @@ use http::header::ACCEPT;
 use miden_node_tracing::grpc::OtelInterceptor;
 use miden_node_tracing::{debug, info, warn};
 use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
-use miden_node_utils::retry::RetryableGrpc;
 use miden_protocol::Word;
 use miden_protocol::batch::ProposedBatch;
 use tonic::metadata::AsciiMetadataValue;
@@ -56,9 +55,11 @@ pub use channel::RecoveringChannel;
 
 mod foreign_account;
 mod usdcx_faucet;
+mod validator;
 
 pub use foreign_account::ForeignAccount;
 pub use usdcx_faucet::UsdcxFaucet;
+pub use validator::ValidatorClientError;
 
 #[derive(Clone)]
 pub struct Interceptor {
@@ -197,7 +198,6 @@ mod tests {
 // ================================================================================================
 
 type InterceptedChannel = InterceptedService<Channel, Interceptor>;
-type GeneratedProvenTransaction = generated::submission::ProvenTransactionSubmission;
 type SealedTransactionInputs = generated::submission::SealedTransactionInputs;
 
 /// Per-clone request configuration sharing one recoverable connection with other clones.
@@ -259,6 +259,9 @@ pub trait GrpcClient {
     #[must_use]
     fn with_timeout(self, timeout: Duration) -> Self;
 
+    /// Returns this client's per-request timeout.
+    fn request_timeout(&self) -> Duration;
+
     /// Sets the maximum encoded size of a received response or stream item.
     #[must_use]
     fn max_decoding_message_size(self, limit: usize) -> Self;
@@ -280,6 +283,9 @@ macro_rules! grpc_client {
                 self.0.timeout = timeout;
                 self
             }
+            fn request_timeout(&self) -> std::time::Duration {
+                self.0.timeout
+            }
             fn max_decoding_message_size(mut self, limit: usize) -> Self {
                 self.0.max_decoding_message_size = limit;
                 self
@@ -287,6 +293,11 @@ macro_rules! grpc_client {
         }
 
         impl $name {
+            /// Returns the endpoint label used in connection diagnostics.
+            pub fn endpoint(&self) -> &str {
+                self.0.channel.endpoint()
+            }
+
             $(
                 $(#[$doc])*
                 pub async fn $method(&mut self, request: impl tonic::IntoRequest<$request>)
@@ -638,8 +649,8 @@ impl Builder<WantsConnection> {
 }
 
 impl ValidatorClient {
-    /// Submits each transaction in the batch to the validator for re-execution, retrying transient
-    /// failures for each transaction independently with a fresh request budget per attempt.
+    /// Submits each transaction in the batch to the validator for re-execution. Each transaction
+    /// has its own retry deadline; a failed transaction stops submission to this validator.
     ///
     /// # Errors
     ///
@@ -655,21 +666,7 @@ impl ValidatorClient {
             ));
         }
         for (tx, inputs) in proposed_batch.transactions().iter().zip(sealed_transaction_inputs) {
-            let proven_tx = GeneratedProvenTransaction {
-                transaction: Some(tx.as_ref().into()),
-                sealed_transaction_inputs: Some(inputs.clone()),
-            };
-            (|| async {
-                self.clone()
-                    .submit_proven_transaction(
-                        crate::generated::miden::validator::v1::SubmitProvenTransactionRequest {
-                            submission: Some(proven_tx.clone()),
-                        },
-                    )
-                    .await
-            })
-            .retry_transient()
-            .await?;
+            self.submit_transaction(tx.as_ref(), inputs).await?;
         }
         Ok(())
     }

@@ -145,7 +145,12 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
-                submit_tx_to_validators(validators.as_slice(), &request).await?;
+                submit_tx_to_validators(
+                    validators.as_slice(),
+                    &request,
+                    self.state.validator_quorum(),
+                )
+                .await?;
                 block_producer
                     .submit_proven_tx(rebuilt_tx)
                     .await
@@ -191,7 +196,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
 impl RpcService {
     /// Pre-authenticated transaction submission path for a single transaction.
     ///
-    /// Re-executes the transaction via every validator, authenticates it against the local
+    /// Requires a validator quorum to re-execute the transaction, authenticates it against the local
     /// (replica) store, then submits the authenticated transaction to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_to_sequencer(
@@ -206,8 +211,7 @@ impl RpcService {
         let authenticated_tx = TransactionCandidate::new_unchecked(rebuilt_tx.into(), tx_inputs)
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
-        // Submit to every validator.
-        submit_tx_to_validators(validators, &request).await?;
+        submit_tx_to_validators(validators, &request, self.state.validator_quorum()).await?;
 
         // Submit to sequencer.
         let mut sequencer = sequencer;

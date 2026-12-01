@@ -214,6 +214,7 @@ impl WriteWorker {
 
         let block_num = header.block_num();
         let block_commitment = header.commitment();
+        let validator_quorum = header.validator_config().quorum();
         let num_transactions = body.transactions().as_slice().len();
 
         miden_span_record!(
@@ -311,6 +312,7 @@ impl WriteWorker {
             nullifier_tree_update,
             account_tree_update,
             account_forest_update,
+            validator_quorum,
         );
 
         // Atomically publish the new state. Readers that call `snapshot()` after this point will
@@ -422,6 +424,7 @@ impl WriteWorker {
         nullifier_tree_update: NullifierMutationSet,
         account_tree_update: AccountMutationSet,
         account_forest_update: PreparedAccountStateForestBlockUpdate<AccountStateForestBackend>,
+        validator_quorum: u16,
     ) -> Arc<StateSnapshot> {
         let apply_pool = Arc::clone(&self.apply_pool);
         run_on_pool(&apply_pool, || {
@@ -450,6 +453,7 @@ impl WriteWorker {
                 self.blockchain.clone(),
                 self.account_tree.reader(),
                 self.forest.reader().expect("forest snapshot creation should not fail"),
+                validator_quorum,
             ))
         })
     }
@@ -741,6 +745,39 @@ mod tests {
     // to exercise a quorum transition with the current protocol library.
     fn next_validator_config() -> ValidatorConfig {
         ValidatorConfig::new((0..2).map(|_| random_secret_key().public_key()).collect(), 2).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validator_quorum_tracks_commits_and_survives_restart() {
+        let (dir, state, mut writer, task, config) = start_store().await;
+        assert_eq!(state.validator_quorum(), 1);
+
+        let invalid = empty_block_with_config(
+            &state,
+            &alternate_protocol_config(),
+            Some(next_validator_config()),
+        )
+        .await;
+        assert!(writer.apply_block(invalid, None).await.is_err());
+        assert_eq!(state.validator_quorum(), 1);
+
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        writer.apply_block(block, None).await.unwrap();
+        assert_eq!(state.validator_quorum(), 2);
+
+        let block = empty_block(&state, &config).await;
+        writer.apply_block(block, None).await.unwrap();
+        assert_eq!(state.validator_quorum(), 2);
+        writer.stop(task).await;
+        drop(state);
+
+        let (state, writer, _proof_writer, task) =
+            State::load(dir.path(), StorageOptions::default())
+                .await
+                .unwrap()
+                .start(CancellationToken::new());
+        assert_eq!(state.validator_quorum(), 2);
+        writer.stop(task).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
