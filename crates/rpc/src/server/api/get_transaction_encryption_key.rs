@@ -1,8 +1,11 @@
+use cache::{AttestedKey, RotationHistory};
 use futures::stream::{FuturesUnordered, StreamExt};
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_proto::{VerifyWith, generated as proto};
 use miden_node_tracing::{debug, instrument};
+use miden_protocol::Word;
+use miden_protocol::block::BlockHeader;
 use tonic::metadata::AsciiMetadataValue;
 
 use super::{Request, RpcBackend, RpcService};
@@ -57,12 +60,57 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
                         });
                 },
             };
-        self.encryption_key_cache
-            .get_or_refresh(
-                |_| true,
-                |_| self.fetch_encryption_key(validators.as_slice(), original_accept_header),
-            )
-            .await
+        let genesis = self
+            .genesis_commitment
+            .ok_or_else(|| tonic::Status::internal("missing genesis commitment"))?;
+        loop {
+            let tip = self.state.committed_tip();
+            let header = self.get_block_header(tip).await?;
+            let entry = self
+                .encryption_key_cache
+                .get_or_refresh(
+                    |entry| entry.is_current(genesis, &header),
+                    |history| {
+                        self.fetch_encryption_key(
+                            validators.as_slice(),
+                            original_accept_header.clone(),
+                            genesis,
+                            history,
+                        )
+                    },
+                )
+                .await?;
+            // A waiter may resume after the chain has advanced past the lookup's trust state.
+            let latest = self.state.committed_tip();
+            if latest == tip
+                || (entry.is_current(genesis, &self.get_block_header(latest).await?)
+                    && latest == self.state.committed_tip())
+            {
+                return Ok(entry.response);
+            }
+        }
+    }
+}
+
+impl AttestedKey {
+    fn is_current(&self, genesis: Word, header: &BlockHeader) -> bool {
+        if self
+            .response
+            .next_key
+            .as_ref()
+            .is_some_and(|next| header.block_num().as_u32() >= next.rotation_block_num)
+        {
+            return false;
+        }
+        self.validators == *header.validator_config()
+            || self
+                .response
+                .clone()
+                .verify_with(TrustedTransactionEncryptionState::new(
+                    genesis,
+                    header.validator_config().keys(),
+                ))
+                .is_ok()
     }
 }
 
@@ -71,10 +119,9 @@ impl RpcService {
         &self,
         validators: &[ValidatorClient],
         accept: Option<AsciiMetadataValue>,
-    ) -> tonic::Result<proto::submission::TransactionEncryptionKey> {
-        let genesis = self
-            .genesis_commitment
-            .ok_or_else(|| tonic::Status::internal("missing genesis commitment"))?;
+        genesis: Word,
+        history: RotationHistory,
+    ) -> tonic::Result<AttestedKey> {
         let mut requests: FuturesUnordered<_> = validators
             .iter()
             .cloned()
@@ -91,11 +138,26 @@ impl RpcService {
             let Some(key) = response.ok().and_then(|response| response.into_inner().key) else {
                 continue;
             };
-            let header = self.get_block_header(self.state.committed_tip()).await?;
-            let trusted =
-                TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
-            if key.clone().verify_with(trusted).is_ok() {
-                return Ok(key);
+            loop {
+                let height = self.state.committed_tip();
+                if !history.permits(&key, height.as_u32()) {
+                    break;
+                }
+                let header = self.get_block_header(height).await?;
+                let trusted = TrustedTransactionEncryptionState::new(
+                    genesis,
+                    header.validator_config().keys(),
+                );
+                if height != self.state.committed_tip() {
+                    continue;
+                }
+                if key.clone().verify_with(trusted).is_ok() {
+                    return Ok(AttestedKey {
+                        response: key,
+                        validators: header.validator_config().clone(),
+                    });
+                }
+                break;
             }
         }
         Err(tonic::Status::unavailable(
