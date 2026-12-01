@@ -152,7 +152,7 @@ fn print_inclusion_summary(inclusion: &InclusionResult) {
         first_block.block_num, last_block.block_num,
     );
 
-    // Derive the block interval from consecutive scanned timestamps.
+    // Derive the block interval from the scan span.
     let Some(block_interval) = inclusion.derived_block_interval() else {
         println!(
             "  block interval: could not derive from {} scanned block(s) \
@@ -165,8 +165,10 @@ fn print_inclusion_summary(inclusion: &InclusionResult) {
     };
 
     println!(
-        "  derived block interval = {} (from {} scanned blocks, span = {}s)",
+        "  derived block interval = {} (heights {}..={}, {} headers read, {}s elapsed)",
         format_duration_secs(block_interval),
+        inclusion.scanned_first_block,
+        inclusion.scanned_last_block,
         inclusion.scanned_block_count,
         inclusion.scanned_last_ts - inclusion.scanned_first_ts,
     );
