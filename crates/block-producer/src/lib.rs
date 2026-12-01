@@ -90,7 +90,7 @@ pub const DEFAULT_BLOCK_INTERVAL: Duration = Duration::from_secs(3);
 pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The default timeout for a validator operation, including retries.
-pub const DEFAULT_VALIDATOR_TIMEOUT: Duration = Duration::from_millis(500);
+pub const DEFAULT_VALIDATOR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The default transaction capacity of the mempool.
 ///

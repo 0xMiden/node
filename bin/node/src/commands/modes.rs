@@ -253,7 +253,8 @@ pub struct SequencerExternalServiceOptions {
 
     /// Total timeout for a validator operation, including retries.
     ///
-    /// Block signing waits for every validator to respond or reach this deadline.
+    /// Individual attempts are limited to 500 ms. Block signing waits for every validator to
+    /// respond or reach the overall deadline.
     #[arg(
         long = "validator.timeout",
         env = "MIDEN_NODE_VALIDATOR_TIMEOUT",

@@ -48,13 +48,13 @@ async fn validator_retries_stop_at_the_overall_deadline() {
     });
     let client = ValidatorClient::new(
         url,
-        Duration::from_millis(500),
+        Duration::from_millis(1200),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     )
     .unwrap();
 
     let error = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(2),
         client.submit_transaction(&transaction(), &SealedTransactionInputs::default()),
     )
     .await
@@ -108,7 +108,7 @@ async fn signature_retries_stop_at_each_validator_deadline() {
         .map(|url| {
             ValidatorClient::new(
                 url,
-                Duration::from_millis(500),
+                Duration::from_millis(1200),
                 miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
             )
             .unwrap()
@@ -131,7 +131,7 @@ async fn signature_retries_stop_at_each_validator_deadline() {
         protocol_config: Some(test_protocol_config()),
     };
     let responses = tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(2),
         futures::future::join_all(clients.iter().map(async |client| {
             (client.endpoint(), client.request_block_signature(&request).await)
         })),

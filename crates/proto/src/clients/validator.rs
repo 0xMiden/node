@@ -19,6 +19,9 @@ use crate::{DecodeMessageExt, SignBlockRequest, VerifyWith, generated as proto};
 #[cfg(test)]
 mod tests;
 
+/// Maximum duration of one validator request before retrying.
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// A transport or decoding failure while requesting a validator's block signature.
 #[derive(Debug, Error)]
 pub enum ValidatorClientError {
@@ -140,15 +143,15 @@ impl ValidatorClient {
 
     /// Bounds each attempt and the complete retry loop, including backoff.
     ///
-    /// An attempt gets half the total budget, leaving time to recover from a stalled connection.
-    /// Only transport failures, unavailability, and expired request deadlines are retried.
+    /// Each attempt gets at most 500 ms. Only transport failures, unavailability, and expired
+    /// request deadlines are retried.
     async fn retry_request<T, F, Fut>(&self, mut request: F) -> Result<T, tonic::Status>
     where
         F: FnMut(Self) -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
         let timeout = self.request_timeout();
-        let client = self.clone().with_timeout((timeout / 2).max(Duration::from_nanos(1)));
+        let client = self.clone().with_timeout(timeout.min(REQUEST_TIMEOUT));
         let retries = (|| request(client.clone()))
             .retry(retry::exponential(Duration::from_millis(10), Duration::from_millis(100)))
             .when(|error| {
