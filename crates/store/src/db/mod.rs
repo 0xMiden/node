@@ -48,7 +48,7 @@ pub use crate::db::queries::{
 };
 use crate::errors::DatabaseError;
 use crate::genesis::GenesisBlock;
-use crate::state::ScopedBlockNum;
+use crate::state::{ScopedBlockNum, ScopedBlockRange};
 
 const STORAGE_MAP_VALUE_PER_ROW_BYTES: usize =
     2 * size_of::<Word>() + size_of::<u32>() + size_of::<u8>();
@@ -299,6 +299,23 @@ impl Db {
             .await
     }
 
+    /// Returns the earliest validator rotation after the start and through the end of the range.
+    pub(crate) async fn first_validator_transition(
+        &self,
+        range: ScopedBlockRange,
+    ) -> Result<Option<BlockNumber>> {
+        self.reader
+            .read("first validator transition", move |tx| {
+                let rows = tx.query(
+                    include_str!("queries/select_first_validator_transition.sql"),
+                    &[&range.start(), &range.end()],
+                    |row| row.get::<BlockNumber>(0),
+                )?;
+                Ok(rows.into_iter().next())
+            })
+            .await
+    }
+
     /// Applies all pending migrations to an existing DB.
     #[instrument]
     pub fn migrate(database_filepath: impl AsRef<Path>) -> Result<(), DatabaseError> {
@@ -536,6 +553,7 @@ impl Db {
         &self,
         signed_block: SignedBlock,
         activated_protocol_config: Option<ProtocolConfig>,
+        validator_transition: bool,
         notes: Vec<(NoteRecord, Option<Nullifier>)>,
         precomputed_public_states: PrecomputedPublicAccountStates,
         new_account_ids: BTreeSet<AccountId>,
@@ -558,6 +576,12 @@ impl Db {
                     &precomputed_public_states,
                     &new_account_ids,
                 )?;
+                if validator_transition {
+                    tx.execute(
+                        "INSERT INTO validator_transitions (block_num) VALUES (?1)",
+                        &[&signed_block.header().block_num()],
+                    )?;
+                }
                 queries::prune_history(tx, prune_tip)?;
                 Ok(())
             })

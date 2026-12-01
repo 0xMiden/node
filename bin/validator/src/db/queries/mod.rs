@@ -64,3 +64,6 @@ pub use load_block_backup::load_block_backup;
 
 mod prune_proving_inputs;
 pub use prune_proving_inputs::prune_proving_inputs;
+
+mod record_signed_height;
+pub use record_signed_height::record_signed_height;

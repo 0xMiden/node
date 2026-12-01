@@ -315,6 +315,12 @@ unused_rpc!(
     proto::miden::node::v1::SyncChainMmrRequest,
     proto::miden::node::v1::SyncChainMmrResponse
 );
+
+unused_rpc!(
+    SyncChainMmrV2,
+    proto::miden::node::v1::SyncChainMmrV2Request,
+    proto::miden::node::v1::SyncChainMmrV2Response
+);
 unused_rpc!(
     RegisterAccount,
     proto::miden::node::v1::RegisterAccountRequest,

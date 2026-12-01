@@ -12,6 +12,7 @@ x-validator: &validator
     - miden-validator
     - start
     - --listen=0.0.0.0:50101
+    - --recovery.url=http://sequencer:57291
     - --admin.listen=0.0.0.0:50102
 
 services:

@@ -5,11 +5,12 @@ use std::ops::Deref;
 
 use miden_node_db::sqlite::{ReadTx, WriteTx};
 
+mod import_block;
 mod pending_validator_quorum;
 mod select_chain_state;
 mod select_chain_tip;
 mod select_chain_tip_height;
-mod upsert_signed_block;
+mod upsert_block;
 
 /// Read queries against one database snapshot.
 pub(crate) struct ReadTransaction<'tx> {

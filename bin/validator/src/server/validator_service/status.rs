@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use miden_node_proto::generated as grpc;
 
-use super::ValidatorService;
+use super::{SigningPause, StatusResultExt, ValidatorService};
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::Status for ValidatorService {
@@ -13,21 +13,24 @@ impl grpc::server::miden_validator_v1_validator_service::Status for ValidatorSer
         &self,
         _request: tonic::Request<grpc::miden::validator::v1::StatusRequest>,
     ) -> tonic::Result<grpc::miden::validator::v1::StatusResponse> {
-        // Unlike the other RPCs, status stays available during a backup so operators can observe
-        // the validator. A failed read means a backup subscription holds the exclusive lock.
-        let status = match self.serve_lock.try_read() {
-            Ok(_guard) => "OK",
-            Err(_) => "BACKUP",
+        let status = match *self.signing_pause.borrow() {
+            Some(SigningPause::Backup) => "BACKUP",
+            Some(SigningPause::Recovery) => "RECOVERING",
+            None => "OK",
         };
 
-        let chain_tip = self.committed_height().await?;
+        let (chain_tip, signed_blocks_count) = self
+            .db
+            .read("signing_progress", |tx| tx.signing_progress())
+            .await
+            .or_internal("failed to read signing progress")?
+            .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;
         Ok(grpc::miden::validator::v1::StatusResponse {
             version: env!("CARGO_PKG_VERSION").to_string(),
             status: status.to_string(),
             chain_tip,
             validated_transactions_count: self.validated_transactions_count.load(Ordering::Relaxed),
-            // Genesis occupies height zero and counts as the first block.
-            signed_blocks_count: u64::from(chain_tip) + 1,
+            signed_blocks_count,
         })
     }
 

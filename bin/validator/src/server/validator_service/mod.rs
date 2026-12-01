@@ -8,7 +8,7 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::crypto::utils::Serializable;
 use miden_protocol::transaction::TransactionId;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, watch};
 
 use crate::db::ValidatorDbWriter;
 use crate::metrics::InitialMetrics;
@@ -25,6 +25,7 @@ mod tests;
 mod block_subscription;
 mod block_validation;
 mod get_transaction_encryption_key;
+mod recovery;
 mod sign_block;
 mod status;
 mod submit_proven_transaction;
@@ -92,10 +93,40 @@ impl<T, E: miden_node_tracing::ErrorReport> StatusResultExt<T> for Result<T, E> 
 // VALIDATOR SERVICE
 // ================================================================================
 
+#[derive(Clone, Copy)]
+enum SigningPause {
+    Backup,
+    Recovery,
+}
+
+impl SigningPause {
+    fn error(self) -> tonic::Status {
+        match self {
+            Self::Backup => {
+                tonic::Status::resource_exhausted("validator is busy streaming a backup")
+            },
+            Self::Recovery => tonic::Status::unavailable("validator is recovering"),
+        }
+    }
+}
+
+/// Clears the published pause before releasing the signing lock, including on cancellation.
+struct SigningPauseGuard {
+    pause: watch::Sender<Option<SigningPause>>,
+    _lock: OwnedMutexGuard<()>,
+}
+
+impl Drop for SigningPauseGuard {
+    fn drop(&mut self) {
+        self.pause.send_replace(None);
+    }
+}
+
 /// The underlying implementation of the gRPC validator server.
 ///
 /// Implements the gRPC API for the validator.
 pub(crate) struct ValidatorService {
+    recovery: Option<recovery::Recovery>,
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
@@ -112,14 +143,10 @@ pub(crate) struct ValidatorService {
     /// Signature by this validator's own signing key over the encryption key attestation
     /// commitment, computed once at construction.
     encryption_key_attestation: Signature,
-    /// Enforces mutual exclusion between backup block subscriptions and all other RPCs. Regular
-    /// RPCs take the read side (any number may run concurrently); a backup subscription takes the
-    /// exclusive write side for its entire lifetime. Acquired with `try_*` on both sides so that a
-    /// conflicting request fails fast with `resource_exhausted` rather than blocking.
-    serve_lock: Arc<tokio::sync::RwLock<()>>,
-    /// Held from block validation through commit. The admin API takes the same lock to register or
-    /// cancel a pending validator configuration.
+    /// Serializes block signing, catch-up, backup streams, and admin quorum updates.
     signing_lock: Arc<Mutex<()>>,
+    /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
+    signing_pause: watch::Sender<Option<SigningPause>>,
     /// Bounds concurrently executing transaction validations. Proof verification and re-execution
     /// each pin a CPU on the blocking pool, and unbounded concurrency saturates every core,
     /// starving the async runtime — and with it `sign_block` — of CPU time. A delayed block
@@ -133,6 +160,14 @@ pub(crate) struct ValidatorService {
 }
 
 impl ValidatorService {
+    fn pause_signing(&self, reason: SigningPause, lock: OwnedMutexGuard<()>) -> SigningPauseGuard {
+        self.signing_pause.send_replace(Some(reason));
+        SigningPauseGuard {
+            pause: self.signing_pause.clone(),
+            _lock: lock,
+        }
+    }
+
     /// Reads the committed height of the bootstrapped validator database.
     async fn committed_height(&self) -> tonic::Result<u32> {
         self.db
@@ -186,6 +221,7 @@ impl ValidatorService {
             .await
             .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
         Ok(Self {
+            recovery: None,
             signer,
             decrypter,
             genesis_commitment,
@@ -193,7 +229,7 @@ impl ValidatorService {
             private_record_chain_id,
             encryption_key_info,
             encryption_key_attestation,
-            serve_lock: Arc::new(tokio::sync::RwLock::new(())),
+            signing_pause: watch::channel(None).0,
             db,
             signing_lock,
             tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),

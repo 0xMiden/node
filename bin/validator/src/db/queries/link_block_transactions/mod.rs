@@ -1,4 +1,4 @@
-//! Records which signed block includes each validated transaction, and at which position.
+//! Records the position of each transaction in a stored block.
 
 use miden_node_db::sqlite::WriteTx;
 use miden_node_db::{DatabaseError, SqlTypeConvert};
@@ -9,9 +9,7 @@ const SQL: &str = include_str!("link_block_transactions.sql");
 
 /// Links each transaction to `block_num` at its index within `transactions` (the block order).
 ///
-/// The header for `block_num` must already be stored, and every transaction must have been
-/// validated by this validator; the foreign keys on `block_transactions` fail the insert
-/// otherwise.
+/// A transaction may have a local validation record or only appear in the block.
 pub fn link_block_transactions(
     tx: &WriteTx<'_>,
     block_num: BlockNumber,

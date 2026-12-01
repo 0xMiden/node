@@ -240,6 +240,7 @@ fi
 
 echo "Starting validator 1..."
 "$VALIDATOR_BINARY" start --listen "0.0.0.0:$VALIDATOR_1_PORT" \
+    --recovery.url "http://127.0.0.1:$RPC_PORT" \
     --data-directory "$VALIDATOR_1_DIR" \
     --storage-key.file "$VALIDATOR_INSECURE_STORAGE_KEY_DIRECTORY/validator-1/storage-key.bundle" \
     --encryption-key.hex "$ENCRYPTION_KEY_HEX" \
@@ -249,6 +250,7 @@ PIDS+=($!)
 
 echo "Starting validator 2..."
 "$VALIDATOR_BINARY" start --listen "0.0.0.0:$VALIDATOR_2_PORT" \
+    --recovery.url "http://127.0.0.1:$RPC_PORT" \
     --data-directory "$VALIDATOR_2_DIR" \
     --storage-key.file "$VALIDATOR_INSECURE_STORAGE_KEY_DIRECTORY/validator-2/storage-key.bundle" \
     --encryption-key.hex "$ENCRYPTION_KEY_HEX" \

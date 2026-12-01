@@ -4822,11 +4822,15 @@ dependencies = [
  "miden-node-persistence",
  "miden-node-tracing",
  "miden-protocol",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "rusqlite",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -5615,10 +5619,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tonic",
  "tonic-reflection",
  "tower",
  "tower-http",
+ "url",
  "zeroize",
 ]
 
