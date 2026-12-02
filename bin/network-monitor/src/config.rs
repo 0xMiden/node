@@ -109,7 +109,7 @@ pub struct MonitorConfig {
         long = "remote-prover-test-interval",
         env = "MIDEN_MONITOR_REMOTE_PROVER_TEST_INTERVAL",
         default_value = "2m",
-        value_parser = humantime::parse_duration,
+        value_parser = parse_positive_duration,
         help = "The interval at which to test the remote provers services"
     )]
     pub remote_prover_test_interval: Duration,
@@ -119,7 +119,7 @@ pub struct MonitorConfig {
         long = "faucet-test-interval",
         env = "MIDEN_MONITOR_FAUCET_TEST_INTERVAL",
         default_value = "2m",
-        value_parser = humantime::parse_duration,
+        value_parser = parse_positive_duration,
         help = "The interval at which to test the faucet services"
     )]
     pub faucet_test_interval: Duration,
@@ -140,7 +140,7 @@ pub struct MonitorConfig {
         long = "status-check-interval",
         env = "MIDEN_MONITOR_STATUS_CHECK_INTERVAL",
         default_value = "3s",
-        value_parser = humantime::parse_duration,
+        value_parser = parse_positive_duration,
         help = "The interval at which to check the status of the services"
     )]
     pub status_check_interval: Duration,
@@ -187,8 +187,8 @@ pub struct MonitorConfig {
         long = "counter-increment-interval",
         env = "MIDEN_MONITOR_COUNTER_INCREMENT_INTERVAL",
         default_value = "30s",
-        value_parser = humantime::parse_duration,
-        help = "The interval at which to send the increment counter transaction"
+        value_parser = parse_counter_increment_interval,
+        help = "The interval at which to send the increment counter transaction (minimum 2ns)"
     )]
     pub counter_increment_interval: Duration,
 
@@ -306,7 +306,7 @@ pub struct MonitorConfig {
         long = "usdcx-bridge-check-interval",
         env = "MIDEN_MONITOR_USDCX_BRIDGE_CHECK_INTERVAL",
         default_value = "30s",
-        value_parser = humantime::parse_duration,
+        value_parser = parse_positive_duration,
         help = "The interval at which to check the USDCx bridge"
     )]
     pub usdcx_bridge_check_interval: Duration,
@@ -352,7 +352,7 @@ pub struct MonitorConfig {
         long = "agglayer-tokens-check-interval",
         env = "MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL",
         default_value = "30s",
-        value_parser = humantime::parse_duration,
+        value_parser = parse_positive_duration,
         help = "The interval at which to check the Agglayer tokens"
     )]
     pub agglayer_tokens_check_interval: Duration,
@@ -369,6 +369,22 @@ pub struct MonitorConfig {
         help = "Maximum time without a chain tip update before marking RPC as unhealthy"
     )]
     pub stale_chain_tip_threshold: Duration,
+}
+
+fn parse_positive_duration(value: &str) -> Result<Duration> {
+    let duration = humantime::parse_duration(value)?;
+    anyhow::ensure!(!duration.is_zero(), "interval must be greater than zero");
+    Ok(duration)
+}
+
+fn parse_counter_increment_interval(value: &str) -> Result<Duration> {
+    let interval = parse_positive_duration(value)?;
+    // The counter tracker polls at half the increment interval.
+    anyhow::ensure!(
+        interval >= Duration::from_nanos(2),
+        "counter increment interval must be at least 2ns"
+    );
+    Ok(interval)
 }
 
 /// A validator endpoint identified by an operator-provided display name.
@@ -495,6 +511,30 @@ mod tests {
         assert!(config.agglayer_l1_rpc_url.is_none());
         assert!(config.agglayer_l1_bridge_address.is_none());
         assert_eq!(config.agglayer_tokens_check_interval, Duration::from_secs(30));
+    }
+
+    #[rstest::rstest]
+    #[case("--remote-prover-test-interval", "1ns")]
+    #[case("--faucet-test-interval", "1ns")]
+    #[case("--status-check-interval", "1ns")]
+    #[case("--counter-increment-interval", "2ns")]
+    #[case("--usdcx-bridge-check-interval", "1ns")]
+    #[case("--agglayer-tokens-check-interval", "1ns")]
+    fn check_intervals_reject_zero_and_accept_the_minimum(
+        #[case] flag: &str,
+        #[case] minimum: &str,
+    ) {
+        let parse = |value| MonitorConfig::try_parse_from(["monitor", flag, value]);
+
+        assert_eq!(parse("0s").unwrap_err().kind(), clap::error::ErrorKind::ValueValidation);
+        parse(minimum).unwrap();
+    }
+
+    #[test]
+    fn counter_increment_interval_rejects_one_nanosecond() {
+        let err = MonitorConfig::try_parse_from(["monitor", "--counter-increment-interval", "1ns"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
     /// The Agglayer tokens card needs the bridge account, the L1 endpoint and the L1 contract.
