@@ -1,0 +1,21 @@
+[package]
+authors.workspace      = true
+description            = "In-memory registry of public Miden procedures"
+edition.workspace      = true
+homepage.workspace     = true
+license.workspace      = true
+name                   = "miden-node-code-registry"
+repository.workspace   = true
+rust-version.workspace = true
+version.workspace      = true
+
+[lints]
+workspace = true
+
+[dependencies]
+miden-core     = { workspace = true }
+miden-protocol = { workspace = true }
+thiserror      = { workspace = true }
+
+[dev-dependencies]
+miden-protocol = { features = ["testing"], workspace = true }
