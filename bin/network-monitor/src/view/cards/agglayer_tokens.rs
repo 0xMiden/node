@@ -29,7 +29,7 @@ pub(in crate::view) fn render_agglayer_tokens(details: &AgglayerTokensDetails) -
                 }
                 (metric_row("L1 Chain ID:", &or_dash(details.l1_chain_id)))
                 @if let Some(block_num) = details.block_num {
-                    (metric_row("Block:", &block_num.to_string()))
+                    (metric_row("Registry block:", &block_num.to_string()))
                 }
             }
             @if details.block_num.is_some() {

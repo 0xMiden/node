@@ -153,10 +153,11 @@ every token from L1, so the card is checked every `MIDEN_MONITOR_AGGLAYER_TOKENS
 
 Only tokens that come from L1 have an L1 balance to compare. Tokens native to Miden, which the bridge locks instead of
 burning, and tokens from other Agglayer networks show their Miden supply only. The card is healthy when every read
-succeeds and the L1 balance of each token from L1 covers its supply. Deposits reach the L1 bridge before they are minted
-on Miden and withdrawals are burned on Miden before the L1 bridge releases them, so a supply above the balance points to
-a bridge fault. The L1 bridge contract can also hold tokens deposited into other Agglayer networks, so the difference
-between balance and supply can exceed Miden's in-flight transfers.
+succeeds and the L1 balance of each token from L1 covers its supply. If a supply exceeds its L1 balance, the monitor
+reads the faucet supply again at the latest Miden block before reporting a deficit. This accounts for withdrawals that
+burned tokens after the registry block and have since paid out on L1. A failed confirmation counts as a failed read. The
+L1 bridge contract can also hold tokens deposited into other Agglayer networks, so the difference between balance and
+supply can exceed Miden's in-flight transfers.
 
 Use the binary help output for the current command and configuration surface. The help output is the source of truth for
 flags and environment variables.
