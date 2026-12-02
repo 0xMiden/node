@@ -184,7 +184,7 @@ impl RpcService {
         }
     }
 
-    pub(crate) fn configure_encryption_key_cache(
+    pub(super) fn configure_encryption_key_cache(
         &mut self,
         interval: std::time::Duration,
         timeout: std::time::Duration,

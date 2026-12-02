@@ -1242,8 +1242,7 @@ async fn start_source_rpc_with_store(
 /// submission recorder is set, records each submission and rejects it. Rejects all other RPCs.
 #[derive(Clone)]
 struct FixedValidator {
-    encryption_key:
-        tokio::sync::watch::Receiver<Option<proto::submission::TransactionEncryptionKey>>,
+    encryption_key: proto::submission::TransactionEncryptionKey,
     call_count: Arc<AtomicUsize>,
     last_accept: Arc<std::sync::Mutex<Option<String>>>,
     submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
@@ -1279,14 +1278,7 @@ impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for Fixed
             .map(str::to_string);
         *self.last_accept.lock().expect("last_accept mutex should not be poisoned") = accept;
 
-        let mut keys = self.encryption_key.clone();
-        let response = keys
-            .wait_for(Option::is_some)
-            .await
-            .map_err(|_| tonic::Status::unavailable("validator stopped"))?
-            .clone()
-            .unwrap();
-        Ok(response)
+        Ok(self.encryption_key.clone())
     }
 }
 
@@ -1412,21 +1404,6 @@ async fn start_validator(
     Arc<std::sync::Mutex<Option<String>>>,
     TestServerGuard,
 ) {
-    let (_, keys) = tokio::sync::watch::channel(Some(encryption_key));
-    start_key_validator(keys, submissions).await
-}
-
-async fn start_key_validator(
-    encryption_key: tokio::sync::watch::Receiver<
-        Option<proto::submission::TransactionEncryptionKey>,
-    >,
-    submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
-) -> (
-    ValidatorClient,
-    Arc<AtomicUsize>,
-    Arc<std::sync::Mutex<Option<String>>>,
-    TestServerGuard,
-) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("Failed to bind validator");
     let addr = listener.local_addr().expect("Failed to get validator address");
     let call_count = Arc::new(AtomicUsize::new(0));
@@ -1463,44 +1440,24 @@ async fn start_key_validator(
     (client, call_count, last_accept, TestServerGuard(shutdown))
 }
 
-mod encryption_key;
-
 fn test_encryption_key() -> proto::submission::TransactionEncryptionKey {
     signed_encryption_key(Word::default())
 }
 
 fn signed_encryption_key(genesis: Word) -> proto::submission::TransactionEncryptionKey {
-    signed_key_at(genesis, 7, 1, None)
-}
-
-fn signed_key_at(
-    genesis: Word,
-    signer_seed: u8,
-    current: u8,
-    rotation: Option<(u8, u32)>,
-) -> proto::submission::TransactionEncryptionKey {
     use miden_node_proto::domain::encryption::{
-        NextEncryptionKeyInfo,
         TransactionEncryptionKeyInfo,
         TransactionEncryptionScheme,
     };
     use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
     use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
     use miden_protocol::utils::serde::Serializable;
-    let signer = SigningKey::read_from_bytes(&[signer_seed; 32]).unwrap();
-    let public =
-        |seed| KeyExchangeKey::read_from_bytes(&[seed; 32]).unwrap().public_key().to_bytes();
-    let scheme = TransactionEncryptionScheme::X25519XChaCha20Poly1305;
+    let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
     let info = TransactionEncryptionKeyInfo {
-        scheme,
-        key_id: vec![current],
-        public_key: public(current),
-        next_key: rotation.map(|(id, height)| NextEncryptionKeyInfo {
-            scheme,
-            key_id: vec![id],
-            public_key: public(id),
-            rotation_block_num: height,
-        }),
+        scheme: TransactionEncryptionScheme::X25519XChaCha20Poly1305,
+        key_id: vec![1],
+        public_key: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap().public_key().to_bytes(),
+        next_key: None,
     };
     let signature = signer.sign(info.attestation_commitment(genesis));
     proto::submission::TransactionEncryptionKey {
@@ -1511,12 +1468,7 @@ fn signed_key_at(
             validator_public_key: Some(signer.public_key().into()),
             signature: Some(signature.into()),
         }],
-        next_key: info.next_key.map(|next| proto::submission::NextTransactionEncryptionKey {
-            scheme: next.scheme.as_i32(),
-            key_id: next.key_id,
-            public_key: next.public_key,
-            rotation_block_num: next.rotation_block_num,
-        }),
+        next_key: None,
     }
 }
 
