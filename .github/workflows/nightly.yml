@@ -21,9 +21,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout-branch
+        uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ matrix.branch }}
+          ref: ${{ format('refs/heads/{0}', matrix.branch) }}
           persist-credentials: false
       - uses: $/.github/actions/dependency-audit
 
@@ -52,18 +53,7 @@ jobs:
     strategy: *nightly-branches
     runs-on: ubuntu-24.04
     steps:
-      - name: Check out next
-        if: matrix.branch == 'next'
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: refs/heads/next
-          persist-credentials: false
-      - name: Check out release/v0.18
-        if: matrix.branch == 'release/v0.18'
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: refs/heads/release/v0.18
-          persist-credentials: false
+      - *checkout-branch
       - name: Cleanup large tools for build space
         uses: $/.github/actions/cleanup-runner
       - uses: $/.github/actions/install-rocksdb
