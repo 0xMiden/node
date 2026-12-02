@@ -603,7 +603,12 @@ mod tests {
 
     #[test]
     fn renders_funding_status_and_unavailable_state() {
-        use crate::funding_service::{FundingStatusResponse, NativeAsset};
+        use crate::funding_service::{
+            FundingBacklog,
+            FundingStatusResponse,
+            LastDelivery,
+            NativeAsset,
+        };
         use crate::status::FundingStatusDetails;
 
         let details = FundingStatusDetails {
@@ -621,10 +626,22 @@ mod tests {
                 chain_tip: 42,
                 max_amount: 1000,
                 verification_base_fee: 7,
+                backlog: Some(FundingBacklog {
+                    requests: 3,
+                    in_flight: 2,
+                    amount: 2_500_000,
+                    oldest_wait_secs: Some(133),
+                }),
+                last_delivery: Some(LastDelivery { committed_in_block: 40, age_secs: 15 }),
             }),
         };
         let html = render(vec![healthy("Funding Service", ServiceDetails::FundingStatus(details))]);
         for expected in [
+            "Delivery Backlog:",
+            "3 (2 in flight)",
+            "2.5 MIDEN",
+            "2m 13s",
+            "block 40, 15s ago",
             "Funding Service",
             "https://funding.example",
             "1.2.3",
@@ -651,6 +668,7 @@ mod tests {
         assert!(html.contains("https://funding.example"));
         assert!(html.contains("unreachable"));
         assert!(!html.contains("Balance:"));
+        assert!(!html.contains("Delivery Backlog:"));
     }
 
     #[test]

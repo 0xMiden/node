@@ -80,10 +80,16 @@ request and the network transaction checks report the error.
 
 Setting `MIDEN_MONITOR_FUNDING_SERVICE_URL` also enables a funding service card, even when network transaction checks
 are disabled. The monitor reads `GET /status` at the status-check interval and displays the funding account, native
-asset metadata, balance, chain tip, maximum request amount, and verification base fee. Amounts are shown in tokens,
-using the native asset's decimal precision and symbol. A healthy card means the status endpoint returned a valid
-response; it does not guarantee that a funding request can complete or that the account has enough funds. Failed
-requests and invalid responses make the card unhealthy.
+asset metadata, balance, chain tip, maximum request amount, and verification base fee, together with the delivery
+backlog: the undelivered requests, their total amount, how long the oldest has waited, and the latest delivery. Amounts
+are shown in tokens, using the native asset's decimal precision and symbol.
+
+The card turns unhealthy when the status request fails, the response is invalid, or the oldest undelivered request has
+waited longer than `MIDEN_MONITOR_FUNDING_BACKLOG_UNHEALTHY_AFTER`, which defaults to `5m`. That last condition means
+funding transactions are not committing, for example because the funding account lacks funds or the service cannot reach
+the node or its prover. An idle service with an empty backlog stays healthy however long ago it last delivered. The
+default matches the five-minute wait after which the transaction cards report a missing funding note, so both signals
+appear together. A funding service too old to report its backlog keeps a card that only checks the status endpoint.
 
 Configure each validator with a display name and URL. For example, to monitor two validators without running network
 transaction checks:
