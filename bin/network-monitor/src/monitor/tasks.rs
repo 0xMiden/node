@@ -162,11 +162,11 @@ impl Tasks {
     ) -> Receiver<ServiceStatus> {
         let bridge_account_id =
             config.agglayer_bridge_account_id.expect("Agglayer bridge account ID exists");
-        let balance_rpc_url = config
-            .agglayer_balance_rpc_url
-            .clone()
-            .expect("Agglayer balance RPC URL exists");
-        let svc = AgglayerTokensService::new(config, bridge_account_id, balance_rpc_url);
+        let l1_rpc_url = config.agglayer_l1_rpc_url.clone().expect("L1 RPC URL exists");
+        let l1_bridge_address =
+            config.agglayer_l1_bridge_address.expect("L1 bridge address exists");
+        let svc =
+            AgglayerTokensService::new(config, bridge_account_id, l1_rpc_url, l1_bridge_address);
         self.spawn_service(svc)
     }
 

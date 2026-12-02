@@ -17,7 +17,7 @@ monitor:
 - named validator services;
 - the Agglayer bridge, through the status endpoint of an agglayer-monitor instance;
 - the USDCx bridge, through the native faucet on Miden and the Circle xReserve contract that holds its collateral;
-- the supply of bridged tokens on Miden and the balances Agglayer credits to Miden;
+- the tokens bridged through the Agglayer, through their faucets on Miden and the bridge contract on L1;
 - an end-to-end network transaction flow using temporary in-memory accounts.
 
 The monitor serves a web dashboard and can emit OpenTelemetry traces when standard OTLP environment variables are
@@ -140,28 +140,32 @@ latest one. The monitor keeps these counts in memory and rebuilds them from chai
 take a few checks on a busy network; the card shows the block it has caught up to until then. A failure to read this
 history is shown as a warning and does not change the card status.
 
-The Agglayer tokens card shows the supply of each faucet registered in the Miden bridge. For every imported token, it
-also shows the balance Agglayer credits to Miden, in the same units as the faucet supply. The monitor matches each token
-by its origin network and token address. Expand the token list to see the origins and amounts. Miden-native tokens show
-their faucet supply only.
+The Agglayer tokens card checks every token registered in the Agglayer bridge on Miden, which has one faucet per bridged
+token, and compares each faucet's supply with the balance the bridge contract on L1 holds of that token. The card shows
+how many tokens are registered, how many tokens from L1 have a supply within the L1 bridge balance, and how many reads
+failed. The supply and L1 balance of each token are in a collapsed list, with the tokens that have a problem first, so
+the card keeps its size as tokens are registered. It is separate from the Agglayer bridge card above and does not depend
+on the agglayer-monitor. Enable it by setting all three of `MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID`, the bridge
+account on Miden in hex, `MIDEN_MONITOR_AGGLAYER_L1_RPC_URL`, a JSON-RPC endpoint of L1, and
+`MIDEN_MONITOR_AGGLAYER_L1_BRIDGE_ADDRESS`, the bridge contract on L1. The RPC URL is never displayed or logged, so it
+may carry a provider API key. Each check reads every token from L1, so the card is checked every
+`MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL`, which defaults to `30s`.
 
-The summary counts Miden-native tokens and tokens from other networks. To display the registered names of other
-networks, set `MIDEN_MONITOR_AGGLAYER_MANAGER_RPC_URL` to an L1 RPC endpoint and
-`MIDEN_MONITOR_AGGLAYER_MANAGER_ADDRESS` to the Agglayer Manager contract for the same deployment. The monitor reads the
-name from each registered rollup contract in the background and caches it. Balance checks continue while a name lookup
-is pending. The row shows the numeric ID, for example `Network ID: 3`, until a later refresh picks up the name.
+Only tokens that come from L1 have an L1 balance to compare. Tokens native to Miden, which the bridge locks instead of
+burning, and tokens from other Agglayer networks show their Miden supply only. The card is healthy when every read
+succeeds and the supply of each token from L1 is at most the L1 bridge balance. If a supply exceeds its L1 balance, the
+monitor reads the faucet supply again at the latest Miden block before reporting a deficit. This accounts for
+withdrawals that burned tokens after the registry block and have since paid out on L1. A failed confirmation counts as a
+failed read.
 
-To enable the card, set `MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID` to the Miden bridge account ID in hex and
-`MIDEN_MONITOR_AGGLAYER_BALANCE_RPC_URL` to an endpoint serving `admin_getTokenBalance` for the same deployment. A
-read-only proxy for this method is sufficient. If the endpoint requires bearer authentication, set
-`MIDEN_MONITOR_AGGLAYER_BALANCE_RPC_TOKEN`. The check runs every 30 seconds by default. Set
-`MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL` to change the interval.
+The L1 bridge contract holds the tokens of every network connected to the Agglayer, not only Miden's. A supply above the
+balance therefore always points to a bridge fault, but a fault whose excess is covered by other networks' deposits does
+not show on the card.
 
-Each check reads the faucet supplies at the registry block and uses the network ID stored in the bridge account to look
-up Miden’s balances. If a supply exceeds its Agglayer balance, the card shows **Unknown**. The balance response has no
-Miden block height, so the two amounts can reflect different stages of a transfer. A failed read makes the card
-**Unhealthy**. An empty balance response also counts as a failed read because Agglayer returns it for an unknown
-network. A missing token in a nonempty response has a balance of zero.
+To show the names of the networks that tokens come from, set `MIDEN_MONITOR_AGGLAYER_MANAGER_ADDRESS` to the Agglayer
+Manager contract on the same L1. The monitor reads each name from the registered rollup contract through
+`MIDEN_MONITOR_AGGLAYER_L1_RPC_URL`, in the background, and caches it. Until a name is read, the card shows the network
+ID.
 
 Use the binary help output for the current command and configuration surface. The help output is the source of truth for
 flags and environment variables.
