@@ -60,7 +60,7 @@ jobs:
         run: rustup install beta && rustup default beta
       - uses: taiki-e/install-action@v2.89.1
         with:
-          tool: nextest@0.9.122
+          tool: nextest@0.9.137
       - name: Run tests
         run: make test
 
