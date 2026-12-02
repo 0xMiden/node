@@ -30,6 +30,7 @@ use tonic::{Request, Status};
 
 pub(crate) use self::error_codes::log_internal_error;
 use self::error_codes::{SyncErrorCode, internal_error};
+use crate::server::api::get_transaction_encryption_key::cache::EncryptionKeyCache;
 use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend};
 
 // VALIDATOR FAN-OUT
@@ -179,7 +180,7 @@ impl RpcService {
             network_tx_auth,
             genesis_commitment: None,
             block_header_cache: LruCache::new(commitment_cache_capacity),
-            encryption_key_cache: Default::default(),
+            encryption_key_cache: EncryptionKeyCache::default(),
             upstream_status: status::UpstreamStatusCache::default(),
         }
     }
