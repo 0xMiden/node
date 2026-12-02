@@ -17,6 +17,7 @@ use url::Url;
 
 use crate::deploy::wallet::create_wallet_account;
 use crate::funding::FaucetClient;
+use crate::http_client::{decode_json, read_body};
 use crate::service::Service;
 use crate::status::{ServiceDetails, ServiceStatus};
 
@@ -197,12 +198,11 @@ pub(crate) async fn fetch_faucet_metadata(
 ) -> anyhow::Result<GetMetadataResponse> {
     let metadata_url = faucet_url.join("/get_metadata")?;
 
-    let response = client.get(metadata_url).send().await?;
+    let response_text = read_body(client.get(metadata_url))
+        .await
+        .context("/get_metadata request failed")?;
 
-    let response_text =
-        read_success_body(response).await.context("/get_metadata request failed")?;
-
-    parse_faucet_response(&response_text).context("unexpected response from /get_metadata")
+    decode_json(&response_text).context("unexpected response from /get_metadata")
 }
 
 /// Requests `amount` base units from the faucet for `account_id`, solving the required
@@ -234,20 +234,13 @@ pub(crate) async fn request_tokens(
         .append_pair("account_id", account_id)
         .append_pair("amount", &amount.to_string());
 
-    let response = client.get(pow_url).send().await?;
-
-    let response_text = read_success_body(response).await.context("/pow request failed")?;
+    let response_text = read_body(client.get(pow_url)).await.context("/pow request failed")?;
     debug!("Faucet PoW response received");
 
     let challenge_response: PowChallengeResponse =
-        parse_faucet_response(&response_text).context("unexpected response from /pow")?;
+        decode_json(&response_text).context("unexpected response from /pow")?;
 
-    debug!(
-        "Received PoW challenge",
-        pow.target = challenge_response.target,
-        pow.challenge.prefix =
-            &challenge_response.challenge[..16.min(challenge_response.challenge.len())]
-    );
+    debug!("Received PoW challenge", pow.target = challenge_response.target);
 
     // Step 2: Solve the PoW challenge off the async runtime; hashing is CPU-bound and would
     // otherwise stall every other checker task scheduled on this worker thread.
@@ -271,36 +264,14 @@ pub(crate) async fn request_tokens(
         .append_pair("challenge", &challenge_response.challenge)
         .append_pair("nonce", &nonce.to_string());
 
-    let response = client.get(tokens_url).send().await?;
-
-    let response_text = read_success_body(response).await.context("/get_tokens request failed")?;
+    let response_text =
+        read_body(client.get(tokens_url)).await.context("/get_tokens request failed")?;
     debug!("Faucet token response received");
 
     let tokens_response: GetTokensResponse =
-        parse_faucet_response(&response_text).context("unexpected response from /get_tokens")?;
+        decode_json(&response_text).context("unexpected response from /get_tokens")?;
 
     Ok(tokens_response)
-}
-
-/// Reads the response body, failing with the HTTP status code and body when the request was not
-/// successful, so server-side errors (e.g. 429 or 500) surface directly on the card instead of as a
-/// deserialization failure.
-async fn read_success_body(response: reqwest::Response) -> anyhow::Result<String> {
-    let status = response.status();
-    let body = response.text().await?;
-    anyhow::ensure!(status.is_success(), "HTTP {status}: {body}");
-    Ok(body)
-}
-
-/// Deserialize a faucet response using [`serde_path_to_error`] so that the failing JSON path (e.g.
-/// `balance`, `explorer_url`) is included in the error message. A missing or mistyped field
-/// surfaces its name rather than a generic "unexpected response".
-fn parse_faucet_response<T>(body: &str) -> anyhow::Result<T>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    let mut de = serde_json::Deserializer::from_str(body);
-    serde_path_to_error::deserialize(&mut de).with_context(|| format!("response body: {body}"))
 }
 
 /// Solves a proof-of-work challenge using SHA-256 hashing.
@@ -325,7 +296,8 @@ where
     err,
 )]
 fn solve_pow_challenge(challenge: &str, target: u64, timeout: Duration) -> anyhow::Result<u64> {
-    let challenge_bytes = hex::decode(challenge).context("Failed to decode challenge from hex")?;
+    let challenge_bytes =
+        hex::decode(challenge).map_err(|_| anyhow::anyhow!("invalid hex in faucet challenge"))?;
     let started = Instant::now();
 
     // Try up to 100 million nonces.
@@ -369,4 +341,42 @@ fn solve_pow_challenge(challenge: &str, target: u64, timeout: Duration) -> anyho
     }
 
     anyhow::bail!("Failed to solve PoW challenge within 100M attempts")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+
+    use super::*;
+
+    #[rstest::rstest]
+    #[case::http(StatusCode::FORBIDDEN, "/pow request failed", "HTTP 403")]
+    #[case::invalid_json(StatusCode::OK, "unexpected response from /pow", "invalid JSON response")]
+    #[tokio::test]
+    async fn faucet_errors_omit_provider_text(
+        #[case] status: StatusCode,
+        #[case] endpoint: &str,
+        #[case] diagnostic: &str,
+    ) {
+        let app =
+            Router::new().route(
+                "/pow",
+                get(move || async move {
+                    (status, r#"{"challenge":"aa","target":"secret-provider-key"}"#)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let err = request_tokens(&Client::new(), &url, "account", 1, Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(endpoint));
+        assert!(msg.contains(diagnostic));
+        assert!(!msg.contains("secret-provider-key"));
+    }
 }

@@ -151,6 +151,7 @@ mod tests {
         RpcError,
         Http(StatusCode),
         Malformed,
+        UnexpectedResult,
         EmptyResult,
     }
 
@@ -171,13 +172,23 @@ mod tests {
         let stub = stub.lock().unwrap().clone();
         let request: Value = serde_json::from_str(&body).unwrap();
         let result = match stub {
-            Stub::Http(status) => return (status, "rate limited").into_response(),
-            Stub::Malformed => return "not json".into_response(),
+            Stub::Http(status) => {
+                return (status, format!("rate limited: /{SECRET}")).into_response();
+            },
+            Stub::Malformed => return format!("invalid endpoint: /{SECRET}").into_response(),
+            Stub::UnexpectedResult => {
+                return axum::Json(json!({ "jsonrpc": "2.0", "id": 1, "result": [SECRET] }))
+                    .into_response();
+            },
             Stub::RpcError => {
                 return axum::Json(json!({
                     "jsonrpc": "2.0",
                     "id": 1,
-                    "error": { "code": 3, "message": "execution reverted", "data": "0x87f4e921" }
+                    "error": {
+                        "code": 3,
+                        "message": format!("invalid key: {SECRET}"),
+                        "data": { "path": format!("/{SECRET}") }
+                    }
                 }))
                 .into_response();
             },
@@ -273,25 +284,26 @@ mod tests {
 
         let err = format!("{:#}", client.read(10_003).await.unwrap_err());
 
-        assert!(err.contains("execution reverted"), "got: {err}");
+        assert!(err.contains("JSON-RPC error 3"), "got: {err}");
     }
 
+    #[rstest::rstest]
+    #[case::rpc_error(Stub::RpcError, "JSON-RPC error 3")]
+    #[case::http_error(Stub::Http(StatusCode::TOO_MANY_REQUESTS), "HTTP 429")]
+    #[case::malformed(Stub::Malformed, "invalid JSON-RPC response")]
+    #[case::unexpected_result(Stub::UnexpectedResult, "invalid JSON-RPC response")]
+    #[case::empty_result(Stub::EmptyResult, "returned no data")]
     #[tokio::test]
-    async fn failed_requests_are_errors_without_the_url() {
-        let cases = [
-            (Stub::RpcError, "execution reverted"),
-            (Stub::Http(StatusCode::TOO_MANY_REQUESTS), "429"),
-            (Stub::Malformed, "invalid JSON-RPC response"),
-            (Stub::EmptyResult, "returned no data"),
-        ];
-        for (stub, expected) in cases {
-            let (mut client, _) = serve(stub).await;
+    async fn failed_requests_are_errors_without_the_url(
+        #[case] stub: Stub,
+        #[case] expected: &str,
+    ) {
+        let (mut client, _) = serve(stub).await;
 
-            let err = format!("{:#}", client.read(MIDEN_DOMAIN).await.unwrap_err());
+        let err = format!("{:#}", client.read(MIDEN_DOMAIN).await.unwrap_err());
 
-            assert!(err.contains(expected), "expected {expected:?}, got: {err}");
-            assert!(!err.contains(SECRET), "the error leaks the URL: {err}");
-        }
+        assert!(err.contains(expected), "expected {expected:?}, got: {err}");
+        assert!(!err.contains(SECRET), "the error leaks the provider key: {err}");
     }
 
     #[tokio::test]

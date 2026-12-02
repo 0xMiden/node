@@ -41,6 +41,7 @@ pub mod faucet;
 pub mod frontend;
 pub mod funding;
 pub mod funding_service;
+mod http_client;
 mod monitor;
 pub mod note_transport;
 mod registration;
