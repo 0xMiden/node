@@ -52,9 +52,17 @@ jobs:
     strategy: *nightly-branches
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
+      - name: Check out next
+        if: matrix.branch == 'next'
+        uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ matrix.branch }}
+          ref: refs/heads/next
+          persist-credentials: false
+      - name: Check out release/v0.18
+        if: matrix.branch == 'release/v0.18'
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/heads/release/v0.18
           persist-credentials: false
       - name: Cleanup large tools for build space
         uses: $/.github/actions/cleanup-runner
