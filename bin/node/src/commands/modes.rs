@@ -118,6 +118,7 @@ impl SequencerCommand {
             batch_prover_url: self.block_producer.batch_prover.url,
             batch_interval: self.block_producer.batch.interval,
             block_interval: self.block_producer.block.interval,
+            signature_collection_window: self.block_producer.block.signature_collection_window,
             max_txs_per_batch: self.block_producer.batch.max_txs,
             max_batches_per_block: self.block_producer.block.max_batches,
             max_concurrent_proofs: self.block_producer.block.max_concurrent_proofs,
@@ -228,6 +229,9 @@ impl SequencerCommand {
             ntx_builder.endpoint = format_endpoint(&self.external_services.ntx_builder_url),
             block.interval =
                 humantime::Duration::from(self.block_producer.block.interval).to_string(),
+            block.signature_collection_window =
+                humantime::Duration::from(self.block_producer.block.signature_collection_window)
+                    .to_string(),
             batch.interval =
                 humantime::Duration::from(self.block_producer.batch.interval).to_string(),
             db.sqlite.connection_pool_size = self.store.sqlite.connection_pool_size.get()

@@ -90,6 +90,8 @@ pub struct Sequencer {
     pub batch_interval: Duration,
     /// The interval at which to produce blocks.
     pub block_interval: Duration,
+    /// Time from the start of signing to collect signatures beyond quorum.
+    pub signature_collection_window: Duration,
     /// The maximum number of transactions per batch.
     pub max_txs_per_batch: NonZeroUsize,
     /// The maximum number of batches per block.
@@ -133,6 +135,7 @@ impl Sequencer {
             self.block_writer,
             validators.clone(),
             self.block_interval,
+            self.signature_collection_window,
         );
         let validator_config = block_builder.validator_config.clone();
         let batch_prover = match self.batch_prover_url {

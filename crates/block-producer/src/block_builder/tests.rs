@@ -1,6 +1,7 @@
 use miden_node_store::GenesisState;
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::testing::random_secret_key::random_secret_key;
 
 use super::*;
@@ -95,6 +96,7 @@ async fn signing_a_transition_requires_the_parent_quorum() {
             proposed_block: proposed,
             block_inputs: inputs.inputs,
         },
+        crate::DEFAULT_SIGNATURE_COLLECTION_WINDOW,
     )
     .await
     .err()
@@ -107,4 +109,39 @@ async fn signing_a_transition_requires_the_parent_quorum() {
         ) if quorum == config.quorum()
     ));
     writer.stop(task).await;
+}
+
+#[rstest::rstest]
+#[case::all_signatures_arrive_early(500, &[(40, 0), (100, 1), (200, 2)], 200, 3)]
+#[case::extra_signer_misses_window(350, &[(40, 0), (100, 1), (900, 2)], 350, 2)]
+#[case::late_quorum(500, &[(40, 0), (150, 0), (700, 1), (900, 2)], 700, 2)]
+#[case::zero_window(0, &[(40, 0), (100, 1), (200, 2)], 100, 2)]
+#[tokio::test(start_paused = true)]
+async fn block_signature_collection(
+    #[case] window_ms: u64,
+    #[case] replies: &[(u64, usize)],
+    #[case] elapsed_ms: u64,
+    #[case] expected_signatures: usize,
+) {
+    let signers = [random_secret_key(), random_secret_key(), random_secret_key()];
+    let config =
+        ValidatorConfig::new(signers.iter().map(SigningKey::public_key).collect(), 2).unwrap();
+    let commitment = miden_protocol::Word::default();
+    let start = tokio::time::Instant::now();
+    let responses: FuturesUnordered<_> = replies
+        .iter()
+        .map(|&(delay_ms, signer)| {
+            let signature = signers[signer].sign(commitment);
+            async move {
+                tokio::time::sleep_until(start + Duration::from_millis(delay_ms)).await;
+                Some((signer, signature))
+            }
+        })
+        .collect();
+
+    let signatures = collect_signatures(responses, &config, Duration::from_millis(window_ms)).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(elapsed_ms));
+    let signatures = BlockSignatures::new(signatures).unwrap();
+    signatures.verify_against(commitment, &config).unwrap();
+    assert_eq!(signatures.len(), expected_signatures);
 }

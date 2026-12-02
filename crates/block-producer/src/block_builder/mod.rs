@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
+use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use miden_node_proto::SignBlockRequest;
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_store::state::{BlockWriter, State};
@@ -19,6 +20,7 @@ use miden_protocol::block::{
     SignedBlock,
     ValidatorConfig,
 };
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::Signature;
 use miden_protocol::transaction::TransactionHeader;
 use tokio::time::Duration;
 
@@ -35,6 +37,9 @@ mod tests;
 pub struct BlockBuilder {
     /// The frequency at which blocks are produced.
     pub block_interval: Duration,
+
+    /// Time from the start of signing to collect signatures beyond quorum.
+    signature_collection_window: Duration,
 
     /// Read-only store state, used to fetch block inputs.
     pub state: Arc<State>,
@@ -58,10 +63,12 @@ impl BlockBuilder {
         block_writer: BlockWriter,
         validators: Vec<ValidatorClient>,
         block_interval: Duration,
+        signature_collection_window: Duration,
     ) -> Self {
         let validator_config = ValidatorConfigState::new(Arc::clone(&state));
         Self {
             block_interval,
+            signature_collection_window,
             state,
             block_writer,
             validators,
@@ -125,8 +132,14 @@ impl BlockBuilder {
         let selected = Self::select_block(mempool)?;
         let block_num = selected.block_number;
         async {
-            let block =
-                Self::prepare_block(&self.state, &self.validators, selected, pending).await?;
+            let block = Self::prepare_block(
+                &self.state,
+                &self.validators,
+                selected,
+                pending,
+                self.signature_collection_window,
+            )
+            .await?;
             self.commit_block(mempool, block, validator_config_guard).await
         }
         .inspect_err(|err| Span::current().set_error(err))
@@ -144,6 +157,7 @@ impl BlockBuilder {
         validators: &[ValidatorClient],
         selected: SelectedBlock,
         pending_quorum: Option<PendingValidatorQuorum>,
+        signature_collection_window: Duration,
     ) -> Result<BlockCommit, BuildBlockError> {
         use futures::TryFutureExt;
 
@@ -174,7 +188,12 @@ impl BlockBuilder {
                 );
             })
             .and_then(|proposed_block| {
-                Self::build_and_validate_block(state, validators, proposed_block)
+                Self::build_and_validate_block(
+                    state,
+                    validators,
+                    proposed_block,
+                    signature_collection_window,
+                )
             })
             .await
     }
@@ -315,6 +334,7 @@ impl BlockBuilder {
         state: &State,
         validators: &[ValidatorClient],
         proposal: ProposedBlockAndInputs,
+        signature_collection_window: Duration,
     ) -> Result<BlockCommit, BuildBlockError> {
         let ProposedBlockAndInputs { proposed_block, block_inputs } = proposal;
 
@@ -345,52 +365,11 @@ impl BlockBuilder {
         };
         let parent_header = block_inputs.prev_block_header();
         let config = parent_header.validator_config();
-        let responses = futures::future::join_all(validators.iter().map(async |validator| {
-            let response = validator
-                .request_block_signature(&request)
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|response| {
-                    ensure!(
-                        response.block_commitment == header.commitment(),
-                        "validator signed block {} instead of {}",
-                        response.block_commitment,
-                        header.commitment()
-                    );
-                    ensure!(
-                        config.keys().contains(&response.public_key),
-                        "signing key is not in the parent validator set"
-                    );
-                    ensure!(
-                        response.signature.verify(header.commitment(), &response.public_key),
-                        "invalid block signature"
-                    );
-                    Ok(response)
-                });
-            match response {
-                Ok(response) => {
-                    debug!(
-                        "Validator signed block",
-                        dependency.name = "validator",
-                        dependency.endpoint = validator.endpoint(),
-                        validator.signer = response.public_key.to_string(),
-                        block.commitment = header.commitment()
-                    );
-                    Some(response.signature)
-                },
-                Err(error) => {
-                    warn!(
-                        error,
-                        "Validator did not provide a valid block signature",
-                        dependency.name = "validator",
-                        dependency.endpoint = validator.endpoint()
-                    );
-                    None
-                },
-            }
-        }))
-        .await;
-        let signatures = responses.into_iter().flatten().collect();
+        let responses: FuturesUnordered<_> = validators
+            .iter()
+            .map(|validator| request_signature(validator, &request, config))
+            .collect();
+        let signatures = collect_signatures(responses, config, signature_collection_window).await;
         let signatures = BlockSignatures::new(signatures)
             .map_err(|err| BuildBlockError::other(format!("invalid signature set: {err}")))?;
 
@@ -458,6 +437,83 @@ impl BlockBuilder {
         mempool.lock().map_err(BuildBlockError::MempoolPoisoned)?.rollback_block(block);
         Ok(())
     }
+}
+
+/// Requests one signature and identifies its signer in the parent validator configuration.
+async fn request_signature(
+    validator: &ValidatorClient,
+    request: &SignBlockRequest,
+    config: &ValidatorConfig,
+) -> Option<(usize, Signature)> {
+    let commitment = request.block_header.commitment();
+    let response = validator
+        .request_block_signature(request)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|response| {
+            ensure!(
+                response.block_commitment == commitment,
+                "validator signed block {} instead of {}",
+                response.block_commitment,
+                commitment
+            );
+            let signer = config
+                .keys()
+                .iter()
+                .position(|key| key == &response.public_key)
+                .context("signing key is not in the parent validator set")?;
+            ensure!(
+                response.signature.verify(commitment, &response.public_key),
+                "invalid block signature"
+            );
+            Ok((signer, response))
+        });
+    match response {
+        Ok((signer, response)) => {
+            debug!(
+                "Validator signed block",
+                dependency.name = "validator",
+                dependency.endpoint = validator.endpoint(),
+                validator.signer = response.public_key.to_string(),
+                block.commitment = commitment
+            );
+            Some((signer, response.signature))
+        },
+        Err(error) => {
+            warn!(
+                error,
+                "Validator did not provide a valid block signature",
+                dependency.name = "validator",
+                dependency.endpoint = validator.endpoint()
+            );
+            None
+        },
+    }
+}
+
+/// Collects distinct signatures until all signers respond or the window closes with quorum.
+async fn collect_signatures(
+    mut responses: impl Stream<Item = Option<(usize, Signature)>> + Unpin,
+    config: &ValidatorConfig,
+    window: Duration,
+) -> Vec<Signature> {
+    let deadline = tokio::time::sleep(window);
+    tokio::pin!(deadline);
+    let mut signatures = BTreeMap::new();
+    while signatures.len() < config.keys().len() {
+        tokio::select! {
+            biased;
+            () = &mut deadline, if signatures.len() >= usize::from(config.quorum()) => break,
+            response = responses.next() => match response {
+                Some(Some((signer, signature))) => {
+                    signatures.entry(signer).or_insert(signature);
+                },
+                Some(None) => {},
+                None => break,
+            },
+        }
+    }
+    signatures.into_values().collect()
 }
 
 /// A wrapper around batches selected for inlucion in a block, primarily used to be able to inject
