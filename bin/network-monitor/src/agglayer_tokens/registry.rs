@@ -49,6 +49,7 @@ const ADDRESS_HI_SUB_KEY: u8 = 1;
 
 /// The bridge's registered faucets at a block.
 pub(super) struct BridgeRegistry {
+    pub network_id: u32,
     pub block_num: BlockNumber,
     /// Registered faucets, ordered by faucet ID.
     pub tokens: Vec<RegisteredToken>,
@@ -70,7 +71,7 @@ pub(super) struct RegisteredToken {
 }
 
 impl RegisteredToken {
-    /// Whether the token comes from L1, where the bridge contract holds what backs its supply.
+    /// Whether the token originates on L1.
     pub fn comes_from_l1(&self) -> bool {
         !self.is_native && self.origin_network == L1_NETWORK_ID
     }
@@ -109,6 +110,7 @@ impl RegistryMaps {
             );
         }
         Ok(BridgeRegistry {
+            network_id: roots.network_id,
             block_num: roots.block_num,
             tokens: self.tokens()?,
         })
@@ -203,6 +205,7 @@ impl RegistryMaps {
 
 /// Roots of the bridge's registry and metadata maps at a block.
 struct RegistryRoots {
+    network_id: u32,
     block_num: BlockNumber,
     registry: Word,
     metadata: Word,
@@ -226,22 +229,35 @@ async fn read_roots(rpc: &mut RpcClient, bridge_id: AccountId) -> Result<Registr
         .into_inner()
         .decode_and_verify()
         .context("the node returned an invalid bridge account")?;
+    anyhow::ensure!(
+        response.witness.id() == bridge_id,
+        "the node returned a different bridge account"
+    );
     let details = response
         .details
         .context("the node returned no bridge account details; is it a public account?")?;
-    let root = |slot: &StorageSlotName| {
+    let slot_value = |slot: &StorageSlotName, kind: StorageSlotType| {
         details
             .storage_details
             .header
             .slots()
-            .find(|header| header.name() == slot && header.slot_type() == StorageSlotType::Map)
+            .find(|header| header.name() == slot && header.slot_type() == kind)
             .map(StorageSlotHeader::value)
-            .with_context(|| format!("the account has no `{slot}` map; is it an Agglayer bridge?"))
+            .with_context(|| format!("the account has no `{slot}` slot of the expected type; is it an Agglayer bridge?"))
     };
     Ok(RegistryRoots {
         block_num: response.block_num,
-        registry: root(AggLayerBridge::faucet_registry_map_slot_name())?,
-        metadata: root(AggLayerBridge::faucet_metadata_map_slot_name())?,
+        network_id: felt_to_u32(
+            slot_value(AggLayerBridge::network_id_slot_name(), StorageSlotType::Value)?[0],
+        )?,
+        registry: slot_value(
+            AggLayerBridge::faucet_registry_map_slot_name(),
+            StorageSlotType::Map,
+        )?,
+        metadata: slot_value(
+            AggLayerBridge::faucet_metadata_map_slot_name(),
+            StorageSlotType::Map,
+        )?,
     })
 }
 
@@ -404,6 +420,7 @@ mod tests {
             StorageMap::with_entries(entries).unwrap().root()
         };
         RegistryRoots {
+            network_id: MIDEN_NETWORK_ID,
             block_num: BlockNumber::GENESIS,
             registry: root(AggLayerBridge::faucet_registry_map_slot_name()),
             metadata: root(AggLayerBridge::faucet_metadata_map_slot_name()),

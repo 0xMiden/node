@@ -313,41 +313,47 @@ pub struct MonitorConfig {
 
     /// The ID of the Agglayer bridge account on Miden, in hex.
     ///
-    /// Setting it together with `--agglayer-l1-rpc-url` and `--agglayer-l1-bridge-address` enables
-    /// the Agglayer tokens card.
+    /// Set this together with `--agglayer-balance-rpc-url` to enable the Agglayer tokens card.
     #[arg(
         long = "agglayer-bridge-account-id",
         env = "MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID",
-        requires = "agglayer_l1_rpc_url",
+        requires = "agglayer_balance_rpc_url",
         value_parser = AccountId::from_hex,
         help = "The ID of the Agglayer bridge account on Miden, in hex"
     )]
     pub agglayer_bridge_account_id: Option<AccountId>,
 
-    /// The JSON-RPC URL of the L1 chain that hosts the Agglayer bridge contract.
-    ///
-    /// The URL is never displayed, so it may carry a provider API key.
+    /// Agglayer JSON-RPC endpoint serving `admin_getTokenBalance` for Miden's network.
     #[arg(
-        long = "agglayer-l1-rpc-url",
-        env = "MIDEN_MONITOR_AGGLAYER_L1_RPC_URL",
-        requires = "agglayer_l1_bridge_address",
-        help = "The JSON-RPC URL of the L1 chain that hosts the Agglayer bridge contract"
-    )]
-    pub agglayer_l1_rpc_url: Option<Url>,
-
-    /// The address of the Agglayer bridge contract on L1.
-    #[arg(
-        long = "agglayer-l1-bridge-address",
-        env = "MIDEN_MONITOR_AGGLAYER_L1_BRIDGE_ADDRESS",
+        long,
+        env = "MIDEN_MONITOR_AGGLAYER_BALANCE_RPC_URL",
         requires = "agglayer_bridge_account_id",
-        help = "The address of the Agglayer bridge contract on L1"
+        hide_env_values = true
     )]
-    pub agglayer_l1_bridge_address: Option<Address>,
+    pub agglayer_balance_rpc_url: Option<Url>,
+
+    /// Bearer token for the Agglayer balance endpoint.
+    #[arg(
+        long,
+        env = "MIDEN_MONITOR_AGGLAYER_BALANCE_RPC_TOKEN",
+        requires = "agglayer_balance_rpc_url",
+        hide_env_values = true
+    )]
+    pub agglayer_balance_rpc_token: Option<String>,
+
+    /// L1 JSON-RPC endpoint for looking up registered Agglayer network names.
+    #[arg(long, env = "MIDEN_MONITOR_AGGLAYER_MANAGER_RPC_URL", requires_all = ["agglayer_manager_address", "agglayer_bridge_account_id"], hide_env_values = true)]
+    pub agglayer_manager_rpc_url: Option<Url>,
+
+    /// Agglayer Manager contract on the L1 used by this Miden deployment.
+    #[arg(
+        long,
+        env = "MIDEN_MONITOR_AGGLAYER_MANAGER_ADDRESS",
+        requires = "agglayer_manager_rpc_url"
+    )]
+    pub agglayer_manager_address: Option<Address>,
 
     /// The interval at which to check the Agglayer tokens.
-    ///
-    /// It is longer than the status check interval because each check reads every bridged token
-    /// from the L1 endpoint, and public RPC providers rate-limit their clients.
     #[arg(
         long = "agglayer-tokens-check-interval",
         env = "MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL",
@@ -497,10 +503,8 @@ mod tests {
 
     const AGGLAYER_BRIDGE_ACCOUNT_ID: [&str; 2] =
         ["--agglayer-bridge-account-id", "0x187cabbc404359d16be94954ca9879"];
-    const AGGLAYER_L1_RPC_URL: [&str; 2] =
-        ["--agglayer-l1-rpc-url", "https://ethereum-sepolia-rpc.publicnode.com"];
-    const AGGLAYER_L1_BRIDGE_ADDRESS: [&str; 2] =
-        ["--agglayer-l1-bridge-address", "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582"];
+    const AGGLAYER_BALANCE_RPC_URL: [&str; 2] =
+        ["--agglayer-balance-rpc-url", "https://balance.example"];
 
     /// The Agglayer tokens card is off by default.
     #[test]
@@ -508,8 +512,7 @@ mod tests {
         let config = MonitorConfig::try_parse_from(["monitor"]).unwrap();
 
         assert!(config.agglayer_bridge_account_id.is_none());
-        assert!(config.agglayer_l1_rpc_url.is_none());
-        assert!(config.agglayer_l1_bridge_address.is_none());
+        assert!(config.agglayer_balance_rpc_url.is_none());
         assert_eq!(config.agglayer_tokens_check_interval, Duration::from_secs(30));
     }
 
@@ -537,46 +540,65 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
-    /// The Agglayer tokens card needs the bridge account, the L1 endpoint and the L1 contract.
     #[rstest::rstest]
-    #[case::only_the_bridge_account(&[AGGLAYER_BRIDGE_ACCOUNT_ID])]
-    #[case::only_the_l1_endpoint(&[AGGLAYER_L1_RPC_URL])]
-    #[case::only_the_l1_contract(&[AGGLAYER_L1_BRIDGE_ADDRESS])]
-    #[case::without_the_bridge_account(&[AGGLAYER_L1_RPC_URL, AGGLAYER_L1_BRIDGE_ADDRESS])]
-    #[case::without_the_l1_endpoint(&[AGGLAYER_BRIDGE_ACCOUNT_ID, AGGLAYER_L1_BRIDGE_ADDRESS])]
-    #[case::without_the_l1_contract(&[AGGLAYER_BRIDGE_ACCOUNT_ID, AGGLAYER_L1_RPC_URL])]
-    fn agglayer_tokens_settings_are_required_together(#[case] settings: &[[&str; 2]]) {
-        let args = std::iter::once("monitor").chain(settings.iter().flatten().copied());
-
-        assert!(MonitorConfig::try_parse_from(args).is_err());
+    #[case::only_the_bridge_account(AGGLAYER_BRIDGE_ACCOUNT_ID)]
+    #[case::only_the_balance_endpoint(AGGLAYER_BALANCE_RPC_URL)]
+    #[case::only_the_bearer_token(["--agglayer-balance-rpc-token", "example"])]
+    fn agglayer_tokens_settings_require_both_endpoints(#[case] args: [&str; 2]) {
+        assert!(MonitorConfig::try_parse_from(std::iter::once("monitor").chain(args)).is_err());
     }
 
-    #[test]
-    fn accepts_the_agglayer_tokens_settings() {
-        let args = std::iter::once("monitor").chain(
-            [AGGLAYER_BRIDGE_ACCOUNT_ID, AGGLAYER_L1_RPC_URL, AGGLAYER_L1_BRIDGE_ADDRESS]
-                .into_iter()
-                .flatten(),
-        );
+    #[rstest::rstest]
+    #[case::only_rpc(true, false, false)]
+    #[case::only_manager(false, true, false)]
+    #[case::both(true, true, true)]
+    fn optional_network_names_require_a_manager_and_its_rpc(
+        #[case] rpc: bool,
+        #[case] manager: bool,
+        #[case] valid: bool,
+    ) {
+        let args = std::iter::once("monitor")
+            .chain(AGGLAYER_BRIDGE_ACCOUNT_ID)
+            .chain(AGGLAYER_BALANCE_RPC_URL)
+            .chain(
+                rpc.then_some(["--agglayer-manager-rpc-url", "https://l1.example"])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                manager
+                    .then_some([
+                        "--agglayer-manager-address",
+                        "0x0000000000000000000000000000000000000001",
+                    ])
+                    .into_iter()
+                    .flatten(),
+            );
+        assert_eq!(MonitorConfig::try_parse_from(args).is_ok(), valid);
+    }
 
+    #[rstest::rstest]
+    #[case::anonymous(None)]
+    #[case::authenticated(Some("example"))]
+    fn accepts_the_agglayer_tokens_settings(#[case] token: Option<&str>) {
+        let args = std::iter::once("monitor")
+            .chain(AGGLAYER_BRIDGE_ACCOUNT_ID)
+            .chain(AGGLAYER_BALANCE_RPC_URL)
+            .chain(token.into_iter().flat_map(|value| ["--agglayer-balance-rpc-token", value]));
         let config = MonitorConfig::try_parse_from(args).unwrap();
-
         assert_eq!(
             config.agglayer_bridge_account_id,
             Some(AccountId::from_hex(AGGLAYER_BRIDGE_ACCOUNT_ID[1]).unwrap())
         );
-        assert_eq!(
-            config.agglayer_l1_bridge_address,
-            Some(AGGLAYER_L1_BRIDGE_ADDRESS[1].parse().unwrap())
-        );
+        assert_eq!(config.agglayer_balance_rpc_url.unwrap().host_str(), Some("balance.example"));
+        assert_eq!(config.agglayer_balance_rpc_token.as_deref(), token);
     }
 
     #[test]
     fn rejects_invalid_agglayer_bridge_account_ids() {
         let args = ["monitor", "--agglayer-bridge-account-id", "0x1234"]
             .into_iter()
-            .chain(AGGLAYER_L1_RPC_URL)
-            .chain(AGGLAYER_L1_BRIDGE_ADDRESS);
+            .chain(AGGLAYER_BALANCE_RPC_URL);
 
         assert!(MonitorConfig::try_parse_from(args).is_err());
     }
