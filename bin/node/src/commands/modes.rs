@@ -92,14 +92,8 @@ impl SequencerCommand {
         let (ntx_builder_client, ntx_builder_monitor) = self
             .external_services
             .ntx_builder_client_and_monitor(max_decoding_message_size)?;
-        let block_prover_monitor = remote_prover_monitor(
-            self.block_producer.block_prover.url.as_ref(),
-            max_decoding_message_size,
-        )?;
-        let batch_prover_monitor = remote_prover_monitor(
-            self.block_producer.batch_prover.url.as_ref(),
-            max_decoding_message_size,
-        )?;
+        let prover_monitors =
+            remote_prover_monitors(&self.block_producer, max_decoding_message_size)?;
         let allowlist = Arc::new(self.load_allowlist()?);
         let funding = self.external_services.funding_client()?;
         let account_admission = self.account_admission(Arc::clone(&allowlist), funding.clone());
@@ -167,10 +161,11 @@ impl SequencerCommand {
             "ntx-builder connection monitor",
             ntx_builder_monitor.monitor::<NtxBuilderClient>("ntx-builder", shutdown.clone()),
         );
-        for (name, monitor) in
-            [("block-prover", block_prover_monitor), ("batch-prover", batch_prover_monitor)]
-        {
-            spawn_prover_monitor(&mut tasks, name, monitor, shutdown.clone());
+        for (name, monitor) in prover_monitors {
+            tasks.spawn_infallible(
+                format!("{name} connection monitor"),
+                monitor.monitor::<RemoteProverClient>(name, shutdown.clone()),
+            );
         }
         if let Some(internal_listen) = self.internal {
             let sequencer_internal = SequencerInternal {
@@ -549,21 +544,27 @@ async fn bind_rpc(listen: SocketAddr) -> anyhow::Result<TcpListener> {
         .with_context(|| format!("failed to bind RPC listener to {listen}"))
 }
 
-fn remote_prover_monitor(
-    endpoint: Option<&Url>,
+fn remote_prover_monitors(
+    options: &BlockProducerOptions,
     max_decoding_message_size: usize,
-) -> anyhow::Result<Option<Builder<WantsConnection>>> {
-    endpoint
-        .map(|endpoint| {
-            Ok(Builder::new(endpoint.clone())
+) -> anyhow::Result<Vec<(&'static str, Builder<WantsConnection>)>> {
+    let mut monitors = Vec::new();
+    for (name, endpoint) in [
+        ("block-prover", &options.block_prover.url),
+        ("batch-prover", &options.batch_prover.url),
+    ] {
+        if let Some(endpoint) = endpoint {
+            let monitor = Builder::new(endpoint.clone())
                 .max_decoding_message_size(max_decoding_message_size)
                 .with_tls()?
                 .without_metadata_version()
                 .without_metadata_genesis()
                 .without_auth_header()
-                .with_otel_context_injection())
-        })
-        .transpose()
+                .with_otel_context_injection();
+            monitors.push((name, monitor));
+        }
+    }
+    Ok(monitors)
 }
 
 fn spawn_validator_monitors(
@@ -575,20 +576,6 @@ fn spawn_validator_monitors(
         tasks.spawn_infallible(
             format!("validator {index} connection monitor"),
             validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-        );
-    }
-}
-
-fn spawn_prover_monitor(
-    tasks: &mut Tasks,
-    name: &'static str,
-    monitor: Option<Builder<WantsConnection>>,
-    shutdown: CancellationToken,
-) {
-    if let Some(monitor) = monitor {
-        tasks.spawn_infallible(
-            format!("{name} connection monitor"),
-            monitor.monitor::<RemoteProverClient>(name, shutdown),
         );
     }
 }

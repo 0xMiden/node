@@ -2792,14 +2792,8 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     use proto::miden::node::v1::{FinalityLevel, SyncChainMmrV2Request};
 
     let (mut client, _, mut store, _server) = start_rpc().await;
-    let genesis = store.state.view().get_block_header(None, false).await.unwrap().0.unwrap();
-    let config = store
-        .state
-        .view()
-        .get_protocol_config(genesis.protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     commit_sync_checkpoints(&mut store, &config).await;
     let request = |start, target, finality: FinalityLevel| SyncChainMmrV2Request {
         current_client_block_height: start,
@@ -2871,14 +2865,7 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
             let delta = response.mmr_delta.unwrap();
             assert_eq!(delta.forest, u64::from(start));
             assert_eq!(delta.update_data, []);
-            let trusted_header = store
-                .state
-                .view()
-                .get_block_header(Some(start.into()), false)
-                .await
-                .unwrap()
-                .0
-                .unwrap();
+            let trusted_header = store.block_header(Some(start.into())).await;
             assert_eq!(response.block_header.unwrap(), trusted_header.into());
         }
     }

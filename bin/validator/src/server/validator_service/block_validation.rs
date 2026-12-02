@@ -2,7 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use miden_node_tracing::{ErrorReport, instrument, miden_span_record};
 use miden_protocol::block::{BlockBody, BlockHeader};
-use miden_protocol::transaction::TransactionHeader;
+use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
 
 use super::{ValidatorError, ValidatorService};
 
@@ -41,7 +41,7 @@ impl ValidatorService {
         let proposed_tx_ids = proposed_body
             .transactions()
             .iter()
-            .flat_map(|batch| batch.as_slice())
+            .flat_map(OrderedTransactionHeaders::as_slice)
             .map(TransactionHeader::id)
             .collect::<Vec<_>>();
         let unvalidated_txs = self

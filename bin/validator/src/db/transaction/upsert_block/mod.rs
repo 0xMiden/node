@@ -2,7 +2,7 @@ use miden_node_db::DatabaseError;
 use miden_node_proto::BlockProofRequest;
 use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::TransactionHeader;
+use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
 
 use super::WriteTransaction;
 use crate::db::{
@@ -46,7 +46,7 @@ impl WriteTransaction<'_> {
             .body()
             .transactions()
             .iter()
-            .flat_map(|batch| batch.as_slice())
+            .flat_map(OrderedTransactionHeaders::as_slice)
             .map(TransactionHeader::id);
         persist_block(self.inner, block, transactions, source)?;
         record_protocol_config_activation(self.inner, header, config)?;

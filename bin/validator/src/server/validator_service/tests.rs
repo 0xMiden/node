@@ -1054,15 +1054,11 @@ async fn sign_block_links_transactions_to_the_signed_block() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        listed
-            .transactions
-            .iter()
-            .map(|item| (item.transaction_id, item.block_num, item.block_tx_index))
-            .collect::<Vec<_>>(),
-        vec![(tx_id, BlockNumber::from(1u32), 0)],
-        "the signed block's transaction should be linked to block 1 at index 0"
-    );
+    assert_eq!(listed.transactions.len(), 1);
+    let linked = &listed.transactions[0];
+    assert_eq!(linked.transaction_id, tx_id);
+    assert_eq!(linked.block_num, BlockNumber::from(1u32));
+    assert_eq!(linked.block_tx_index, 0);
 }
 
 /// After replacing the chain tip, a new block built against the pre-replacement tip should be

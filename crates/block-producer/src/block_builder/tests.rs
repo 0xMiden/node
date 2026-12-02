@@ -132,10 +132,13 @@ async fn block_signature_collection(
     let responses: FuturesUnordered<_> = replies
         .iter()
         .map(|&(delay_ms, signer)| {
-            let signature = signers[signer].sign(commitment);
+            let key = &signers[signer];
+            let public_key = key.public_key();
+            let signer_index = config.keys().iter().position(|key| key == &public_key).unwrap();
+            let signature = key.sign(commitment);
             async move {
                 tokio::time::sleep_until(start + Duration::from_millis(delay_ms)).await;
-                Some((signer, signature))
+                Some((signer_index, signature))
             }
         })
         .collect();
