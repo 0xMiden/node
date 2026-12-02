@@ -15,36 +15,36 @@ version.workspace      = true
 workspace = true
 
 [dependencies]
-alloy-primitives    = { default-features = false, version = "1.7" }
-alloy-sol-types     = { default-features = false, version = "1.7" }
-anyhow              = { workspace = true }
-axum                = { workspace = true }
-backon              = { workspace = true }
-clap                = { features = ["env"], workspace = true }
-fs-err              = { workspace = true }
-futures             = { workspace = true }
-hex                 = { workspace = true }
-humantime           = { workspace = true }
-maud                = { features = ["axum"], version = "0.27" }
-miden-agglayer      = { workspace = true }
-miden-node-proto    = { workspace = true }
-miden-node-tracing  = { workspace = true }
-miden-node-utils    = { workspace = true }
-miden-protocol      = { features = ["std"], workspace = true }
-miden-standards     = { workspace = true }
-miden-tx            = { features = ["concurrent", "std"], workspace = true }
-miden-usdcx         = { workspace = true }
-rand                = { workspace = true }
-rand_chacha         = { workspace = true }
-reqwest             = { features = ["json", "query"], workspace = true }
-serde               = { workspace = true }
-serde_json          = { workspace = true }
-sha2                = { workspace = true }
-time                = { features = ["formatting", "macros"], version = "0.3" }
-tokio               = { features = ["full"], workspace = true }
-tonic               = { features = ["codegen", "tls-native-roots", "transport"], workspace = true }
-tonic-health        = { workspace = true }
-url                 = { features = ["serde"], workspace = true }
+alloy-primitives   = { default-features = false, version = "1.7" }
+alloy-sol-types    = { default-features = false, version = "1.7" }
+anyhow             = { workspace = true }
+axum               = { workspace = true }
+backon             = { workspace = true }
+clap               = { features = ["env"], workspace = true }
+fs-err             = { workspace = true }
+futures            = { workspace = true }
+hex                = { workspace = true }
+humantime          = { workspace = true }
+maud               = { features = ["axum"], version = "0.27" }
+miden-agglayer     = { workspace = true }
+miden-node-proto   = { workspace = true }
+miden-node-tracing = { workspace = true }
+miden-node-utils   = { workspace = true }
+miden-protocol     = { features = ["std"], workspace = true }
+miden-standards    = { workspace = true }
+miden-tx           = { features = ["concurrent", "std"], workspace = true }
+miden-usdcx        = { workspace = true }
+rand               = { workspace = true }
+rand_chacha        = { workspace = true }
+reqwest            = { features = ["json", "query"], workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+sha2               = { workspace = true }
+time               = { features = ["formatting", "macros"], version = "0.3" }
+tokio              = { features = ["full"], workspace = true }
+tonic              = { features = ["codegen", "tls-native-roots", "transport"], workspace = true }
+tonic-health       = { workspace = true }
+url                = { features = ["serde"], workspace = true }
 
 [dev-dependencies]
 miden-agglayer = { features = ["testing"], workspace = true }

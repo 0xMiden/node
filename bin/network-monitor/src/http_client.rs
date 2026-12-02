@@ -9,13 +9,13 @@ use serde_json::{Value, json};
 /// Returns a successful response body. Public diagnostics retain the HTTP status and omit upstream
 /// text and request URLs, which can contain credentials.
 pub(crate) async fn read_body(request: RequestBuilder) -> Result<String> {
-    let response = request.send().await.map_err(transport_error)?;
+    let response = request.send().await.map_err(|err| transport_error(&err))?;
     let status = response.status();
     ensure!(status.is_success(), "HTTP {status}");
-    response.text().await.map_err(transport_error)
+    response.text().await.map_err(|err| transport_error(&err))
 }
 
-fn transport_error(error: reqwest::Error) -> anyhow::Error {
+fn transport_error(error: &reqwest::Error) -> anyhow::Error {
     if error.is_timeout() {
         anyhow!("the HTTP request timed out")
     } else if error.is_connect() {
