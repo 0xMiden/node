@@ -74,8 +74,8 @@ miden-tx-batch     = { version = "0.19.0" }
 miden-usdcx        = { version = "0.19.0" }
 
 # Other miden dependencies. These should align with those expected by miden-protocol.
-miden-crypto    = { version = "0.36.0" }
-miden-processor = { version = "0.36.0" }
+miden-crypto    = { version = "0.36.6" }
+miden-processor = { version = "0.36.6" }
 
 # External dependencies
 anyhow             = { version = "1.0" }
