@@ -137,7 +137,7 @@ pub struct DeployCommand {
     )]
     validator_urls: Vec<Url>,
 
-    /// Request timeout for calls to the validator services.
+    /// Total timeout for a validator operation, including retries.
     #[arg(
         long = "validator.timeout",
         env = "MIDEN_NODE_VALIDATOR_TIMEOUT",

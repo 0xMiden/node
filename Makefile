@@ -376,7 +376,7 @@ install-tools: ## Installs tools required by the Makefile
 	# Rust-related
 	cargo install mdbook --version 0.4.52 --locked
 	cargo install typos-cli --version 1.42.0 --locked
-	cargo install cargo-nextest --version 0.9.122 --locked
+	cargo install cargo-nextest --version 0.9.137 --locked
 	cargo install taplo-cli --version 0.10.0 --locked
 	cargo install cargo-shear --version 1.12.4 --locked
 	@if ! command -v node >/dev/null 2>&1; then \

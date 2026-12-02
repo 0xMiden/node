@@ -43,6 +43,15 @@ impl StateView {
         Ok((page.last_block_included(block_range.end()), page.items))
     }
 
+    /// Returns the first block in `(start, target]` carrying a new validator configuration.
+    pub async fn first_validator_transition(
+        &self,
+        start: BlockNumber,
+        target: BlockNumber,
+    ) -> Result<Option<BlockNumber>, DatabaseError> {
+        self.db.first_validator_transition(self.scope_range(start..=target)?).await
+    }
+
     /// Loads data to synchronize a client's notes.
     ///
     /// Returns as many blocks with matching notes as fit within the response payload limit
@@ -172,7 +181,7 @@ mod tests {
     use crate::errors::RangeBelowRetention;
     use crate::state::{BlockWriter, State};
 
-    /// Applies `count` empty blocks on top of the current chain tip.
+    /// Applies `count` empty blocks, rotating to a new validator in the first header.
     async fn apply_empty_blocks(state: &State, writer: &mut BlockWriter, count: u32) {
         let view = state.view();
         let mut mmr = Mmr::new();
@@ -186,6 +195,7 @@ mod tests {
         drop(view);
         let mut parent = parent.expect("chain should have a parent block");
 
+        let validators = ValidatorConfig::new(vec![random_secret_key().public_key()], 1).unwrap();
         for _ in 0..count {
             let body = BlockBody::new(
                 Vec::new(),
@@ -204,7 +214,7 @@ mod tests {
                 CodeTree::<Smt>::default().root(),
                 body.compute_block_note_tree().root(),
                 body.compute_transactions_commitment(),
-                parent.validator_config().clone(),
+                validators.clone(),
                 parent.fee_parameters().clone(),
                 parent.protocol_config_commitment(),
                 None,
@@ -251,6 +261,20 @@ mod tests {
         let oldest_retained = BlockNumber::from(tip.as_u32() - HISTORICAL_BLOCK_RETENTION);
         let below_window = BlockNumber::from(oldest_retained.as_u32() - 1);
         let account_id = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
+
+        let checkpoint = view
+            .first_validator_transition(BlockNumber::GENESIS, tip)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(checkpoint, 1.into());
+        assert!(checkpoint < oldest_retained);
+        let header = state
+            .read(move |v| v.tx.select_block_header(checkpoint))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header.block_num(), checkpoint);
 
         let vault = view.sync_account_vault(account_id, BlockNumber::GENESIS..=below_window).await;
         assert!(

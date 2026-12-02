@@ -29,7 +29,7 @@ use miden_protocol::account::{StorageMap, StorageMapKey};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::{Felt, Word};
 
-use crate::db::queries::{NetworkAccountType, VALID_FOREVER};
+use crate::db::queries::NetworkAccountType;
 use crate::errors::DatabaseError;
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ pub(super) fn select_latest_account_state(
     account_id: AccountId,
 ) -> Result<Option<LatestAccountStateRow>, DatabaseError> {
     Ok(tx
-        .query(SQL_LATEST_ACCOUNT_STATE, &[&account_id, &VALID_FOREVER], |row| {
+        .query(SQL_LATEST_ACCOUNT_STATE, &[&account_id], |row| {
             Ok(LatestAccountStateRow {
                 created_at_block: row.get::<BlockNumber>(0)?,
                 network_account_type: row.get::<NetworkAccountType>(1)?,

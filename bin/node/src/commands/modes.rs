@@ -79,6 +79,7 @@ pub struct SequencerCommand {
 impl SequencerCommand {
     pub async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         self.log_starting();
+        let admin_server = AdminServer::bind(self.admin.listen).await?;
         let runtime = self.runtime.runtime_config(&self.store);
         let max_decoding_message_size =
             runtime.grpc_options.message_size.max_decoding_message_size.get();
@@ -91,14 +92,8 @@ impl SequencerCommand {
         let (ntx_builder_client, ntx_builder_monitor) = self
             .external_services
             .ntx_builder_client_and_monitor(max_decoding_message_size)?;
-        let block_prover_monitor = remote_prover_monitor(
-            self.block_producer.block_prover.url.as_ref(),
-            max_decoding_message_size,
-        )?;
-        let batch_prover_monitor = remote_prover_monitor(
-            self.block_producer.batch_prover.url.as_ref(),
-            max_decoding_message_size,
-        )?;
+        let prover_monitors =
+            remote_prover_monitors(&self.block_producer, max_decoding_message_size)?;
         let allowlist = Arc::new(self.load_allowlist()?);
         let funding = self.external_services.funding_client()?;
         let account_admission = self.account_admission(Arc::clone(&allowlist), funding.clone());
@@ -117,6 +112,11 @@ impl SequencerCommand {
             batch_prover_url: self.block_producer.batch_prover.url,
             batch_interval: self.block_producer.batch.interval.into(),
             block_interval: self.block_producer.block.interval.into(),
+            signature_collection_window: self
+                .block_producer
+                .block
+                .signature_collection_window
+                .into(),
             max_txs_per_batch: self.block_producer.batch.max_txs,
             max_batches_per_block: self.block_producer.block.max_batches,
             max_concurrent_proofs: self.block_producer.block.max_concurrent_proofs,
@@ -129,6 +129,7 @@ impl SequencerCommand {
         .await
         .context("failed to start sequencer")?;
         let block_producer = sequencer.api();
+        let validator_config = sequencer.validator_config();
 
         let rpc = Rpc {
             listener: bind_rpc(runtime.rpc_listen).await?,
@@ -139,6 +140,11 @@ impl SequencerCommand {
                 account_admission.clone(),
             ),
             ntx_builder: Some(ntx_builder_client),
+            transaction_encryption_key_refresh_interval: self
+                .runtime
+                .rpc
+                .transaction_encryption_key_refresh_interval
+                .into(),
             grpc_options: runtime.grpc_options,
             network_tx_auth,
         };
@@ -146,26 +152,20 @@ impl SequencerCommand {
         tasks.spawn("sequencer", sequencer.wait());
         tasks.spawn("RPC server", rpc.serve(shutdown.clone()));
         tasks.spawn("store block writer", join_store_writer(writer_task));
-        if let Some(address) = self.admin.listen {
-            let shutdown = shutdown.clone();
-            tasks.spawn("sequencer admin API", async move {
-                AdminServer::bind(address, allowlist, funding).await?.serve(shutdown).await
-            });
+        if let Some(server) = admin_server {
+            let admin_api = server.serve(allowlist, funding, validator_config, shutdown.clone());
+            tasks.spawn("sequencer admin API", admin_api);
         }
-        for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
-            tasks.spawn_infallible(
-                format!("validator {index} connection monitor"),
-                validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-            );
-        }
+        spawn_validator_monitors(&mut tasks, validator_monitors, &shutdown);
         tasks.spawn_infallible(
             "ntx-builder connection monitor",
             ntx_builder_monitor.monitor::<NtxBuilderClient>("ntx-builder", shutdown.clone()),
         );
-        for (name, monitor) in
-            [("block-prover", block_prover_monitor), ("batch-prover", batch_prover_monitor)]
-        {
-            spawn_prover_monitor(&mut tasks, name, monitor, shutdown.clone());
+        for (name, monitor) in prover_monitors {
+            tasks.spawn_infallible(
+                format!("{name} connection monitor"),
+                monitor.monitor::<RemoteProverClient>(name, shutdown.clone()),
+            );
         }
         if let Some(internal_listen) = self.internal {
             let sequencer_internal = SequencerInternal {
@@ -227,6 +227,8 @@ impl SequencerCommand {
                 .join(","),
             ntx_builder.endpoint = format_endpoint(&self.external_services.ntx_builder_url),
             block.interval = self.block_producer.block.interval.to_string(),
+            block.signature_collection_window =
+                self.block_producer.block.signature_collection_window.to_string(),
             batch.interval = self.block_producer.batch.interval.to_string(),
             db.sqlite.connection_pool_size = self.store.sqlite.connection_pool_size.get()
         );
@@ -249,10 +251,10 @@ pub struct SequencerExternalServiceOptions {
     )]
     pub validator_urls: Vec<Url>,
 
-    /// Request timeout for calls to the validator service.
+    /// Total timeout for a validator operation, including retries.
     ///
-    /// Bounds the sequencer's `sign_block` call so a dropped validator connection fails fast and
-    /// retries, rather than stalling block production until the OS-level TCP timeout.
+    /// Individual attempts are limited to 500 ms. Block signing waits for every validator to
+    /// respond or reach the overall deadline.
     #[arg(
         long = "validator.timeout",
         env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
@@ -407,18 +409,18 @@ impl FullNodeCommand {
                 proof_writer,
             ),
             ntx_builder: None,
+            transaction_encryption_key_refresh_interval: self
+                .runtime
+                .rpc
+                .transaction_encryption_key_refresh_interval
+                .into(),
             grpc_options: runtime.grpc_options,
             network_tx_auth,
         };
         let mut tasks = Tasks::new();
         tasks.spawn("RPC server", rpc.serve(shutdown.clone()));
         tasks.spawn("store block writer", join_store_writer(writer_task));
-        for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
-            tasks.spawn_infallible(
-                format!("validator {index} connection monitor"),
-                validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-            );
-        }
+        spawn_validator_monitors(&mut tasks, validator_monitors, &shutdown);
         if let Some(sequencer_monitor) = sequencer_monitor {
             tasks.spawn_infallible(
                 "sequencer connection monitor",
@@ -542,33 +544,38 @@ async fn bind_rpc(listen: SocketAddr) -> anyhow::Result<TcpListener> {
         .with_context(|| format!("failed to bind RPC listener to {listen}"))
 }
 
-fn remote_prover_monitor(
-    endpoint: Option<&Url>,
+fn remote_prover_monitors(
+    options: &BlockProducerOptions,
     max_decoding_message_size: usize,
-) -> anyhow::Result<Option<Builder<WantsConnection>>> {
-    endpoint
-        .map(|endpoint| {
-            Ok(Builder::new(endpoint.clone())
+) -> anyhow::Result<Vec<(&'static str, Builder<WantsConnection>)>> {
+    let mut monitors = Vec::new();
+    for (name, endpoint) in [
+        ("block-prover", &options.block_prover.url),
+        ("batch-prover", &options.batch_prover.url),
+    ] {
+        if let Some(endpoint) = endpoint {
+            let monitor = Builder::new(endpoint.clone())
                 .max_decoding_message_size(max_decoding_message_size)
                 .with_tls()?
                 .without_metadata_version()
                 .without_metadata_genesis()
                 .without_auth_header()
-                .with_otel_context_injection())
-        })
-        .transpose()
+                .with_otel_context_injection();
+            monitors.push((name, monitor));
+        }
+    }
+    Ok(monitors)
 }
 
-fn spawn_prover_monitor(
+fn spawn_validator_monitors(
     tasks: &mut Tasks,
-    name: &'static str,
-    monitor: Option<Builder<WantsConnection>>,
-    shutdown: CancellationToken,
+    validator_monitors: Vec<Builder<WantsConnection>>,
+    shutdown: &CancellationToken,
 ) {
-    if let Some(monitor) = monitor {
+    for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
         tasks.spawn_infallible(
-            format!("{name} connection monitor"),
-            monitor.monitor::<RemoteProverClient>(name, shutdown),
+            format!("validator {index} connection monitor"),
+            validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
         );
     }
 }

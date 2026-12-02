@@ -46,6 +46,11 @@ pub struct StateView {
 }
 
 impl State {
+    /// Returns the validator quorum from the latest committed header without database I/O.
+    pub fn validator_quorum(&self) -> u16 {
+        self.snapshots.latest().validator_quorum
+    }
+
     /// Returns a read view pinned at the current chain tip (wait-free, no lock required).
     ///
     /// The view is frozen: it is unaffected if the writer publishes a new snapshot while it is

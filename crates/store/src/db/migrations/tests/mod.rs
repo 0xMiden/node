@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use super::*;
 use crate::db::queries::VALID_FOREVER;
 
-const EXPECTED_SCHEMA_HASHES: [SchemaHash; 9] = [
+const EXPECTED_SCHEMA_HASHES: [SchemaHash; 10] = [
     SchemaHash::from_hex("cc92cb332410e6f63036b52cf953acb446c142d5c0fbbdbd6d3b4f466510b210"),
     SchemaHash::from_hex("7c783947d0bb2c9745d28f4bdcf329f84ad970c36aa07ea85441e62718d8bbbb"),
     SchemaHash::from_hex("e026a70464e897ae9a217f45c80d72341b1bfb757200e57e41145348473a9961"),
@@ -15,6 +15,7 @@ const EXPECTED_SCHEMA_HASHES: [SchemaHash; 9] = [
     SchemaHash::from_hex("cce37dcaef2f20597016e89e8b3e109b486149a66f1590137c5f9b7ccc8e3ad4"),
     SchemaHash::from_hex("93db886dab52c2175a4572a23823fe3a05138d7f7d08ea55cd5e60ee6d4ec3a8"),
     SchemaHash::from_hex("baaeabe602a81b84ef7161f781fd571750b7baf4afe028cf85ded57d6ca3b373"),
+    SchemaHash::from_hex("a04651b1907a2ac3ac35106475510faa5ef0f596c7a10d335bd1313764369e92"),
 ];
 
 #[test]
@@ -22,6 +23,25 @@ fn migration_schema_hashes_are_stable() -> Result<()> {
     let migrator = migrator()?;
 
     pretty_assertions::assert_eq!(migrator.schema_hashes(), SchemaHashes(&EXPECTED_SCHEMA_HASHES));
+    Ok(())
+}
+
+#[test]
+fn migration_010_starts_with_empty_validator_transition_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store.sqlite3");
+    let migrator = migrator()?;
+    migrator.create_database(&path)?.migrate_to(9)?;
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute(
+        "INSERT INTO block_headers (block_num, block_header, signature, commitment)
+         VALUES (119, X'01', X'02', X'03')",
+        [],
+    )?;
+    migrate_database(&path)?;
+    let count: u32 =
+        conn.query_row("SELECT COUNT(*) FROM validator_transitions", [], |row| row.get(0))?;
+    assert_eq!(count, 0);
     Ok(())
 }
 

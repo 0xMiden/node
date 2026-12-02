@@ -17,6 +17,14 @@ pub struct RpcOptions {
     #[arg(long = "rpc.listen", env = "MIDEN_NODE_RPC_LISTEN", value_name = "IP:PORT")]
     pub listen: SocketAddr,
 
+    /// How long the public RPC serves a cached transaction encryption key before fetching it again.
+    #[arg(long = "rpc.transaction-encryption-key-refresh-interval",
+          env = "MIDEN_NODE_RPC_TRANSACTION_ENCRYPTION_KEY_REFRESH_INTERVAL",
+          default_value_t = HumanDuration::from(miden_node_rpc::Rpc::DEFAULT_KEY_REFRESH_INTERVAL),
+          value_name = "DURATION",
+          help_heading = super::section::RPC_CONFIGURATION_HELP_HEADING)]
+    pub transaction_encryption_key_refresh_interval: HumanDuration,
+
     /// Optional metadata header value for internal network-transaction RPC authentication.
     #[arg(
         long = "rpc.network-tx-auth-header-value",

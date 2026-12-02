@@ -1,11 +1,5 @@
 use anyhow::Result;
-use miden_protocol::account::{
-    AccountId,
-    AccountStorage,
-    AccountStorageHeader,
-    StorageSlot,
-    StorageSlotType,
-};
+use miden_protocol::account::{AccountId, AccountStorageHeader};
 use miden_protocol::block::BlockNumber;
 use miden_standards::account::faucets::FungibleFaucet;
 
@@ -38,21 +32,7 @@ impl UsdcxFaucet {
 
     /// Reads token metadata from a faucet's value slots without loading its storage maps.
     pub fn metadata(&self) -> Result<FungibleFaucet> {
-        let faucet = self.0.inputs().account();
-        anyhow::ensure!(
-            faucet.code_interface().contains(FungibleFaucet::code().procedure_roots()),
-            "the account does not implement the fungible faucet interface",
-        );
-        let storage = AccountStorage::new(
-            faucet
-                .storage()
-                .header()
-                .slots()
-                .filter(|slot| slot.slot_type() == StorageSlotType::Value)
-                .map(|slot| StorageSlot::with_value(slot.name().clone(), slot.value()))
-                .collect(),
-        )?;
-        Ok(FungibleFaucet::try_from(&storage)?)
+        self.0.fungible_faucet_metadata()
     }
 
     /// The faucet's storage header: every slot's name and type, with the values of value slots and

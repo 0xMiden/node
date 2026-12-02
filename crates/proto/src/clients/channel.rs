@@ -25,6 +25,10 @@ struct Shared {
 }
 
 impl RecoveringChannel {
+    pub(super) fn endpoint(&self) -> &str {
+        &self.0.label
+    }
+
     /// Shares connection selection and retirement across client clones.
     pub fn new(endpoint: Endpoint, channel: Channel) -> Self {
         Self(Arc::new(Shared {

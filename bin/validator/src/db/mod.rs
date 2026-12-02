@@ -1,14 +1,16 @@
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{DbReader, DbWriter};
 use miden_node_proto::BlockProofRequest;
 use miden_node_tracing::{info, instrument};
+use miden_protocol::Word;
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader, TransactionId};
+use miden_protocol::transaction::TransactionId;
 
 use crate::db::migrations::{bootstrap_database, migrate_database, verify_latest_schema};
 use crate::metrics::InitialMetrics;
@@ -16,10 +18,11 @@ use crate::{StorageKeyEpoch, StoredPrivateRecord};
 
 mod migrations;
 mod queries;
-
+mod transaction;
 pub(crate) use queries::{ListTransactionsParams, ListedTransaction};
 #[cfg(test)]
 pub(crate) use tests::block_with_header;
+pub(crate) use transaction::{ReadTransaction, WriteTransaction};
 
 /// Number of recent signed blocks whose proving inputs are retained by default.
 pub const DEFAULT_PROVING_INPUT_RETENTION_BLOCKS: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
@@ -43,7 +46,37 @@ pub struct BlockBackup {
     pub proving_inputs: Option<BlockProofRequest>,
 }
 
+/// A locally signed block can carry proving inputs. A recovered block carries the source's
+/// signatures.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockSource<'a> {
+    Signed(Option<&'a BlockProofRequest>),
+    Recovered,
+}
+
+/// The confirmed tip and its replaceable child.
+///
+/// Genesis is confirmed at bootstrap. Persisting a signed or recovered child confirms its parent and
+/// makes the child pending.
+pub(crate) struct ChainState {
+    pub tip: BlockHeader,
+    pub pending: Option<BlockHeader>,
+}
+
 impl ValidatorDbReader {
+    /// Runs the caller's queries against one read-only snapshot.
+    pub(crate) async fn read<R, E>(
+        &self,
+        operation: &'static str,
+        query: impl FnOnce(ReadTransaction<'_>) -> Result<R, E> + Send + 'static,
+    ) -> Result<R, E>
+    where
+        R: Send + 'static,
+        E: From<DatabaseError> + Send + 'static,
+    {
+        self.reader.read(operation, move |tx| query(ReadTransaction::new(tx))).await
+    }
+
     /// Loads a signed block and any retained proving request from one database snapshot.
     ///
     /// The request must reconstruct the stored block; corrupt or mismatched inputs cause an error.
@@ -84,12 +117,12 @@ impl ValidatorDbReader {
     /// not been run).
     #[instrument()]
     pub(crate) async fn load_chain_tip(&self) -> Result<Option<BlockHeader>, DatabaseError> {
-        self.reader.read("load_chain_tip", queries::load_chain_tip).await
+        self.read("load_chain_tip", |tx| tx.select_chain_tip()).await
     }
 
     /// Returns the highest stored block number, or `None` before bootstrap.
     pub(crate) async fn load_chain_tip_height(&self) -> Result<Option<u32>, DatabaseError> {
-        self.reader.read("load_chain_tip_height", queries::load_chain_tip_height).await
+        self.read("load_chain_tip_height", |tx| tx.select_chain_tip_height()).await
     }
 
     /// Loads the block header at the given height, or `None` if no block header is stored there.
@@ -128,7 +161,7 @@ impl ValidatorDbReader {
         self.reader
             .read("load_initial_metrics", |tx| {
                 Ok(InitialMetrics {
-                    chain_tip: queries::load_chain_tip_height(tx)?.unwrap_or(0),
+                    chain_tip: ReadTransaction::new(tx).select_chain_tip_height()?.unwrap_or(0),
                     validated_transactions: u64::try_from(queries::count_validated_transactions(
                         tx,
                     )?)
@@ -202,11 +235,11 @@ impl ValidatorDbReader {
 
 /// Write handle to the validator database.
 ///
-/// Wraps the framework [`DbWriter`] and additionally holds a [`ValidatorDbReader`], so it exposes
-/// the write queries directly and every read query through `Deref`. **Not `Clone`**: writes have a
-/// single owner, matching SQLite's single-writer model.
+/// Shares the SQLite writer connection with the configuration administration handle. Signed blocks
+/// and private transaction records are written through this handle.
+#[derive(Clone)]
 pub struct ValidatorDbWriter {
-    writer: DbWriter,
+    writer: Arc<DbWriter>,
     proving_input_retention_blocks: NonZeroU32,
     reader: ValidatorDbReader,
 }
@@ -220,6 +253,34 @@ impl std::ops::Deref for ValidatorDbWriter {
 }
 
 impl ValidatorDbWriter {
+    /// Persists a verified stream block if the parent used for verification still matches local
+    /// history.
+    pub(crate) async fn store_verified_block(
+        &self,
+        expected_parent: Word,
+        block: SignedBlock,
+        config: Option<ProtocolConfig>,
+    ) -> anyhow::Result<()> {
+        self.write("import_block", move |tx| tx.import_block(expected_parent, &block, config))
+            .await
+    }
+
+    /// Commits the caller's writes together when the closure succeeds.
+    pub(crate) async fn write<R, E>(
+        &self,
+        operation: &'static str,
+        query: impl FnOnce(WriteTransaction<'_>) -> Result<R, E> + Send + 'static,
+    ) -> Result<R, E>
+    where
+        R: Send + 'static,
+        E: From<DatabaseError> + Send + 'static,
+    {
+        let retention = self.proving_input_retention_blocks;
+        self.writer
+            .write(operation, move |tx| query(WriteTransaction::new(tx, retention)))
+            .await
+    }
+
     /// Returns a read-only handle onto the same connection pool, for handing to components that
     /// must not be able to write.
     pub fn reader(&self) -> ValidatorDbReader {
@@ -258,7 +319,7 @@ impl ValidatorDbWriter {
     /// The write replaces the header row. If the height holds a block, the `ON DELETE CASCADE` on
     /// `block_transactions` deletes the links of that block, and this method does not link the
     /// transactions of the new block. Only tests use this method. Server code uses
-    /// [`Self::upsert_signed_block`].
+    /// [`WriteTransaction::upsert_signed_block`].
     #[cfg(test)]
     #[instrument()]
     pub(crate) async fn upsert_block_header_with_protocol_config(
@@ -275,46 +336,6 @@ impl ValidatorDbWriter {
             .await
     }
 
-    /// Stores a signed block, its proving inputs, configuration activation, and transaction
-    /// positions atomically at the validated height.
-    ///
-    /// Deleting any previous block at this height also clears its transaction links by cascade.
-    /// The caller supplies the inputs used to build the block. [`ValidatorDbReader::load_block_backup`]
-    /// checks them against the stored block when reading a backup.
-    #[instrument()]
-    pub(crate) async fn upsert_signed_block(
-        &self,
-        block: SignedBlock,
-        protocol_config: Option<ProtocolConfig>,
-        proving_inputs: BlockProofRequest,
-    ) -> Result<(), DatabaseError> {
-        let retention = self.proving_input_retention_blocks;
-        self.writer
-            .write("upsert_signed_block", move |tx| {
-                let height = block.header().block_num();
-                let replaced = queries::delete_block(tx, height)?;
-                if let Some(config) = protocol_config {
-                    queries::insert_protocol_config(tx, &config, height)?;
-                } else if replaced {
-                    // A replacement that inherits its parent's config supersedes any activation
-                    // here.
-                    tx.execute(
-                        "DELETE FROM protocol_configs WHERE block_number = ?1",
-                        &[&height.as_u32()],
-                    )?;
-                }
-                let transactions = block
-                    .body()
-                    .transactions()
-                    .iter()
-                    .flat_map(OrderedTransactionHeaders::as_slice)
-                    .map(TransactionHeader::id);
-                persist_signed_block(tx, &block, transactions, Some(&proving_inputs))?;
-                prune_expired_proving_inputs(tx, retention)
-            })
-            .await
-    }
-
     /// Inserts a signed block without proving inputs to model a legacy backup.
     #[cfg(test)]
     pub(crate) async fn insert_legacy_signed_block(
@@ -326,7 +347,7 @@ impl ValidatorDbWriter {
         self.writer
             .write("insert_legacy_signed_block", move |tx| {
                 record_protocol_config_activation(tx, block.header(), Some(protocol_config))?;
-                persist_signed_block(tx, &block, transactions, None)
+                persist_block(tx, &block, transactions, BlockSource::Signed(None))
             })
             .await
     }
@@ -343,23 +364,30 @@ impl ValidatorDbWriter {
             .write("replace_legacy_signed_block", move |tx| {
                 queries::delete_block(tx, block.header().block_num())?;
                 record_protocol_config_activation(tx, block.header(), Some(protocol_config))?;
-                persist_signed_block(tx, &block, transactions, None)
+                persist_block(tx, &block, transactions, BlockSource::Signed(None))
             })
             .await
     }
 }
 
-/// Persists a signed block, any proving request, and transaction links within the caller's database
-/// transaction.
-fn persist_signed_block(
+/// Inserts a block and its ordered transaction links, recording local signing progress when
+/// applicable.
+fn persist_block(
     tx: &miden_node_db::sqlite::WriteTx<'_>,
     block: &SignedBlock,
     transactions: impl IntoIterator<Item = TransactionId>,
-    proving_inputs: Option<&BlockProofRequest>,
+    source: BlockSource<'_>,
 ) -> Result<(), DatabaseError> {
-    let header = block.header();
-    queries::insert_block(tx, block, proving_inputs)?;
-    queries::link_block_transactions(tx, header.block_num(), transactions)
+    let height = block.header().block_num();
+    let inputs = match source {
+        BlockSource::Signed(inputs) => {
+            queries::record_signed_height(tx, height)?;
+            inputs
+        },
+        BlockSource::Recovered => None,
+    };
+    queries::insert_block(tx, block, inputs)?;
+    queries::link_block_transactions(tx, height, transactions)
 }
 
 /// Clears inputs that have reached the retention age relative to the stored signed tip.
@@ -367,7 +395,7 @@ fn prune_expired_proving_inputs(
     tx: &miden_node_db::sqlite::WriteTx<'_>,
     retention: NonZeroU32,
 ) -> Result<(), DatabaseError> {
-    if let Some(tip) = queries::load_chain_tip(tx)?
+    if let Some(tip) = ReadTransaction::new(tx).select_chain_tip()?
         && let Some(cutoff) = tip.block_num().as_u32().checked_sub(retention.get())
     {
         queries::prune_proving_inputs(tx, cutoff.into())?;
@@ -486,7 +514,7 @@ pub async fn bootstrap(
     db.writer
         .write("bootstrap", move |tx| {
             record_protocol_config_activation(tx, genesis_block.header(), Some(protocol_config))?;
-            persist_signed_block(tx, &genesis_block, [], None)
+            persist_block(tx, &genesis_block, [], BlockSource::Signed(None))
         })
         .await
 }
@@ -510,7 +538,7 @@ fn open_with_pool_size(
         db.sqlite.connection_pool_size = connection_pool_size.get()
     );
     Ok(ValidatorDbWriter {
-        writer,
+        writer: Arc::new(writer),
         proving_input_retention_blocks: DEFAULT_PROVING_INPUT_RETENTION_BLOCKS,
         reader: ValidatorDbReader { reader },
     })
@@ -1001,7 +1029,10 @@ mod tests {
         .unwrap();
 
         let snapshot = db.reader.reader.begin_read().await.unwrap();
-        let tip = snapshot.run("pin_listing_snapshot", queries::load_chain_tip).await.unwrap();
+        let tip = snapshot
+            .run("pin_listing_snapshot", |tx| ReadTransaction::new(tx).select_chain_tip())
+            .await
+            .unwrap();
         assert_eq!(tip.unwrap().block_num(), BlockNumber::from(1u32));
 
         db.replace_legacy_signed_block(
@@ -1142,25 +1173,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![transaction_ids[3], transaction_ids[0]],
         );
-    }
-
-    /// Linking a transaction this validator never validated fails the foreign key on
-    /// `block_transactions`, so a signed block cannot silently reference unknown transactions.
-    #[tokio::test]
-    async fn insert_signed_block_rejects_unvalidated_transactions() {
-        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
-        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
-        let header = BlockHeader::mock(1, None, None, &[]);
-        let unknown = TransactionId::from_raw(Word::from([1u32, 0, 0, 0]));
-
-        let result = db
-            .insert_legacy_signed_block(
-                block_with_header(header),
-                ProtocolConfig::mock(),
-                vec![unknown],
-            )
-            .await;
-        assert!(result.is_err(), "linking an unvalidated transaction must fail");
     }
 
     #[tokio::test]

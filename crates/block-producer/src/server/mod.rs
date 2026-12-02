@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::sequencer::{TransactionCandidate, TransactionInputs};
 use miden_node_store::state::{BlockWriter, ProofWriter, State};
 use miden_node_tracing::{debug, error, info, instrument};
@@ -25,7 +26,6 @@ use crate::domain::batch::BatchParameters;
 use crate::errors::{MempoolSubmissionError, StateConflict};
 use crate::mempool::{BatchBudget, BlockBudget, Mempool, MempoolConfig, SharedMempool};
 use crate::store::get_tx_inputs;
-use crate::validator::BlockProducerValidatorClient;
 use crate::{CACHED_MEMPOOL_STATS_UPDATE_INTERVAL, proof_scheduler};
 
 #[cfg(test)]
@@ -91,6 +91,8 @@ pub struct Sequencer {
     pub batch_interval: Duration,
     /// The interval at which to produce blocks.
     pub block_interval: Duration,
+    /// Time from the start of signing to collect signatures beyond quorum.
+    pub signature_collection_window: Duration,
     /// The maximum number of transactions per batch.
     pub max_txs_per_batch: NonZeroUsize,
     /// The maximum number of batches per block.
@@ -122,17 +124,21 @@ impl Sequencer {
         let fee_collector_account =
             crate::fee_collector::load_deployed_collector(&state, self.fee_collector_account)
                 .await?;
-        let validator = BlockProducerValidatorClient::new(
-            self.validator_urls.clone(),
-            self.validator_timeout,
-            self.max_decoding_message_size,
-        )?;
+        let validators = self
+            .validator_urls
+            .into_iter()
+            .map(|url| {
+                ValidatorClient::new(url, self.validator_timeout, self.max_decoding_message_size)
+            })
+            .collect::<Result<Vec<_>>>()?;
         let block_builder = BlockBuilder::new(
             Arc::clone(&state),
             self.block_writer,
-            validator.clone(),
+            validators.clone(),
             self.block_interval,
+            self.signature_collection_window,
         );
+        let validator_config = block_builder.validator_config.clone();
         let batch_prover = match self.batch_prover_url {
             Some(url) => BatchProver::remote(url, self.max_decoding_message_size)?,
             None => BatchProver::new(),
@@ -144,7 +150,7 @@ impl Sequencer {
             batch_prover,
             self.builder_account_id,
             fee_collector_account,
-            validator,
+            validators,
         )
         .await?;
         let api_config = BlockProducerApiConfig {
@@ -197,7 +203,7 @@ impl Sequencer {
         });
         let task = tokio::spawn(async move { tasks.join_next_or_cancelled(shutdown).await });
 
-        Ok(SequencerHandle { api, task })
+        Ok(SequencerHandle { api, task, validator_config })
     }
 }
 
@@ -205,9 +211,15 @@ impl Sequencer {
 pub struct SequencerHandle {
     api: BlockProducerApi,
     task: JoinHandle<anyhow::Result<()>>,
+    validator_config: crate::validator_config::ValidatorConfigState,
 }
 
 impl SequencerHandle {
+    /// Returns access to the sequencer's validator configuration registration.
+    pub fn validator_config(&self) -> crate::validator_config::ValidatorConfigState {
+        self.validator_config.clone()
+    }
+
     /// Returns a cloneable handle to the block producer API.
     pub fn api(&self) -> BlockProducerApi {
         self.api.clone()

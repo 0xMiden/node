@@ -57,12 +57,20 @@ fn build_validator_keys_parse_from_repeated_flags() {
         SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key should decode")
     });
     let hex_keys = keys.clone().map(|key| key.public_key().to_string());
-    let cli = parse_build(&["--validator.key", &hex_keys[0], "--validator.key", &hex_keys[1]])
-        .expect("build with explicit validator keys must parse");
+    let cli = parse_build(&[
+        "--validator.key",
+        &hex_keys[0],
+        "--validator.key",
+        &hex_keys[1],
+        "--validator.quorum",
+        "1",
+    ])
+    .expect("build with explicit validator keys must parse");
     let Command::Build(command) = cli.command else {
         panic!("expected the build command");
     };
     assert_eq!(command.validator_keys, keys.map(|key| key.public_key()).to_vec());
+    assert_eq!(command.validator_quorum, Some(1));
 }
 
 #[test]

@@ -186,5 +186,7 @@ fn node_service_versions_expose_their_sync_contracts() {
             _ => assert!(v1.contains(&(name.clone(), *streaming))),
         }
     }
-    assert!(v1.iter().all(|(name, _)| !name.ends_with("V2")));
+    let versioned_methods: BTreeSet<_> =
+        v1.into_iter().filter(|(name, _)| name.ends_with("V2")).collect();
+    assert_eq!(versioned_methods, BTreeSet::from([("SyncChainMmrV2".to_owned(), false)]));
 }

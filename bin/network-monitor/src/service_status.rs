@@ -4,6 +4,7 @@
 //! with its builder methods, the [`ServiceDetails`] enum covering all monitored service types,
 //! and the corresponding detail structs.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use miden_node_proto::generated as proto;
@@ -143,6 +144,7 @@ pub enum ServiceDetails {
     ValidatorStatus(ValidatorStatusDetails),
     AgglayerStatus(AgglayerStatusDetails),
     UsdcxBridge(UsdcxBridgeDetails),
+    AgglayerTokens(AgglayerTokensDetails),
     Error,
 }
 
@@ -350,6 +352,60 @@ pub enum UsdcxBridgeEventKind {
     Deposit,
     /// `USDCx` was burned on Miden to withdraw on the xReserve chain.
     Withdrawal,
+}
+
+// AGGLAYER TOKENS DETAILS
+// ================================================================================================
+
+/// Tokens bridged through the Agglayer, read from the faucets registered in the Miden bridge account
+/// and from Agglayer’s balance tree for Miden.
+///
+/// The card keeps what the latest check could read, so an unhealthy card still shows the tokens
+/// that answered.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgglayerTokensDetails {
+    /// Names published by the rollup contracts registered with this deployment's Agglayer Manager.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origin_network_names: BTreeMap<u32, String>,
+    /// Network ID stored in the Miden bridge account.
+    pub agglayer_network_id: Option<u32>,
+    pub bridge_account_id: String,
+    /// Block at which the bridge registry was read, or `None` if it could not be read.
+    pub block_num: Option<u32>,
+    /// Faucets registered in the bridge, ordered by faucet ID.
+    pub tokens: Vec<AgglayerTokenDetails>,
+}
+
+/// A registered faucet, its supply, and the balance Agglayer credits to Miden.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgglayerTokenDetails {
+    /// Balance Agglayer credits to Miden for an imported token, in faucet base units.
+    pub miden_agglayer_balance: Option<u128>,
+    pub faucet_id: String,
+    pub origin: AgglayerTokenOrigin,
+    /// Address of the token on its origin network.
+    pub origin_token_address: String,
+    /// Faucet metadata and supply, or `None` if the faucet could not be read.
+    pub supply: Option<AgglayerTokenSupply>,
+}
+
+/// Network a bridged token comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AgglayerTokenOrigin {
+    L1,
+    /// The token is native to Miden and the bridge locks it instead of burning it.
+    Miden,
+    /// Another network connected to the Agglayer, identified by its Agglayer network ID.
+    Network(u32),
+}
+
+/// Metadata and supply of an Agglayer faucet at a Miden block.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgglayerTokenSupply {
+    pub symbol: String,
+    pub decimals: u8,
+    /// Amount the faucet has minted and not burned, in base units.
+    pub amount: u64,
 }
 
 // RPC STATUS DETAILS

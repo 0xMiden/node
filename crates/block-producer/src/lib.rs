@@ -12,7 +12,6 @@ miden_node_tracing::declare_targets! {
     "miden_node_block_producer::rpc_sync" => "miden::sync",
     "miden_node_block_producer::rpc_sync::blocks" => "miden::sync::blocks",
     "miden_node_block_producer::rpc_sync::proofs" => "miden::sync::proofs",
-    "miden_node_block_producer::validator" => "miden::rpc::client",
 }
 
 use std::num::NonZeroUsize;
@@ -30,7 +29,8 @@ mod mempool;
 mod proof_scheduler;
 mod rpc_sync;
 pub mod store;
-mod validator;
+mod transaction_validation;
+pub mod validator_config;
 
 #[cfg(feature = "testing")]
 pub mod errors;
@@ -87,14 +87,14 @@ const CACHED_MEMPOOL_STATS_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a block is created.
 pub const DEFAULT_BLOCK_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Time from the start of block signing to wait for signatures beyond quorum.
+pub const DEFAULT_SIGNATURE_COLLECTION_WINDOW: Duration = Duration::from_millis(500);
+
 /// Maximum delay before pending transactions are selected for a partial batch.
 pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The request timeout for the sequencer's `sign_block` call to the validator.
-///
-/// This bounds the wait to a fast, retryable error while leaving ample headroom above normal
-/// `sign_block` latency.
-pub const DEFAULT_VALIDATOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// The default timeout for a validator operation, including retries.
+pub const DEFAULT_VALIDATOR_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The default transaction capacity of the mempool.
 ///

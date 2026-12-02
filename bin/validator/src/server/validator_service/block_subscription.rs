@@ -5,19 +5,18 @@ use std::task::{Context, Poll};
 use miden_node_proto::generated as grpc;
 use miden_node_proto::generated::miden::validator::v1::BlockSubscriptionResponse;
 use miden_node_tracing::{ErrorReport, error, info, instrument, miden_span_record};
-use tokio::sync::OwnedRwLockWriteGuard;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tonic::codegen::tokio_stream::Stream;
 
-use super::ValidatorService;
+use super::{SigningPause, SigningPauseGuard, ValidatorService};
 
 type BlockStream =
     Pin<Box<dyn Stream<Item = tonic::Result<BlockSubscriptionResponse>> + Send + 'static>>;
 
 struct BackupBlockStream {
     inner: ReceiverStream<tonic::Result<BlockSubscriptionResponse>>,
-    _guard: OwnedRwLockWriteGuard<()>,
+    _guard: SigningPauseGuard,
 }
 
 impl Stream for BackupBlockStream {
@@ -54,10 +53,11 @@ impl grpc::server::miden_validator_v1_validator_service::BlockSubscription for V
         miden_span_record!(block.from = request.block_from);
 
         // Hold the exclusive lock from tip selection until the backup stream is dropped.
-        let guard = Arc::clone(&self.serve_lock).try_write_owned().map_err(|_| {
-            Status::resource_exhausted("cannot stream backup while validator is serving requests")
+        let guard = Arc::clone(&self.signing_lock).try_lock_owned().map_err(|_| {
+            Status::resource_exhausted("cannot stream backup while the signing lock is held")
         })?;
 
+        let guard = self.pause_signing(SigningPause::Backup, guard);
         let committed_tip = self.committed_height().await?;
         if request.block_from > committed_tip {
             return Err(Status::out_of_range(

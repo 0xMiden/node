@@ -27,7 +27,6 @@ use miden_node_utils::grpc;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::tasks::Tasks;
 use miden_protocol::block::BlockNumber;
-use rand::RngExt;
 use tokio::net::TcpListener;
 use tonic::metadata::AsciiMetadataValue;
 use tonic_reflection::server;
@@ -53,6 +52,7 @@ pub struct Rpc {
     pub mode: RpcMode,
     pub ntx_builder: Option<NtxBuilderClient>,
     pub grpc_options: GrpcOptions,
+    pub transaction_encryption_key_refresh_interval: std::time::Duration,
     pub network_tx_auth: Option<AsciiMetadataValue>,
 }
 
@@ -146,9 +146,8 @@ impl RpcBackend {
 
 /// A non-empty set of validator clients.
 ///
-/// Every submission is re-executed through every validator, and state shared by the validator set
-/// (such as the transaction encryption key) can be served by any single member, so an empty set is
-/// rejected at construction.
+/// Submissions are sent to every validator and require a quorum of acknowledgements. Shared
+/// state, such as the transaction encryption key, can be served by any member.
 #[derive(Clone, Debug)]
 pub struct ValidatorClients(Vec<ValidatorClient>);
 
@@ -161,13 +160,6 @@ impl ValidatorClients {
         Ok(Self(validators))
     }
 
-    /// Returns a randomly chosen validator; use for state that any single validator can serve, so
-    /// the load spreads across the set.
-    pub(crate) fn random(&self) -> &ValidatorClient {
-        let index = rand::rng().random_range(0..self.0.len());
-        &self.0[index]
-    }
-
     pub(crate) fn as_slice(&self) -> &[ValidatorClient] {
         &self.0
     }
@@ -175,7 +167,7 @@ impl ValidatorClients {
 
 /// Validator and sequencer clients for the full-node pre-authenticated submission path.
 ///
-/// The two are only meaningful together: submissions are re-executed through every validator and
+/// The two are only meaningful together: submissions are re-executed by a validator quorum and
 /// the authenticated result is submitted to the sequencer's internal API, so a full node is
 /// configured with both or neither.
 #[derive(Clone, Debug)]
@@ -267,6 +259,9 @@ impl RpcMode {
 }
 
 impl Rpc {
+    pub const DEFAULT_KEY_REFRESH_INTERVAL: std::time::Duration =
+        std::time::Duration::from_secs(60);
+
     /// Serves the RPC API.
     ///
     /// In full-node mode, also runs the block/proof sync loop concurrently. Either component
@@ -283,6 +278,11 @@ impl Rpc {
             self.ntx_builder.clone(),
             NonZeroUsize::new(1_000_000).unwrap(),
             self.network_tx_auth.map(NetworkTxAuth),
+        );
+
+        api.configure_encryption_key_cache(
+            self.transaction_encryption_key_refresh_interval,
+            self.grpc_options.request_timeout.into(),
         );
 
         let genesis =

@@ -35,12 +35,6 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
 
         let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
 
-        // Reject requests while a backup subscription is streaming.
-        let _guard = self
-            .serve_lock
-            .try_read()
-            .map_err(|_| Status::resource_exhausted("validator is busy streaming a backup"))?;
-
         // Short-circuit transactions that have already been validated.
         let already_validated = self
             .db

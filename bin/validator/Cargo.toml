@@ -51,13 +51,16 @@ miden-tx               = { features = ["concurrent"], workspace = true }
 miden-tx-batch         = { workspace = true }
 rand_core_06           = { workspace = true }
 serde                  = { workspace = true }
+serde_json             = { workspace = true }
 tempfile               = { workspace = true }
 thiserror              = { workspace = true }
 tokio                  = { features = ["macros", "net", "rt-multi-thread"], workspace = true }
 tokio-stream           = { features = ["net"], workspace = true }
+tokio-util             = { workspace = true }
 tonic                  = { default-features = true, features = ["transport"], workspace = true }
 tonic-reflection       = { workspace = true }
 tower-http             = { features = ["util"], workspace = true }
+url                    = { workspace = true }
 zeroize                = { workspace = true }
 
 [build-dependencies]
@@ -76,6 +79,5 @@ miden-tx         = { features = ["concurrent", "testing"], workspace = true }
 rand             = { workspace = true }
 rand_chacha_03   = { workspace = true }
 rstest           = { workspace = true }
-serde_json       = { workspace = true }
 tokio            = { features = ["macros", "rt-multi-thread", "sync"], workspace = true }
 tower            = { features = ["util"], workspace = true }

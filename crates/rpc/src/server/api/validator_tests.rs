@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use miden_node_proto::clients::{Builder, ValidatorClient};
+use miden_node_proto::clients::{Builder, GrpcClient, ValidatorClient};
 use miden_node_proto::generated::miden::validator::v1::validator_service_server::ValidatorService;
 use miden_node_proto::generated::miden::validator::v1::*;
 use miden_node_proto::generated::submission::{
@@ -33,6 +34,7 @@ use super::{submit_batch_to_validators, submit_tx_to_validators};
 struct Service {
     calls: Arc<Mutex<Vec<Vec<u8>>>>,
     responses: Arc<Mutex<VecDeque<Code>>>,
+    stalled: Arc<AtomicBool>,
 }
 
 #[tonic::async_trait]
@@ -44,9 +46,17 @@ impl ValidatorService for Service {
         request: Request<SubmitProvenTransactionRequest>,
     ) -> Result<Response<SubmitProvenTransactionResponse>, Status> {
         self.calls.lock().unwrap().push(request.into_inner().encode_to_vec());
+        if self.stalled.load(Ordering::SeqCst) {
+            futures::future::pending::<()>().await;
+        }
         let code = self.responses.lock().unwrap().pop_front().unwrap_or(Code::Ok);
         if code != Code::Ok {
-            return Err(Status::new(code, "connection closed"));
+            let message = match code {
+                Code::InvalidArgument => "invalid transaction inputs",
+                Code::FailedPrecondition => "re-fetch the encryption key and seal the inputs again",
+                _ => "connection closed",
+            };
+            return Err(Status::new(code, message));
         }
         Ok(Response::new(SubmitProvenTransactionResponse {}))
     }
@@ -203,16 +213,25 @@ impl Submission {
     }
 
     async fn submit(&self, clients: &[ValidatorClient], batch: bool) -> Result<(), Status> {
+        self.submit_with_quorum(clients, batch, clients.len() as u16).await
+    }
+
+    async fn submit_with_quorum(
+        &self,
+        clients: &[ValidatorClient],
+        batch: bool,
+        quorum: u16,
+    ) -> Result<(), Status> {
         if batch {
-            submit_batch_to_validators(clients, &self.batch, &self.sealed).await
+            submit_batch_to_validators(clients, &self.batch, &self.sealed, quorum).await
         } else {
-            submit_tx_to_validators(clients, &self.transaction(0)).await
+            submit_tx_to_validators(clients, &self.transaction(0), quorum).await
         }
     }
 }
 
 #[tokio::test]
-async fn validator_submission_recovers_from_connection_retirement() {
+async fn validator_submission_recovers_after_connection_retirement() {
     let submission = Submission::new();
     for reason in [h2::Reason::NO_ERROR, h2::Reason::CANCEL] {
         for batch in [false, true] {
@@ -224,9 +243,8 @@ async fn validator_submission_recovers_from_connection_retirement() {
             .await
             .unwrap()
             .unwrap();
-            let expected = (0..if batch { 2 } else { 1 })
-                .map(|i| submission.encoded(i))
-                .collect::<Vec<_>>();
+            let expected: Vec<_> =
+                (0..if batch { 2 } else { 1 }).map(|i| submission.encoded(i)).collect();
             assert_eq!(server.calls(), expected);
             server.stop().await;
         }
@@ -234,7 +252,7 @@ async fn validator_submission_recovers_from_connection_retirement() {
 }
 
 #[tokio::test]
-async fn validator_submission_retries_only_failed_transactions() {
+async fn validator_submission_retries_only_the_failed_transaction() {
     let submission = Submission::new();
     for batch in [false, true] {
         let healthy = Server::new(vec![], None).await;
@@ -252,8 +270,8 @@ async fn validator_submission_retries_only_failed_transactions() {
             .map(|i| submission.encoded(i))
             .collect::<Vec<_>>();
         assert_eq!(healthy.calls(), expected);
-        let mut retried = expected.clone();
-        retried.push(expected.last().unwrap().clone());
+        let mut retried = expected;
+        retried.push(submission.encoded(usize::from(batch)));
         assert_eq!(failing.calls(), retried);
         healthy.stop().await;
         failing.stop().await;
@@ -261,17 +279,20 @@ async fn validator_submission_retries_only_failed_transactions() {
 }
 
 #[tokio::test]
-async fn validator_submission_preserves_application_errors() {
+async fn validator_application_errors_do_not_retry_and_report_missing_quorum() {
     let submission = Submission::new();
-    for code in [Code::Cancelled, Code::Internal, Code::Unknown, Code::InvalidArgument] {
+    for code in [Code::Cancelled, Code::Internal, Code::Unknown] {
         for batch in [false, true] {
             let server = Server::new(vec![code], None).await;
             let error = submission
                 .submit(std::slice::from_ref(&server.client), batch)
                 .await
                 .unwrap_err();
-            assert_eq!(error.code(), code);
-            assert_eq!(error.message(), "connection closed");
+            assert_eq!(error.code(), Code::Unavailable);
+            assert_eq!(
+                error.message(),
+                "transaction validation requires 1 validator acknowledgements, received 0"
+            );
             assert_eq!(server.calls(), vec![submission.encoded(0)]);
             server.stop().await;
         }
@@ -279,14 +300,170 @@ async fn validator_submission_preserves_application_errors() {
 }
 
 #[tokio::test]
-async fn validator_submission_retries_are_bounded() {
+async fn validator_submission_stops_retrying_at_the_deadline() {
     let submission = Submission::new();
-    let server = Server::new(vec![Code::Unavailable; 20], None).await;
+    let mut server = Server::new(vec![Code::Unavailable; 1000], None).await;
+    server.client = server.client.clone().with_timeout(Duration::from_millis(100));
     let error = submission
         .submit(std::slice::from_ref(&server.client), false)
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::Unavailable);
-    assert_eq!(server.calls(), vec![submission.encoded(0); 11]);
+    assert!(server.calls().len() > 1);
+    assert!(server.calls().iter().all(|call| *call == submission.encoded(0)));
     server.stop().await;
+}
+
+#[tokio::test]
+async fn transaction_quorum_tolerates_an_unavailable_validator_and_still_submits_to_everyone() {
+    let submission = Submission::new();
+    for (batch, stalls) in [(false, true), (true, true), (false, false), (true, false)] {
+        let first = Server::new(vec![], None).await;
+        let second = Server::new(vec![], None).await;
+        let mut stalled = Server::new(vec![Code::Unavailable], None).await;
+        stalled.service.stalled.store(stalls, Ordering::SeqCst);
+        stalled.client = stalled.client.clone().with_timeout(Duration::from_millis(50));
+        let clients = [first.client.clone(), stalled.client.clone(), second.client.clone()];
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            submission.submit_with_quorum(&clients, batch, 2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let expected: Vec<_> =
+            (0..if batch { 2 } else { 1 }).map(|i| submission.encoded(i)).collect();
+        assert_eq!(first.calls(), expected);
+        assert_eq!(second.calls(), expected);
+        let calls = stalled.calls();
+        assert_ne!(calls, Vec::<Vec<u8>>::new());
+        if stalls {
+            assert!(calls.iter().all(|call| *call == submission.encoded(0)));
+        } else {
+            let mut expected = vec![submission.encoded(0)];
+            expected.extend((0..if batch { 2 } else { 1 }).map(|i| submission.encoded(i)));
+            assert_eq!(calls, expected);
+        }
+        stalled.shutdown.cancel();
+        stalled.task.abort();
+        first.stop().await;
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn transaction_submission_fails_below_quorum() {
+    let submission = Submission::new();
+    for batch in [false, true] {
+        let healthy = Server::new(vec![], None).await;
+        let first = Server::new(vec![Code::InvalidArgument], None).await;
+        let second = Server::new(vec![Code::InvalidArgument], None).await;
+        let clients = [first.client.clone(), healthy.client.clone(), second.client.clone()];
+
+        let error = submission.submit_with_quorum(&clients, batch, 2).await.unwrap_err();
+
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.message(), "invalid transaction inputs");
+        assert_eq!(healthy.calls().len(), if batch { 2 } else { 1 });
+        assert_eq!(first.calls(), vec![submission.encoded(0)]);
+        assert_eq!(second.calls(), vec![submission.encoded(0)]);
+        healthy.stop().await;
+        first.stop().await;
+        second.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn batch_quorum_requires_the_same_validators_to_validate_every_transaction() {
+    let submission = Submission::new();
+    let first = Server::new(vec![], None).await;
+    let second = Server::new(vec![Code::Ok, Code::InvalidArgument], None).await;
+    let third = Server::new(vec![Code::InvalidArgument], None).await;
+
+    let error = submission
+        .submit_with_quorum(
+            &[first.client.clone(), second.client.clone(), third.client.clone()],
+            true,
+            2,
+        )
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "invalid transaction inputs");
+    assert_eq!(first.calls(), vec![submission.encoded(0), submission.encoded(1)]);
+    assert_eq!(second.calls(), vec![submission.encoded(0), submission.encoded(1)]);
+    assert_eq!(third.calls(), vec![submission.encoded(0)]);
+    first.stop().await;
+    second.stop().await;
+    third.stop().await;
+}
+
+#[tokio::test]
+async fn submission_rejections_preserve_the_validator_status_and_message() {
+    let submission = Submission::new();
+    for batch in [false, true] {
+        for codes in [
+            [Code::InvalidArgument, Code::InvalidArgument],
+            [Code::FailedPrecondition, Code::FailedPrecondition],
+            [Code::FailedPrecondition, Code::InvalidArgument],
+        ] {
+            let first = Server::new(vec![codes[0]], None).await;
+            let second = Server::new(vec![codes[1]], None).await;
+            let error = submission
+                .submit_with_quorum(&[first.client.clone(), second.client.clone()], batch, 2)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), codes[0]);
+            assert_eq!(
+                error.message(),
+                match codes[0] {
+                    Code::FailedPrecondition =>
+                        "re-fetch the encryption key and seal the inputs again",
+                    _ => "invalid transaction inputs",
+                }
+            );
+            assert_eq!(first.calls(), vec![submission.encoded(0)]);
+            assert_eq!(second.calls(), vec![submission.encoded(0)]);
+            first.stop().await;
+            second.stop().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_rejection_does_not_override_a_possible_or_successful_quorum() {
+    let submission = Submission::new();
+    for (batch, code) in [
+        (false, Code::InvalidArgument),
+        (true, Code::InvalidArgument),
+        (false, Code::FailedPrecondition),
+        (true, Code::FailedPrecondition),
+    ] {
+        for available in [false, true] {
+            let rejecting = Server::new(vec![code], None).await;
+            let healthy = Server::new(vec![], None).await;
+            let mut other = Server::new(vec![], None).await;
+            other.service.stalled.store(!available, Ordering::SeqCst);
+            other.client = other.client.clone().with_timeout(Duration::from_millis(100));
+            let result = submission
+                .submit_with_quorum(
+                    &[rejecting.client.clone(), healthy.client.clone(), other.client.clone()],
+                    batch,
+                    2,
+                )
+                .await;
+            if available {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+            }
+            rejecting.stop().await;
+            healthy.stop().await;
+            other.shutdown.cancel();
+            other.task.abort();
+        }
+    }
 }

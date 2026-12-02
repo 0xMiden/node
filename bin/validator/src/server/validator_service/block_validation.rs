@@ -9,35 +9,33 @@ use super::{ValidatorError, ValidatorService};
 /// Maximum time a proposal may lead the validator's clock to allow for operator clock skew.
 const MAX_BLOCK_FUTURE_SKEW_SECS: u64 = 60;
 
+/// Rejects proposals beyond the local clock-skew allowance before signing or catch-up.
+pub(super) fn validate_timestamp(timestamp: u32) -> Result<(), ValidatorError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(ValidatorError::ClockBeforeUnixEpoch)?
+        .as_secs();
+    let latest_timestamp = now + MAX_BLOCK_FUTURE_SKEW_SECS;
+    if u64::from(timestamp) > latest_timestamp {
+        return Err(ValidatorError::BlockTimestampTooFarInFuture { timestamp, latest_timestamp });
+    }
+
+    Ok(())
+}
+
 impl ValidatorService {
-    /// Checks the timestamp against the validator's clock, verifies the transaction IDs and parent
-    /// against local state, and checks that the parent authorizes the signing key.
+    /// Verifies the transaction IDs and parent against local state, and checks that the parent
+    /// authorizes the signing key. Returns whether accepting this block confirms a validator quorum
+    /// change in its parent.
     #[instrument(err)]
     pub(super) async fn validate_block(
         &self,
         proposed_header: &BlockHeader,
         proposed_body: &BlockBody,
-    ) -> Result<(), ValidatorError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(ValidatorError::ClockBeforeUnixEpoch)?
-            .as_secs();
-        let timestamp = proposed_header.timestamp();
-        let latest_timestamp = now + MAX_BLOCK_FUTURE_SKEW_SECS;
-        if u64::from(timestamp) > latest_timestamp {
-            return Err(ValidatorError::BlockTimestampTooFarInFuture {
-                timestamp,
-                latest_timestamp,
-            });
-        }
-
-        let chain_tip = self
-            .db
-            .load_chain_tip()
-            .await
-            .map_err(ValidatorError::DatabaseError)?
-            .ok_or(ValidatorError::NoChainTip)?;
-        miden_span_record!(tip.number = chain_tip.block_num());
+        chain: &crate::db::ChainState,
+    ) -> Result<bool, ValidatorError> {
+        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        miden_span_record!(tip.number = chain.tip.block_num());
 
         // Search for any proposed transactions that have not previously been validated.
         let proposed_tx_ids = proposed_body
@@ -62,33 +60,49 @@ impl ValidatorService {
             block.commitment = proposed_header.commitment()
         );
 
-        let prev = if proposed_header.block_num() == chain_tip.block_num() {
-            // Replacements are rare, so load the tip's parent on demand. An ordinary extension
-            // needs only the tip header.
-            let prev_block_num =
-                chain_tip.block_num().parent().ok_or(ValidatorError::CannotReplaceGenesis)?;
-            self.db
-                .load_block_header(prev_block_num)
-                .await
-                .map_err(ValidatorError::DatabaseError)?
-                .ok_or(ValidatorError::NoPrevBlockHeader)?
+        let prev = if proposed_header.block_num() == latest.block_num() {
+            if chain.pending.is_none() {
+                return Err(ValidatorError::CannotReplaceGenesis);
+            }
+            &chain.tip
         } else {
             // Proposed block is a new block. Block number must be sequential.
-            let expected_block_num = chain_tip.block_num().child();
+            let expected_block_num = latest.block_num().child();
             if proposed_header.block_num() != expected_block_num {
                 return Err(ValidatorError::BlockNumberMismatch {
                     expected: expected_block_num,
                     actual: proposed_header.block_num(),
                 });
             }
-            // Current chain tip is the parent of the proposed block.
-            chain_tip
+            latest
         };
 
-        // The proposed block's parent must match the block that the Validator has determined is its
-        // parent (either chain tip or parent of chain tip).
+        // A proposal must reference the confirmed tip when replacing the pending block, or the
+        // pending block when extending it.
         if proposed_header.prev_block_commitment() != prev.commitment() {
             return Err(ValidatorError::PrevBlockCommitmentMismatch);
+        }
+
+        if proposed_header.validator_config().keys() != prev.validator_config().keys() {
+            return Err(ValidatorError::ValidatorKeySetChange);
+        }
+
+        let parent_quorum = prev.validator_config().quorum();
+        let confirms_quorum_change = parent_quorum != chain.tip.validator_config().quorum();
+        if proposed_header.validator_config().quorum() != parent_quorum {
+            // A registration applies to the confirmed quorum. The child confirming its parent's
+            // transition cannot use that registration to authorize a second transition.
+            if confirms_quorum_change {
+                return Err(ValidatorError::UnregisteredValidatorQuorum);
+            }
+            let pending = self
+                .db
+                .read("pending_validator_quorum", |tx| tx.select_pending_validator_quorum())
+                .await
+                .map_err(ValidatorError::DatabaseError)?;
+            if pending != Some(proposed_header.validator_config().quorum()) {
+                return Err(ValidatorError::UnregisteredValidatorQuorum);
+            }
         }
 
         // Check that our key is a member of the validator set authorized to sign this block,
@@ -101,7 +115,7 @@ impl ValidatorService {
             return Err(ValidatorError::ValidatorKeyNotInSet { actual: signing_key });
         }
 
-        Ok(())
+        Ok(confirms_quorum_change)
     }
 }
 
@@ -112,6 +126,8 @@ impl ValidatorError {
             Self::UnvalidatedTransactions(_)
             | Self::BlockTimestampTooFarInFuture { .. }
             | Self::BlockNumberMismatch { .. }
+            | Self::UnregisteredValidatorQuorum
+            | Self::ValidatorKeySetChange
             | Self::CannotReplaceGenesis
             | Self::PrevBlockCommitmentMismatch
             | Self::ValidatorKeyNotInSet { .. } => tonic::Status::invalid_argument(message),

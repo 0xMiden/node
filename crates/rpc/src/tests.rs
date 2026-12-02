@@ -929,8 +929,12 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
         }))
         .await
         .unwrap_err();
-    // The stub rejects submissions after it records them.
-    assert_eq!(status.code(), tonic::Code::Unimplemented, "{status}");
+    // The stub records the submission, then rejects it, leaving admission below quorum.
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+    assert_eq!(
+        status.message(),
+        "transaction validation requires 3 validator acknowledgements, received 0"
+    );
     {
         let submissions = submissions.lock().unwrap();
         assert_eq!(submissions.len(), 1);
@@ -1189,12 +1193,12 @@ async fn start_source_rpc(
     ntx_builder: NtxBuilderClient,
     validator: ValidatorClient,
 ) -> (RpcClient, TestStore, TestServerGuard) {
-    start_source_rpc_with_genesis(ntx_builder, validator, None).await
+    start_source_rpc_with_genesis(ntx_builder, vec![validator], None).await
 }
 
 async fn start_source_rpc_with_genesis(
     ntx_builder: NtxBuilderClient,
-    validator: ValidatorClient,
+    validators: Vec<ValidatorClient>,
     genesis_block: Option<(&ProvenBlock, &ProtocolConfig)>,
 ) -> (RpcClient, TestStore, TestServerGuard) {
     let store = match genesis_block {
@@ -1203,6 +1207,16 @@ async fn start_source_rpc_with_genesis(
         },
         None => TestStore::start().await,
     };
+    start_source_rpc_with_store(ntx_builder, validators, store, genesis_block).await
+}
+
+async fn start_source_rpc_with_store(
+    ntx_builder: NtxBuilderClient,
+    validators: Vec<ValidatorClient>,
+    store: TestStore,
+    genesis_block: Option<(&ProvenBlock, &ProtocolConfig)>,
+) -> (RpcClient, TestStore, TestServerGuard) {
+    let genesis = store.genesis_commitment();
     let allowlist = store.bootstrap_allowlist();
     let block_producer_dir = new_tempdir();
     match genesis_block {
@@ -1234,11 +1248,11 @@ async fn start_source_rpc_with_genesis(
                 BlockProducerApiConfig::default(),
                 shutdown.clone(),
             );
-            let source_rpc = RpcService::new(
+            let mut source_rpc = RpcService::new(
                 state,
                 RpcBackend::sequencer(
                     block_producer,
-                    ValidatorClients::new(vec![validator]).unwrap(),
+                    ValidatorClients::new(validators).unwrap(),
                     AccountAdmission::enabled(allowlist),
                 ),
                 Some(ntx_builder),
@@ -1246,6 +1260,7 @@ async fn start_source_rpc_with_genesis(
                 None,
             );
 
+            source_rpc.set_genesis_commitment(genesis).unwrap();
             tonic::transport::Server::builder()
                 .add_service(miden_node_v1_node_service::service(source_rpc))
                 .serve_with_incoming_shutdown(
@@ -1469,46 +1484,67 @@ async fn start_validator(
     (client, call_count, last_accept, TestServerGuard(shutdown))
 }
 
-/// A fixed transaction encryption key response for forwarding tests. The values only need to
-/// survive the passthrough unchanged.
 fn test_encryption_key() -> proto::submission::TransactionEncryptionKey {
+    signed_encryption_key(Word::default())
+}
+
+fn signed_encryption_key(genesis: Word) -> proto::submission::TransactionEncryptionKey {
+    use miden_node_proto::domain::encryption::{
+        TransactionEncryptionKeyInfo,
+        TransactionEncryptionScheme,
+    };
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+    use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
+    use miden_protocol::utils::serde::Serializable;
+    let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
+    let info = TransactionEncryptionKeyInfo {
+        scheme: TransactionEncryptionScheme::X25519XChaCha20Poly1305,
+        key_id: vec![1],
+        public_key: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap().public_key().to_bytes(),
+        next_key: None,
+    };
+    let signature = signer.sign(info.attestation_commitment(genesis));
     proto::submission::TransactionEncryptionKey {
-        scheme: proto::submission::IesScheme::X25519Xchacha20Poly1305 as i32,
-        key_id: vec![0xDE, 0xAD, 0xBE, 0xEF],
-        public_key: vec![7; 32],
+        scheme: info.scheme.as_i32(),
+        key_id: info.key_id,
+        public_key: info.public_key,
         attestations: vec![proto::submission::ValidatorKeyAttestation {
-            validator_public_key: Some(proto::primitives::PublicKey {
-                key: Some(proto::primitives::public_key::Key::EcdsaK256Keccak(vec![8; 33])),
-            }),
-            signature: Some(proto::primitives::Signature {
-                signature: Some(proto::primitives::signature::Signature::EcdsaK256Keccak(vec![
-                    9;
-                    65
-                ])),
-            }),
+            validator_public_key: Some(signer.public_key().into()),
+            signature: Some(signature.into()),
         }],
-        next_key: Some(proto::submission::NextTransactionEncryptionKey {
-            scheme: proto::submission::IesScheme::X25519Xchacha20Poly1305 as i32,
-            key_id: vec![0xFE, 0xED],
-            public_key: vec![6; 32],
-            rotation_block_num: 42,
-        }),
+        next_key: None,
     }
 }
 
 #[tokio::test]
+async fn encryption_key_rejects_invalid_attestation() {
+    let (validator, _, _, _server) = start_validator(test_encryption_key(), None).await;
+    let (mut rpc, _store, _source) = start_source_rpc(dummy_client(), validator).await;
+    let status = rpc
+        .get_transaction_encryption_key(
+            proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
 async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
-    let expected = test_encryption_key();
+    let local_store = TestStore::start().await;
+    let expected = signed_encryption_key(local_store.genesis_commitment());
     let (validator, validator_call_count, _last_accept, _validator_server) =
         start_validator(expected.clone(), None).await;
-    let local_store = TestStore::start().await;
-    let full_node = RpcService::new(
+    let mut full_node = RpcService::new(
         Arc::clone(&local_store.state),
         RpcBackend::full_node(
             dummy_client::<RpcClient>(),
             Some(
-                PreAuthSubmission::new(vec![validator], dummy_client::<SequencerClient>())
-                    .expect("one validator is configured"),
+                PreAuthSubmission::new(
+                    vec![dummy_client(), validator],
+                    dummy_client::<SequencerClient>(),
+                )
+                .unwrap(),
             ),
         ),
         None,
@@ -1516,6 +1552,7 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
         None,
     );
 
+    full_node.set_genesis_commitment(local_store.genesis_commitment()).unwrap();
     let response = full_node
         .get_transaction_encryption_key(Request::new(
             proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
@@ -1534,21 +1571,27 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
             proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
         ))
         .await
-        .expect("each encryption key request should reach the validator");
+        .expect("a fresh cached key should remain available");
     assert_eq!(
         validator_call_count.load(Ordering::SeqCst),
-        2,
-        "the public RPC must not cache transaction encryption keys",
+        1,
+        "a fresh cache entry serves the second request",
     );
 }
 
 #[tokio::test]
 async fn full_node_forwards_get_transaction_encryption_key_to_source_rpc() {
-    let expected = test_encryption_key();
+    let key_store = TestStore::start().await;
+    let expected = signed_encryption_key(key_store.genesis_commitment());
     let (validator, validator_call_count, _last_accept, _validator_server) =
         start_validator(expected.clone(), None).await;
-    let (source_rpc, _source_store, _source_server) =
-        start_source_rpc(dummy_client::<NtxBuilderClient>(), validator).await;
+    let (source_rpc, _source_store, _source_server) = start_source_rpc_with_store(
+        dummy_client(),
+        vec![dummy_client(), validator],
+        key_store,
+        None,
+    )
+    .await;
     let local_store = TestStore::start().await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
@@ -1574,11 +1617,17 @@ async fn full_node_forwards_get_transaction_encryption_key_to_source_rpc() {
 
 #[tokio::test]
 async fn full_node_preserves_original_accept_metadata_when_forwarding_encryption_key() {
-    let expected = test_encryption_key();
+    let key_store = TestStore::start().await;
+    let expected = signed_encryption_key(key_store.genesis_commitment());
     let (validator, _validator_call_count, last_accept, _validator_server) =
         start_validator(expected.clone(), None).await;
-    let (source_rpc, source_store, _source_server) =
-        start_source_rpc(dummy_client::<NtxBuilderClient>(), validator).await;
+    let (source_rpc, source_store, _source_server) = start_source_rpc_with_store(
+        dummy_client(),
+        vec![dummy_client(), validator],
+        key_store,
+        None,
+    )
+    .await;
     let local_store = TestStore::start().await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
@@ -1714,11 +1763,18 @@ async fn full_node_preserves_original_accept_metadata_when_forwarding() {
 #[tokio::test(flavor = "multi_thread")]
 async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] include_fee: bool) {
     let fixture = build_valid_batch_fixture(include_fee).await;
-    let (validator, _validator_call_count, _last_accept, _validator_server) =
+    let (validator, _validator_call_count, _last_accept, validator_server) =
         start_validator(test_encryption_key(), None).await;
+    let mut validators = vec![validator];
+    let mut validator_servers = vec![validator_server];
+    for _ in 1..fixture.genesis_block.header().validator_config().quorum() {
+        let (validator, _, _, server) = start_validator(test_encryption_key(), None).await;
+        validators.push(validator);
+        validator_servers.push(server);
+    }
     let (source_rpc, _source_store, _source_server) = start_source_rpc_with_genesis(
         dummy_client::<NtxBuilderClient>(),
-        validator,
+        validators,
         Some((&fixture.genesis_block, &fixture.protocol_config)),
     )
     .await;
@@ -1956,6 +2012,7 @@ async fn start_rpc_with_allowlist<C: GrpcClient>(
                     account_admission,
                 ),
                 ntx_builder: None,
+                transaction_encryption_key_refresh_interval: Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
                 grpc_options,
                 network_tx_auth: None,
             }
@@ -2647,6 +2704,14 @@ async fn next_block_with_protocol_config(
     store: &TestStore,
     config: &ProtocolConfig,
 ) -> SignedBlock {
+    next_sync_test_block(store, config, None).await
+}
+
+async fn next_sync_test_block(
+    store: &TestStore,
+    config: &ProtocolConfig,
+    validators: Option<ValidatorConfig>,
+) -> SignedBlock {
     use miden_protocol::block::{BlockBody, BlockHeader};
     use miden_protocol::crypto::merkle::mmr::Mmr;
 
@@ -2675,13 +2740,145 @@ async fn next_block_with_protocol_config(
         parent.code_tree_root(),
         body.compute_block_note_tree().root(),
         body.compute_transactions_commitment(),
-        parent.validator_config().clone(),
+        validators.unwrap_or_else(|| parent.validator_config().clone()),
         parent.fee_parameters().clone(),
         config.to_commitment(),
         None,
         parent.timestamp() + 1,
     );
     SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![]).unwrap())
+}
+
+/// Adds a second validator at height two and raises the quorum to two at height three.
+async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig) {
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+
+    let a = SigningKey::read_from_bytes(&[7; 32]).unwrap();
+    let b = SigningKey::read_from_bytes(&[8; 32]).unwrap();
+    let single = ValidatorConfig::new(vec![a.public_key()], 1).unwrap();
+    let validators = vec![a.public_key(), b.public_key()];
+    let one_of_two = ValidatorConfig::new(validators.clone(), 1).unwrap();
+    let two_of_two = ValidatorConfig::new(validators, 2).unwrap();
+    let a_only: &[_] = &[&a];
+    let both: &[_] = &[&a, &b];
+    for (signers, validators) in [
+        (a_only, single),
+        (a_only, one_of_two),
+        (a_only, two_of_two.clone()),
+        (both, two_of_two.clone()),
+        (both, two_of_two),
+    ] {
+        let (header, body, _) =
+            next_sync_test_block(store, config, Some(validators)).await.into_parts();
+        let signatures = signers
+            .iter()
+            .map(|key| {
+                miden_protocol::block::ValidatorSignature::new(
+                    key.public_key(),
+                    key.sign(header.commitment()),
+                )
+            })
+            .collect();
+        let signatures = BlockSignatures::new(signatures).unwrap();
+        let block = SignedBlock::new(header, body, signatures).unwrap();
+        store.writer.apply_block(block, None).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
+    use miden_protocol::block::BlockHeader;
+    use miden_protocol::crypto::merkle::mmr::PartialMmr;
+    use proto::miden::node::v1::{FinalityLevel, SyncChainMmrV2Request};
+
+    let (mut client, _, mut store, _server) = start_rpc().await;
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    commit_sync_checkpoints(&mut store, &config).await;
+    let request = |start, target, finality: FinalityLevel| SyncChainMmrV2Request {
+        current_client_block_height: start,
+        target_height: target,
+        finality_level: finality.into(),
+    };
+    let mut pinned = None;
+    let mut trusted = genesis.validator_config().clone();
+    let mut mmr = PartialMmr::default();
+    mmr.add(genesis.commitment(), false).unwrap();
+    for (start, end, tip) in [(0, 2, 5), (2, 3, 6), (3, 5, 6)] {
+        let response = client
+            .sync_chain_mmr_v2(request(start, pinned, FinalityLevel::Unspecified))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.chain_tip, tip);
+        pinned.get_or_insert(response.chain_tip);
+        let range = response.block_range.unwrap();
+        assert_eq!((range.block_from, range.block_to), (start, end));
+        let header: BlockHeader = response
+            .block_header
+            .unwrap()
+            .decode_fields()
+            .unwrap()
+            .build_unchecked()
+            .unwrap();
+        assert_eq!(header.block_num(), end.into());
+        let signatures = response
+            .block_signatures
+            .into_iter()
+            .map(|signature| {
+                let sig = signature.decode_fields().unwrap().verify().unwrap();
+                let key =
+                    trusted.keys().iter().find(|key| sig.verify(header.commitment(), key)).unwrap();
+                miden_protocol::block::ValidatorSignature::new(key.clone(), sig)
+            })
+            .collect();
+        BlockSignatures::new(signatures)
+            .unwrap()
+            .verify_against(header.commitment(), &trusted)
+            .unwrap();
+        let delta = response.mmr_delta.unwrap().decode_fields().unwrap().verify().unwrap();
+        mmr.apply(delta).unwrap();
+        assert_eq!(mmr.peaks().hash_peaks(), header.chain_commitment());
+        mmr.add(header.commitment(), false).unwrap();
+        trusted = header.validator_config().clone();
+        assert_eq!(response.protocol_config.is_some(), start == 0);
+        if start == 0 {
+            let later = next_sync_test_block(&store, &config, None).await;
+            store.writer.apply_block(later, None).await.unwrap();
+        }
+    }
+    for (start, target, finality, end, tip) in [
+        (0, Some(0), FinalityLevel::Committed, 0, 6),
+        (0, None, FinalityLevel::Proven, 0, 0),
+        (1, Some(2), FinalityLevel::Committed, 2, 6),
+        (3, Some(3), FinalityLevel::Committed, 3, 6),
+        (3, None, FinalityLevel::Committed, 6, 6),
+    ] {
+        let response = client
+            .sync_chain_mmr_v2(request(start, target, finality))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.block_range.unwrap().block_to, end);
+        assert_eq!(response.chain_tip, tip);
+        if start == end {
+            let delta = response.mmr_delta.unwrap();
+            assert_eq!(delta.forest, u64::from(start));
+            assert_eq!(delta.update_data, []);
+            let trusted_header = store.block_header(Some(start.into())).await;
+            assert_eq!(response.block_header.unwrap(), trusted_header.into());
+        }
+    }
+    for invalid in [
+        SyncChainMmrV2Request { finality_level: 99, ..Default::default() },
+        request(2, Some(1), FinalityLevel::Committed),
+        request(0, Some(1), FinalityLevel::Proven),
+    ] {
+        assert_eq!(
+            client.sync_chain_mmr_v2(invalid).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

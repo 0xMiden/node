@@ -37,7 +37,7 @@ miden-genesis prefund [--faucet usdcx-faucet.mac] [--distributor distributor.mac
 miden-genesis record-nonces --nonce <hex> [--nonce <hex> ...] [--faucet usdcx-faucet.mac]
 miden-genesis build --genesis-block-directory <dir> --accounts-directory <dir> \
   --native-faucet usdcx-faucet.genesis.mac --funding-account distributor.genesis.mac \
-  --verification-base-fee <fee> --timestamp <unix-seconds> --validator.key <hex> [--validator.key <hex> ...]
+  --verification-base-fee <fee> --timestamp <unix-seconds> --validator.key <hex> [--validator.key <hex> ...] [--validator.quorum <count>]
 ```
 
 1. `new-distributor` generates a fresh public basic wallet with a new signing key (ECDSA secp256k1/keccak by default,
@@ -93,9 +93,9 @@ cannot check that the fee matches the one later passed to `build`.
 
 ## Build the genesis block
 
-The genesis block is the chain's trust root. It is not signed: its header commits to the full validator set, and that
-set must sign every block after genesis. **One** operator builds it; each validator operator first prints their public
-key with `miden-validator pubkey` (or generates a key-pair with `miden-validator keygen`) and sends it to that operator.
+The unsigned genesis block commits to the initial validator set and the number of signatures required for a block. Each
+validator operator sends their public key to the operator building genesis. Use `miden-validator pubkey` to print an
+existing key or `miden-validator keygen` to generate a key pair. The example sets a quorum of two out of three.
 
 ```sh
 miden-genesis build \
@@ -107,7 +107,8 @@ miden-genesis build \
   --timestamp <unix-seconds> \
   --validator.key <validator-1-public-key-hex> \
   --validator.key <validator-2-public-key-hex> \
-  --validator.key <validator-3-public-key-hex>
+  --validator.key <validator-3-public-key-hex> \
+  --validator.quorum 2
 ```
 
 | Flag                        | Environment variable                  | Meaning                                                                                              |
@@ -119,6 +120,7 @@ miden-genesis build \
 | `--verification-base-fee`   | `MIDEN_GENESIS_VERIFICATION_BASE_FEE` | Base fee in base units of the native asset. Must equal the faucet config's `verification_base_fee`.  |
 | `--timestamp`               | `MIDEN_GENESIS_TIMESTAMP`             | Genesis timestamp in seconds since the Unix epoch.                                                   |
 | `--validator.key`           | `MIDEN_GENESIS_VALIDATOR_KEYS`        | `0x`-prefixed validator public key; repeat per validator. The variable is comma-separated. Required. |
+| `--validator.quorum`        | `MIDEN_GENESIS_VALIDATOR_QUORUM`      | Initial signing quorum, from 1 to the number of validator keys. Defaults to all keys.                |
 | `--accounts-config`         | `MIDEN_GENESIS_ACCOUNTS_CONFIG`       | Optional TOML file with additional accounts.                                                         |
 
 Both account files are taken as they are and must already have nonzero nonces, which is why `prefund` and

@@ -5,6 +5,7 @@ mod export_private_record;
 mod issue_private_record_share;
 mod privacy;
 mod start;
+mod validator_config;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
@@ -157,8 +158,15 @@ pub enum ValidatorCommand {
     /// Storage-key ceremonies and private-record recovery commands.
     Privacy(privacy::PrivacyOptions),
 
+    /// Manage validator configuration changes on a running validator.
+    ValidatorConfig(validator_config::ValidatorConfigOptions),
+
     /// Starts the validator component.
     Start {
+        /// Public full-node RPC endpoint serving the committed chain used for validator catch-up.
+        #[arg(long = "recovery.url", env = "MIDEN_VALIDATOR_RECOVERY_URL", value_name = "URL", value_parser = |s: &str| s.parse::<url::Url>().map(Box::new))]
+        recovery_url: Box<url::Url>,
+
         /// Socket address at which to serve the gRPC API.
         #[arg(long = "listen", env = ENV_LISTEN, value_name = "IP:PORT")]
         listen: std::net::SocketAddr,
@@ -242,7 +250,9 @@ impl ValidatorCommand {
                 Ok(())
             },
             Self::Privacy(options) => options.handle(shutdown).await,
+            Self::ValidatorConfig(options) => options.handle().await,
             Self::Start {
+                recovery_url,
                 listen,
                 admin,
                 grpc_options,
@@ -283,6 +293,7 @@ impl ValidatorCommand {
                 start::start(
                     address,
                     admin.listen,
+                    *recovery_url,
                     grpc_options,
                     start::ValidatorKeys { signer, decrypter, operator_key },
                     start::ValidatorDatabaseOptions {
@@ -304,6 +315,7 @@ impl ValidatorCommand {
             | Self::Pubkey { .. }
             | Self::Keygen
             | Self::Privacy(_)
+            | Self::ValidatorConfig(_)
             | Self::Migrate { .. } => OpenTelemetry::Disabled,
         }
     }
@@ -483,10 +495,14 @@ mod tests {
         "--storage-key.file",
         "/tmp/storage-key.bundle",
     ];
+    const RECOVERY_URL_ARGS: [&str; 2] = ["--recovery.url", "http://127.0.0.1:57291"];
     const ENCRYPTION_KEY_ARGS: [&str; 2] = ["--encryption-key.hex", TEST_ENCRYPTION_KEY_HEX];
     fn parse_start(extra: &[&str]) -> Result<ValidatorCommand, clap::Error> {
         ValidatorCommand::try_parse_from(
-            BASE_START_ARGS.iter().copied().chain(extra.iter().copied()),
+            BASE_START_ARGS
+                .into_iter()
+                .chain(RECOVERY_URL_ARGS)
+                .chain(extra.iter().copied()),
         )
     }
 
@@ -621,6 +637,7 @@ mod tests {
         let Err(error) = ValidatorCommand::try_parse_from(
             ["miden-validator", "start", "--listen", "127.0.0.1:50101"]
                 .into_iter()
+                .chain(RECOVERY_URL_ARGS)
                 .chain(["--data-directory", "/tmp/validator-data"])
                 .chain(["--storage-key.file", "/tmp/storage-key.bundle"])
                 .chain(ENCRYPTION_KEY_ARGS),
@@ -683,6 +700,8 @@ mod tests {
             "start",
             "--listen",
             "127.0.0.1:0",
+            "--recovery.url",
+            "http://127.0.0.1:57291",
             "--data-directory",
             root.path().to_str().unwrap(),
             "--signing-key.hex",
