@@ -13,21 +13,24 @@ permissions:
 
 jobs:
   audit:
-    name: lint - dependency audit
+    name: lint - dependency audit (${{ matrix.branch }})
+    strategy: &nightly-branches
+      fail-fast: false
+      matrix:
+        branch: [next, release/v0.18]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7.0.1
+      - &checkout-branch
+        uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ format('refs/heads/{0}', matrix.branch) }}
           persist-credentials: false
       - uses: $/.github/actions/dependency-audit
 
   docker:
     name: Docker dry-run (${{ matrix.branch }})
-    strategy:
-      fail-fast: false
-      matrix:
-        branch: [next, release/v0.18]
+    strategy: *nightly-branches
     permissions:
       # The reusable workflow declares these permissions for its publication jobs.
       attestations: write
@@ -42,39 +45,15 @@ jobs:
       mode: dry-run
       ref: ${{ matrix.branch }}
 
-  # Run tests on the beta channel to provide feedback for Rust team.
-  beta-test:
-    name: test on beta channel
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: "next"
-          persist-credentials: false
-      - name: Cleanup large tools for build space
-        uses: $/.github/actions/cleanup-runner
-      - uses: $/.github/actions/install-rocksdb
-      - uses: $/.github/actions/install-protobuf-compiler
-      - name: Rustup
-        run: rustup install beta && rustup default beta
-      - uses: taiki-e/install-action@v2.90.8
-        with:
-          tool: nextest@0.9.122
-      - name: Run tests
-        run: make test
-
   # Check all feature combinations work individually.
   #
   # This check is too expensive to run on every PR, both in terms of CPU and cache size.
   check-features:
-    name: feature combinations
+    name: feature combinations (${{ matrix.branch }})
+    strategy: *nightly-branches
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: "next"
-          persist-credentials: false
+      - *checkout-branch
       - name: Cleanup large tools for build space
         uses: $/.github/actions/cleanup-runner
       - uses: $/.github/actions/install-rocksdb
