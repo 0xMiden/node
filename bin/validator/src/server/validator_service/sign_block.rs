@@ -1,13 +1,16 @@
+use std::sync::Arc;
+
+use miden_node_db::DatabaseError;
 use miden_node_proto::domain::sign_block_request::BlockSigningInputs;
 use miden_node_proto::errors::{ConversionError, ConversionResultExt};
 use miden_node_proto::{DecodeExecution, DecodeMessage, generated as grpc};
 use miden_node_tracing::{Instrument, info_span, instrument};
-use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock, ValidatorSignature};
+use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
-use super::{StatusResultExt, ValidatorError, ValidatorService};
+use super::{SigningPause, StatusResultExt, ValidatorError, ValidatorService};
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SignBlock for ValidatorService {
@@ -15,6 +18,13 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
 
     type Input = BlockSigningInputs;
     type Output = (Signature, Word, PublicKey);
+
+    fn check_admission(&self) -> tonic::Result<()> {
+        if let Some(pause) = *self.signing_pause.borrow() {
+            return Err(pause.error());
+        }
+        Ok(())
+    }
 
     #[instrument(err)]
     fn decode(request: grpc::miden::validator::v1::SignBlockRequest) -> tonic::Result<Self::Input> {
@@ -57,22 +67,42 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
-        // Reject requests while a backup subscription is streaming.
-        let _guard = self.serve_lock.try_read().map_err(|_| {
-            tonic::Status::resource_exhausted("validator is busy streaming a backup")
-        })?;
-
-        // Serialize sign_block requests to prevent race conditions between loading the chain tip
-        // and persisting the validated block header.
-        let _permit = self
-            .sign_block_semaphore
-            .acquire()
-            .instrument(info_span!("acquire_permit"))
-            .await
-            .or_internal("sign_block semaphore closed")?;
-
+        let lock = Arc::clone(&self.signing_lock)
+            .lock_owned()
+            .instrument(info_span!("acquire_signing_lock"));
+        let mut pause = self.signing_pause.subscribe();
+        let signing_guard = tokio::select! {
+            biased;
+            Ok(reason) = pause.wait_for(Option::is_some) => {
+                return Err(reason.expect("wait_for returned an active signing pause").error());
+            }
+            guard = lock => guard,
+        };
         let header = &proving_inputs.block_header;
-        self.validate_block(header, &body)
+        super::block_validation::validate_timestamp(header.timestamp())
+            .map_err(ValidatorError::into_validation_status)?;
+        let chain = self
+            .db
+            .read("chain_state", |tx| tx.select_chain_state())
+            .await
+            .or_internal("failed to load validator chain state")?
+            .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;
+        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        let proposed_parent = header.block_num().parent();
+        if proposed_parent.is_some_and(|height| height > latest.block_num())
+            || (chain.pending.is_some()
+                && proposed_parent == Some(latest.block_num())
+                && header.prev_block_commitment() != latest.commitment())
+        {
+            let recovery = self.recovery.as_ref().ok_or_else(|| tonic::Status::failed_precondition(
+                "block number mismatch or unknown previous block commitment; configure --recovery.url for validator catch-up"
+            ))?;
+            let guard = self.pause_signing(SigningPause::Recovery, signing_guard);
+            recovery.start(self.db.clone(), chain.tip, guard);
+            return Err(tonic::Status::unavailable("validator is recovering"));
+        }
+        let confirms_validator_quorum = self
+            .validate_block(header, &body, &chain)
             .await
             .map_err(ValidatorError::into_validation_status)?;
 
@@ -96,15 +126,26 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let block_commitment = header.commitment();
 
         // The backup contains this validator's signature. The producer assembles the full set.
-        let own_signature = BlockSignatures::new(vec![ValidatorSignature::new(
-            self.signer.public_key(),
-            signature.clone(),
-        )])
-        .expect("a single signature is within the signature set bounds");
+        let own_signature =
+            BlockSignatures::new(vec![miden_protocol::block::ValidatorSignature::new(
+                self.signer.public_key(),
+                signature.clone(),
+            )])
+            .expect("a single signature is within the signature set bounds");
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
-        self.db
-            .upsert_signed_block(signed_block, protocol_config, proving_inputs)
+        let _guard_until_commit = self
+            .db
+            .write("upsert_signed_block", move |tx| {
+                tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
+                if confirms_validator_quorum {
+                    tx.delete_pending_validator_quorum()?;
+                }
+                // SQLite can finish the write after the RPC is cancelled. Returning the guard keeps
+                // the signing lock held through commit in that case too.
+                Ok::<_, DatabaseError>(signing_guard)
+            })
+            .instrument(info_span!("upsert_signed_block"))
             .await
             .or_internal("Failed to persist signed block")?;
 

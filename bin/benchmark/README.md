@@ -203,6 +203,7 @@ mkdir -p logs
 DATA=./node-data
 
 nohup miden-validator start \
+  --recovery.url       http://127.0.0.1:57291 \
   --listen             127.0.0.1:50101 \
   --data-directory     "$DATA/validator" \
   --storage-key.file    "<storage-key-bundle-file>" \

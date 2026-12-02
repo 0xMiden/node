@@ -1,6 +1,7 @@
 mod proving_inputs;
+mod recovery;
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use miden_node_proto::domain::encryption::{
     TransactionEncryptionScheme,
@@ -115,8 +116,14 @@ impl TestValidator {
     /// same key that is designated as the `validator_key` in the genesis block.
     async fn new() -> Self {
         let key = random_secret_key();
-        let signer = ValidatorSigner::new_local(key.clone());
-        let (temp_dir, db, genesis_header, protocol_config) = setup_db_with_genesis(&key).await;
+        let validators = ValidatorConfig::new(vec![key.public_key()], 1).unwrap();
+        Self::with_validators(key, validators).await
+    }
+
+    async fn with_validators(key: SigningKey, validators: ValidatorConfig) -> Self {
+        let signer = ValidatorSigner::new_local(key);
+        let (temp_dir, db, genesis_header, protocol_config) =
+            setup_db_with_validators(validators).await;
 
         Self {
             server: ValidatorService::new(
@@ -124,6 +131,7 @@ impl TestValidator {
                 db,
                 std::sync::Arc::new(test_decrypter()),
                 PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+                Arc::default(),
                 InitialMetrics::default(),
             )
             .await
@@ -138,6 +146,14 @@ impl TestValidator {
     /// Builds an empty [`ProposedBlock`] extending the current chain tip.
     fn propose_empty_block(&self) -> ProposedBlock {
         empty_block(&self.chain_tip, &self.chain)
+    }
+
+    async fn register_pending_quorum(&self, quorum: u16) {
+        self.server
+            .db
+            .write("register test quorum", move |tx| tx.insert_pending_validator_quorum(quorum))
+            .await
+            .unwrap();
     }
 
     /// Calls `submit_proven_transaction` on the validator server.
@@ -326,14 +342,15 @@ impl TestValidator {
 async fn setup_db_with_genesis(
     key: &SigningKey,
 ) -> (tempfile::TempDir, ValidatorDbWriter, BlockHeader, ProtocolConfig) {
+    setup_db_with_validators(ValidatorConfig::new(vec![key.public_key()], 1).unwrap()).await
+}
+
+async fn setup_db_with_validators(
+    validators: ValidatorConfig,
+) -> (tempfile::TempDir, ValidatorDbWriter, BlockHeader, ProtocolConfig) {
     let protocol_config = test_protocol_config();
-    let genesis_state = GenesisState::new(
-        vec![],
-        test_fee_params(),
-        0,
-        ValidatorConfig::new(vec![key.public_key()], 1).unwrap(),
-        protocol_config.clone(),
-    );
+    let genesis_state =
+        GenesisState::new(vec![], test_fee_params(), 0, validators, protocol_config.clone());
     let genesis_block = genesis_state.into_block().unwrap();
     let genesis_header = genesis_block.inner().header().clone();
 
@@ -555,6 +572,7 @@ async fn signing_key_mismatch_rejected() {
         db,
         std::sync::Arc::new(test_decrypter()),
         PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+        Arc::default(),
         InitialMetrics::default(),
     )
     .await;
@@ -715,24 +733,6 @@ async fn chain_tip_replacement_does_not_change_signed_blocks_count() {
         .expect("chain tip replacement should succeed");
 
     assert_eq!(tv.call_status().await.signed_blocks_count, 2);
-}
-
-#[tokio::test]
-async fn rejects_future_timestamp_and_accepts_current_time_after_long_gap() {
-    let tv = TestValidator::new().await;
-    let genesis = tv.chain_tip.clone();
-    let now =
-        u32::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
-
-    let future = empty_block_at(&genesis, &tv.chain, now + 3_600);
-    let error = tv.call_sign_block(&future).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(tv.load_chain_tip().await, genesis);
-
-    assert!(now - genesis.timestamp() >= 24 * 60 * 60);
-    let current = empty_block_at(&genesis, &tv.chain, now);
-    tv.call_sign_block(&current).await.unwrap();
-    assert_eq!(tv.load_chain_tip().await.timestamp(), now);
 }
 
 /// A block at chain tip + 2 (skipping a block number) should be rejected.
@@ -927,7 +927,14 @@ async fn unknown_transactions_rejected() {
     let proposed = ProposedBlock::new(block_inputs, vec![batch]).unwrap();
 
     let (header, body) = proposed.into_header_and_body().unwrap();
-    let result = tv.server.validate_block(&header, &body).await;
+    let chain = tv
+        .server
+        .db
+        .read("test chain state", |tx| tx.select_chain_state())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tv.server.validate_block(&header, &body, &chain).await;
     assert!(result.is_err(), "block with unknown transactions should be rejected");
     match result.unwrap_err() {
         ValidatorError::UnvalidatedTransactions(ids) => {
@@ -967,7 +974,6 @@ async fn sign_block_links_transactions_to_the_signed_block() {
             b"private transaction inputs",
         )
         .unwrap();
-    tv.server.db.insert_validated_private_transaction(record).await.unwrap();
 
     // Build a block containing the transaction and have the validator sign it.
     let proposal = ProposedBatch::new_unverified(
@@ -997,21 +1003,26 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     }
     .into();
 
+    let sign = |request| {
+        miden_validator_v1_validator_service::SignBlock::full(
+            &tv.server,
+            tonic::Request::new(request),
+        )
+    };
     let mut invalid = request.clone();
     invalid.batches[0].proof = Some(miden_protocol::testing::dummy_execution_proof().into());
-    let status = miden_validator_v1_validator_service::SignBlock::full(
-        &tv.server,
-        tonic::Request::new(invalid),
-    )
-    .await
-    .unwrap_err();
+    let status = sign(invalid).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(status.message().contains("invalid batch proof"), "{status}");
     assert!(tv.server.db.load_block(1.into()).await.unwrap().is_none());
 
-    miden_validator_v1_validator_service::SignBlock::full(&tv.server, tonic::Request::new(request))
-        .await
-        .expect("block should be signed");
+    let error = sign(request.clone()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains(&tx_id.to_string()), "{error}");
+    assert!(tv.server.db.load_block(1.into()).await.unwrap().is_none());
+    tv.server.db.insert_validated_private_transaction(record).await.unwrap();
+
+    sign(request).await.expect("block should be signed");
 
     // Backup streaming retains the ordered nonempty batches and the original state witnesses.
     let mut backup = tv.call_block_subscription(1).await;
@@ -1099,6 +1110,18 @@ async fn new_block_after_replacement_with_stale_commitment_rejected() {
 
 /// Verify that `validate_block` rejects blocks with a non-sequential block number.
 #[tokio::test]
+async fn missing_recovery_endpoint_is_a_signing_precondition() {
+    let tv = TestValidator::new().await;
+    let (parent, _) = tv.propose_empty_block().into_header_and_body().unwrap();
+    let mut chain = tv.chain.clone();
+    chain.add_block(&tv.chain_tip, false);
+    let skipped = empty_block(&parent, &chain);
+    let error = tv.call_sign_block(&skipped).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("--recovery.url"));
+}
+
+#[tokio::test]
 async fn validate_block_number_mismatch() {
     let mut tv = TestValidator::new().await;
 
@@ -1115,7 +1138,14 @@ async fn validate_block_number_mismatch() {
     let block_3 = empty_block(&block_2_header, &chain);
 
     let (header, body) = block_3.into_header_and_body().unwrap();
-    let result = tv.server.validate_block(&header, &body).await;
+    let chain = tv
+        .server
+        .db
+        .read("test chain state", |tx| tx.select_chain_state())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = tv.server.validate_block(&header, &body, &chain).await;
     assert!(result.is_err());
     assert!(
         matches!(result.unwrap_err(), ValidatorError::BlockNumberMismatch { .. }),
@@ -1275,13 +1305,8 @@ async fn protocol_config_transition_is_streamed_and_used_for_next_signature() {
         .expect("the validator must sign with the transitioned active config");
 }
 
-// SERVE LOCK TESTS
+// BACKUP CONCURRENCY TESTS
 // ================================================================================================
-//
-// A backup subscription holds the exclusive write side of `serve_lock` for the lifetime of the
-// returned stream; every other RPC takes the read side. The two are therefore mutually exclusive:
-// a backup cannot start while requests are in flight, and requests are rejected while a backup is
-// streaming. Both sides fail fast with `resource_exhausted` rather than blocking.
 
 /// While a backup subscription is streaming, `sign_block` is rejected, and it succeeds again once
 /// the subscription is dropped and the lock released.
@@ -1307,8 +1332,7 @@ async fn backup_stream_blocks_sign_block_until_dropped() {
         .expect("sign_block should succeed once the backup stream is dropped");
 }
 
-/// Unlike other RPCs, `status` stays available during a backup and reports `BACKUP` instead of
-/// `OK`, reverting to `OK` once the subscription is dropped.
+/// Status reports `BACKUP` until the subscription is dropped.
 #[tokio::test]
 async fn status_reports_backup_while_streaming() {
     let mut tv = TestValidator::new().await;
@@ -1331,21 +1355,22 @@ async fn status_reports_backup_while_streaming() {
     );
 }
 
-/// A backup subscription cannot start while another request holds the read side of the lock,
-/// modelling an in-flight RPC. Once that reader is released, the backup opens successfully.
 #[tokio::test]
-async fn in_flight_request_blocks_backup() {
+async fn transaction_submission_succeeds_during_backup() {
+    let fixture = deferred_transaction_fixture().await;
     let tv = TestValidator::new().await;
+    let stream = tv.call_block_subscription(0).await;
 
-    // Simulate an in-flight RPC by holding the read side of the lock, exactly as the RPC handlers
-    // do for their duration.
-    let read_guard = tv.server.serve_lock.try_read().expect("read side should be available");
-
-    tv.assert_backup_rejected(0).await;
-
-    // Releasing the reader lets a backup start.
-    drop(read_guard);
-    let _stream = tv.call_block_subscription(0).await;
+    let tx = &fixture.transaction;
+    tv.call_submit_proven_transaction(
+        tx,
+        tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
+    )
+    .await
+    .unwrap();
+    assert!(tv.transaction_exists(tx.id()).await);
+    assert_eq!(tv.call_status().await.status, "BACKUP");
+    drop(stream);
 }
 
 /// Only one backup subscription can run at a time: opening a second while the first is live is
@@ -1361,28 +1386,6 @@ async fn concurrent_backups_rejected() {
     // The slot frees up once the first subscription is dropped.
     drop(first);
     let _stream = tv.call_block_subscription(0).await;
-}
-
-/// Ordinary requests share the read side of the lock and so run concurrently with one another; only
-/// a backup is exclusive.
-#[tokio::test]
-async fn requests_run_concurrently() {
-    let tv = TestValidator::new().await;
-
-    // Multiple readers may hold the lock at once, so requests are not serialized against each
-    // other.
-    let first = tv.server.serve_lock.try_read().expect("first reader should acquire");
-    let second = tv
-        .server
-        .serve_lock
-        .try_read()
-        .expect("second reader should acquire concurrently");
-
-    // A backup is still excluded while any reader is held.
-    tv.assert_backup_rejected(0).await;
-
-    drop(first);
-    drop(second);
 }
 
 // TRANSACTION ENCRYPTION KEY
@@ -1517,8 +1520,7 @@ async fn response_key_seals_for_the_validator_set() {
     );
 }
 
-/// Like `status`, the encryption key stays available while a backup subscription holds the
-/// exclusive serve lock.
+/// The encryption key stays available while a backup subscription is open.
 #[tokio::test]
 async fn encryption_key_available_during_backup() {
     let mut tv = TestValidator::new().await;
@@ -1888,6 +1890,7 @@ async fn single_signature_backup_reopens_and_streams_with_multiple_validators() 
         db,
         std::sync::Arc::new(test_decrypter()),
         PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+        Arc::default(),
         InitialMetrics::default(),
     )
     .await
@@ -1923,6 +1926,7 @@ async fn single_signature_backup_reopens_and_streams_with_multiple_validators() 
         db,
         std::sync::Arc::new(test_decrypter()),
         PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+        Arc::default(),
         InitialMetrics::default(),
     )
     .await
@@ -1943,4 +1947,199 @@ async fn single_signature_backup_reopens_and_streams_with_multiple_validators() 
     assert_eq!(streamed, backed_up);
     assert_eq!(streamed.header(), &header);
     assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn restored_validator_config_is_confirmed_by_a_child_and_survives_restart() {
+    let mut tv = TestValidator::new().await;
+    let active = tv.chain_tip.validator_config().clone();
+    let signer = tv.server.signer.public_key();
+    let next = ValidatorConfig::new(vec![signer, random_secret_key().public_key()], 2).unwrap();
+    let proposed = tv.propose_empty_block().with_next_validator_config(next.clone());
+    assert_eq!(
+        tv.call_sign_block(&proposed).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+
+    tv.register_pending_quorum(next.quorum()).await;
+    tv.apply_empty_block().await;
+    let transition = tv.propose_empty_block().with_next_validator_config(next.clone());
+    let (header, _) = transition.clone().into_header_and_body().unwrap();
+    tv.server
+        .db
+        .insert_legacy_signed_block(
+            crate::db::block_with_header(header.clone()),
+            tv.protocol_config.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    tv.chain.add_block(&tv.chain_tip, false);
+    tv.chain_tip = header;
+    drop(tv.server.db);
+    tv.server.db = crate::db::load(tv.temp_dir.path().join("validator.sqlite3")).await.unwrap();
+
+    let (chain, pending) = tv
+        .server
+        .db
+        .read("configuration status", |tx| {
+            Ok::<_, miden_node_db::DatabaseError>((
+                tx.select_chain_state()?.unwrap(),
+                tx.select_pending_validator_quorum()?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(chain.tip.validator_config(), &active);
+    assert_eq!(chain.pending.unwrap().validator_config(), &next);
+    assert_eq!(pending, Some(next.quorum()));
+    let child = tv.propose_empty_block();
+    let mut keys = next.keys().to_vec();
+    keys.push(random_secret_key().public_key());
+    let unregistered =
+        child.clone().with_next_validator_config(ValidatorConfig::new(keys, 3).unwrap());
+    assert_eq!(
+        tv.call_sign_block(&unregistered).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    let pending = tv
+        .server
+        .db
+        .read("pending configuration", |tx| tx.select_pending_validator_quorum())
+        .await
+        .unwrap();
+    assert_eq!(pending, Some(next.quorum()));
+
+    tv.apply_block(child).await;
+    let (chain, pending) = tv
+        .server
+        .db
+        .read("configuration status", |tx| {
+            Ok::<_, miden_node_db::DatabaseError>((
+                tx.select_chain_state()?.unwrap(),
+                tx.select_pending_validator_quorum()?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(chain.tip.validator_config(), &next);
+    assert_eq!(pending, None);
+}
+
+#[tokio::test]
+async fn replacing_a_transition_block_can_restore_the_previous_validator_config() {
+    let mut tv = TestValidator::new().await;
+    let active = tv.chain_tip.validator_config().clone();
+    let next = ValidatorConfig::new(
+        vec![tv.server.signer.public_key(), random_secret_key().public_key()],
+        2,
+    )
+    .unwrap();
+    let original = tv.propose_empty_block();
+    let transition = original.clone().with_next_validator_config(next.clone());
+    tv.register_pending_quorum(next.quorum()).await;
+    let (header, _) = transition.clone().into_header_and_body().unwrap();
+    tv.server
+        .db
+        .insert_legacy_signed_block(
+            crate::db::block_with_header(header),
+            tv.protocol_config.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+    tv.call_sign_block(&original).await.unwrap();
+
+    let (chain, pending) = tv
+        .server
+        .db
+        .read("configuration status", |tx| {
+            Ok::<_, miden_node_db::DatabaseError>((
+                tx.select_chain_state()?.unwrap(),
+                tx.select_pending_validator_quorum()?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(chain.tip.validator_config(), &active);
+    assert_eq!(chain.pending.unwrap().validator_config(), &active);
+    assert_eq!(pending, Some(next.quorum()));
+
+    tv.server
+        .db
+        .write("cancel test quorum", |tx| tx.delete_pending_validator_quorum())
+        .await
+        .unwrap();
+    assert_eq!(
+        tv.call_sign_block(&transition).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    tv.apply_block(original).await;
+    tv.apply_empty_block().await;
+    assert_eq!(tv.load_chain_tip().await.validator_config(), &active);
+}
+
+#[tokio::test]
+async fn changing_validator_keys_is_rejected_even_with_a_registered_quorum() {
+    let tv = TestValidator::new().await;
+    let config = ValidatorConfig::new(
+        vec![tv.server.signer.public_key(), random_secret_key().public_key()],
+        2,
+    )
+    .unwrap();
+    tv.register_pending_quorum(config.quorum()).await;
+    let block = tv.propose_empty_block().with_next_validator_config(config);
+    let error = tv.call_sign_block(&block).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("changing the validator key set is unsupported"));
+}
+
+#[tokio::test]
+async fn recovery_allows_transaction_submission_and_releases_signing_on_shutdown() {
+    let fixture = deferred_transaction_fixture().await;
+    let tv = &mut TestValidator::new().await;
+    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stop = miden_node_utils::shutdown::CancellationToken::new();
+    let tasks = tokio_util::task::TaskTracker::new();
+    tv.server
+        .configure_recovery(
+            format!("http://{}", stalled.local_addr().unwrap()).parse().unwrap(),
+            miden_node_utils::clap::GrpcOptions::default(),
+            stop.clone(),
+            tasks.clone(),
+        )
+        .unwrap();
+
+    let child = tv.propose_empty_block();
+    let (parent, _) = child.clone().into_header_and_body().unwrap();
+    let mut chain = tv.chain.clone();
+    chain.add_block(&tv.chain_tip, false);
+    let future = empty_block_at(&parent, &chain, u32::MAX);
+    let error = tv.call_sign_block(&future).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(tv.call_status().await.status, "OK");
+    let skipped = empty_block(&parent, &chain);
+    assert_eq!(tv.call_sign_block(&skipped).await.unwrap_err().code(), tonic::Code::Unavailable);
+    assert_eq!(tv.call_status().await.status, "RECOVERING");
+    // An active session rejects even an undecodable proposal before spending time on its proofs.
+    let error = miden_validator_v1_validator_service::SignBlock::full(
+        &tv.server,
+        tonic::Request::new(proto::miden::validator::v1::SignBlockRequest::default()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    tv.assert_backup_rejected(0).await;
+    let tx = &fixture.transaction;
+    tv.call_submit_proven_transaction(
+        tx,
+        tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
+    )
+    .await
+    .unwrap();
+    assert!(tv.transaction_exists(tx.id()).await);
+    stop.cancel();
+    tasks.close();
+    tasks.wait().await;
+    tv.call_sign_block(&child).await.unwrap();
 }

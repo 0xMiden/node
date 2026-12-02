@@ -208,3 +208,74 @@ fn mmr_delta(
     let to_forest = Forest::new(block_to.as_usize()).expect("to_forest fits in u32");
     blockchain.as_mmr().get_delta(from_forest, to_forest)
 }
+
+impl RpcService {
+    // Resolve the tip before taking the view so the snapshot includes the selected height.
+    fn chain_mmr_tip(&self, finality: v1::FinalityLevel) -> BlockNumber {
+        match finality {
+            v1::FinalityLevel::Committed | v1::FinalityLevel::Unspecified => {
+                self.state.committed_tip()
+            },
+            v1::FinalityLevel::Proven => self.state.proven_tip(),
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
+    type Input = v1::SyncChainMmrV2Request;
+    type Output = v1::SyncChainMmrV2Response;
+
+    fn decode(request: v1::SyncChainMmrV2Request) -> tonic::Result<Self::Input> {
+        v1::FinalityLevel::try_from(request.finality_level).map_err(|_| {
+            tonic::Status::invalid_argument(format!(
+                "unknown finality level {}",
+                request.finality_level
+            ))
+        })?;
+        Ok(request)
+    }
+
+    fn encode(output: Self::Output) -> tonic::Result<v1::SyncChainMmrV2Response> {
+        Ok(output)
+    }
+
+    #[instrument(name = "sync_chain_mmr_v2", fields(
+        current_client_block_height = request.current_client_block_height,
+        finality_level = request.finality_level(),
+    ))]
+    async fn handle(
+        &self,
+        request: Self::Input,
+        _metadata: &tonic::metadata::MetadataMap,
+        _extensions: &tonic::codegen::http::Extensions,
+    ) -> tonic::Result<Self::Output> {
+        let tip = self.chain_mmr_tip(request.finality_level());
+        let target = request.target_height.map_or(tip, BlockNumber::from);
+        let start = BlockNumber::from(request.current_client_block_height);
+        if start > target || target > tip {
+            return Err(SyncChainMmrErrorCode::FutureBlock.invalid_argument(format!(
+                "expected start <= target <= selected tip, got {start}, {target}, {tip}"
+            )));
+        }
+        let view = self.state.view();
+        let checkpoint = view
+            .first_validator_transition(start, target)
+            .await
+            .map_err(|err| log_internal_error(&err))?
+            .unwrap_or(target);
+        let response = self.chain_mmr_at(start, checkpoint).await?;
+        Ok(v1::SyncChainMmrV2Response {
+            block_range: response.block_range,
+            mmr_delta: response.mmr_delta,
+            block_header: response.block_header,
+            block_signatures: response
+                .block_signatures
+                .into_iter()
+                .map(|signed| signed.signature.expect("encoded validator signature"))
+                .collect(),
+            protocol_config: response.protocol_config,
+            chain_tip: tip.as_u32(),
+        })
+    }
+}

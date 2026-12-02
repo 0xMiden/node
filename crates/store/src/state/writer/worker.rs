@@ -3,7 +3,15 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Once};
 
-use miden_node_tracing::{ErrorReport, Instrument, debug, instrument, miden_span_record, warn};
+use miden_node_tracing::{
+    ErrorReport,
+    Instrument,
+    debug,
+    info,
+    instrument,
+    miden_span_record,
+    warn,
+};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountId, AccountUpdateDetails};
@@ -152,10 +160,33 @@ impl WriteWorker {
                     None => break,
                 },
             };
+            let mut validator_config_guard = req.validator_config_guard;
+            let consumes_registration = validator_config_guard.as_ref().is_some_and(|guard| {
+                guard.as_ref().is_some_and(|pending| {
+                    pending.activation_height.parent()
+                        == Some(req.signed_block.header().block_num())
+                        && pending.quorum == req.signed_block.header().validator_config().quorum()
+                })
+            });
             let result = self
                 .write_block(req.signed_block, req.protocol_config)
-                .instrument(req.span)
+                .instrument(req.span.clone())
                 .await;
+            if result.is_ok()
+                && consumes_registration
+                && let Some(guard) = validator_config_guard.as_mut()
+            {
+                if let Some(change) = guard.take() {
+                    req.span.in_scope(|| {
+                        info!(
+                            "Validator configuration change committed",
+                            validator.quorum = change.quorum #[nonstandard],
+                            validator.activation_height = change.activation_height.as_u32() #[nonstandard]
+                        );
+                    });
+                }
+            }
+            drop(validator_config_guard);
             let _ = req.result_tx.send(result);
         }
     }
@@ -188,6 +219,7 @@ impl WriteWorker {
 
         let block_num = header.block_num();
         let block_commitment = header.commitment();
+        let validator_quorum = header.validator_config().quorum();
         let num_transactions =
             body.transactions().iter().map(|batch| batch.as_slice().len()).sum::<usize>();
 
@@ -197,7 +229,8 @@ impl WriteWorker {
             block.transaction.count = num_transactions
         );
 
-        let previous_config_commitment = self.validate_block_header(header).await?;
+        let parent = self.validate_block_header(header).await?;
+        let validator_transition = parent.validator_config() != header.validator_config();
 
         let commitment = header.protocol_config_commitment();
         if let Some(config) = protocol_config.as_ref() {
@@ -215,7 +248,7 @@ impl WriteWorker {
         if stored.is_none() && protocol_config.is_none() {
             return Err(crate::errors::DatabaseError::ProtocolConfigNotFound(commitment).into());
         }
-        let activated_protocol_config = if previous_config_commitment == commitment {
+        let activated_protocol_config = if parent.protocol_config_commitment() == commitment {
             None
         } else {
             stored.or(protocol_config)
@@ -270,6 +303,7 @@ impl WriteWorker {
             .apply_block(
                 signed_block,
                 activated_protocol_config,
+                validator_transition,
                 notes,
                 precomputed_public_states,
                 new_account_ids,
@@ -288,6 +322,7 @@ impl WriteWorker {
             nullifier_tree_update,
             account_tree_update,
             account_forest_update,
+            validator_quorum,
         );
 
         // Publish the new generation while retaining recent predecessors for readers whose SQL
@@ -418,6 +453,7 @@ impl WriteWorker {
         nullifier_tree_update: NullifierMutationSet,
         account_tree_update: AccountMutationSet,
         account_forest_update: PreparedAccountStateForestBlockUpdate<AccountStateForestBackend>,
+        validator_quorum: u16,
     ) -> Arc<StateSnapshot> {
         let apply_pool = Arc::clone(&self.apply_pool);
         run_on_pool(&apply_pool, || {
@@ -446,6 +482,7 @@ impl WriteWorker {
                 self.blockchain.clone(),
                 self.account_tree.reader(),
                 self.forest.reader().expect("forest snapshot creation should not fail"),
+                validator_quorum,
             ))
         })
     }
@@ -455,7 +492,10 @@ impl WriteWorker {
     /// Consistency between the header and the block body is checked in
     /// [`Self::prepare_block_update`], where the hashing runs on the apply-block pool.
     #[instrument(err)]
-    async fn validate_block_header(&self, header: &BlockHeader) -> Result<Word, ApplyBlockError> {
+    async fn validate_block_header(
+        &self,
+        header: &BlockHeader,
+    ) -> Result<BlockHeader, ApplyBlockError> {
         let block_num = header.block_num();
 
         // Validate that the applied block is the next block in sequence.
@@ -473,7 +513,7 @@ impl WriteWorker {
             return Err(InvalidBlockError::NewBlockInvalidPrevCommitment.into());
         }
 
-        Ok(prev_block.protocol_config_commitment())
+        Ok(prev_block)
     }
 
     /// Computes nullifier and account tree mutations, validating roots against the block header.
@@ -695,6 +735,14 @@ mod tests {
     }
 
     async fn empty_block(state: &State, protocol_config: &ProtocolConfig) -> SignedBlock {
+        empty_block_with_config(state, protocol_config, None).await
+    }
+
+    async fn empty_block_with_config(
+        state: &State,
+        protocol_config: &ProtocolConfig,
+        validator_config: Option<ValidatorConfig>,
+    ) -> SignedBlock {
         let headers = state
             .read(|view| {
                 let chain_tip = view.snapshot.block_num.as_u32();
@@ -724,13 +772,218 @@ mod tests {
             CodeTree::<Smt>::default().root(),
             body.compute_block_note_tree().root(),
             body.compute_transactions_commitment(),
-            parent.validator_config().clone(),
+            validator_config.unwrap_or_else(|| parent.validator_config().clone()),
             parent.fee_parameters().clone(),
             protocol_config.to_commitment(),
             None,
             parent.timestamp() + 1,
         );
         SignedBlock::new_unchecked(header, body, BlockSignatures::new(Vec::new()).unwrap())
+    }
+
+    // The store accepts protocol-valid membership changes during sync. Two keys allow these tests
+    // to exercise a quorum transition with the current protocol library.
+    fn next_validator_config() -> ValidatorConfig {
+        ValidatorConfig::new((0..2).map(|_| random_secret_key().public_key()).collect(), 2).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validator_quorum_tracks_commits_and_survives_restart() {
+        let (dir, state, mut writer, task, config) = start_store().await;
+        assert_eq!(state.validator_quorum(), 1);
+
+        let invalid = empty_block_with_config(
+            &state,
+            &alternate_protocol_config(),
+            Some(next_validator_config()),
+        )
+        .await;
+        assert!(writer.apply_block(invalid, None).await.is_err());
+        assert_eq!(state.validator_quorum(), 1);
+
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        writer.apply_block(block, None).await.unwrap();
+        assert_eq!(state.validator_quorum(), 2);
+
+        let block = empty_block(&state, &config).await;
+        writer.apply_block(block, None).await.unwrap();
+        assert_eq!(state.validator_quorum(), 2);
+        writer.stop(task).await;
+        drop(state);
+
+        let (state, writer, _proof_writer, task) =
+            State::load(dir.path(), StorageOptions::default())
+                .await
+                .unwrap()
+                .start(CancellationToken::new());
+        assert_eq!(state.validator_quorum(), 2);
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validator_transition_tracks_consecutive_rotations() {
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        let first = next_validator_config();
+        let second = ValidatorConfig::new(first.keys().to_vec(), 1).unwrap();
+        for validators in [Some(first.clone()), Some(second), Some(first), None] {
+            let block = empty_block_with_config(&state, &config, validators).await;
+            writer.apply_block(block, None).await.unwrap();
+        }
+        let view = state.view();
+        for (start, target, expected) in
+            [(0, 4, Some(1)), (1, 4, Some(2)), (2, 3, Some(3)), (3, 4, None)]
+        {
+            assert_eq!(
+                view.first_validator_transition(start.into(), target.into()).await.unwrap(),
+                expected.map(Into::into)
+            );
+        }
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_validator_transition_rolls_back_its_block() {
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        state
+            .db
+            .writer()
+            .write::<_, DatabaseError, _>("reject transition", |tx| {
+                tx.execute(
+                    "CREATE TRIGGER reject_transition AFTER INSERT ON validator_transitions
+                 BEGIN SELECT RAISE(ABORT, 'reject transition'); END",
+                    &[],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        assert_matches!(
+            writer.apply_block(block, None).await,
+            Err(ApplyBlockError::DbUpdateTaskFailed(_))
+        );
+        assert_eq!(state.committed_tip(), 0.into());
+        let other = alternate_protocol_config();
+        let replacement = empty_block(&state, &other).await;
+        writer.apply_block(replacement, Some(other)).await.unwrap();
+        assert_eq!(
+            state.view().first_validator_transition(0.into(), 1.into()).await.unwrap(),
+            None
+        );
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_abandoned_block_write_keeps_the_configuration_locked_until_commit() {
+        use tokio::sync::{Mutex, oneshot};
+
+        use crate::validator_config::PendingValidatorQuorum;
+
+        let (_dir, state, writer, task, config) = start_store().await;
+        let pending = Arc::new(Mutex::new(Some(PendingValidatorQuorum {
+            quorum: 2,
+            activation_height: 2.into(),
+        })));
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db_state = Arc::clone(&state);
+        let hold_writer = tokio::spawn(async move {
+            db_state
+                .db
+                .writer()
+                .write::<_, DatabaseError, _>("hold writer", move |_tx| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered_rx.await.unwrap();
+        let guard = Arc::clone(&pending).lock_owned().await;
+        let (result_tx, result_rx) = oneshot::channel();
+        let mut tip = state.subscribe_committed_tip();
+        writer
+            .write_tx
+            .send(super::WriteRequest {
+                signed_block: block,
+                protocol_config: None,
+                validator_config_guard: Some(guard),
+                result_tx,
+                span: miden_node_tracing::Span::current(),
+            })
+            .await
+            .unwrap();
+        drop(result_rx);
+        assert!(pending.try_lock().is_err());
+        release_tx.send(()).unwrap();
+        hold_writer.await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tip.wait_for(|height| *height == 1.into()),
+        )
+        .await
+        .expect("block should commit")
+        .unwrap();
+        assert_eq!(*pending.lock().await, None);
+        assert_eq!(
+            state
+                .view()
+                .get_block_header(None, false)
+                .await
+                .unwrap()
+                .0
+                .unwrap()
+                .validator_config()
+                .quorum(),
+            2
+        );
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_blocks_preserve_a_future_configuration_schedule() {
+        use tokio::sync::Mutex;
+
+        use crate::validator_config::PendingValidatorQuorum;
+
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        let change = PendingValidatorQuorum { quorum: 2, activation_height: 3.into() };
+        let pending = Arc::new(Mutex::new(Some(change)));
+        let guard = Arc::clone(&pending).lock_owned().await;
+        let block = empty_block(&state, &config).await;
+        writer.apply_block_with_guard(block, None, Some(guard)).await.unwrap();
+        assert_eq!(*pending.lock().await, Some(change));
+        assert_eq!(state.committed_tip(), 1.into());
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_transitions_keep_the_schedule_for_retry() {
+        use tokio::sync::Mutex;
+
+        use crate::validator_config::PendingValidatorQuorum;
+
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        let change = PendingValidatorQuorum { quorum: 2, activation_height: 2.into() };
+        let pending = Arc::new(Mutex::new(Some(change)));
+        let block = empty_block_with_config(
+            &state,
+            &alternate_protocol_config(),
+            Some(next_validator_config()),
+        )
+        .await;
+        let guard = Arc::clone(&pending).lock_owned().await;
+        assert!(writer.apply_block_with_guard(block, None, Some(guard)).await.is_err());
+        assert_eq!(*pending.lock().await, Some(change));
+        assert_eq!(state.committed_tip(), 0.into());
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        let guard = Arc::clone(&pending).lock_owned().await;
+        writer.apply_block_with_guard(block, None, Some(guard)).await.unwrap();
+        assert_eq!(*pending.lock().await, None);
+        assert_eq!(state.committed_tip(), 1.into());
+        writer.stop(task).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

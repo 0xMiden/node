@@ -30,7 +30,7 @@ impl grpc::server::miden_validator_v1_validator_service::GetTransactionEncryptio
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
         // Built entirely from state fixed at construction, so the endpoint stays available while a
-        // backup subscription holds the serve lock.
+        // backup subscription holds the signing lock.
         Ok(grpc::submission::TransactionEncryptionKey {
             scheme: self.encryption_key_info.scheme.as_i32(),
             key_id: self.encryption_key_info.key_id.clone(),

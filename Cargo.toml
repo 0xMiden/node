@@ -37,7 +37,7 @@ license      = "MIT"
 readme       = "README.md"
 repository   = "https://github.com/0xMiden/node"
 rust-version = "1.100.1"
-version      = "0.18.3"
+version      = "0.18.4"
 
 # Optimize the cryptography for faster tests involving account creation.
 [profile.test.package.miden-crypto]
@@ -48,20 +48,21 @@ debug = true
 
 [workspace.dependencies]
 # Workspace crates.
-miden-node-block-producer   = { path = "crates/block-producer", version = "0.18.3" }
-miden-node-db               = { path = "crates/db", version = "0.18.3" }
-miden-node-grpc-error-macro = { path = "crates/grpc-error-macro", version = "0.18.3" }
-miden-node-persistence      = { path = "crates/persistence", version = "0.18.3" }
-miden-node-proto            = { path = "crates/proto", version = "0.18.3" }
-miden-node-proto-build      = { path = "proto", version = "0.18.3" }
-miden-node-rpc              = { path = "crates/rpc", version = "0.18.3" }
-miden-node-store            = { path = "crates/store", version = "0.18.3" }
+miden-node-block-producer   = { path = "crates/block-producer", version = "0.18.4" }
+miden-node-db               = { path = "crates/db", version = "0.18.4" }
+miden-node-grpc-error-macro = { path = "crates/grpc-error-macro", version = "0.18.4" }
+miden-node-persistence      = { path = "crates/persistence", version = "0.18.4" }
+miden-node-proto            = { path = "crates/proto", version = "0.18.4" }
+miden-node-proto-build      = { path = "proto", version = "0.18.4" }
+miden-node-rpc              = { path = "crates/rpc", version = "0.18.4" }
+miden-node-store            = { path = "crates/store", version = "0.18.4" }
 miden-node-test-macro       = { path = "crates/test-macro" }
-miden-node-tracing          = { path = "crates/tracing", version = "0.18.3" }
-miden-node-tracing-macro    = { path = "crates/tracing-macro", version = "0.18.3" }
-miden-node-utils            = { path = "crates/utils", version = "0.18.3" }
+miden-node-tracing          = { path = "crates/tracing", version = "0.18.4" }
+miden-node-tracing-macro    = { path = "crates/tracing-macro", version = "0.18.4" }
+miden-node-utils            = { path = "crates/utils", version = "0.18.4" }
 
 # miden-protocol dependencies. These should be updated in sync.
+miden-agglayer     = { git = "https://github.com/0xMiden/protocol", rev = "0a5cbc49dd5e61782e779da4741b74ebe24ab108" }
 miden-block-prover = { git = "https://github.com/0xMiden/protocol", rev = "0a5cbc49dd5e61782e779da4741b74ebe24ab108" }
 miden-objects      = { git = "https://github.com/0xMiden/protocol", rev = "0a5cbc49dd5e61782e779da4741b74ebe24ab108" }
 miden-protobuf     = { git = "https://github.com/0xMiden/protocol", rev = "0a5cbc49dd5e61782e779da4741b74ebe24ab108" }
@@ -105,21 +106,23 @@ libsqlite3-sys     = { features = ["bundled"], version = "0.39" }
 lru                = { default-features = false, version = "0.18" }
 miette             = { version = "7.6" }
 opentelemetry      = { version = "0.32" }
+opentelemetry_sdk  = { version = "0.32.1" }
 pretty_assertions  = { version = "1.4" }
 proc-macro2        = { version = "1.0" }
 # prost and protox are from different authors and are _not_ released in
 # lockstep, nor are they adhering to semver semantics. We keep this
 # to avoid future breakage.
-prost                 = { default-features = false, version = "=0.14.3" }
-prost-build           = { version = "=0.14.3" }
-prost-types           = { default-features = false, version = "=0.14.3" }
-protox                = { version = "=0.9.1" }
-quote                 = { version = "1.0" }
-rand                  = { version = "0.10" }
-rand_chacha           = { default-features = false, version = "0.10" }
-rand_chacha_03        = { package = "rand_chacha", version = "0.3" }
-rand_core_06          = { features = ["getrandom"], package = "rand_core", version = "0.6" }
-rayon                 = { version = "1.10" }
+prost          = { default-features = false, version = "=0.14.3" }
+prost-build    = { version = "=0.14.3" }
+prost-types    = { default-features = false, version = "=0.14.3" }
+protox         = { version = "=0.9.1" }
+quote          = { version = "1.0" }
+rand           = { version = "0.10" }
+rand_chacha    = { default-features = false, version = "0.10" }
+rand_chacha_03 = { package = "rand_chacha", version = "0.3" }
+rand_core_06   = { features = ["getrandom"], package = "rand_core", version = "0.6" }
+rayon          = { version = "1.10" }
+
 rstest                = { version = "0.26" }
 rusqlite              = { features = ["array", "bundled", "fallible_uint"], version = "0.41" }
 serde                 = { features = ["derive"], version = "1" }
@@ -153,10 +156,6 @@ zeroize               = { version = "1.8" }
 [workspace.metadata.cargo-shear]
 # libsqlite3-sys is kept to control the bundled SQLite linkage.
 ignored = ["libsqlite3-sys"]
-
-[workspace.metadata.inheritance-check]
-# The normal and dev entries enable different SDK features in the tracing crate.
-ignore = [{ dependency = "opentelemetry_sdk", member = "crates/tracing" }]
 
 # Lints are set to warn for development, which are promoted to errors in CI.
 [workspace.lints.clippy]

@@ -2,6 +2,7 @@
 //! [`crate::status::ServiceDetails`] variant carried by each [`crate::status::ServiceStatus`].
 
 mod agglayer;
+mod agglayer_tokens;
 mod explorer;
 mod faucet;
 mod funding_service;
@@ -13,6 +14,7 @@ mod usdcx_bridge;
 mod validator;
 
 pub(super) use agglayer::render_agglayer;
+pub(super) use agglayer_tokens::render_agglayer_tokens;
 pub(super) use explorer::render_explorer;
 pub(super) use faucet::render_faucet_test;
 pub(super) use funding_service::render_funding_service;

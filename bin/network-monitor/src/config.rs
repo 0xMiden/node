@@ -6,11 +6,13 @@
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use alloy_primitives::{Address, address};
 use anyhow::{Context, Result};
 use clap::Parser;
 use miden_node_utils::clap::HumanDuration;
+use miden_protocol::account::AccountId;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublicKey;
 use url::Url;
 
@@ -107,6 +109,7 @@ pub struct MonitorConfig {
         long = "remote-prover-test-interval",
         env = "MIDEN_MONITOR_REMOTE_PROVER_TEST_INTERVAL",
         default_value = "2m",
+        value_parser = parse_positive_duration,
         help = "The interval at which to test the remote provers services"
     )]
     pub remote_prover_test_interval: HumanDuration,
@@ -116,6 +119,7 @@ pub struct MonitorConfig {
         long = "faucet-test-interval",
         env = "MIDEN_MONITOR_FAUCET_TEST_INTERVAL",
         default_value = "2m",
+        value_parser = parse_positive_duration,
         help = "The interval at which to test the faucet services"
     )]
     pub faucet_test_interval: HumanDuration,
@@ -136,6 +140,7 @@ pub struct MonitorConfig {
         long = "status-check-interval",
         env = "MIDEN_MONITOR_STATUS_CHECK_INTERVAL",
         default_value = "3s",
+        value_parser = parse_positive_duration,
         help = "The interval at which to check the status of the services"
     )]
     pub status_check_interval: HumanDuration,
@@ -182,7 +187,8 @@ pub struct MonitorConfig {
         long = "counter-increment-interval",
         env = "MIDEN_MONITOR_COUNTER_INCREMENT_INTERVAL",
         default_value = "30s",
-        help = "The interval at which to send the increment counter transaction"
+        value_parser = parse_counter_increment_interval,
+        help = "The interval at which to send the increment counter transaction (minimum 2ns)"
     )]
     pub counter_increment_interval: HumanDuration,
 
@@ -298,9 +304,62 @@ pub struct MonitorConfig {
         long = "usdcx-bridge-check-interval",
         env = "MIDEN_MONITOR_USDCX_BRIDGE_CHECK_INTERVAL",
         default_value = "30s",
+        value_parser = parse_positive_duration,
         help = "The interval at which to check the USDCx bridge"
     )]
     pub usdcx_bridge_check_interval: HumanDuration,
+
+    /// The ID of the Agglayer bridge account on Miden, in hex.
+    ///
+    /// Set this together with `--agglayer-balance-rpc-url` to enable the Agglayer tokens card.
+    #[arg(
+        long = "agglayer-bridge-account-id",
+        env = "MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID",
+        requires = "agglayer_balance_rpc_url",
+        value_parser = AccountId::from_hex,
+        help = "The ID of the Agglayer bridge account on Miden, in hex"
+    )]
+    pub agglayer_bridge_account_id: Option<AccountId>,
+
+    /// Agglayer JSON-RPC endpoint serving `admin_getTokenBalance` for Miden's network.
+    #[arg(
+        long,
+        env = "MIDEN_MONITOR_AGGLAYER_BALANCE_RPC_URL",
+        requires = "agglayer_bridge_account_id",
+        hide_env_values = true
+    )]
+    pub agglayer_balance_rpc_url: Option<Url>,
+
+    /// Bearer token for the Agglayer balance endpoint.
+    #[arg(
+        long,
+        env = "MIDEN_MONITOR_AGGLAYER_BALANCE_RPC_TOKEN",
+        requires = "agglayer_balance_rpc_url",
+        hide_env_values = true
+    )]
+    pub agglayer_balance_rpc_token: Option<String>,
+
+    /// L1 JSON-RPC endpoint for looking up registered Agglayer network names.
+    #[arg(long, env = "MIDEN_MONITOR_AGGLAYER_MANAGER_RPC_URL", requires_all = ["agglayer_manager_address", "agglayer_bridge_account_id"], hide_env_values = true)]
+    pub agglayer_manager_rpc_url: Option<Url>,
+
+    /// Agglayer Manager contract on the L1 used by this Miden deployment.
+    #[arg(
+        long,
+        env = "MIDEN_MONITOR_AGGLAYER_MANAGER_ADDRESS",
+        requires = "agglayer_manager_rpc_url"
+    )]
+    pub agglayer_manager_address: Option<Address>,
+
+    /// The interval at which to check the Agglayer tokens.
+    #[arg(
+        long = "agglayer-tokens-check-interval",
+        env = "MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL",
+        default_value = "30s",
+        value_parser = parse_positive_duration,
+        help = "The interval at which to check the Agglayer tokens"
+    )]
+    pub agglayer_tokens_check_interval: HumanDuration,
 
     /// Maximum time without a chain tip update before marking RPC as unhealthy.
     ///
@@ -313,6 +372,22 @@ pub struct MonitorConfig {
         help = "Maximum time without a chain tip update before marking RPC as unhealthy"
     )]
     pub stale_chain_tip_threshold: HumanDuration,
+}
+
+fn parse_positive_duration(value: &str) -> Result<HumanDuration> {
+    let duration = value.parse::<HumanDuration>()?;
+    anyhow::ensure!(!Duration::from(duration).is_zero(), "interval must be greater than zero");
+    Ok(duration)
+}
+
+fn parse_counter_increment_interval(value: &str) -> Result<HumanDuration> {
+    let interval = parse_positive_duration(value)?;
+    // The counter tracker polls at half the increment interval.
+    anyhow::ensure!(
+        Duration::from(interval) >= Duration::from_nanos(2),
+        "counter increment interval must be at least 2ns"
+    );
+    Ok(interval)
 }
 
 /// A validator endpoint identified by an operator-provided display name.
@@ -423,6 +498,108 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(config.xreserve_address, Some(XRESERVE.parse().unwrap()));
+    }
+
+    const AGGLAYER_BRIDGE_ACCOUNT_ID: [&str; 2] =
+        ["--agglayer-bridge-account-id", "0x187cabbc404359d16be94954ca9879"];
+    const AGGLAYER_BALANCE_RPC_URL: [&str; 2] =
+        ["--agglayer-balance-rpc-url", "https://balance.example"];
+
+    /// The Agglayer tokens card is off by default.
+    #[test]
+    fn agglayer_tokens_card_is_off_by_default() {
+        let config = MonitorConfig::try_parse_from(["monitor"]).unwrap();
+
+        assert!(config.agglayer_bridge_account_id.is_none());
+        assert!(config.agglayer_balance_rpc_url.is_none());
+        assert_eq!(config.agglayer_tokens_check_interval, Duration::from_secs(30).into());
+    }
+
+    #[rstest::rstest]
+    #[case("--remote-prover-test-interval", "1ns")]
+    #[case("--faucet-test-interval", "1ns")]
+    #[case("--status-check-interval", "1ns")]
+    #[case("--counter-increment-interval", "2ns")]
+    #[case("--usdcx-bridge-check-interval", "1ns")]
+    #[case("--agglayer-tokens-check-interval", "1ns")]
+    fn check_intervals_reject_zero_and_accept_the_minimum(
+        #[case] flag: &str,
+        #[case] minimum: &str,
+    ) {
+        let parse = |value| MonitorConfig::try_parse_from(["monitor", flag, value]);
+
+        assert_eq!(parse("0s").unwrap_err().kind(), clap::error::ErrorKind::ValueValidation);
+        parse(minimum).unwrap();
+    }
+
+    #[test]
+    fn counter_increment_interval_rejects_one_nanosecond() {
+        let err = MonitorConfig::try_parse_from(["monitor", "--counter-increment-interval", "1ns"])
+            .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[rstest::rstest]
+    #[case::only_the_bridge_account(AGGLAYER_BRIDGE_ACCOUNT_ID)]
+    #[case::only_the_balance_endpoint(AGGLAYER_BALANCE_RPC_URL)]
+    #[case::only_the_bearer_token(["--agglayer-balance-rpc-token", "example"])]
+    fn agglayer_tokens_settings_require_both_endpoints(#[case] args: [&str; 2]) {
+        assert!(MonitorConfig::try_parse_from(std::iter::once("monitor").chain(args)).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::only_rpc(true, false, false)]
+    #[case::only_manager(false, true, false)]
+    #[case::both(true, true, true)]
+    fn optional_network_names_require_a_manager_and_its_rpc(
+        #[case] rpc: bool,
+        #[case] manager: bool,
+        #[case] valid: bool,
+    ) {
+        let args = std::iter::once("monitor")
+            .chain(AGGLAYER_BRIDGE_ACCOUNT_ID)
+            .chain(AGGLAYER_BALANCE_RPC_URL)
+            .chain(
+                rpc.then_some(["--agglayer-manager-rpc-url", "https://l1.example"])
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                manager
+                    .then_some([
+                        "--agglayer-manager-address",
+                        "0x0000000000000000000000000000000000000001",
+                    ])
+                    .into_iter()
+                    .flatten(),
+            );
+        assert_eq!(MonitorConfig::try_parse_from(args).is_ok(), valid);
+    }
+
+    #[rstest::rstest]
+    #[case::anonymous(None)]
+    #[case::authenticated(Some("example"))]
+    fn accepts_the_agglayer_tokens_settings(#[case] token: Option<&str>) {
+        let args = std::iter::once("monitor")
+            .chain(AGGLAYER_BRIDGE_ACCOUNT_ID)
+            .chain(AGGLAYER_BALANCE_RPC_URL)
+            .chain(token.into_iter().flat_map(|value| ["--agglayer-balance-rpc-token", value]));
+        let config = MonitorConfig::try_parse_from(args).unwrap();
+        assert_eq!(
+            config.agglayer_bridge_account_id,
+            Some(AccountId::from_hex(AGGLAYER_BRIDGE_ACCOUNT_ID[1]).unwrap())
+        );
+        assert_eq!(config.agglayer_balance_rpc_url.unwrap().host_str(), Some("balance.example"));
+        assert_eq!(config.agglayer_balance_rpc_token.as_deref(), token);
+    }
+
+    #[test]
+    fn rejects_invalid_agglayer_bridge_account_ids() {
+        let args = ["monitor", "--agglayer-bridge-account-id", "0x1234"]
+            .into_iter()
+            .chain(AGGLAYER_BALANCE_RPC_URL);
+
+        assert!(MonitorConfig::try_parse_from(args).is_err());
     }
 
     #[test]

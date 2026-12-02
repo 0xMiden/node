@@ -15,6 +15,14 @@ use miden_node_tracing::{Instrument as _, Span, field, info_span};
 pub struct Error(reqwest::Error);
 
 impl Error {
+    pub fn is_timeout(&self) -> bool {
+        self.0.is_timeout()
+    }
+
+    pub fn is_connect(&self) -> bool {
+        self.0.is_connect()
+    }
+
     #[must_use]
     pub fn without_url(self) -> Self {
         Self(self.0.without_url())
@@ -40,6 +48,10 @@ impl Client {
 
     pub fn post(&self, url: impl AsRef<str>) -> RequestBuilder {
         RequestBuilder(self.0.post(url.as_ref()))
+    }
+
+    pub fn delete(&self, url: impl AsRef<str>) -> RequestBuilder {
+        RequestBuilder(self.0.delete(url.as_ref()))
     }
 
     pub fn put(&self, url: impl AsRef<str>) -> RequestBuilder {
@@ -79,6 +91,10 @@ pub async fn get(url: impl AsRef<str>) -> Result<Response, Error> {
 pub struct RequestBuilder(reqwest::RequestBuilder);
 
 impl RequestBuilder {
+    pub fn bearer_auth(self, token: &str) -> Self {
+        Self(self.0.bearer_auth(token))
+    }
+
     pub fn headers(self, headers: HeaderMap) -> Self {
         Self(self.0.headers(headers))
     }

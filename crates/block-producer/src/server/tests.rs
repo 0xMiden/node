@@ -92,6 +92,7 @@ async fn block_producer_starts_with_store_state() {
         batch_prover_url: None,
         batch_interval: Duration::from_hours(1),
         block_interval: Duration::from_hours(1),
+        signature_collection_window: crate::DEFAULT_SIGNATURE_COLLECTION_WINDOW,
         max_txs_per_batch: DEFAULT_MAX_TXS_PER_BATCH,
         max_batches_per_block: DEFAULT_MAX_BATCHES_PER_BLOCK,
         max_concurrent_proofs: DEFAULT_MAX_CONCURRENT_PROOFS,

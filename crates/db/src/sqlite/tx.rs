@@ -12,8 +12,9 @@
 //! cached.
 
 use std::ops::Deref;
+use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Statement, StatementStatus};
 
 use crate::DatabaseError;
 use crate::sqlite::codec::{DbValue, DbValueRef, FromSqlValue, ToSqlValue};
@@ -61,15 +62,16 @@ impl<'t> ReadTx<'t> {
         params: &[&dyn ToSqlValue],
         mut map: impl FnMut(&Row<'_>) -> Result<T, DatabaseError>,
     ) -> Result<Vec<T>, DatabaseError> {
-        debug_assert_no_dynamic_in(sql);
         let values = to_values(params);
-        let mut stmt = self.0.prepare_cached(sql)?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(map(&Row::new(row))?);
-        }
-        Ok(out)
+        run_statement(self.0, sql, |stmt, row_count| {
+            let mut rows = stmt.query(rusqlite::params_from_iter(values))?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                *row_count += 1;
+                out.push(map(&Row::new(row))?);
+            }
+            Ok(out)
+        })
     }
 }
 
@@ -89,10 +91,11 @@ impl<'t> WriteTx<'t> {
         sql: &'static str,
         params: &[&dyn ToSqlValue],
     ) -> Result<usize, DatabaseError> {
-        debug_assert_no_dynamic_in(sql);
         let values = to_values(params);
-        let mut stmt = self.0.0.prepare_cached(sql)?;
-        Ok(stmt.execute(rusqlite::params_from_iter(values))?)
+        run_statement(self.0.0, sql, |stmt, row_count| {
+            *row_count = stmt.execute(rusqlite::params_from_iter(values))?;
+            Ok(*row_count)
+        })
     }
 }
 
@@ -106,6 +109,42 @@ impl<'t> Deref for WriteTx<'t> {
 
 // SHARED HELPERS
 // =================================================================================================
+
+const SLOW_STATEMENT_THRESHOLD: Duration = Duration::from_millis(50);
+
+/// Measures statement preparation and execution, including row decoding for reads.
+///
+/// A slow statement gets its own root span so operators can alert on it with transaction spans
+/// disabled. The SQL template identifies the statement across executions and omits bound values.
+fn run_statement<T>(
+    conn: &Connection,
+    sql: &'static str,
+    run: impl FnOnce(&mut Statement<'_>, &mut usize) -> Result<T, DatabaseError>,
+) -> Result<T, DatabaseError> {
+    debug_assert_no_dynamic_in(sql);
+    let start = Instant::now();
+    let mut rows = 0;
+    let mut vm_steps = 0;
+    let result = conn.prepare_cached(sql).map_err(DatabaseError::from).and_then(|mut stmt| {
+        let result = run(&mut stmt, &mut rows);
+        vm_steps = stmt.reset_status(StatementStatus::VmStep);
+        result
+    });
+
+    let elapsed = start.elapsed();
+    if elapsed >= SLOW_STATEMENT_THRESHOLD {
+        let _warning = miden_node_tracing::warn_span!(
+            parent: None,
+            "sqlite.slow_statement",
+            db.query.text = sql.trim(),
+            elapsed_ms = elapsed.as_secs_f64() * 1000.0,
+            sqlite.vm_steps = vm_steps,
+            rows = i64::try_from(rows).unwrap_or(i64::MAX),
+            success = result.is_ok(),
+        );
+    }
+    result
+}
 
 fn to_values(params: &[&dyn ToSqlValue]) -> Vec<DbValue> {
     params.iter().map(ToSqlValue::to_sql_value).collect()
@@ -121,7 +160,15 @@ fn debug_assert_no_dynamic_in(sql: &str) {
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use opentelemetry::Value;
+    use opentelemetry::trace::{SpanId, TracerProvider};
+    use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    use rusqlite::{Connection, ErrorCode};
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::prelude::*;
 
     use super::*;
     use crate::sqlite::InList;
@@ -239,5 +286,88 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ids, vec![1]);
+    }
+
+    fn attribute<'a>(span: &'a SpanData, key: &str) -> &'a Value {
+        &span.attributes.iter().find(|kv| kv.key.as_str() == key).unwrap().value
+    }
+
+    #[test]
+    fn slow_statements_export_independent_warnings_at_warn_level() {
+        const READ: &str = "SELECT ?1";
+        const WRITE: &str = "INSERT INTO items VALUES (?1)";
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder().with_simple_exporter(exporter.clone()).build();
+        let layer = tracing_opentelemetry::OpenTelemetryLayer::new(provider.tracer("test"));
+        let _subscriber = tracing_subscriber::registry()
+            .with(layer.with_filter(
+                Targets::new().with_target("miden::storage::sqlite", LevelFilter::WARN),
+            ))
+            .set_default();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite3");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE items(value TEXT)").unwrap();
+        let reader = ReadTx::new(&conn);
+        let _transaction = miden_node_tracing::debug_span!("transaction").entered();
+
+        let read = |slow| {
+            reader
+                .query(READ, &[&"private value".to_owned()], |row| {
+                    if slow {
+                        thread::sleep(Duration::from_millis(55));
+                    }
+                    row.get::<String>(0)
+                })
+                .unwrap()
+        };
+        let start = Instant::now();
+        assert_eq!(read(false), ["private value"]);
+        if start.elapsed() < Duration::from_millis(50) {
+            assert_eq!(exporter.get_finished_spans().unwrap().len(), 0);
+        }
+        exporter.reset();
+        assert_eq!(read(true), ["private value"]);
+        assert_eq!(read(true), ["private value"]);
+
+        // Hold the writer lock while a second connection attempts its insert.
+        let mut lock_conn = Connection::open(path).unwrap();
+        let _lock = lock_conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        conn.busy_handler(Some(|_| {
+            thread::sleep(Duration::from_millis(55));
+            false
+        }))
+        .unwrap();
+        let _outer = miden_node_tracing::warn_span!("outer").entered();
+        let result = WriteTx::new(&conn).execute(WRITE, &[&42i64]);
+        assert!(
+            matches!(result, Err(DatabaseError::Rusqlite(e)) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy))
+        );
+
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(spans.len(), 3);
+        for span in &spans {
+            assert_eq!(span.name, "sqlite.slow_statement");
+            assert_eq!(span.parent_span_id, SpanId::INVALID);
+            assert!(matches!(attribute(span, "elapsed_ms"), Value::F64(ms) if *ms >= 50.0));
+        }
+        for span in &spans[..2] {
+            assert_eq!(attribute(span, "db.query.text"), &Value::from(READ));
+            assert_eq!(attribute(span, "success"), &Value::Bool(true));
+            assert_eq!(attribute(span, "rows"), &Value::I64(1));
+            assert!(matches!(attribute(span, "sqlite.vm_steps"), Value::I64(n) if *n > 0));
+        }
+        assert_eq!(
+            attribute(&spans[0], "sqlite.vm_steps"),
+            attribute(&spans[1], "sqlite.vm_steps")
+        );
+        assert_eq!(attribute(&spans[2], "db.query.text"), &Value::from(WRITE));
+        assert_eq!(attribute(&spans[2], "success"), &Value::Bool(false));
+        assert_eq!(attribute(&spans[2], "rows"), &Value::I64(0));
     }
 }

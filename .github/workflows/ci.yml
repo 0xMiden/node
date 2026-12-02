@@ -173,7 +173,7 @@ jobs:
         run: rustup toolchain install --no-self-update
       - uses: taiki-e/install-action@v2.90.8
         with:
-          tool: nextest@0.9.122
+          tool: nextest@0.9.137
       - uses: $/.github/actions/setup-kache
         env: *r2-credentials
       - name: Build tests
@@ -274,7 +274,7 @@ jobs:
         env: *r2-credentials
       - uses: taiki-e/install-action@v2.90.8
         with:
-          tool: nextest@0.9.122
+          tool: nextest@0.9.137
       - name: Build
         run: cargo build --bin miden-node-stress-test --locked
       - name: Create store directory

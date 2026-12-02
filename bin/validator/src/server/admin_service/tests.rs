@@ -1,5 +1,7 @@
 //! Tests exercising the administration endpoints end to end.
 
+mod validator_config;
+
 use axum::Json;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Query, State};
@@ -472,22 +474,6 @@ async fn get_transaction_returns_the_full_record() {
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
 
-/// The share endpoint refuses to act as a decryption oracle: it only issues shares whose decryption
-/// context references a transaction this validator itself validated.
-#[tokio::test]
-async fn share_refused_for_unvalidated_transaction() {
-    let mut keys = operator_keys();
-    let record_owner = keys.pop().unwrap();
-    let (_directory, _writer, reader) = test_database().await;
-    let service = ValidatorAdminService::new(keys.pop().unwrap(), reader);
-    let transaction_id = TransactionId::from_raw(Word::from([2u32, 4, 6, 8]));
-    let record = target_record(&record_owner, transaction_id, 30, b"record");
-
-    let error = issue(&service, share_request(&record)).await.unwrap_err();
-
-    assert_eq!(error.status, StatusCode::NOT_FOUND);
-}
-
 /// A share from this validator's key opens only records sealed under the same key epoch, so the
 /// share endpoint refuses a context that names another epoch.
 #[tokio::test]
@@ -495,11 +481,9 @@ async fn share_refused_for_another_key_epoch() {
     let mut keys = operator_keys();
     let transaction_id = TransactionId::from_raw(Word::from([1u32, 2, 3, 4]));
     let record = target_record(&keys[0], transaction_id, 6, b"record");
-    let (_directory, writer, reader) = test_database().await;
-    writer.insert_validated_private_transaction(record.clone()).await.unwrap();
+    let (_directory, _writer, reader) = test_database().await;
 
-    // The transaction is validated and the ciphertext is bound to the context, so the request fails
-    // only on the epoch that the context names.
+    // Bind the ciphertext to the other epoch so the epoch check is the only reason for rejection.
     let other_epoch = StorageKeyEpoch::new([0xaa; 32]);
     assert_ne!(other_epoch, keys[0].key_epoch());
     let context =
@@ -565,18 +549,15 @@ async fn invalid_share_requests_return_bad_request() {
     let transaction_id = TransactionId::from_raw(Word::from([1u32, 2, 3, 4]));
     let record = target_record(&keys[0], transaction_id, 4, b"record");
     let context = record.context().to_bytes();
-    let (_directory, writer, reader) = test_database().await;
-    // The referenced transaction is validated, so these requests fail on their own defects rather
-    // than on the validated-transaction check.
-    writer.insert_validated_private_transaction(record.clone()).await.unwrap();
+    let (_directory, _writer, reader) = test_database().await;
+
+    let service = ValidatorAdminService::new(keys.remove(0), reader);
 
     let invalid_hex = IssueDecryptionShareRequest {
         ciphertext: "not hex".to_owned(),
         decryption_context: hex::encode(&context),
     };
-    let error = issue(&ValidatorAdminService::new(keys.remove(0), reader.clone()), invalid_hex)
-        .await
-        .unwrap_err();
+    let error = issue(&service, invalid_hex).await.unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 
     let mut short_rng = ChaCha20Rng::from_seed([5; 32]);
@@ -588,19 +569,27 @@ async fn invalid_share_requests_return_bad_request() {
         ciphertext: hex::encode(to_wire_bytes(&short_ciphertext)),
         decryption_context: hex::encode(context),
     };
-    let error = issue(&ValidatorAdminService::new(keys.remove(0), reader.clone()), wrong_size)
-        .await
-        .unwrap_err();
+    let error = issue(&service, wrong_size).await.unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 
     let wrong_context = IssueDecryptionShareRequest {
         ciphertext: hex::encode(record.encrypted_record_key()),
         decryption_context: hex::encode(b"wrong context"),
     };
-    let error =
-        issue(&ValidatorAdminService::new(operator_keys().remove(0), reader), wrong_context)
-            .await
-            .unwrap_err();
+    let error = issue(&service, wrong_context).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+
+    let other_tx = TransactionId::from_raw(Word::from([5u32, 6, 7, 8]));
+    let other_context = PrivateRecordContext::new(
+        record.context().chain_id(),
+        record.context().key_epoch(),
+        other_tx,
+    );
+    let mismatched_context = IssueDecryptionShareRequest {
+        ciphertext: hex::encode(record.encrypted_record_key()),
+        decryption_context: hex::encode(other_context.to_bytes()),
+    };
+    let error = issue(&service, mismatched_context).await.unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
 
@@ -718,7 +707,7 @@ async fn router_distinguishes_extractor_and_handler_errors() {
     }
 }
 
-/// Shares issued by two validators recover a third validator's stored record over HTTP.
+/// Two validators that missed a transaction can supply the shares to decrypt its stored record.
 #[tokio::test]
 async fn http_private_record_recovery() {
     let mut keys = operator_keys();
@@ -737,7 +726,8 @@ async fn http_private_record_recovery() {
     );
     let mut shares = Vec::new();
     for key in [first, second] {
-        let response = router(key, reader.clone())
+        let (_peer_dir, _peer_writer, peer_reader) = test_database().await;
+        let response = router(key, peer_reader)
             .oneshot(
                 Request::post(ISSUE_SHARE_PATH)
                     .header("content-type", "application/json")

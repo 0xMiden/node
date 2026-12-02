@@ -32,6 +32,20 @@ fn database_at_version_003(directory: &Path) -> (PathBuf, SignedBlock, SignedBlo
 }
 
 #[tokio::test]
+async fn migration_counts_preexisting_signed_heights() {
+    let directory = tempfile::tempdir().unwrap();
+    let (path, _, next) = database_at_version_003(directory.path());
+    migrate(&path).unwrap();
+    let db = load(path).await.unwrap();
+    assert_eq!(
+        db.read("signing progress", |tx| tx.signing_progress()).await.unwrap(),
+        Some((1, 2))
+    );
+    let state = db.read("chain state", |tx| tx.select_chain_state()).await.unwrap().unwrap();
+    assert_eq!(state.pending.as_ref(), Some(next.header()));
+}
+
+#[tokio::test]
 async fn migration_imports_committed_blocks_and_no_longer_needs_files() {
     let directory = tempfile::tempdir().unwrap();
     let (path, genesis, next) = database_at_version_003(directory.path());
@@ -145,6 +159,10 @@ async fn migration_preserves_transaction_links_and_replacement_cascades() {
     drop(db);
     migrate(&path).unwrap();
     let db = open_with_pool_size(&path, NonZeroUsize::new(2).unwrap()).unwrap();
+    assert_eq!(
+        db.list_validated_transactions(params).await.unwrap().transactions,
+        page.transactions
+    );
     let replacement = block_with_header(header_with_next_timestamp(next.header()));
     db.replace_legacy_signed_block(replacement.clone(), test_protocol_config(), Vec::new())
         .await

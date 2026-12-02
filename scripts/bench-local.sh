@@ -175,6 +175,7 @@ miden-ntx-builder bootstrap \
 # back to the node's RPC. The sequencer references the ntx-builder URL up front
 # but tolerates it not being up yet (gRPC clients connect lazily).
 start_bg validator miden-validator start \
+    --recovery.url "http://127.0.0.1:$RPC_PORT" \
     --listen             "127.0.0.1:$VALIDATOR_PORT" \
     --data-directory     "$DATA/validator" \
     --storage-key.file    "$MIDEN_VALIDATOR_STORAGE_KEY_FILE" \

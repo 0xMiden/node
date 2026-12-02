@@ -101,6 +101,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
                     validators.as_slice(),
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
+                    self.state.validator_quorum(),
                 )
                 .await?;
                 block_producer
@@ -142,7 +143,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
 impl RpcService {
     /// Pre-authenticated transaction submission path for a batch.
     ///
-    /// Re-executes each transaction via every validator, authenticates each against the
+    /// Requires a validator quorum to re-execute every transaction, authenticates each against the
     /// local (replica) store, then submits the authenticated batch to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_batch_to_sequencer(
@@ -153,7 +154,13 @@ impl RpcService {
         proposed_batch: ProposedBatch,
         sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
     ) -> tonic::Result<proto::blockchain::BlockNumber> {
-        submit_batch_to_validators(validators, &proposed_batch, sealed_transaction_inputs).await?;
+        submit_batch_to_validators(
+            validators,
+            &proposed_batch,
+            sealed_transaction_inputs,
+            self.state.validator_quorum(),
+        )
+        .await?;
 
         let mut auth_inputs = Vec::with_capacity(proposed_batch.transactions().len());
         for tx in proposed_batch.transactions() {

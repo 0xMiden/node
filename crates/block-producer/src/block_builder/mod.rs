@@ -1,12 +1,17 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
+use futures::FutureExt;
+use futures::stream::{FuturesUnordered, Stream, StreamExt};
+use miden_node_proto::SignBlockRequest;
+use miden_node_proto::clients::ValidatorClient;
 use miden_node_store::DatabaseError;
 use miden_node_store::state::{BlockWriter, State};
+use miden_node_store::validator_config::ValidatorConfigGuard;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{ErrorSpanExt, Span, debug, instrument, miden_span_record};
+use miden_node_tracing::{ErrorSpanExt, Span, debug, instrument, miden_span_record, warn};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::batch::{OrderedBatches, ProvenBatch};
 use miden_protocol::block::{
@@ -15,15 +20,20 @@ use miden_protocol::block::{
     BlockSignatures,
     ProposedBlock,
     SignedBlock,
+    ValidatorConfig,
     ValidatorSignature,
 };
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::Signature;
 use miden_protocol::transaction::TransactionHeader;
 use tokio::time::Duration;
 
 use crate::errors::{BuildBlockError, StoreError};
 use crate::mempool::SharedMempool;
 use crate::store::read_chain_inputs;
-use crate::validator::BlockProducerValidatorClient;
+use crate::validator_config::{PendingValidatorQuorum, ValidatorConfigState};
+
+#[cfg(test)]
+mod tests;
 
 // BLOCK BUILDER
 // =================================================================================================
@@ -32,14 +42,19 @@ pub struct BlockBuilder {
     /// The frequency at which blocks are produced.
     pub block_interval: Duration,
 
+    /// Time from the start of signing to collect signatures beyond quorum.
+    signature_collection_window: Duration,
+
     /// Read-only store state, used to fetch block inputs.
     pub state: Arc<State>,
 
     /// The store's block-write capability, used for committing blocks.
     pub block_writer: BlockWriter,
 
-    /// The validator RPC client for validating blocks.
-    pub validator: BlockProducerValidatorClient,
+    /// The validator gRPC clients used to request block signatures.
+    pub validators: Vec<ValidatorClient>,
+
+    pub(crate) validator_config: ValidatorConfigState,
 }
 
 impl BlockBuilder {
@@ -50,14 +65,18 @@ impl BlockBuilder {
     pub fn new(
         state: Arc<State>,
         block_writer: BlockWriter,
-        validator: BlockProducerValidatorClient,
+        validators: Vec<ValidatorClient>,
         block_interval: Duration,
+        signature_collection_window: Duration,
     ) -> Self {
+        let validator_config = ValidatorConfigState::new(Arc::clone(&state));
         Self {
             block_interval,
+            signature_collection_window,
             state,
             block_writer,
-            validator,
+            validators,
+            validator_config,
         }
     }
     /// Starts the [`BlockBuilder`], infinitely producing blocks at the configured interval.
@@ -76,10 +95,9 @@ impl BlockBuilder {
         shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(self.block_interval);
-        // We set the interval's missed tick behaviour to burst. This means we'll catch up missed
-        // blocks as fast as possible. In other words, we try our best to keep the desired block
-        // interval on average. The other options would result in at least one skipped block.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+        // Skip missed ticks after a stall. Producing a block for each missed tick can push block
+        // timestamps ahead of the validators' clocks.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -112,11 +130,20 @@ impl BlockBuilder {
     async fn build_block(&mut self, mempool: &SharedMempool) -> Result<(), BuildBlockError> {
         use futures::TryFutureExt;
 
+        let validator_config_guard = Arc::clone(&self.validator_config.pending).lock_owned().await;
+        let pending = *validator_config_guard;
         let selected = Self::select_block(mempool)?;
         let block_num = selected.block_number;
         async {
-            let block = Self::prepare_block(&self.state, &self.validator, selected).await?;
-            self.commit_block(mempool, block).await
+            let block = Self::prepare_block(
+                &self.state,
+                &self.validators,
+                selected,
+                pending,
+                self.signature_collection_window,
+            )
+            .await?;
+            self.commit_block(mempool, block, validator_config_guard).await
         }
         .inspect_err(|err| Span::current().set_error(err))
         .or_else(|err| async {
@@ -130,8 +157,10 @@ impl BlockBuilder {
     #[instrument(name = "prepare_block", err)]
     pub(crate) async fn prepare_block(
         state: &State,
-        validator: &BlockProducerValidatorClient,
+        validators: &[ValidatorClient],
         selected: SelectedBlock,
+        pending_quorum: Option<PendingValidatorQuorum>,
+        signature_collection_window: Duration,
     ) -> Result<BlockCommit, BuildBlockError> {
         use futures::TryFutureExt;
 
@@ -151,7 +180,7 @@ impl BlockBuilder {
                     block.erased_note_proof.count = telemetry.erased_note_proofs_count
                 );
             })
-            .and_then(Self::propose_block)
+            .and_then(|inputs| Self::propose_block(inputs, pending_quorum))
             .inspect_ok(|proposed_block| {
                 let telemetry = proposed_block_telemetry(&proposed_block.proposed_block);
                 miden_span_record!(
@@ -162,7 +191,12 @@ impl BlockBuilder {
                 );
             })
             .and_then(|proposed_block| {
-                Self::build_and_validate_block(state, validator, proposed_block)
+                Self::build_and_validate_block(
+                    state,
+                    validators,
+                    proposed_block,
+                    signature_collection_window,
+                )
             })
             .await
     }
@@ -269,13 +303,24 @@ impl BlockBuilder {
     #[instrument(name = "propose_block", err)]
     async fn propose_block(
         batches_inputs: BlockBatchesAndInputs,
+        pending_quorum: Option<PendingValidatorQuorum>,
     ) -> Result<ProposedBlockAndInputs, BuildBlockError> {
         let BlockBatchesAndInputs { batches, inputs } = batches_inputs;
         let block_inputs = inputs.clone();
         let batches = batches.into_iter().map(Arc::unwrap_or_clone).collect();
 
-        let proposed_block =
+        let mut proposed_block =
             ProposedBlock::new(inputs, batches).map_err(BuildBlockError::ProposeBlockFailed)?;
+        let block_num = proposed_block.block_num();
+        if let Some(pending) =
+            pending_quorum.filter(|pending| pending.activation_height.parent() == Some(block_num))
+        {
+            let keys = block_inputs.prev_block_header().validator_config().keys().to_vec();
+            let config = ValidatorConfig::new(keys, pending.quorum).map_err(|err| {
+                BuildBlockError::other(format!("invalid pending validator quorum: {err}"))
+            })?;
+            proposed_block = proposed_block.with_next_validator_config(config);
+        }
 
         Ok(ProposedBlockAndInputs { proposed_block, block_inputs })
     }
@@ -283,8 +328,9 @@ impl BlockBuilder {
     #[instrument(name = "validate_block", err)]
     async fn build_and_validate_block(
         state: &State,
-        validator: &BlockProducerValidatorClient,
+        validators: &[ValidatorClient],
         proposal: ProposedBlockAndInputs,
+        signature_collection_window: Duration,
     ) -> Result<BlockCommit, BuildBlockError> {
         let ProposedBlockAndInputs { proposed_block, block_inputs } = proposal;
 
@@ -306,50 +352,40 @@ impl BlockBuilder {
             .ok_or_else(|| {
                 BuildBlockError::other(format!("protocol config {commitment} is missing"))
             })?;
-        let responses = validator
-            .sign_block(&proposed_block, &block_inputs, &protocol_config)
-            .await
-            .map_err(|err| BuildBlockError::ValidateBlockFailed(err.into()))?;
-
-        // Every validator and the block producer must derive the same block from the same proposed
-        // block. Comparing the commitment each validator signed against the locally built one
-        // isolates a block-hash mismatch from a key/algorithm problem in the signature check below.
-        for response in &responses {
-            if response.block_commitment != header.commitment() {
-                return Err(BuildBlockError::BlockCommitmentMismatch {
-                    validator: response.block_commitment,
-                    sequencer: header.commitment(),
-                });
+        let request = SignBlockRequest {
+            tx_batches: proposed_block.batches().clone(),
+            block_header: header.clone(),
+            block_inputs: block_inputs.clone(),
+            protocol_config: Some(protocol_config),
+        };
+        let parent_header = block_inputs.prev_block_header();
+        let config = parent_header.validator_config();
+        let mut responded = vec![false; validators.len()];
+        let responses: FuturesUnordered<_> = validators
+            .iter()
+            .zip(&mut responded)
+            .map(|(validator, responded)| {
+                request_signature(validator, &request, config).inspect(|_| *responded = true)
+            })
+            .collect();
+        let signatures = collect_signatures(responses, config, signature_collection_window).await;
+        for (validator, responded) in validators.iter().zip(responded) {
+            if !responded {
+                warn!(
+                    "Stopped waiting for validator block signature after reaching quorum",
+                    dependency.name = "validator",
+                    dependency.endpoint = validator.endpoint(),
+                    block.commitment = header.commitment()
+                );
             }
         }
-
-        // Every validator in the set committed to by the parent block's header must have signed the
-        // block.
-        let parent_header = block_inputs.prev_block_header();
-        let signatures = parent_header
-            .validator_config()
-            .keys()
-            .iter()
-            .map(|key| {
-                responses
-                    .iter()
-                    .find(|response| &response.public_key == key)
-                    .map(|response| {
-                        ValidatorSignature::new(key.clone(), response.signature.clone())
-                    })
-                    .ok_or_else(|| BuildBlockError::MissingValidatorSignature {
-                        public_key: key.clone(),
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         let signatures = BlockSignatures::new(signatures)
             .map_err(|err| BuildBlockError::other(format!("invalid signature set: {err}")))?;
 
-        // Verify the signatures against the built block to ensure that every validator has provided
-        // a valid signature for the relevant block.
+        // Verify the assembled signature set against the protocol's signing requirements.
         signatures
             .verify_against(header.commitment(), parent_header.validator_config())
-            .map_err(|_| BuildBlockError::InvalidSignature)?;
+            .map_err(BuildBlockError::InvalidSignature)?;
 
         let (ordered_batches, ..) = proposed_block.into_parts();
 
@@ -369,6 +405,7 @@ impl BlockBuilder {
         &mut self,
         mempool: &SharedMempool,
         block_commit: BlockCommit,
+        validator_config_guard: ValidatorConfigGuard,
     ) -> Result<(), BuildBlockError> {
         let BlockCommit {
             ordered_batches,
@@ -394,7 +431,12 @@ impl BlockBuilder {
         }
 
         self.block_writer
-            .apply_block_with_proving_inputs(ordered_batches, block_inputs, signed_block)
+            .apply_sequencer_block(
+                ordered_batches,
+                block_inputs,
+                signed_block,
+                validator_config_guard,
+            )
             .await
             .map_err(StoreError::ApplyBlockFailed)
             .map_err(BuildBlockError::StoreApplyBlockFailed)?;
@@ -409,6 +451,87 @@ impl BlockBuilder {
         mempool.lock().map_err(BuildBlockError::MempoolPoisoned)?.rollback_block(block);
         Ok(())
     }
+}
+
+/// Requests one signature and identifies its signer in the parent validator configuration.
+async fn request_signature(
+    validator: &ValidatorClient,
+    request: &SignBlockRequest,
+    config: &ValidatorConfig,
+) -> Option<(usize, Signature)> {
+    let commitment = request.block_header.commitment();
+    let response = validator
+        .request_block_signature(request)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|response| {
+            ensure!(
+                response.block_commitment == commitment,
+                "validator signed block {} instead of {}",
+                response.block_commitment,
+                commitment
+            );
+            let signer = config
+                .keys()
+                .iter()
+                .position(|key| key == &response.public_key)
+                .context("signing key is not in the parent validator set")?;
+            ensure!(
+                response.signature.verify(commitment, &response.public_key),
+                "invalid block signature"
+            );
+            Ok((signer, response))
+        });
+    match response {
+        Ok((signer, response)) => {
+            debug!(
+                "Validator signed block",
+                dependency.name = "validator",
+                dependency.endpoint = validator.endpoint(),
+                validator.signer = response.public_key.to_string(),
+                block.commitment = commitment
+            );
+            Some((signer, response.signature))
+        },
+        Err(error) => {
+            warn!(
+                error,
+                "Validator did not provide a valid block signature",
+                dependency.name = "validator",
+                dependency.endpoint = validator.endpoint()
+            );
+            None
+        },
+    }
+}
+
+/// Collects distinct signatures until all signers respond or the window closes with quorum.
+async fn collect_signatures(
+    mut responses: impl Stream<Item = Option<(usize, Signature)>> + Unpin,
+    config: &ValidatorConfig,
+    window: Duration,
+) -> Vec<ValidatorSignature> {
+    let deadline = tokio::time::sleep(window);
+    tokio::pin!(deadline);
+    let mut signatures = BTreeMap::new();
+    while signatures.len() < config.keys().len() {
+        tokio::select! {
+            // Include replies already ready at the deadline. Each endpoint yields at most once.
+            biased;
+            response = responses.next() => match response {
+                Some(Some((signer, signature))) => {
+                    signatures.entry(signer).or_insert(signature);
+                },
+                Some(None) => {},
+                None => break,
+            },
+            () = &mut deadline, if signatures.len() >= usize::from(config.quorum()) => break,
+        }
+    }
+    signatures
+        .into_iter()
+        .map(|(index, signature)| ValidatorSignature::new(config.keys()[index].clone(), signature))
+        .collect()
 }
 
 /// A wrapper around batches selected for inlucion in a block, primarily used to be able to inject

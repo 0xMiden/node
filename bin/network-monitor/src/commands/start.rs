@@ -79,6 +79,11 @@ async fn monitor(config: MonitorConfig) -> Result<()> {
         .is_some()
         .then(|| tasks.spawn_usdcx_bridge_checker(&config));
 
+    let agglayer_tokens_rx = config
+        .agglayer_bridge_account_id
+        .is_some()
+        .then(|| tasks.spawn_agglayer_tokens_checker(&config));
+
     // Build the flat services Vec in the order the dashboard expects to render cards.
     let services = std::iter::once(rpc_rx)
         .chain(prover_rxs)
@@ -91,6 +96,7 @@ async fn monitor(config: MonitorConfig) -> Result<()> {
         .chain(validator_rxs)
         .chain(agglayer_rx)
         .chain(usdcx_bridge_rx)
+        .chain(agglayer_tokens_rx)
         .collect();
 
     let server_state = ServerState {

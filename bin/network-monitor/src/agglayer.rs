@@ -9,6 +9,7 @@ use miden_node_utils::http::Client;
 use serde::Deserialize;
 use url::Url;
 
+use crate::http_client::{decode_json, read_body};
 use crate::service::Service;
 use crate::status::{
     AgglayerDirectionDetails,
@@ -42,11 +43,7 @@ impl AgglayerService {
     /// Fetches the body of `GET /v1/status`. A response that is not successful is an error.
     async fn fetch_status(&self) -> anyhow::Result<String> {
         let url = self.url.join("v1/status")?;
-        let response = self.client.get(url).timeout(self.request_timeout).send().await?;
-        let status = response.status();
-        let body = response.text().await?;
-        anyhow::ensure!(status.is_success(), "HTTP {status}: {body}");
-        Ok(body)
+        read_body(self.client.get(url).timeout(self.request_timeout)).await
     }
 }
 
@@ -86,15 +83,14 @@ impl Service for AgglayerService {
 /// Deserializes the `/v1/status` body.
 fn parse_response(body: &str) -> anyhow::Result<StatusSnapshot> {
     let version: SchemaVersion =
-        serde_json::from_str(body).context("failed to parse agglayer-monitor status")?;
+        decode_json(body).context("failed to parse agglayer-monitor status")?;
     anyhow::ensure!(
         version.schema_version == SUPPORTED_SCHEMA_VERSION,
         "unsupported agglayer-monitor schema version {} (supported: {SUPPORTED_SCHEMA_VERSION})",
         version.schema_version,
     );
 
-    let mut de = serde_json::Deserializer::from_str(body);
-    serde_path_to_error::deserialize(&mut de).context("failed to parse agglayer-monitor status")
+    decode_json(body).context("failed to parse agglayer-monitor status")
 }
 
 /// Maps the agglayer-monitor snapshot to the status of the card.
@@ -146,10 +142,7 @@ fn unhealthy_message(snapshot: &StatusSnapshot) -> String {
         .into_iter()
         .filter(|(_, direction)| matches!(direction.status, RemoteHealth::Unhealthy))
         .find_map(|(label, direction)| {
-            direction
-                .error
-                .as_ref()
-                .map(|error| format!("{label}: {}: {}", error.code, error.message))
+            direction.error.as_ref().map(|error| format!("{label}: {}", error.code))
         })
         .or_else(|| snapshot.reason_code.clone())
         .unwrap_or_else(|| "agglayer-monitor reports the bridge as unhealthy".to_string())
@@ -210,7 +203,6 @@ struct CurrentRun {
 #[derive(Deserialize)]
 struct Problem {
     code: String,
-    message: String,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -365,14 +357,11 @@ mod tests {
         }
     }
 
-    fn direction(status: RemoteHealth, error: Option<(&str, &str)>) -> DirectionStatus {
+    fn direction(status: RemoteHealth) -> DirectionStatus {
         DirectionStatus {
             status,
-            reason_code: error.map(|(code, _)| code.to_string()),
-            error: error.map(|(code, message)| Problem {
-                code: code.to_string(),
-                message: message.to_string(),
-            }),
+            reason_code: None,
+            error: None,
             last_success: None,
             last_failure: None,
             current_run: None,
@@ -436,8 +425,8 @@ mod tests {
             let snapshot = snapshot(
                 remote,
                 None,
-                direction(RemoteHealth::Healthy, None),
-                direction(RemoteHealth::Healthy, None),
+                direction(RemoteHealth::Healthy),
+                direction(RemoteHealth::Healthy),
             );
             let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
             assert_eq!(status.status, expected);
@@ -446,22 +435,19 @@ mod tests {
 
     #[test]
     fn unhealthy_status_reports_the_failing_direction_error() {
-        let snapshot = snapshot(
-            RemoteHealth::Unhealthy,
-            Some("e2e_failure"),
-            direction(RemoteHealth::Healthy, None),
-            direction(
-                RemoteHealth::Unhealthy,
-                Some(("deadline_exceeded", "The route did not finish before the deadline.")),
-            ),
-        );
+        let mut body: serde_json::Value = serde_json::from_str(TESTNET_STATUS).unwrap();
+        body["overall_status"] = "unhealthy".into();
+        let outbound = &mut body["directions"]["miden_to_l1"];
+        outbound["status"] = "unhealthy".into();
+        outbound["error"] = serde_json::json!({
+            "code": "deadline_exceeded",
+            "message": "timed out contacting /secret-provider-key"
+        });
+        let snapshot = parse_response(&body.to_string()).unwrap();
         let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
 
         assert_eq!(status.status, Status::Unhealthy);
-        assert_eq!(
-            status.error.as_deref(),
-            Some("Miden → L1: deadline_exceeded: The route did not finish before the deadline."),
-        );
+        assert_eq!(status.error.as_deref(), Some("Miden → L1: deadline_exceeded"),);
         assert_eq!(agglayer_details(&status).outbound.status, Status::Unhealthy);
     }
 
@@ -470,8 +456,8 @@ mod tests {
         let snapshot = snapshot(
             RemoteHealth::Unhealthy,
             Some("e2e_failure"),
-            direction(RemoteHealth::Unhealthy, None),
-            direction(RemoteHealth::Healthy, None),
+            direction(RemoteHealth::Unhealthy),
+            direction(RemoteHealth::Healthy),
         );
         let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
 
@@ -486,9 +472,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_direction_error_includes_path() {
-        let body = TESTNET_STATUS.replace("\"miden_to_l1\"", "\"other_direction\"");
+    fn malformed_status_omits_upstream_values() {
+        let body = TESTNET_STATUS.replace("\"unknown\"", "\"secret-provider-key\"");
         let msg = format!("{:#}", parse_response(&body).err().unwrap());
-        assert!(msg.contains("miden_to_l1"), "got: {msg}");
+        assert!(msg.contains("failed to parse agglayer-monitor status"));
+        assert!(!msg.contains("secret-provider-key"));
     }
 }

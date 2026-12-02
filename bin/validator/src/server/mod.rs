@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
 use miden_node_proto::server::miden_validator_v1_validator_service;
@@ -10,6 +11,7 @@ use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::grpc;
 use miden_node_utils::shutdown::CancellationToken;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::db::ValidatorDbWriter;
@@ -30,6 +32,8 @@ use validator_service::ValidatorService;
 pub struct ValidatorServer {
     /// The address of the validator component.
     pub address: SocketAddr,
+    /// Public full-node RPC endpoint serving committed blocks for catch-up.
+    pub recovery_url: Option<url::Url>,
     /// gRPC server options for internal services (timeouts, connection caps).
     ///
     /// If the handler takes longer than this duration, the server cancels the call.
@@ -40,14 +44,16 @@ pub struct ValidatorServer {
 
     /// The decrypter for the shared transaction encryption key, used to unseal encrypted
     /// transaction inputs.
-    pub decrypter: std::sync::Arc<dyn TransactionInputDecrypter>,
+    pub decrypter: Arc<dyn TransactionInputDecrypter>,
 
     /// The public Golden key used to seal private records.
     pub private_record_sealer: PrivateRecordSealer,
 
-    /// Handle to the shared validator database. Carrying the write handle makes the public API the
-    /// database's single writer; reads reach the shared read handle through its `Deref`.
+    /// Database handle for persisting signed blocks and validated transactions.
     pub db: ValidatorDbWriter,
+
+    /// Serializes signing, catch-up, backup streams, and pending validator configuration updates.
+    pub signing_lock: Arc<Mutex<()>>,
 }
 
 impl ValidatorServer {
@@ -80,15 +86,26 @@ impl ValidatorServer {
             .build_v1()
             .context("failed to build reflection service")?;
 
-        let service = ValidatorService::new(
+        let mut service = ValidatorService::new(
             self.signer,
             db,
             self.decrypter,
             self.private_record_sealer,
+            self.signing_lock,
             metrics,
         )
         .await
         .context("failed to initialize validator server")?;
+        let recovery_stop = shutdown.child_token();
+        let recovery_tasks = tokio_util::task::TaskTracker::new();
+        if let Some(url) = self.recovery_url {
+            service.configure_recovery(
+                url,
+                self.grpc_options,
+                recovery_stop.clone(),
+                recovery_tasks.clone(),
+            )?;
+        }
         let endpoint = listener.local_addr().context("failed to read validator listen address")?;
         info!(
             "Validator ready",
@@ -99,7 +116,7 @@ impl ValidatorServer {
         );
 
         // Build the gRPC server with the API service and trace layer.
-        grpc::server_builder()
+        let result = grpc::server_builder()
             .layer(CatchPanicLayer::custom(catch_panic_layer_fn))
             .layer(grpc_trace_layer())
             .timeout(self.grpc_options.request_timeout.into())
@@ -113,6 +130,10 @@ impl ValidatorServer {
             ))
             .serve_with_incoming_shutdown(grpc::tcp_incoming(listener), shutdown.cancelled_owned())
             .await
-            .context("failed to serve validator API")
+            .context("failed to serve validator API");
+        recovery_stop.cancel();
+        recovery_tasks.close();
+        recovery_tasks.wait().await;
+        result
     }
 }

@@ -169,6 +169,7 @@ pub(in crate::state) struct GenerationsStatus {
 /// within this module; caller-composed reads borrow the trees and blockchain through
 /// [`crate::read::ReadView`].
 pub(crate) struct StateSnapshot {
+    pub(in crate::state) validator_quorum: u16,
     pub(crate) nullifier_tree: NullifierTree<LargeSmt<TreeStorageReader>>,
     pub(crate) blockchain: Blockchain,
     pub(crate) account_tree: AccountTreeWithHistory<TreeStorageReader>,
@@ -182,8 +183,10 @@ impl StateSnapshot {
         blockchain: Blockchain,
         account_tree: AccountTreeWithHistory<TreeStorageReader>,
         forest: AccountStateForest<AccountStateForestBackendReader>,
+        validator_quorum: u16,
     ) -> Self {
         Self {
+            validator_quorum,
             nullifier_tree,
             blockchain,
             account_tree,

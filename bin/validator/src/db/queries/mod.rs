@@ -44,9 +44,6 @@ pub use list_validated_transactions::{
 mod load_block_header;
 pub use load_block_header::load_block_header;
 
-mod load_chain_tip;
-pub use load_chain_tip::{load_chain_tip, load_chain_tip_height};
-
 mod load_private_record;
 pub use load_private_record::load_private_record;
 
@@ -67,3 +64,6 @@ pub use load_block_backup::load_block_backup;
 
 mod prune_proving_inputs;
 pub use prune_proving_inputs::prune_proving_inputs;
+
+mod record_signed_height;
+pub use record_signed_height::record_signed_height;

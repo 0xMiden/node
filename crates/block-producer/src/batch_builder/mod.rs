@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::TryFutureExt;
+use miden_node_proto::clients::ValidatorClient;
+use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::State;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, Span, error, instrument, miden_span_record};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_objects::account_file::AccountFile;
+use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::account::AccountId;
 use miden_protocol::batch::{BatchId, ProposedBatch, ProvenBatch};
 use miden_protocol::block::BlockHeader;
@@ -21,7 +24,6 @@ use miden_protocol::transaction::{
     ProvenTransaction,
     TransactionId,
 };
-use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::domain::batch::{SelectedBatch, SelectedBatchId};
@@ -29,7 +31,6 @@ use crate::errors::BuildBatchError;
 use crate::fee_collector::FeeCollectorTransactionBuilder;
 use crate::mempool::{MempoolTransaction, SharedMempool};
 use crate::store::{ChainInputs, read_chain_inputs, read_fee_collection_inputs};
-use crate::validator::BlockProducerValidatorClient;
 
 mod prover;
 mod scheduler;
@@ -52,12 +53,12 @@ pub struct BatchBuilder {
     batch_interval: Duration,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
-    validator: BlockProducerValidatorClient,
+    validators: Vec<ValidatorClient>,
     state: Arc<State>,
 }
 
 impl BatchBuilder {
-    /// Creates a new [`BatchBuilder`] with the given maximum number of concurrent workers.
+    /// Creates a batch builder with the given worker limit and validator clients.
     pub async fn new(
         state: Arc<State>,
         num_workers: NonZeroUsize,
@@ -65,11 +66,13 @@ impl BatchBuilder {
         batch_prover: BatchProver,
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
-        validator: BlockProducerValidatorClient,
+        validators: Vec<ValidatorClient>,
     ) -> anyhow::Result<Self> {
         let fee_collector =
             FeeCollectorTransactionBuilder::new(builder_account_id, fee_collector_account, &state)
                 .await?;
+
+        anyhow::ensure!(!validators.is_empty(), "transaction validation requires a validator");
 
         Ok(Self {
             active_jobs: JoinSet::new(),
@@ -77,7 +80,7 @@ impl BatchBuilder {
             batch_interval,
             batch_prover,
             fee_collector,
-            validator,
+            validators,
             state,
         })
     }
@@ -134,7 +137,7 @@ impl BatchBuilder {
             mempool,
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
-            validator: self.validator.clone(),
+            validators: self.validators.clone(),
         };
 
         self.active_jobs.spawn(
@@ -193,7 +196,7 @@ struct BatchJob {
     state: Arc<State>,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
-    validator: BlockProducerValidatorClient,
+    validators: Vec<ValidatorClient>,
     mempool: SharedMempool,
 }
 
@@ -311,8 +314,6 @@ impl BatchJob {
     }
 
     /// Executes the transaction that collects the fee notes.
-    ///
-    /// Returns the executed transaction and the genesis block commitment.
     async fn execute_fee_collection(
         &self,
         fee_notes: Vec<Note>,
@@ -337,8 +338,8 @@ impl BatchJob {
     async fn prove_fee_collection(
         &self,
         executed: ExecutedTransaction,
-        genesis: Word,
-        reference_block_header: &BlockHeader,
+        genesis: miden_protocol::Word,
+        header: &BlockHeader,
     ) -> Result<ProvenTransaction, BuildBatchError> {
         let inputs = executed.tx_inputs().clone();
         let fee_collection_tx =
@@ -346,16 +347,17 @@ impl BatchJob {
                 .await
                 .map_err(BuildBatchError::JoinError)?
                 .map_err(BuildBatchError::BuildBatchFeeTransaction)?;
-        self.validator
-            .validate_transaction(
-                &fee_collection_tx,
-                &inputs,
-                genesis,
-                reference_block_header.validator_config(),
-            )
-            .await
-            .map_err(BuildBatchError::ValidateBatchFeeTransaction)?;
-
+        let trusted =
+            TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
+        crate::transaction_validation::validate_transaction(
+            &self.validators,
+            &fee_collection_tx,
+            &inputs,
+            trusted,
+            || self.state.validator_quorum(),
+        )
+        .await
+        .map_err(BuildBatchError::ValidateBatchFeeTransaction)?;
         Ok(fee_collection_tx)
     }
 
@@ -494,11 +496,7 @@ mod tests {
             state,
             batch_prover: BatchProver::new(),
             fee_collector,
-            validator: BlockProducerValidatorClient::new(
-                Vec::new(),
-                Duration::from_secs(1),
-                miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
-            )?,
+            validators: Vec::new(),
             mempool,
         };
 

@@ -79,6 +79,7 @@ pub struct SequencerCommand {
 impl SequencerCommand {
     pub async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         self.log_starting();
+        let admin_server = AdminServer::bind(self.admin.listen).await?;
         let runtime = self.runtime.runtime_config(&self.store);
         let max_decoding_message_size =
             runtime.grpc_options.message_size.max_decoding_message_size.get();
@@ -117,6 +118,11 @@ impl SequencerCommand {
             batch_prover_url: self.block_producer.batch_prover.url,
             batch_interval: self.block_producer.batch.interval.into(),
             block_interval: self.block_producer.block.interval.into(),
+            signature_collection_window: self
+                .block_producer
+                .block
+                .signature_collection_window
+                .into(),
             max_txs_per_batch: self.block_producer.batch.max_txs,
             max_batches_per_block: self.block_producer.block.max_batches,
             max_concurrent_proofs: self.block_producer.block.max_concurrent_proofs,
@@ -129,6 +135,7 @@ impl SequencerCommand {
         .await
         .context("failed to start sequencer")?;
         let block_producer = sequencer.api();
+        let validator_config = sequencer.validator_config();
 
         let rpc = Rpc {
             listener: bind_rpc(runtime.rpc_listen).await?,
@@ -139,6 +146,11 @@ impl SequencerCommand {
                 account_admission.clone(),
             ),
             ntx_builder: Some(ntx_builder_client),
+            transaction_encryption_key_refresh_interval: self
+                .runtime
+                .rpc
+                .transaction_encryption_key_refresh_interval
+                .into(),
             grpc_options: runtime.grpc_options,
             network_tx_auth,
         };
@@ -146,18 +158,11 @@ impl SequencerCommand {
         tasks.spawn("sequencer", sequencer.wait());
         tasks.spawn("RPC server", rpc.serve(shutdown.clone()));
         tasks.spawn("store block writer", join_store_writer(writer_task));
-        if let Some(address) = self.admin.listen {
-            let shutdown = shutdown.clone();
-            tasks.spawn("sequencer admin API", async move {
-                AdminServer::bind(address, allowlist, funding).await?.serve(shutdown).await
-            });
+        if let Some(server) = admin_server {
+            let admin_api = server.serve(allowlist, funding, validator_config, shutdown.clone());
+            tasks.spawn("sequencer admin API", admin_api);
         }
-        for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
-            tasks.spawn_infallible(
-                format!("validator {index} connection monitor"),
-                validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-            );
-        }
+        spawn_validator_monitors(&mut tasks, validator_monitors, &shutdown);
         tasks.spawn_infallible(
             "ntx-builder connection monitor",
             ntx_builder_monitor.monitor::<NtxBuilderClient>("ntx-builder", shutdown.clone()),
@@ -227,6 +232,8 @@ impl SequencerCommand {
                 .join(","),
             ntx_builder.endpoint = format_endpoint(&self.external_services.ntx_builder_url),
             block.interval = self.block_producer.block.interval.to_string(),
+            block.signature_collection_window =
+                self.block_producer.block.signature_collection_window.to_string(),
             batch.interval = self.block_producer.batch.interval.to_string(),
             db.sqlite.connection_pool_size = self.store.sqlite.connection_pool_size.get()
         );
@@ -249,10 +256,10 @@ pub struct SequencerExternalServiceOptions {
     )]
     pub validator_urls: Vec<Url>,
 
-    /// Request timeout for calls to the validator service.
+    /// Total timeout for a validator operation, including retries.
     ///
-    /// Bounds the sequencer's `sign_block` call so a dropped validator connection fails fast and
-    /// retries, rather than stalling block production until the OS-level TCP timeout.
+    /// Individual attempts are limited to 500 ms. Block signing waits for every validator to
+    /// respond or reach the overall deadline.
     #[arg(
         long = "validator.timeout",
         env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
@@ -407,18 +414,18 @@ impl FullNodeCommand {
                 proof_writer,
             ),
             ntx_builder: None,
+            transaction_encryption_key_refresh_interval: self
+                .runtime
+                .rpc
+                .transaction_encryption_key_refresh_interval
+                .into(),
             grpc_options: runtime.grpc_options,
             network_tx_auth,
         };
         let mut tasks = Tasks::new();
         tasks.spawn("RPC server", rpc.serve(shutdown.clone()));
         tasks.spawn("store block writer", join_store_writer(writer_task));
-        for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
-            tasks.spawn_infallible(
-                format!("validator {index} connection monitor"),
-                validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-            );
-        }
+        spawn_validator_monitors(&mut tasks, validator_monitors, &shutdown);
         if let Some(sequencer_monitor) = sequencer_monitor {
             tasks.spawn_infallible(
                 "sequencer connection monitor",
@@ -557,6 +564,19 @@ fn remote_prover_monitor(
                 .with_otel_context_injection())
         })
         .transpose()
+}
+
+fn spawn_validator_monitors(
+    tasks: &mut Tasks,
+    validator_monitors: Vec<Builder<WantsConnection>>,
+    shutdown: &CancellationToken,
+) {
+    for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
+        tasks.spawn_infallible(
+            format!("validator {index} connection monitor"),
+            validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
+        );
+    }
 }
 
 fn spawn_prover_monitor(

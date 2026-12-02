@@ -54,9 +54,9 @@ plaintext `ProvenTransaction`. Nothing the submitter controls enters the associa
 mismatched `key_id` cannot influence which key is tried: it only lets the validator answer
 `failed_precondition` ("re-fetch the key") instead of an indistinguishable authentication failure.
 
-The unseal happens before the serve lock is taken, so a slow or hung decrypt backend cannot starve
-the exclusive lock that a backup block subscription needs. The cost is that an already-validated
-resubmission pays for the unseal before being short-circuited.
+Transaction validation continues during a block backup. Submissions write validated transaction
+records, while the backup streams stored blocks, proving inputs, and protocol configurations.
+The validator unseals the inputs before checking whether it has already validated the transaction.
 
 After the proof, re-execution, and header checks pass, the validator encrypts the effects of the
 re-executed transaction under a fresh content key. Golden EHTDH1 protects that content key with the

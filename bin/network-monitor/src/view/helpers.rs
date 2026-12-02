@@ -173,16 +173,20 @@ pub(super) fn format_timestamp(secs: u64) -> String {
 /// Formats base units as an exact token amount, omitting trailing fractional zeros.
 ///
 /// The unit is the token symbol when available, or "tokens" when metadata omits the symbol.
-pub(super) fn token_amount(amount: u64, decimals: u8, unit: &str) -> String {
+pub(super) fn token_amount(amount: impl Into<u128>, decimals: u8, unit: &str) -> String {
+    format!("{} {unit}", decimal_amount(amount, decimals))
+}
+
+/// Formats base units as an exact decimal number, omitting trailing fractional zeros.
+pub(super) fn decimal_amount(amount: impl Into<u128>, decimals: u8) -> String {
+    let amount = amount.into();
     let decimals = usize::from(decimals);
     let mut value = format!("{amount:0width$}", width = decimals + 1);
-    let value = if decimals == 0 {
-        value.as_str()
-    } else {
+    if decimals > 0 {
         value.insert(value.len() - decimals, '.');
-        value.trim_end_matches('0').trim_end_matches('.')
-    };
-    format!("{value} {unit}")
+        value.truncate(value.trim_end_matches('0').trim_end_matches('.').len());
+    }
+    value
 }
 
 #[cfg(test)]

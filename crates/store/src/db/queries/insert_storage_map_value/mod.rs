@@ -57,8 +57,7 @@ pub(super) fn insert_storage_map_value_inner(
 ) -> Result<usize, DatabaseError> {
     let mut count = 0;
     if invalidate_previous {
-        count +=
-            tx.execute(SQL_CLOSE, &[&block_num, &account_id, slot_name, &key, &VALID_FOREVER])?;
+        count += tx.execute(SQL_CLOSE, &[&block_num, &account_id, slot_name, &key])?;
     }
 
     count += tx
