@@ -1463,7 +1463,7 @@ async fn start_key_validator(
     (client, call_count, last_accept, TestServerGuard(shutdown))
 }
 
-pub(crate) mod encryption_key;
+mod encryption_key;
 
 fn test_encryption_key() -> proto::submission::TransactionEncryptionKey {
     signed_encryption_key(Word::default())
@@ -1961,14 +1961,7 @@ async fn start_rpc() -> (RpcClient, std::net::SocketAddr, TestStore, TestServerG
 async fn start_rpc_with_allowlist(
     disabled: bool,
 ) -> (RpcClient, std::net::SocketAddr, TestStore, TestServerGuard) {
-    start_rpc_with_validator(disabled, GrpcOptions::test(), dummy_client()).await
-}
-
-async fn start_rpc_with_validator(
-    disabled: bool,
-    grpc_options: GrpcOptions,
-    validator: ValidatorClient,
-) -> (RpcClient, std::net::SocketAddr, TestStore, TestServerGuard) {
+    let grpc_options = GrpcOptions::test();
     let store = TestStore::start().await;
     let allowlist = store.bootstrap_allowlist();
     let account_admission = if disabled {
@@ -1988,12 +1981,20 @@ async fn start_rpc_with_validator(
     task::spawn({
         let shutdown = shutdown.clone();
         async move {
+            // SAFETY: Using dummy validator URL for test - not actually contacted in this test
+            let validator_url = Url::parse("http://127.0.0.1:0").unwrap();
             let block_producer = BlockProducerApi::new(
                 block_producer_state,
                 0.into(),
                 BlockProducerApiConfig::default(),
                 shutdown.clone(),
             );
+            let validator = Builder::new(validator_url)
+                .without_tls()
+                .without_metadata_version()
+                .without_metadata_genesis()
+                .with_otel_context_injection()
+                .connect_lazy::<ValidatorClient>();
             Rpc {
                 listener: rpc_listener,
                 state,
