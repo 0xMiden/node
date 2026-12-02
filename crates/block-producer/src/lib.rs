@@ -50,6 +50,7 @@ pub use server::{
     MempoolStats,
     Sequencer,
     SequencerHandle,
+    ValidatorTimeouts,
 };
 
 // CONSTANTS
@@ -95,6 +96,18 @@ pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The default timeout for a validator operation, including retries.
 pub const DEFAULT_VALIDATOR_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The default deadline for one block-signing request to a validator.
+///
+/// A short deadline lets the sequencer replace a hung validator connection and still retry within
+/// the overall validator timeout.
+pub const DEFAULT_VALIDATOR_BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The default deadline for one transaction-validation request to a validator.
+///
+/// Validators verify the proof and re-execute the transaction before responding, possibly after
+/// queueing behind other validations, so a request can take much longer than a block signature.
+pub const DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT: Duration = DEFAULT_VALIDATOR_TIMEOUT;
 
 /// The default transaction capacity of the mempool.
 ///

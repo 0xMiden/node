@@ -870,7 +870,7 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
         state,
         RpcBackend::sequencer(
             block_producer,
-            ValidatorClients::new(vec![validator]).unwrap(),
+            validator_clients(vec![validator]),
             AccountAdmission::enabled(allowlist),
         ),
         None,
@@ -1136,6 +1136,29 @@ async fn start_ntx_builder(
     (client, call_count, last_accept, TestServerGuard(shutdown))
 }
 
+/// Creates a validator set that allows the default time for each transaction request.
+fn validator_clients(validators: Vec<ValidatorClient>) -> ValidatorClients {
+    ValidatorClients::new(
+        validators,
+        miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
+    )
+    .unwrap()
+}
+
+/// Creates a pre-authenticated submission path that allows the default time for each transaction
+/// request.
+fn pre_auth_submission(
+    validators: Vec<ValidatorClient>,
+    sequencer: SequencerClient,
+) -> PreAuthSubmission {
+    PreAuthSubmission::new(
+        validators,
+        miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
+        sequencer,
+    )
+    .unwrap()
+}
+
 fn dummy_client<T: GrpcClient>() -> T {
     Builder::new(Url::parse("http://127.0.0.1:0").unwrap())
         .without_tls()
@@ -1208,7 +1231,7 @@ async fn start_source_rpc_with_store(
                 state,
                 RpcBackend::sequencer(
                     block_producer,
-                    ValidatorClients::new(validators).unwrap(),
+                    validator_clients(validators),
                     AccountAdmission::enabled(allowlist),
                 ),
                 Some(ntx_builder),
@@ -1495,13 +1518,10 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
         Arc::clone(&local_store.state),
         RpcBackend::full_node(
             dummy_client::<RpcClient>(),
-            Some(
-                PreAuthSubmission::new(
-                    vec![dummy_client(), validator],
-                    dummy_client::<SequencerClient>(),
-                )
-                .unwrap(),
-            ),
+            Some(pre_auth_submission(
+                vec![dummy_client(), validator],
+                dummy_client::<SequencerClient>(),
+            )),
         ),
         None,
         NonZeroUsize::new(1_000).unwrap(),
@@ -1952,7 +1972,7 @@ async fn start_rpc_with_allowlist(
                 state,
                 mode: RpcMode::sequencer(
                     block_producer,
-                    ValidatorClients::new(vec![validator]).unwrap(),
+                    validator_clients(vec![validator]),
                     account_admission,
                 ),
                 ntx_builder: None,
@@ -2176,12 +2196,9 @@ async fn full_nodes_forward_allowlist_requests_to_the_sequencer() {
     )
     .unwrap();
     let store = TestStore::start().await;
-    for (index, pre_auth) in [
-        None,
-        Some(PreAuthSubmission::new(vec![dummy_client()], dummy_client()).unwrap()),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, pre_auth) in [None, Some(pre_auth_submission(vec![dummy_client()], dummy_client()))]
+        .into_iter()
+        .enumerate()
     {
         let account = AccountId::dummy(
             [u8::try_from(index).unwrap(); 15],

@@ -288,4 +288,28 @@ sequencer commits sooner if all requests finish and quorum is met. If the window
 for the required signatures up to `--validator.timeout` (5 s by default). Set the window to `0ms` to commit as soon as
 quorum is reached.
 
+### Validator Timeouts
+
+The sequencer waits on validators twice: when it submits a transaction for validation before admitting it, and when it
+collects block signatures. Each request to a validator has its own timeout. Requests that time out or fail transiently
+are retried until `--validator.timeout` (5 s by default) expires.
+
+| Option                                    | Default | Purpose                                                                    |
+| ----------------------------------------- | ------- | -------------------------------------------------------------------------- |
+| `--validator.transaction-request-timeout` | 5 s     | Time one validator may take to verify and re-execute a transaction.        |
+| `--validator.block-request-timeout`       | 500 ms  | Time one validator may take to sign a block before the request is retried. |
+
+Validators re-execute every transaction before accepting it, so large transactions need more time than block signing. If
+clients see `Unavailable` errors saying that transaction validation did not reach quorum, and the RPC logs
+`Validator did not accept submission` with a deadline error, raise `--validator.transaction-request-timeout`. Neither
+request timeout can exceed `--validator.timeout`, so raise both when needed; the node refuses to start otherwise.
+
+Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
+which recovers from a stuck connection without holding the block for the full validator timeout.
+
+Full nodes that forward pre-authenticated transactions to validators accept `--validator.timeout` and
+`--validator.transaction-request-timeout` with the same meaning. The corresponding environment variables are
+`MIDEN_NODE_VALIDATOR_TIMEOUT`, `MIDEN_NODE_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT`, and
+`MIDEN_NODE_VALIDATOR_BLOCK_REQUEST_TIMEOUT`.
+
 Use `miden-node sequencer --help` for the complete current option list.

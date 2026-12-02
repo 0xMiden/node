@@ -188,6 +188,73 @@ fn sequencer_batch_prover_is_optional_and_independent_of_the_block_prover() {
     );
 }
 
+#[test]
+fn validator_request_timeouts_are_configured_per_operation_within_the_total_timeout() {
+    use std::time::Duration;
+
+    let base = [
+        "miden-node",
+        "sequencer",
+        "--data-directory",
+        "node-data",
+        "--rpc.listen",
+        "127.0.0.1:57291",
+        "--validator.url",
+        "http://localhost:50051",
+        "--ntx-builder.url",
+        "http://localhost:50052",
+        "--batch.builder.wallet-account-id",
+        "0xcc0000000000dd010000ee000000ff",
+    ];
+    let parse = |extra: &[&str]| {
+        let cli = Cli::try_parse_from(base.into_iter().chain(extra.iter().copied())).unwrap();
+        let Command::Sequencer(command) = cli.command else {
+            panic!("expected sequencer")
+        };
+        command.external_services.validator_timeouts
+    };
+
+    let options = parse(&[
+        "--validator.timeout",
+        "30s",
+        "--validator.transaction-request-timeout",
+        "20s",
+        "--validator.block-request-timeout",
+        "1s",
+    ]);
+    options.validate().unwrap();
+    let configured = options.timeouts();
+    assert_eq!(configured.total, Duration::from_secs(30));
+    assert_eq!(configured.transaction_request, Duration::from_secs(20));
+    assert_eq!(configured.block_request, Duration::from_secs(1));
+
+    for extra in [
+        ["--validator.transaction-request-timeout", "20s"],
+        ["--validator.block-request-timeout", "20s"],
+        ["--validator.transaction-request-timeout", "0s"],
+        ["--validator.block-request-timeout", "0s"],
+        ["--validator.timeout", "0s"],
+    ] {
+        assert!(parse(&extra).validate().is_err(), "{extra:?} must be rejected");
+    }
+
+    let full = parse_full(&[
+        "--network",
+        "testnet",
+        "--validator.url",
+        "http://localhost:50051",
+        "--sequencer.internal.url",
+        "http://localhost:50053",
+        "--validator.transaction-request-timeout",
+        "20s",
+    ])
+    .unwrap();
+    let Command::Full(command) = full.command else {
+        panic!("expected full node")
+    };
+    assert!(command.validator_timeouts.validate().is_err());
+}
+
 #[tokio::test]
 async fn occupied_admin_port_prevents_sequencer_startup() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

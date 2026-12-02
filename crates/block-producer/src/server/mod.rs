@@ -66,6 +66,31 @@ impl BlockProducerApiConfig {
     }
 }
 
+/// Deadlines for requests to the validator components.
+///
+/// Each validator operation retries transient failures until `total` expires. Every attempt is
+/// bounded by the request deadline for its operation, which must cover the validator's processing
+/// time: an attempt that expires is abandoned and its connection replaced before the retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatorTimeouts {
+    /// Total time for one validator operation, including retries and backoff.
+    pub total: Duration,
+    /// Deadline for one block-signing request.
+    pub block_request: Duration,
+    /// Deadline for one transaction-validation request.
+    pub transaction_request: Duration,
+}
+
+impl Default for ValidatorTimeouts {
+    fn default() -> Self {
+        Self {
+            total: crate::DEFAULT_VALIDATOR_TIMEOUT,
+            block_request: crate::DEFAULT_VALIDATOR_BLOCK_REQUEST_TIMEOUT,
+            transaction_request: crate::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
+        }
+    }
+}
+
 /// The sequencer runtime configuration.
 ///
 /// Specifies how to connect to the validator and prover components.
@@ -80,8 +105,8 @@ pub struct Sequencer {
     pub proof_writer: ProofWriter,
     /// The addresses of the validator components.
     pub validator_urls: Vec<Url>,
-    /// The request timeout for calls to the validator components.
-    pub validator_timeout: Duration,
+    /// The deadlines for calls to the validator components.
+    pub validator_timeouts: ValidatorTimeouts,
     /// The address of the block prover component.
     pub block_prover_url: Option<Url>,
     /// The address of the batch prover component. Batches are proved locally when absent.
@@ -127,7 +152,11 @@ impl Sequencer {
             .validator_urls
             .into_iter()
             .map(|url| {
-                ValidatorClient::new(url, self.validator_timeout, self.max_decoding_message_size)
+                ValidatorClient::new(
+                    url,
+                    self.validator_timeouts.total,
+                    self.max_decoding_message_size,
+                )
             })
             .collect::<Result<Vec<_>>>()?;
         let block_builder = BlockBuilder::new(
@@ -136,6 +165,7 @@ impl Sequencer {
             validators.clone(),
             self.block_interval,
             self.signature_collection_window,
+            self.validator_timeouts.block_request,
         );
         let validator_config = block_builder.validator_config.clone();
         let batch_prover = match self.batch_prover_url {
@@ -150,6 +180,7 @@ impl Sequencer {
             self.builder_account_id,
             fee_collector_account,
             validators,
+            self.validator_timeouts.transaction_request,
         )
         .await?;
         let api_config = BlockProducerApiConfig {

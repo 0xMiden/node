@@ -19,9 +19,6 @@ use crate::{DecodeMessageExt, SignBlockRequest, VerifyWith, generated as proto};
 #[cfg(test)]
 mod tests;
 
-/// Maximum duration of one validator request before retrying.
-const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
-
 /// A transport or decoding failure while requesting a validator's block signature.
 #[derive(Debug, Error)]
 pub enum ValidatorClientError {
@@ -59,6 +56,8 @@ impl ValidatorClient {
     /// Requests a block signature, retrying transient failures within the configured timeout. The
     /// caller must authenticate the signing key, block commitment, and signature against trusted
     /// chain state.
+    ///
+    /// Each attempt is bounded by `request_timeout`; see [`Self::retry_request`].
     #[instrument(
         name = "sign_block",
         fields(dependency.name = "validator", dependency.endpoint = self.endpoint()),
@@ -66,10 +65,11 @@ impl ValidatorClient {
     pub async fn request_block_signature(
         &self,
         request: &SignBlockRequest,
+        request_timeout: Duration,
     ) -> Result<SignBlockResponse, ValidatorClientError> {
         let request = proto::miden::validator::v1::SignBlockRequest::from(request);
         let response = self
-            .retry_request(|mut client| {
+            .retry_request(request_timeout, |mut client| {
                 let request = request.clone();
                 async move { client.sign_block(request).await }
             })
@@ -103,6 +103,8 @@ impl ValidatorClient {
     }
 
     /// Submits a transaction and its sealed inputs, retrying transient failures within the timeout.
+    ///
+    /// Each attempt is bounded by `request_timeout`; see [`Self::retry_request`].
     #[instrument(
         name = "submit_proven_transaction",
         fields(dependency.name = "validator", dependency.endpoint = self.endpoint()),
@@ -112,20 +114,24 @@ impl ValidatorClient {
         &self,
         transaction: &ProvenTransaction,
         sealed_inputs: &proto::submission::SealedTransactionInputs,
+        request_timeout: Duration,
     ) -> Result<(), tonic::Status> {
         let submission = proto::submission::ProvenTransactionSubmission {
             transaction: Some(transaction.into()),
             sealed_transaction_inputs: Some(sealed_inputs.clone()),
         };
-        self.submit_transaction_submission(&submission).await
+        self.submit_transaction_submission(&submission, request_timeout).await
     }
 
     /// Submits an encoded transaction, retrying transient failures within the configured timeout.
+    ///
+    /// Each attempt is bounded by `request_timeout`; see [`Self::retry_request`].
     pub async fn submit_transaction_submission(
         &self,
         submission: &proto::submission::ProvenTransactionSubmission,
+        request_timeout: Duration,
     ) -> Result<(), tonic::Status> {
-        self.retry_request(|mut client| {
+        self.retry_request(request_timeout, |mut client| {
             let submission = submission.clone();
             async move {
                 client
@@ -141,17 +147,23 @@ impl ValidatorClient {
         Ok(())
     }
 
-    /// Bounds each attempt and the complete retry loop, including backoff.
+    /// Bounds each attempt by `request_timeout` and the complete retry loop, including backoff, by
+    /// the client's timeout.
     ///
-    /// Each attempt gets at most 500 ms. Only transport failures, unavailability, and expired
-    /// request deadlines are retried.
-    async fn retry_request<T, F, Fut>(&self, mut request: F) -> Result<T, tonic::Status>
+    /// Only transport failures, unavailability, and expired request deadlines are retried. An
+    /// expired attempt also retires the shared connection, so the request timeout must cover the
+    /// validator's processing time for the operation, not only the network round trip.
+    async fn retry_request<T, F, Fut>(
+        &self,
+        request_timeout: Duration,
+        mut request: F,
+    ) -> Result<T, tonic::Status>
     where
         F: FnMut(Self) -> Fut,
         Fut: Future<Output = Result<T, tonic::Status>>,
     {
         let timeout = self.request_timeout();
-        let client = self.clone().with_timeout(timeout.min(REQUEST_TIMEOUT));
+        let client = self.clone().with_timeout(timeout.min(request_timeout));
         let retries = (|| request(client.clone()))
             .retry(retry::exponential(Duration::from_millis(10), Duration::from_millis(100)))
             .when(|error| {

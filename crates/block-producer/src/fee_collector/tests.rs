@@ -67,7 +67,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
             &mut proof_writer,
             account_file.clone(),
             validator_urls.clone(),
-            Duration::from_secs(30),
+            validator_timeouts(Duration::from_secs(30)),
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE
         ))
         .await
@@ -83,7 +83,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         &mut proof_writer,
         account_file.clone(),
         validator_urls.clone(),
-        Duration::from_secs(30),
+        validator_timeouts(Duration::from_secs(30)),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     ))
     .await
@@ -102,7 +102,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         &mut proof_writer,
         account_file,
         validator_urls.clone(),
-        Duration::from_secs(30),
+        validator_timeouts(Duration::from_secs(30)),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     ))
     .await
@@ -119,7 +119,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         &mut proof_writer,
         replacement.clone(),
         validator_urls,
-        Duration::from_secs(30),
+        validator_timeouts(Duration::from_secs(30)),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     ))
     .await
@@ -172,7 +172,7 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
             &mut proof_writer,
             mock_collection_account(),
             urls,
-            Duration::from_secs(1),
+            validator_timeouts(Duration::from_secs(1)),
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
         )),
     )
@@ -194,6 +194,11 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
         server.await.unwrap();
     }
     writer.stop(writer_task).await;
+}
+
+/// Default validator deadlines with the given total timeout.
+fn validator_timeouts(total: Duration) -> crate::ValidatorTimeouts {
+    crate::ValidatorTimeouts { total, ..Default::default() }
 }
 
 fn genesis_with_faucet(signers: &[SigningKey], quorum: u16) -> GenesisBlock {

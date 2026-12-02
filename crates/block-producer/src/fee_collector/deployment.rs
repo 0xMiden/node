@@ -19,6 +19,7 @@ use super::{FeeCollectorTransactionBuilder, collector_is_deployed};
 use crate::batch_builder::BatchProver;
 use crate::block_builder::{BlockBuilder, SelectedBlock};
 use crate::block_prover::BlockProver;
+use crate::server::ValidatorTimeouts;
 
 /// Deploys a new collector in one block and proves the transaction, batch, and block locally.
 ///
@@ -31,7 +32,7 @@ pub async fn deploy_fee_collector(
     proof_writer: &mut ProofWriter,
     account_file: AccountFile,
     validator_urls: Vec<Url>,
-    validator_timeout: Duration,
+    validator_timeouts: ValidatorTimeouts,
     max_decoding_message_size: usize,
 ) -> anyhow::Result<()> {
     miden_span_record!(account.id = account_file.account().id());
@@ -51,16 +52,22 @@ pub async fn deploy_fee_collector(
     }
     let validators = validator_urls
         .into_iter()
-        .map(|url| ValidatorClient::new(url, validator_timeout, max_decoding_message_size))
+        .map(|url| ValidatorClient::new(url, validator_timeouts.total, max_decoding_message_size))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     let deployment = DeploymentTransaction::create(state, account_file).await?;
     miden_span_record!(transaction.id = deployment.transaction.id());
-    deployment.validate(&validators).await?;
+    deployment.validate(&validators, validator_timeouts.transaction_request).await?;
     let batch = deployment.prove_batch().await?;
-    let block_number =
-        commit_deployment(state, &validators, batch, block_writer, proof_writer, validator_timeout)
-            .await?;
+    let block_number = commit_deployment(
+        state,
+        &validators,
+        batch,
+        block_writer,
+        proof_writer,
+        validator_timeouts,
+    )
+    .await?;
     info!("Deployed batch builder collection account", block.number = block_number);
     Ok(())
 }
@@ -119,13 +126,18 @@ impl DeploymentTransaction {
     }
 
     /// Seals the execution inputs and requires a validator quorum to accept the deployment.
-    async fn validate(&self, validators: &[ValidatorClient]) -> anyhow::Result<()> {
+    async fn validate(
+        &self,
+        validators: &[ValidatorClient],
+        request_timeout: Duration,
+    ) -> anyhow::Result<()> {
         let trusted = TrustedTransactionEncryptionState::new(
             self.genesis,
             self.header.validator_config().keys(),
         );
         crate::transaction_validation::validate_transaction(
             validators,
+            request_timeout,
             &self.transaction,
             &self.inputs,
             trusted,
@@ -154,7 +166,7 @@ async fn commit_deployment(
     batch: ProvenBatch,
     block_writer: &mut BlockWriter,
     proof_writer: &mut ProofWriter,
-    validator_timeout: Duration,
+    validator_timeouts: ValidatorTimeouts,
 ) -> anyhow::Result<BlockNumber> {
     let block_number = batch.reference_block_num().child();
     let block = BlockBuilder::prepare_block(
@@ -165,7 +177,8 @@ async fn commit_deployment(
             batches: vec![Arc::new(batch)],
         },
         None,
-        validator_timeout,
+        validator_timeouts.total,
+        validator_timeouts.block_request,
     )
     .await?;
     let proof = BlockProver::local()

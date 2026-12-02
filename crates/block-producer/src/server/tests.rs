@@ -22,7 +22,6 @@ use crate::{
     DEFAULT_MAX_BATCHES_PER_BLOCK,
     DEFAULT_MAX_CONCURRENT_PROOFS,
     DEFAULT_MAX_TXS_PER_BATCH,
-    DEFAULT_VALIDATOR_TIMEOUT,
     Sequencer,
 };
 
@@ -87,7 +86,7 @@ async fn block_producer_starts_with_store_state() {
         block_writer,
         proof_writer,
         validator_urls: vec![Url::parse("http://127.0.0.1:0").unwrap()],
-        validator_timeout: DEFAULT_VALIDATOR_TIMEOUT,
+        validator_timeouts: crate::ValidatorTimeouts::default(),
         block_prover_url: None,
         batch_prover_url: None,
         batch_interval: Duration::from_hours(1),
