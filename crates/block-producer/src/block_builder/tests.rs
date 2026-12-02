@@ -115,6 +115,7 @@ async fn signing_a_transition_requires_the_parent_quorum() {
 #[case::all_signatures_arrive_early(500, &[(40, 0), (100, 1), (200, 2)], 200, 3)]
 #[case::extra_signer_misses_window(350, &[(40, 0), (100, 1), (900, 2)], 350, 2)]
 #[case::late_quorum(500, &[(40, 0), (150, 0), (700, 1), (900, 2)], 700, 2)]
+#[case::extra_signature_ready_at_deadline(350, &[(40, 0), (100, 1), (350, 2)], 350, 3)]
 #[case::zero_window(0, &[(40, 0), (100, 1), (200, 2)], 100, 2)]
 #[tokio::test(start_paused = true)]
 async fn block_signature_collection(

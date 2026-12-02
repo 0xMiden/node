@@ -3,6 +3,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use anyhow::{Context, ensure};
+use futures::FutureExt;
 use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use miden_node_proto::SignBlockRequest;
 use miden_node_proto::clients::ValidatorClient;
@@ -365,11 +366,25 @@ impl BlockBuilder {
         };
         let parent_header = block_inputs.prev_block_header();
         let config = parent_header.validator_config();
+        let mut responded = vec![false; validators.len()];
         let responses: FuturesUnordered<_> = validators
             .iter()
-            .map(|validator| request_signature(validator, &request, config))
+            .zip(&mut responded)
+            .map(|(validator, responded)| {
+                request_signature(validator, &request, config).inspect(|_| *responded = true)
+            })
             .collect();
         let signatures = collect_signatures(responses, config, signature_collection_window).await;
+        for (validator, responded) in validators.iter().zip(responded) {
+            if !responded {
+                warn!(
+                    "Stopped waiting for validator block signature after reaching quorum",
+                    dependency.name = "validator",
+                    dependency.endpoint = validator.endpoint(),
+                    block.commitment = header.commitment()
+                );
+            }
+        }
         let signatures = BlockSignatures::new(signatures)
             .map_err(|err| BuildBlockError::other(format!("invalid signature set: {err}")))?;
 
@@ -502,8 +517,8 @@ async fn collect_signatures(
     let mut signatures = BTreeMap::new();
     while signatures.len() < config.keys().len() {
         tokio::select! {
+            // Include replies already ready at the deadline. Each endpoint yields at most once.
             biased;
-            () = &mut deadline, if signatures.len() >= usize::from(config.quorum()) => break,
             response = responses.next() => match response {
                 Some(Some((signer, signature))) => {
                     signatures.entry(signer).or_insert(signature);
@@ -511,6 +526,7 @@ async fn collect_signatures(
                 Some(None) => {},
                 None => break,
             },
+            () = &mut deadline, if signatures.len() >= usize::from(config.quorum()) => break,
         }
     }
     signatures.into_values().collect()
