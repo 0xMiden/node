@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU16, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +79,7 @@ pub struct SequencerCommand {
 
 impl SequencerCommand {
     pub async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let services = &self.external_services;
         self.log_starting();
         let admin_server = AdminServer::bind(self.admin.listen).await?;
         let runtime = self.runtime.runtime_config(&self.store);
@@ -86,12 +88,10 @@ impl SequencerCommand {
         self.block_producer.validate()?;
         let fee_collector_account = self.fee_collector.read(&runtime.data_directory)?;
         let network_tx_auth = self.runtime.rpc.network_tx_auth()?;
-        let (validator_clients, validator_monitors) = self
-            .external_services
-            .validator_clients_and_monitors(max_decoding_message_size)?;
-        let (ntx_builder_client, ntx_builder_monitor) = self
-            .external_services
-            .ntx_builder_client_and_monitor(max_decoding_message_size)?;
+        let (validator_clients, validator_monitors) =
+            services.validator_clients_and_monitors(max_decoding_message_size)?;
+        let (ntx_builder_client, ntx_builder_monitor) =
+            services.ntx_builder_client_and_monitor(max_decoding_message_size)?;
         let block_prover_monitor = remote_prover_monitor(
             self.block_producer.block_prover.url.as_ref(),
             max_decoding_message_size,
@@ -101,7 +101,7 @@ impl SequencerCommand {
             max_decoding_message_size,
         )?;
         let allowlist = Arc::new(self.load_allowlist()?);
-        let funding = self.external_services.funding_client()?;
+        let funding = services.funding_client()?;
         let account_admission = self.account_admission(Arc::clone(&allowlist), funding.clone());
         let (state, block_writer, proof_writer, writer_task) =
             load_state(&runtime, shutdown.clone()).await?;
@@ -111,8 +111,9 @@ impl SequencerCommand {
             state: Arc::clone(&state),
             block_writer,
             proof_writer,
-            validator_urls: self.external_services.validator_urls.clone(),
-            validator_timeout: self.external_services.validator_timeout,
+            validator_urls: services.validators.validator_urls.clone(),
+            validator_timeout: services.validators.validator_timeout,
+            dkg_quorum: validator_clients.dkg_quorum(),
             max_decoding_message_size,
             block_prover_url: self.block_producer.block_prover.url,
             batch_prover_url: self.block_producer.batch_prover.url,
@@ -220,6 +221,7 @@ impl SequencerCommand {
             data.directory = self.runtime.data_directory.as_path(),
             validator.endpoints = self
                 .external_services
+                .validators
                 .validator_urls
                 .iter()
                 .map(format_endpoint)
@@ -237,32 +239,8 @@ impl SequencerCommand {
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct SequencerExternalServiceOptions {
-    /// The validator service gRPC URLs.
-    ///
-    /// Repeat the flag once per validator (`--validator.url <URL> --validator.url <URL>`); the
-    /// environment variable takes a comma-separated list. Transactions are submitted to, and
-    /// blocks are signed by, every validator.
-    #[arg(
-        long = "validator.url",
-        env = "MIDEN_NODE_VALIDATOR_URL",
-        value_name = "URL",
-        value_delimiter = ',',
-        required = true
-    )]
-    pub validator_urls: Vec<Url>,
-
-    /// Total timeout for a validator operation, including retries.
-    ///
-    /// Individual attempts are limited to 500 ms. Block signing waits for every validator to
-    /// respond or reach the overall deadline.
-    #[arg(
-        long = "validator.timeout",
-        env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
-        default_value = duration_to_human_readable_string(DEFAULT_VALIDATOR_TIMEOUT),
-        value_parser = humantime::parse_duration,
-        value_name = "DURATION"
-    )]
-    pub validator_timeout: Duration,
+    #[command(flatten)]
+    pub validators: ValidatorOptions,
 
     /// The network transaction builder service gRPC URL.
     #[arg(long = "ntx-builder.url", env = "MIDEN_NODE_NTX_BUILDER_URL", value_name = "URL")]
@@ -287,6 +265,60 @@ pub struct SequencerExternalServiceOptions {
     pub funding_service_amount: Option<NonZeroU64>,
 }
 
+/// Validator endpoints and storage decryption quorum used for transaction admission.
+#[derive(clap::Args, Clone, Debug)]
+pub struct ValidatorOptions {
+    /// The validator service gRPC URLs.
+    ///
+    /// Repeat the flag once per validator (`--validator.url <URL> --validator.url <URL>`); the
+    /// environment variable takes a comma-separated list. Use one URL per distinct validator.
+    #[arg(
+        long = "validator.url",
+        env = "MIDEN_NODE_VALIDATOR_URL",
+        value_name = "URL",
+        value_delimiter = ',',
+        required = true
+    )]
+    pub validator_urls: Vec<Url>,
+
+    /// Total timeout for a validator operation, including retries.
+    ///
+    /// Individual attempts are limited to 500 ms. Block signing waits for every validator to
+    /// respond or reach the overall deadline.
+    #[arg(
+        long = "validator.timeout",
+        env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
+        default_value = duration_to_human_readable_string(DEFAULT_VALIDATOR_TIMEOUT),
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION"
+    )]
+    pub validator_timeout: Duration,
+
+    /// Storage decryption threshold agreed during DKG. Defaults to the number of validator URLs.
+    #[arg(long, env = "MIDEN_NODE_DKG_QUORUM", value_name = "COUNT")]
+    pub dkg_quorum: Option<NonZeroU16>,
+}
+
+impl ValidatorOptions {
+    pub(super) fn dkg_quorum(&self) -> anyhow::Result<u16> {
+        resolve_dkg_quorum(self.dkg_quorum, &self.validator_urls)
+    }
+}
+
+fn resolve_dkg_quorum(configured: Option<NonZeroU16>, urls: &[Url]) -> anyhow::Result<u16> {
+    let count = u16::try_from(urls.len()).context("too many validator URLs")?;
+    anyhow::ensure!(
+        urls.iter().map(format_endpoint).collect::<HashSet<_>>().len() == urls.len(),
+        "validator URLs must be distinct"
+    );
+    let quorum = configured.map_or(count, NonZeroU16::get);
+    anyhow::ensure!(
+        quorum > 0 && quorum <= count,
+        "DKG quorum {quorum} must be between 1 and the number of validator URLs ({count})"
+    );
+    Ok(quorum)
+}
+
 impl SequencerExternalServiceOptions {
     fn funding_client(&self) -> anyhow::Result<Option<FundingClient>> {
         match (&self.funding_service_url, self.funding_service_amount) {
@@ -301,13 +333,14 @@ impl SequencerExternalServiceOptions {
         max_decoding_message_size: usize,
     ) -> anyhow::Result<(ValidatorClients, Vec<Builder<WantsConnection>>)> {
         let builders = self
+            .validators
             .validator_urls
             .iter()
             .map(|url| {
                 Ok(Builder::new(url.clone())
                     .max_decoding_message_size(max_decoding_message_size)
                     .with_tls()?
-                    .with_timeout(self.validator_timeout)
+                    .with_timeout(self.validators.validator_timeout)
                     .without_metadata_version()
                     .without_metadata_genesis()
                     .with_otel_context_injection())
@@ -315,7 +348,7 @@ impl SequencerExternalServiceOptions {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let clients =
             builders.iter().cloned().map(Builder::connect_lazy::<ValidatorClient>).collect();
-        let clients = ValidatorClients::new(clients)?;
+        let clients = ValidatorClients::new(clients, self.validators.dkg_quorum()?)?;
         Ok((clients, builders))
     }
 
@@ -361,6 +394,16 @@ pub struct FullNodeCommand {
         requires = "sequencer_url"
     )]
     pub validator_urls: Vec<Url>,
+
+    /// Storage decryption threshold for pre-authenticated submissions. Defaults to all validator
+    /// URLs.
+    #[arg(
+        long,
+        env = "MIDEN_NODE_DKG_QUORUM",
+        value_name = "COUNT",
+        requires = "validator_urls"
+    )]
+    pub dkg_quorum: Option<NonZeroU16>,
 
     /// The sequencer's internal service gRPC URL.
     #[arg(
@@ -471,7 +514,8 @@ impl FullNodeCommand {
             .cloned()
             .map(Builder::connect_lazy::<ValidatorClient>)
             .collect();
-        let pre_auth = PreAuthSubmission::new(validators, sequencer)?;
+        let dkg_quorum = resolve_dkg_quorum(self.dkg_quorum, &self.validator_urls)?;
+        let pre_auth = PreAuthSubmission::new(validators, sequencer, dkg_quorum)?;
         Ok(PreAuthComponents {
             submission: Some(pre_auth),
             validator_monitors: validator_builders,

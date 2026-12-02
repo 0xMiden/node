@@ -870,7 +870,7 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
         state,
         RpcBackend::sequencer(
             block_producer,
-            ValidatorClients::new(vec![validator]).unwrap(),
+            ValidatorClients::new(vec![validator], 1).unwrap(),
             AccountAdmission::enabled(allowlist),
         ),
         None,
@@ -1198,7 +1198,7 @@ async fn start_source_rpc_with_genesis(
                 state,
                 RpcBackend::sequencer(
                     block_producer,
-                    ValidatorClients::new(validators).unwrap(),
+                    ValidatorClients::new(validators, 1).unwrap(),
                     AccountAdmission::enabled(allowlist),
                 ),
                 Some(ntx_builder),
@@ -1467,7 +1467,7 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
         RpcBackend::full_node(
             dummy_client::<RpcClient>(),
             Some(
-                PreAuthSubmission::new(vec![validator], dummy_client::<SequencerClient>())
+                PreAuthSubmission::new(vec![validator], dummy_client::<SequencerClient>(), 1)
                     .expect("one validator is configured"),
             ),
         ),
@@ -1907,7 +1907,7 @@ async fn start_rpc_with_allowlist(
                 state,
                 mode: RpcMode::sequencer(
                     block_producer,
-                    ValidatorClients::new(vec![validator]).unwrap(),
+                    ValidatorClients::new(vec![validator], 1).unwrap(),
                     account_admission,
                 ),
                 ntx_builder: None,
@@ -2132,7 +2132,7 @@ async fn full_nodes_forward_allowlist_requests_to_the_sequencer() {
     let store = TestStore::start().await;
     for (index, pre_auth) in [
         None,
-        Some(PreAuthSubmission::new(vec![dummy_client()], dummy_client()).unwrap()),
+        Some(PreAuthSubmission::new(vec![dummy_client()], dummy_client(), 1).unwrap()),
     ]
     .into_iter()
     .enumerate()

@@ -145,26 +145,43 @@ impl RpcBackend {
 /// Submissions are sent to every validator and require a quorum of acknowledgements. Shared
 /// state, such as the transaction encryption key, can be served by any member.
 #[derive(Clone, Debug)]
-pub struct ValidatorClients(Vec<ValidatorClient>);
+pub struct ValidatorClients {
+    clients: Vec<ValidatorClient>,
+    dkg_quorum: u16,
+}
 
 impl ValidatorClients {
     /// # Errors
     ///
-    /// Fails if `validators` is empty.
-    pub fn new(validators: Vec<ValidatorClient>) -> anyhow::Result<Self> {
+    /// Fails if the DKG quorum is outside the range from one to the number of validators.
+    pub fn new(validators: Vec<ValidatorClient>, dkg_quorum: u16) -> anyhow::Result<Self> {
         anyhow::ensure!(!validators.is_empty(), "at least one validator is required");
-        Ok(Self(validators))
+        anyhow::ensure!(
+            (1..=validators.len()).contains(&usize::from(dkg_quorum)),
+            "DKG quorum must be between one and the validator count"
+        );
+        Ok(Self { clients: validators, dkg_quorum })
+    }
+
+    /// Returns the configured storage decryption threshold.
+    pub fn dkg_quorum(&self) -> u16 {
+        self.dkg_quorum
+    }
+
+    /// Returns the number of acknowledgements needed to validate and later decrypt a transaction.
+    pub(crate) fn transaction_quorum(&self, signing_quorum: u16) -> u16 {
+        signing_quorum.max(self.dkg_quorum)
     }
 
     /// Returns a randomly chosen validator; use for state that any single validator can serve, so
     /// the load spreads across the set.
     pub(crate) fn random(&self) -> &ValidatorClient {
-        let index = rand::rng().random_range(0..self.0.len());
-        &self.0[index]
+        let index = rand::rng().random_range(0..self.clients.len());
+        &self.clients[index]
     }
 
     pub(crate) fn as_slice(&self) -> &[ValidatorClient] {
-        &self.0
+        &self.clients
     }
 }
 
@@ -182,13 +199,13 @@ pub struct PreAuthSubmission {
 impl PreAuthSubmission {
     /// # Errors
     ///
-    /// Fails if `validators` is empty; every submission must be re-executed by the validator set.
+    /// Fails if the DKG quorum is outside the range from one to the number of validators.
     pub fn new(
         validators: Vec<ValidatorClient>,
         sequencer: SequencerClient,
+        dkg_quorum: u16,
     ) -> anyhow::Result<Self> {
-        let validators = ValidatorClients::new(validators)
-            .context("pre-authenticated submission requires at least one validator")?;
+        let validators = ValidatorClients::new(validators, dkg_quorum)?;
         Ok(Self {
             validators,
             sequencer: Box::new(sequencer),

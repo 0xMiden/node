@@ -24,6 +24,10 @@ use crate::block_prover::BlockProver;
 ///
 /// The deployment requires no funds and pays no fee. The sequencer must be stopped.
 /// Returns without creating a block if the matching collector is already deployed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The offline command supplies the store writers and validator settings."
+)]
 #[instrument(name = "deploy_fee_collector", err)]
 pub async fn deploy_fee_collector(
     state: &State,
@@ -32,6 +36,7 @@ pub async fn deploy_fee_collector(
     account_file: AccountFile,
     validator_urls: Vec<Url>,
     validator_timeout: Duration,
+    dkg_quorum: u16,
     max_decoding_message_size: usize,
 ) -> anyhow::Result<()> {
     miden_span_record!(account.id = account_file.account().id());
@@ -56,7 +61,7 @@ pub async fn deploy_fee_collector(
 
     let deployment = DeploymentTransaction::create(state, account_file).await?;
     miden_span_record!(transaction.id = deployment.transaction.id());
-    deployment.validate(&validators).await?;
+    deployment.validate(&validators, dkg_quorum).await?;
     let batch = deployment.prove_batch().await?;
     let block_number =
         commit_deployment(state, &validators, batch, block_writer, proof_writer).await?;
@@ -118,7 +123,11 @@ impl DeploymentTransaction {
     }
 
     /// Seals the execution inputs and requires a validator quorum to accept the deployment.
-    async fn validate(&self, validators: &[ValidatorClient]) -> anyhow::Result<()> {
+    async fn validate(
+        &self,
+        validators: &[ValidatorClient],
+        dkg_quorum: u16,
+    ) -> anyhow::Result<()> {
         let trusted = TrustedTransactionEncryptionState::new(
             self.genesis,
             self.header.validator_config().keys(),
@@ -128,7 +137,7 @@ impl DeploymentTransaction {
             &self.transaction,
             &self.inputs,
             trusted,
-            || self.header.validator_config().quorum(),
+            || self.header.validator_config().quorum().max(dkg_quorum),
         )
         .await
     }

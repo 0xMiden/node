@@ -30,43 +30,47 @@ use tonic::{Request, Status};
 
 pub(crate) use self::error_codes::log_internal_error;
 use self::error_codes::{SyncErrorCode, internal_error};
-use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend};
+use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend, ValidatorClients};
 
 // VALIDATOR FAN-OUT
 // ================================================================================================
 
-/// Submits a transaction to every validator and waits for every result. Admission requires
-/// successful validation by at least `quorum` validators.
+/// Submits a transaction to every validator and waits for every result. Admission requires enough
+/// acknowledgements to meet both the signing and storage decryption quorums.
 pub(crate) async fn submit_tx_to_validators(
-    validators: &[miden_node_proto::clients::ValidatorClient],
+    validators: &ValidatorClients,
     request: &proto::submission::ProvenTransactionSubmission,
-    quorum: u16,
+    signing_quorum: u16,
 ) -> tonic::Result<()> {
-    let responses = futures::future::join_all(validators.iter().map(async |validator| {
-        validator
-            .submit_transaction_submission(request)
-            .inspect(|response| log_validator_response(validator.endpoint(), response))
-            .await
-    }))
-    .await;
+    let quorum = validators.transaction_quorum(signing_quorum);
+    let responses =
+        futures::future::join_all(validators.as_slice().iter().map(async |validator| {
+            validator
+                .submit_transaction_submission(request)
+                .inspect(|response| log_validator_response(validator.endpoint(), response))
+                .await
+        }))
+        .await;
     check_validator_responses(quorum, &responses)
 }
 
-/// Submits a batch to every validator and waits for every result. At least `quorum` validators must
-/// each validate the entire batch.
+/// Submits a batch to every validator and waits for every result. The same validators must
+/// acknowledge the entire batch to meet both quorums.
 pub(crate) async fn submit_batch_to_validators(
-    validators: &[miden_node_proto::clients::ValidatorClient],
+    validators: &ValidatorClients,
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
-    quorum: u16,
+    signing_quorum: u16,
 ) -> tonic::Result<()> {
-    let responses = futures::future::join_all(validators.iter().map(async |validator| {
-        validator
-            .submit_batch(proposed_batch, sealed_transaction_inputs)
-            .inspect(|response| log_validator_response(validator.endpoint(), response))
-            .await
-    }))
-    .await;
+    let quorum = validators.transaction_quorum(signing_quorum);
+    let responses =
+        futures::future::join_all(validators.as_slice().iter().map(async |validator| {
+            validator
+                .submit_batch(proposed_batch, sealed_transaction_inputs)
+                .inspect(|response| log_validator_response(validator.endpoint(), response))
+                .await
+        }))
+        .await;
     check_validator_responses(quorum, &responses)
 }
 

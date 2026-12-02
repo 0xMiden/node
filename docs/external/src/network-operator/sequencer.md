@@ -33,6 +33,7 @@ miden-node sequencer \
   --validator.url http://validator-1:50101 \
   --validator.url http://validator-2:50101 \
   --validator.url http://validator-3:50101 \
+  --dkg-quorum 2 \
   --ntx-builder.url http://ntx-builder:50301 \
   --batch.builder.wallet-account-id <wallet-account-id> \
   --rpc.network-tx-auth-header-value <network-tx-auth-secret>
@@ -40,6 +41,14 @@ miden-node sequencer \
 
 Only the public RPC listener should be externally reachable. The validator, NTX builder, and prover URLs are trusted
 internal services.
+
+Set `--dkg-quorum` (or `MIDEN_NODE_DKG_QUORUM`) to the decryption threshold agreed during the validators’ storage key
+ceremony. Use the same setting for `miden-node fee-collector deploy` and on full nodes that pre-authenticate
+submissions. If omitted, each command requires every configured validator to acknowledge a transaction. Configure one
+URL per distinct validator.
+
+The sequencer admits a transaction once enough validators acknowledge it to meet both the DKG threshold and the active
+block-signing quorum.
 
 The wallet account receives batch-building fees. The sequencer needs only its ID, not its signing key. The sequencer
 loads its deployed collection account from the account file. The wallet's P2ID notes remain unspent until a separate

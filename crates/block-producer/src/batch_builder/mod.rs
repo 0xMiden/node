@@ -54,11 +54,16 @@ pub struct BatchBuilder {
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
     validators: Vec<ValidatorClient>,
+    dkg_quorum: u16,
     state: Arc<State>,
 }
 
 impl BatchBuilder {
     /// Creates a batch builder with the given worker limit and validator clients.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The sequencer supplies the batch worker and validator settings at startup."
+    )]
     pub async fn new(
         state: Arc<State>,
         num_workers: NonZeroUsize,
@@ -67,6 +72,7 @@ impl BatchBuilder {
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
         validators: Vec<ValidatorClient>,
+        dkg_quorum: u16,
     ) -> anyhow::Result<Self> {
         let fee_collector = FeeCollectorTransactionBuilder::new(
             builder_account_id,
@@ -84,6 +90,7 @@ impl BatchBuilder {
             batch_prover,
             fee_collector,
             validators,
+            dkg_quorum,
             state,
         })
     }
@@ -141,6 +148,7 @@ impl BatchBuilder {
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
             validators: self.validators.clone(),
+            dkg_quorum: self.dkg_quorum,
         };
 
         self.active_jobs.spawn(
@@ -200,6 +208,7 @@ struct BatchJob {
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
     validators: Vec<ValidatorClient>,
+    dkg_quorum: u16,
     mempool: SharedMempool,
 }
 
@@ -414,7 +423,7 @@ impl BatchJob {
             transaction,
             inputs,
             trusted,
-            || self.state.validator_quorum(),
+            || self.state.validator_quorum().max(self.dkg_quorum),
         )
         .await
     }
@@ -555,6 +564,7 @@ mod tests {
             batch_prover: BatchProver::new(),
             fee_collector,
             validators: Vec::new(),
+            dkg_quorum: 1,
             mempool,
         };
 

@@ -1,19 +1,16 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::Context;
-use miden_node_block_producer::{DEFAULT_VALIDATOR_TIMEOUT, deploy_fee_collector};
+use miden_node_block_producer::deploy_fee_collector;
 use miden_node_store::{DataDirectory, State};
 use miden_node_tracing::info;
-use miden_node_utils::clap::duration_to_human_readable_string;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_objects::account_file::AccountFile;
 use miden_protocol::account::auth::AuthSecretKey;
 use miden_protocol::account::{AccountBuilder, AccountType};
 use miden_standards::account::auth::AuthTxFeeCollector;
 use miden_standards::account::wallets::BasicWallet;
-use url::Url;
 
 use super::ENV_DATA_DIRECTORY;
 use super::store::StoreOptions;
@@ -128,25 +125,8 @@ pub struct DeployCommand {
     #[command(flatten)]
     fee_collector: FeeCollectorAccountOptions,
 
-    /// URLs of all validators in the current validator set. Repeat this option for each validator.
-    #[arg(
-        long = "validator.url",
-        env = "MIDEN_NODE_VALIDATOR_URL",
-        value_name = "URL",
-        value_delimiter = ',',
-        required = true
-    )]
-    validator_urls: Vec<Url>,
-
-    /// Total timeout for a validator operation, including retries.
-    #[arg(
-        long = "validator.timeout",
-        env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
-        default_value = duration_to_human_readable_string(DEFAULT_VALIDATOR_TIMEOUT),
-        value_parser = humantime::parse_duration,
-        value_name = "DURATION"
-    )]
-    validator_timeout: Duration,
+    #[command(flatten)]
+    validators: super::modes::ValidatorOptions,
 
     #[command(flatten)]
     store: StoreOptions,
@@ -154,6 +134,7 @@ pub struct DeployCommand {
 
 impl DeployCommand {
     async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let dkg_quorum = self.validators.dkg_quorum()?;
         let account = self.fee_collector.read(&self.data_directory)?;
         let loaded = State::load_with_database_options(
             &self.data_directory,
@@ -176,8 +157,9 @@ impl DeployCommand {
                     &mut block_writer,
                     &mut proof_writer,
                     account,
-                    self.validator_urls,
-                    self.validator_timeout,
+                    self.validators.validator_urls,
+                    self.validators.validator_timeout,
+                    dkg_quorum,
                     self.grpc.max_decoding_message_size.get(),
                 )) => result,
             }

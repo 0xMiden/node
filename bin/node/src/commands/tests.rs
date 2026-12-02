@@ -151,6 +151,57 @@ fn full_node_admin_listener_is_opt_in() {
 }
 
 #[test]
+fn sequencer_dkg_quorum_defaults_to_all_validators_and_accepts_the_ceremony_threshold() {
+    let args = [
+        "miden-node",
+        "sequencer",
+        "--data-directory",
+        "node-data",
+        "--rpc.listen",
+        "127.0.0.1:0",
+        "--validator.url",
+        "http://one:50101,http://two:50101,http://three:50101",
+        "--ntx-builder.url",
+        "http://builder:50301",
+        "--batch.builder.wallet-account-id",
+        "0xcc0000000000dd010000ee000000ff",
+    ];
+    for (extra, expected) in [
+        (vec![], Some(3)),
+        (vec!["--dkg-quorum", "2"], Some(2)),
+        (vec!["--dkg-quorum", "4"], None),
+    ] {
+        let Command::Sequencer(command) =
+            Cli::try_parse_from(args.into_iter().chain(extra)).unwrap().command
+        else {
+            panic!("expected sequencer")
+        };
+        assert_eq!(command.external_services.validators.dkg_quorum().ok(), expected);
+    }
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--dkg-quorum", "0"])).is_err());
+}
+
+#[test]
+fn full_node_dkg_quorum_requires_pre_authentication() {
+    assert!(parse_full(&["--network", "testnet", "--dkg-quorum", "2"]).is_err());
+    let cli = parse_full(&[
+        "--network",
+        "testnet",
+        "--validator.url",
+        "http://one:50101,http://two:50101",
+        "--sequencer.internal.url",
+        "http://sequencer:50051",
+        "--dkg-quorum",
+        "2",
+    ])
+    .unwrap();
+    let Command::Full(command) = cli.command else {
+        panic!("expected full node")
+    };
+    assert_eq!(command.dkg_quorum.unwrap().get(), 2);
+}
+
+#[test]
 fn sequencer_batch_prover_is_optional_and_independent_of_the_block_prover() {
     let base = [
         "miden-node",

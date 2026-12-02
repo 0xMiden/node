@@ -27,7 +27,7 @@ use miden_protocol::transaction::{
 };
 use tonic::{Code, Request, Response, Status};
 
-use super::{submit_batch_to_validators, submit_tx_to_validators};
+use super::{ValidatorClients, submit_batch_to_validators, submit_tx_to_validators};
 
 #[derive(Clone, Default)]
 struct Service {
@@ -212,10 +212,11 @@ impl Submission {
         batch: bool,
         quorum: u16,
     ) -> Result<(), Status> {
+        let clients = ValidatorClients::new(clients.to_vec(), 1).unwrap();
         if batch {
-            submit_batch_to_validators(clients, &self.batch, &self.sealed, quorum).await
+            submit_batch_to_validators(&clients, &self.batch, &self.sealed, quorum).await
         } else {
-            submit_tx_to_validators(clients, &self.transaction(0), quorum).await
+            submit_tx_to_validators(&clients, &self.transaction(0), quorum).await
         }
     }
 }
@@ -341,6 +342,33 @@ async fn transaction_quorum_tolerates_an_unavailable_validator_and_still_submits
         first.stop().await;
         second.stop().await;
     }
+}
+
+#[rstest::rstest]
+#[case::single(false)]
+#[case::batch(true)]
+#[tokio::test]
+async fn dkg_quorum_requires_more_acknowledgements_than_the_signing_quorum(#[case] batch: bool) {
+    let submission = Submission::new();
+    let first = Server::new(vec![], None).await;
+    let second = Server::new(vec![], None).await;
+    let third = Server::new(vec![Code::Internal], None).await;
+    let validators = ValidatorClients::new(
+        vec![first.client.clone(), second.client.clone(), third.client.clone()],
+        3,
+    )
+    .unwrap();
+    for expected in [Err(Code::Unavailable), Ok(())] {
+        let result = if batch {
+            submit_batch_to_validators(&validators, &submission.batch, &submission.sealed, 2).await
+        } else {
+            submit_tx_to_validators(&validators, &submission.transaction(0), 2).await
+        };
+        assert_eq!(result.map_err(|err| err.code()), expected);
+    }
+    first.stop().await;
+    second.stop().await;
+    third.stop().await;
 }
 
 #[tokio::test]

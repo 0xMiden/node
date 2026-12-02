@@ -80,6 +80,8 @@ pub struct Sequencer {
     pub proof_writer: ProofWriter,
     /// The addresses of the validator components.
     pub validator_urls: Vec<Url>,
+    /// Storage decryption threshold for transaction admission.
+    pub dkg_quorum: u16,
     /// The request timeout for calls to the validator components.
     pub validator_timeout: Duration,
     /// The address of the block prover component.
@@ -147,6 +149,7 @@ impl Sequencer {
             self.builder_account_id,
             fee_collector_account,
             validators,
+            self.dkg_quorum,
         )
         .await?;
         let api_config = BlockProducerApiConfig {

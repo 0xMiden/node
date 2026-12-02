@@ -38,14 +38,8 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
     let directory = tempfile::tempdir().unwrap();
     let signer = SigningKey::new();
     let genesis = genesis_with_faucet(std::slice::from_ref(&signer), 1);
-    let validator = Validator {
-        signer,
-        genesis: genesis.inner().header().commitment(),
-        encryption_secret: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap(),
-        transactions: Arc::new(Mutex::new(BTreeSet::new())),
-        reject_transaction: Arc::new(AtomicBool::new(true)),
-        unavailable: false,
-    };
+    let validator = Validator::new(signer, genesis.inner().header().commitment());
+    validator.reject_transaction.store(true, Ordering::SeqCst);
     State::bootstrap(genesis, directory.path()).await.unwrap();
     let shutdown = CancellationToken::new();
     let (state, mut writer, mut proof_writer, writer_task) =
@@ -68,6 +62,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
             account_file.clone(),
             validator_urls.clone(),
             Duration::from_secs(30),
+            1,
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE
         ))
         .await
@@ -84,6 +79,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         account_file.clone(),
         validator_urls.clone(),
         Duration::from_secs(30),
+        1,
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     ))
     .await
@@ -103,6 +99,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         account_file,
         validator_urls.clone(),
         Duration::from_secs(30),
+        1,
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     ))
     .await
@@ -120,6 +117,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         replacement.clone(),
         validator_urls,
         Duration::from_secs(30),
+        1,
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
     ))
     .await
@@ -173,6 +171,7 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
             mock_collection_account(),
             urls,
             Duration::from_secs(1),
+            1,
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
         )),
     )
