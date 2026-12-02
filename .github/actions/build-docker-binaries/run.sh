@@ -25,6 +25,7 @@ args=(
 )
 if [[ -n "${RUSTC_WRAPPER:-}" ]]; then
     args+=(
+        --mount "type=bind,src=${ACTION_PATH}/../setup-kache/kache.sh,dst=/run/kache.sh,readonly"
         --mount "type=bind,src=${RUSTC_WRAPPER},dst=/usr/local/bin/kache,readonly"
         --mount "type=bind,src=${RUSTC_WRAPPER%/*}/kache-engine,dst=/usr/local/bin/kache-engine,readonly"
         -e CACHE_WRITABLE -e KACHE_R2_ENDPOINT -e KACHE_S3_ACCESS_KEY -e KACHE_S3_SECRET_KEY
