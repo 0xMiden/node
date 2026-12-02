@@ -92,10 +92,9 @@ impl BlockBuilder {
         shutdown: CancellationToken,
     ) -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(self.block_interval);
-        // We set the interval's missed tick behaviour to burst. This means we'll catch up missed
-        // blocks as fast as possible. In other words, we try our best to keep the desired block
-        // interval on average. The other options would result in at least one skipped block.
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
+        // Skip missed ticks after a stall. Producing a block for each missed tick can push block
+        // timestamps ahead of the validators' clocks.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {

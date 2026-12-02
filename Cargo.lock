@@ -4925,7 +4925,6 @@ dependencies = [
  "miden-testing",
  "miden-tx",
  "miden-tx-batch",
- "rand 0.10.4",
  "reqwest",
  "rstest",
  "serde",
