@@ -87,6 +87,9 @@ const CACHED_MEMPOOL_STATS_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 /// How often a block is created.
 pub const DEFAULT_BLOCK_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Time from the start of block signing to wait for signatures beyond quorum.
+pub const DEFAULT_SIGNATURE_COLLECTION_WINDOW: Duration = Duration::from_millis(500);
+
 /// Maximum delay before pending transactions are selected for a partial batch.
 pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
 

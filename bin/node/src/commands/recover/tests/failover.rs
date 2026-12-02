@@ -292,6 +292,8 @@ async fn replicate(
             state: Arc::clone(&upstream),
             mode: miden_node_rpc::RpcMode::full_node(source_rpc, 0, None, writer, proof_writer),
             ntx_builder: None,
+            transaction_encryption_key_refresh_interval:
+                miden_node_rpc::Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
             grpc_options: GrpcOptions::default(),
             network_tx_auth: None,
         };
@@ -321,6 +323,8 @@ async fn replicate(
                 proof_writer,
             ),
             ntx_builder: None,
+            transaction_encryption_key_refresh_interval:
+                miden_node_rpc::Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
             grpc_options: GrpcOptions::default(),
             network_tx_auth: None,
         };

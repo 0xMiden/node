@@ -332,6 +332,71 @@ body {
     margin-top: 8px;
 }
 
+/* Collapsed list of tokens inside a card, so the card keeps its size for any number of tokens.
+   Amounts wrap only after their decimal point. A table that is still too wide for the card
+   scrolls instead of overflowing it. */
+.token-list {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--color-border-light);
+    overflow-x: auto;
+}
+
+.token-list summary {
+    cursor: pointer;
+    color: var(--color-accent);
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.token-table {
+    width: 100%;
+    margin-top: 8px;
+    border-collapse: collapse;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.token-table th,
+.token-table td {
+    padding: 6px 0 6px 8px;
+    text-align: right;
+    vertical-align: top;
+    font-weight: 500;
+}
+
+.token-table th:first-child {
+    padding-left: 0;
+    text-align: left;
+}
+
+.token-table thead th {
+    color: var(--color-text-secondary);
+}
+
+.token-table tbody th,
+.token-table tbody td {
+    border-top: 1px solid var(--color-border-light);
+}
+
+.token-table td.unhealthy,
+.metric-value.unhealthy {
+    color: var(--color-unhealthy);
+}
+
+.token-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--color-text-primary);
+}
+
+.token-origin {
+    color: var(--color-text-faint);
+    font-size: 11px;
+    font-weight: 400;
+}
+
 
 .service-details {
     margin: 12px 0;

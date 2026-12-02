@@ -197,6 +197,7 @@ if [[ "$SKIP_BOOTSTRAP" != "true" ]]; then
         --timestamp "${MIDEN_GENESIS_TIMESTAMP:-$(date +%s)}"
         --validator.key "$VALIDATOR_1_PUBKEY"
         --validator.key "$VALIDATOR_2_PUBKEY"
+        --validator.quorum "${MIDEN_GENESIS_VALIDATOR_QUORUM:-1}"
     )
     if [[ -n "$ACCOUNTS_CONFIG" ]]; then
         GENESIS_ARGS+=(--accounts-config "$ACCOUNTS_CONFIG")

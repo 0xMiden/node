@@ -125,6 +125,7 @@ const STRING_FIELD_NAMES: &[&str] = &[
     "asset.symbol",
     "batch.interval",
     "block.interval",
+    "block.signature_collection_window",
     "dependency.endpoint",
     "dependency.name",
     "funding_service.listen",

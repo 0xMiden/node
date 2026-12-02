@@ -30,6 +30,7 @@ use tonic::{Request, Status};
 
 pub(crate) use self::error_codes::log_internal_error;
 use self::error_codes::{SyncErrorCode, internal_error};
+use crate::server::api::get_transaction_encryption_key::cache::EncryptionKeyCache;
 use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend};
 
 // VALIDATOR FAN-OUT
@@ -160,6 +161,7 @@ pub struct RpcService {
     network_tx_auth: Option<NetworkTxAuth>,
     genesis_commitment: Option<Word>,
     block_header_cache: LruCache<BlockNumber, BlockHeader>,
+    encryption_key_cache: get_transaction_encryption_key::cache::EncryptionKeyCache,
     upstream_status: status::UpstreamStatusCache,
 }
 
@@ -178,8 +180,18 @@ impl RpcService {
             network_tx_auth,
             genesis_commitment: None,
             block_header_cache: LruCache::new(commitment_cache_capacity),
+            encryption_key_cache: EncryptionKeyCache::default(),
             upstream_status: status::UpstreamStatusCache::default(),
         }
+    }
+
+    pub(super) fn configure_encryption_key_cache(
+        &mut self,
+        interval: std::time::Duration,
+        timeout: std::time::Duration,
+    ) {
+        self.encryption_key_cache =
+            get_transaction_encryption_key::cache::EncryptionKeyCache::new(interval, timeout);
     }
 
     /// Sets the genesis commitment, returning an error if it is already set.

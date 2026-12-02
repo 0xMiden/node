@@ -195,20 +195,21 @@ document.addEventListener("DOMContentLoaded", () => {
     periodicProbeTimer = setInterval(runProbes, PROBE_INTERVAL_MS);
 });
 
-// Keep expanded validator errors open across status refreshes while replacing their contents.
-let expandedValidatorErrors = new Set();
+// Keep expanded sections, such as validator errors and token lists, open across status refreshes
+// while replacing their contents. Each section is identified by its `id`.
+let expandedSections = new Set();
 document.body.addEventListener("htmx:beforeSwap", (e) => {
     if (e.detail?.target?.id === "status-container") {
-        expandedValidatorErrors = new Set(
-            [...e.detail.target.querySelectorAll(".validator-error[open]")].map((el) => el.id),
+        expandedSections = new Set(
+            [...e.detail.target.querySelectorAll("details[id][open]")].map((el) => el.id),
         );
     }
 });
 
 document.body.addEventListener("htmx:afterSwap", (e) => {
     if (e.detail && e.detail.target && e.detail.target.id === "status-container") {
-        for (const el of e.detail.target.querySelectorAll(".validator-error")) {
-            el.open = expandedValidatorErrors.has(el.id);
+        for (const el of e.detail.target.querySelectorAll("details[id]")) {
+            el.open = expandedSections.has(el.id);
         }
         repaintAllFromCache();
         // Re-run a probe for any newly added target that we haven't seen before.

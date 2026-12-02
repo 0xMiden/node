@@ -6,16 +6,19 @@ use miden_protocol::account::{
     Account,
     AccountCode,
     AccountId,
+    AccountStorage,
     PartialAccount,
     PartialStorage,
     StorageMapKey,
     StorageMapWitness,
+    StorageSlot,
     StorageSlotType,
 };
 use miden_protocol::asset::PartialVault;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::transaction::AccountInputs;
+use miden_standards::account::faucets::FungibleFaucet;
 
 use super::RpcClient;
 use crate::DecodeMessageExt;
@@ -108,6 +111,25 @@ impl ForeignAccount {
     /// Returns the partial account and its account-tree witness.
     pub fn inputs(&self) -> &AccountInputs {
         &self.0
+    }
+
+    /// Reads token metadata from a fungible faucet's value slots without loading its storage maps.
+    pub fn fungible_faucet_metadata(&self) -> Result<FungibleFaucet> {
+        let faucet = self.0.account();
+        anyhow::ensure!(
+            faucet.code_interface().contains(FungibleFaucet::code().procedure_roots()),
+            "the account does not implement the fungible faucet interface",
+        );
+        let storage = AccountStorage::new(
+            faucet
+                .storage()
+                .header()
+                .slots()
+                .filter(|slot| slot.slot_type() == StorageSlotType::Value)
+                .map(|slot| StorageSlot::with_value(slot.name().clone(), slot.value()))
+                .collect(),
+        )?;
+        Ok(FungibleFaucet::try_from(&storage)?)
     }
 
     /// Fetches a proof for one storage key, authenticated against the loaded account state.

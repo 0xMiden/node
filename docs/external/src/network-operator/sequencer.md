@@ -282,4 +282,10 @@ available when planning failover: losing it requires completing proofs before de
 | `--batch-prover.url`                 | Optional remote batch prover URL; defaults to local proving.              |
 | `--block.interval`                   | Block production interval.                                                |
 
+Set `--block.signature-collection-window` (or `MIDEN_NODE_BLOCK_SIGNATURE_COLLECTION_WINDOW`) to control how long the
+sequencer waits for extra signatures. The window starts when signing requests go out and defaults to 500 ms. The
+sequencer commits sooner if all requests finish and quorum is met. If the window closes before quorum, it keeps waiting
+for the required signatures up to `--validator.timeout` (5 s by default). Set the window to `0ms` to commit as soon as
+quorum is reached.
+
 Use `miden-node sequencer --help` for the complete current option list.
