@@ -118,6 +118,7 @@ impl SequencerCommand {
             batch_prover_url: self.block_producer.batch_prover.url,
             batch_interval: self.block_producer.batch.interval,
             block_interval: self.block_producer.block.interval,
+            signature_collection_window: self.block_producer.block.signature_collection_window,
             max_txs_per_batch: self.block_producer.batch.max_txs,
             max_batches_per_block: self.block_producer.block.max_batches,
             max_concurrent_proofs: self.block_producer.block.max_concurrent_proofs,
@@ -152,12 +153,7 @@ impl SequencerCommand {
             let admin_api = server.serve(allowlist, funding, validator_config, shutdown.clone());
             tasks.spawn("sequencer admin API", admin_api);
         }
-        for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
-            tasks.spawn_infallible(
-                format!("validator {index} connection monitor"),
-                validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-            );
-        }
+        spawn_validator_monitors(&mut tasks, validator_monitors, &shutdown);
         tasks.spawn_infallible(
             "ntx-builder connection monitor",
             ntx_builder_monitor.monitor::<NtxBuilderClient>("ntx-builder", shutdown.clone()),
@@ -228,6 +224,9 @@ impl SequencerCommand {
             ntx_builder.endpoint = format_endpoint(&self.external_services.ntx_builder_url),
             block.interval =
                 humantime::Duration::from(self.block_producer.block.interval).to_string(),
+            block.signature_collection_window =
+                humantime::Duration::from(self.block_producer.block.signature_collection_window)
+                    .to_string(),
             batch.interval =
                 humantime::Duration::from(self.block_producer.batch.interval).to_string(),
             db.sqlite.connection_pool_size = self.store.sqlite.connection_pool_size.get()
@@ -416,12 +415,7 @@ impl FullNodeCommand {
         let mut tasks = Tasks::new();
         tasks.spawn("RPC server", rpc.serve(shutdown.clone()));
         tasks.spawn("store block writer", join_store_writer(writer_task));
-        for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
-            tasks.spawn_infallible(
-                format!("validator {index} connection monitor"),
-                validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
-            );
-        }
+        spawn_validator_monitors(&mut tasks, validator_monitors, &shutdown);
         if let Some(sequencer_monitor) = sequencer_monitor {
             tasks.spawn_infallible(
                 "sequencer connection monitor",
@@ -560,6 +554,19 @@ fn remote_prover_monitor(
                 .with_otel_context_injection())
         })
         .transpose()
+}
+
+fn spawn_validator_monitors(
+    tasks: &mut Tasks,
+    validator_monitors: Vec<Builder<WantsConnection>>,
+    shutdown: &CancellationToken,
+) {
+    for (index, validator_monitor) in validator_monitors.into_iter().enumerate() {
+        tasks.spawn_infallible(
+            format!("validator {index} connection monitor"),
+            validator_monitor.monitor::<ValidatorClient>("validator", shutdown.clone()),
+        );
+    }
 }
 
 fn spawn_prover_monitor(

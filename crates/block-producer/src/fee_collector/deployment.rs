@@ -59,7 +59,8 @@ pub async fn deploy_fee_collector(
     deployment.validate(&validators).await?;
     let batch = deployment.prove_batch().await?;
     let block_number =
-        commit_deployment(state, &validators, batch, block_writer, proof_writer).await?;
+        commit_deployment(state, &validators, batch, block_writer, proof_writer, validator_timeout)
+            .await?;
     info!("Deployed batch builder collection account", block.number = block_number);
     Ok(())
 }
@@ -153,6 +154,7 @@ async fn commit_deployment(
     batch: ProvenBatch,
     block_writer: &mut BlockWriter,
     proof_writer: &mut ProofWriter,
+    validator_timeout: Duration,
 ) -> anyhow::Result<BlockNumber> {
     let block_number = batch.reference_block_num().child();
     let block = BlockBuilder::prepare_block(
@@ -163,6 +165,7 @@ async fn commit_deployment(
             batches: vec![Arc::new(batch)],
         },
         None,
+        validator_timeout,
     )
     .await?;
     let proof = BlockProver::local()

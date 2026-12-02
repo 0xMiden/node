@@ -8,6 +8,7 @@ use miden_node_block_producer::{
     DEFAULT_MAX_BATCHES_PER_BLOCK,
     DEFAULT_MAX_CONCURRENT_PROOFS,
     DEFAULT_MAX_TXS_PER_BATCH,
+    DEFAULT_SIGNATURE_COLLECTION_WINDOW,
 };
 use miden_node_utils::clap::duration_to_human_readable_string;
 use miden_protocol::account::AccountId;
@@ -100,6 +101,8 @@ mod tests {
             },
             block: BlockOptions {
                 interval: DEFAULT_BLOCK_INTERVAL,
+                signature_collection_window:
+                    miden_node_block_producer::DEFAULT_SIGNATURE_COLLECTION_WINDOW,
                 max_batches: NonZeroUsize::new(max_batches).unwrap(),
                 max_concurrent_proofs: miden_node_block_producer::DEFAULT_MAX_CONCURRENT_PROOFS,
             },
@@ -220,6 +223,18 @@ pub struct BlockOptions {
         help_heading = super::section::BLOCK_PRODUCTION_HELP_HEADING
     )]
     pub interval: Duration,
+
+    /// Time from the start of signing to collect extra signatures. If quorum is still missing, the
+    /// sequencer keeps waiting up to the validator timeout.
+    #[arg(
+        long = "block.signature-collection-window",
+        env = "MIDEN_NODE_BLOCK_SIGNATURE_COLLECTION_WINDOW",
+        default_value = duration_to_human_readable_string(DEFAULT_SIGNATURE_COLLECTION_WINDOW),
+        value_parser = humantime::parse_duration,
+        value_name = "DURATION",
+        help_heading = super::section::BLOCK_PRODUCTION_HELP_HEADING
+    )]
+    pub signature_collection_window: Duration,
 
     /// Maximum number of batches per block.
     #[arg(

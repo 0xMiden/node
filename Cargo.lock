@@ -4793,6 +4793,7 @@ dependencies = [
  "pretty_assertions",
  "rand 0.10.4",
  "rand_chacha 0.10.0",
+ "rstest",
  "serial_test",
  "tempfile",
  "thiserror 2.0.21",
