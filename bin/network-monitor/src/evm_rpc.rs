@@ -1,0 +1,63 @@
+//! Read-only JSON-RPC client for EVM chains.
+//!
+//! The client reads contract state at the latest block with `eth_call`. Public errors omit the
+//! endpoint URL and provider response text because either can contain a provider API key.
+
+use std::time::Duration;
+
+use alloy_primitives::Address;
+use alloy_sol_types::SolCall;
+use anyhow::{Context, Result};
+use reqwest::Client;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::http_client::json_rpc;
+
+/// Sends read-only requests to an EVM JSON-RPC endpoint.
+pub struct EvmRpcClient {
+    http: Client,
+    url: Url,
+    timeout: Duration,
+}
+
+impl EvmRpcClient {
+    pub fn new(url: Url, timeout: Duration) -> Self {
+        Self { http: Client::new(), url, timeout }
+    }
+
+    /// Returns the chain ID of the endpoint.
+    pub async fn chain_id(&self) -> Result<u64> {
+        let chain_id = self.request("eth_chainId", json!([])).await?;
+        parse_quantity(&chain_id).context("failed to read the chain ID")
+    }
+
+    /// Calls a view function of the contract at `to`.
+    pub async fn call<C: SolCall>(&self, to: Address, call: &C) -> Result<C::Return> {
+        let data = format!("0x{}", hex::encode(call.abi_encode()));
+        let result = self
+            .request("eth_call", json!([{ "to": to.to_string(), "data": data }, "latest"]))
+            .await?;
+        let bytes = parse_data(&result)?;
+        anyhow::ensure!(!bytes.is_empty(), "the call returned no data; is {to} a contract?");
+        C::abi_decode_returns(&bytes)
+            .map_err(|_| anyhow::anyhow!("failed to decode the call result"))
+    }
+
+    /// Sends a JSON-RPC request and returns its string result.
+    async fn request(&self, method: &str, params: Value) -> Result<String> {
+        json_rpc(self.http.post(self.url.clone()).timeout(self.timeout), method, params).await
+    }
+}
+
+/// Decodes a `0x`-prefixed hex data string.
+pub fn parse_data(value: &str) -> Result<Vec<u8>> {
+    let hex = value.strip_prefix("0x").context("the call result is not 0x-prefixed")?;
+    hex::decode(hex).map_err(|_| anyhow::anyhow!("the call result is not valid hex"))
+}
+
+/// Decodes a `0x`-prefixed hex quantity.
+fn parse_quantity(value: &str) -> Result<u64> {
+    let hex = value.strip_prefix("0x").context("the quantity is not 0x-prefixed")?;
+    u64::from_str_radix(hex, 16).context("the quantity is not a valid hex number")
+}

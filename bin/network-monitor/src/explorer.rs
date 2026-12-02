@@ -9,6 +9,7 @@ use reqwest::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
+use crate::http_client::{decode_json, read_body};
 use crate::service::Service;
 use crate::status::{ExplorerStatusDetails, ServiceDetails, ServiceStatus};
 
@@ -87,19 +88,13 @@ impl Service for ExplorerService {
 
     #[instrument(name = "check_status")]
     async fn check(&mut self) -> ServiceStatus {
-        let resp = self
+        let request = self
             .client
             .post(self.url.clone())
             .json(&NETWORK_OVERVIEW_REQUEST)
-            .timeout(self.request_timeout)
-            .send()
-            .await;
-
-        let body = match resp {
-            Ok(resp) => match resp.text().await {
-                Ok(body) => body,
-                Err(e) => return ServiceStatus::error(self.name(), e),
-            },
+            .timeout(self.request_timeout);
+        let body = match read_body(request).await {
+            Ok(body) => body,
             Err(e) => return ServiceStatus::error(self.name(), e),
         };
 
@@ -107,20 +102,15 @@ impl Service for ExplorerService {
             Ok(details) => {
                 ServiceStatus::healthy(self.name(), ServiceDetails::ExplorerStatus(details))
             },
-            Err(e) => ServiceStatus::error(self.name(), e),
+            Err(e) => ServiceStatus::error(self.name(), format!("{e:#}")),
         }
     }
 }
 
 /// Deserialize the GraphQL response and project it onto [`ExplorerStatusDetails`].
-///
-/// Uses [`serde_path_to_error`] so that failures point at the specific JSON path that no longer
-/// matches the expected shape (e.g. `data.overviewStats.total_count_transactions`). The structs
-/// use `#[serde(deny_unknown_fields)]` so that unexpected additions surface in the same way.
 fn parse_response(body: &str) -> anyhow::Result<ExplorerStatusDetails> {
-    let mut de = serde_json::Deserializer::from_str(body);
-    let response: GraphqlResponse<NetworkOverviewData> = serde_path_to_error::deserialize(&mut de)
-        .with_context(|| format!("failed to parse explorer response: {body}"))?;
+    let response: GraphqlResponse<NetworkOverviewData> =
+        decode_json(body).context("failed to parse explorer response")?;
 
     let block = response
         .data
@@ -251,29 +241,16 @@ mod tests {
         assert_eq!(details.proof_commitment, "0xc2014763");
     }
 
-    #[test]
-    fn missing_field_error_includes_path() {
-        let body = sample_response().replace("total_count_transactions", "txn_count");
+    #[rstest::rstest]
+    #[case::missing_field(r#""total_count_transactions": "241820","#, "")]
+    #[case::unknown_field("total_count_transactions", "secret-provider-key")]
+    #[case::invalid_amount("241820", "secret-provider-key")]
+    fn invalid_overview_reports_omit_upstream_text(#[case] from: &str, #[case] to: &str) {
+        let body = sample_response().replace(from, to);
         let err = parse_response(&body).unwrap_err();
         let msg = format!("{err:#}");
-        assert!(
-            msg.contains("data.overviewStats"),
-            "error should locate the failing path, got: {msg}",
-        );
-    }
-
-    #[test]
-    fn unknown_field_is_rejected() {
-        let body = sample_response().replace(
-            "\"total_count_transactions\": \"241820\",",
-            "\"total_count_transactions\": \"241820\", \"unexpected_field\": 1,",
-        );
-        let err = parse_response(&body).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("unexpected_field"),
-            "error should name the unknown field, got: {msg}",
-        );
+        assert!(msg.contains("failed to parse explorer response"));
+        assert!(!msg.contains("secret-provider-key"));
     }
 
     #[test]
@@ -292,16 +269,5 @@ mod tests {
         let err = parse_response(body).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("no blocks"), "got: {msg}");
-    }
-
-    #[test]
-    fn non_numeric_string_is_rejected() {
-        let body = sample_response().replace("\"241820\"", "\"not-a-number\"");
-        let err = parse_response(&body).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("total_count_transactions"),
-            "error should point at the failing field, got: {msg}",
-        );
     }
 }

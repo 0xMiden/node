@@ -13,6 +13,7 @@ use tokio::sync::watch::Receiver;
 use tokio::sync::{Mutex, watch};
 
 use crate::agglayer::AgglayerService;
+use crate::agglayer_tokens::AgglayerTokensService;
 use crate::config::MonitorConfig;
 use crate::counter::{CounterTrackingService, IncrementService, LatencyState};
 use crate::deploy::{
@@ -151,6 +152,21 @@ impl Tasks {
             config.request_timeout,
             config.grpc.max_decoding_message_size.get(),
         );
+        self.spawn_service(svc)
+    }
+
+    /// Spawn the Agglayer tokens checker task.
+    pub fn spawn_agglayer_tokens_checker(
+        &mut self,
+        config: &MonitorConfig,
+    ) -> Receiver<ServiceStatus> {
+        let bridge_account_id =
+            config.agglayer_bridge_account_id.expect("Agglayer bridge account ID exists");
+        let balance_rpc_url = config
+            .agglayer_balance_rpc_url
+            .clone()
+            .expect("Agglayer balance RPC URL exists");
+        let svc = AgglayerTokensService::new(config, bridge_account_id, balance_rpc_url);
         self.spawn_service(svc)
     }
 

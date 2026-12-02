@@ -62,6 +62,7 @@ miden-node-tracing-macro    = { path = "crates/tracing-macro", version = "0.18.3
 miden-node-utils            = { path = "crates/utils", version = "0.18.3" }
 
 # miden-protocol dependencies. These should be updated in sync.
+miden-agglayer     = { version = "0.19.0" }
 miden-block-prover = { version = "0.19.0" }
 miden-objects      = { version = "0.19.0" }
 miden-protobuf     = { version = "0.19.0" }
