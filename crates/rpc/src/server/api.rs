@@ -8,15 +8,16 @@ use miden_node_proto::clients::NtxBuilderClient;
 use miden_node_proto::domain::block::InvalidBlockRange;
 use miden_node_proto::generated::miden::node::v1::MempoolStats as ProtoMempoolStats;
 use miden_node_proto::generated::{self as proto};
+use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadTransaction;
 use miden_node_store::state::State;
-use miden_node_store::{DatabaseError, GetBlockHeaderError};
 use miden_node_tracing::{debug, instrument, warn};
 use miden_node_utils::limiter::QueryParamLimiter;
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::crypto::merkle::mmr::MmrError;
 use miden_protocol::protocol_config::ProtocolConfig;
 use tokio::sync::Semaphore;
 use tonic::metadata::MetadataMap;
@@ -307,6 +308,15 @@ pub(crate) struct SequencerInternalService {
 
 // HELPERS
 // ================================================================================================
+
+/// An error from reading a block header together with its inclusion proof.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GetBlockHeaderError {
+    #[error("database error")]
+    DatabaseError(#[from] DatabaseError),
+    #[error("error retrieving the merkle proof for the block")]
+    MmrError(#[from] MmrError),
+}
 
 fn get_block_header_error_to_status(err: GetBlockHeaderError) -> Status {
     match err {

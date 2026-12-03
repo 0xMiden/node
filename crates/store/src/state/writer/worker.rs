@@ -40,8 +40,8 @@ use crate::db::{Db, NoteRecord};
 use crate::errors::{ApplyBlockError, InvalidBlockError};
 use crate::state::block_lifecycle::{BlockLifecycle, lifecycle_events_enabled};
 use crate::state::loader::TreeStorage;
+use crate::state::snapshot::{PublishedGenerations, StateSnapshot};
 use crate::state::snapshots::EvictedSnapshots;
-use crate::state::view::{PublishedGenerations, StateSnapshot};
 use crate::state::{BlockCache, BlockNotification, RecentSnapshots};
 
 // WRITE WORKER
@@ -962,11 +962,9 @@ mod tests {
         assert_eq!(*pending.lock().await, None);
         assert_eq!(
             state
-                .view()
-                .get_block_header(None, false)
+                .read(|view| view.tx.select_block_header(view.snapshot.block_num))
                 .await
                 .unwrap()
-                .0
                 .unwrap()
                 .validator_config()
                 .quorum(),
@@ -1040,10 +1038,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn writer_records_reactivations_and_scopes_history() {
+    async fn writer_records_protocol_config_reactivations() {
         let (_temp_dir, state, mut writer, writer_task, first) = start_store().await;
         let second = alternate_protocol_config();
-        let pinned = state.view();
         for (config, supplied) in [
             (&first, false),
             (&second, true),
@@ -1054,23 +1051,17 @@ mod tests {
             let block = empty_block(&state, config).await;
             writer.apply_block(block, supplied.then(|| config.clone())).await.unwrap();
         }
-        assert_eq!(
-            pinned.get_protocol_config_commitment_at(0.into()).await.unwrap(),
-            Some(first.to_commitment())
-        );
-        assert!(matches!(
-            pinned.get_protocol_config_commitment_at(1.into()).await,
-            Err(DatabaseError::RangeBeyondTip(_))
-        ));
-        let view = state.view();
-        for (height, config) in
-            [(0, &first), (1, &first), (2, &second), (3, &second), (4, &first), (5, &second)]
-        {
-            assert_eq!(
-                view.get_protocol_config_commitment_at(height.into()).await.unwrap(),
-                Some(config.to_commitment())
-            );
-        }
+        let active = state
+            .read(|view| {
+                (0..=5)
+                    .map(|height| view.tx.select_protocol_config_commitment_at(height.into()))
+                    .collect::<Result<Vec<_>, DatabaseError>>()
+            })
+            .await
+            .unwrap();
+        let expected = [&first, &first, &second, &second, &first, &second]
+            .map(|config| Some(config.to_commitment()));
+        assert_eq!(active, expected);
         let activations: Vec<i64> = state
             .db
             .writer()
@@ -1084,8 +1075,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(activations, vec![0, 2, 4, 5]);
-        drop(view);
-        drop(pinned);
         writer.stop(writer_task).await;
     }
 

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use miden_node_db::sqlite::{InList, ReadTx, Row};
+use miden_node_db::sqlite::{InList, Row};
 use miden_node_utils::limiter::{
     MAX_RESPONSE_PAYLOAD_BYTES,
     QueryParamAccountIdLimit,
@@ -23,7 +23,6 @@ use miden_protocol::transaction::{
 use super::ReadTransaction;
 use crate::db::TransactionRecord;
 use crate::db::pagination::Page;
-use crate::db::queries::{select_note_ids_by_nullifier, select_note_sync_records};
 use crate::errors::DatabaseError;
 
 const SQL_FIRST_CHUNK: &str = include_str!("select_transactions_records_chunk.sql");
@@ -138,7 +137,7 @@ impl ReadTransaction<'_> {
         let Some(truncation_block) = truncated_at_block else {
             // Every matching transaction in the range fit within the payload cap.
             return Ok(Page {
-                items: with_output_note_proofs(self.inner, transactions)?,
+                items: with_output_note_proofs(self, transactions)?,
                 next: None,
             });
         };
@@ -162,7 +161,7 @@ impl ReadTransaction<'_> {
         }
 
         Ok(Page {
-            items: with_output_note_proofs(self.inner, transactions)?,
+            items: with_output_note_proofs(self, transactions)?,
             next: Some(truncation_block),
         })
     }
@@ -188,7 +187,7 @@ fn transaction_row_from_row(row: &Row<'_>) -> Result<TransactionRow, miden_node_
 /// Builds the transaction records, with the committed output notes and the consumed note references
 /// of each transaction.
 fn with_output_note_proofs(
-    tx: &ReadTx<'_>,
+    tx: &ReadTransaction<'_>,
     raw_transactions: Vec<TransactionRow>,
 ) -> Result<Vec<TransactionRecord>, DatabaseError> {
     // Pre-deserialize output notes to collect IDs for the batch lookup.
@@ -202,7 +201,7 @@ fn with_output_note_proofs(
 
     let mut output_notes_by_id = BTreeMap::new();
     for chunk in all_note_ids.chunks(QueryParamNoteCommitmentLimit::LIMIT) {
-        output_notes_by_id.extend(select_note_sync_records(tx, chunk)?);
+        output_notes_by_id.extend(tx.select_note_sync_records(chunk)?);
     }
 
     // Deserialize each transaction's input notes once and reuse them below. Authenticated inputs
@@ -224,7 +223,7 @@ fn with_output_note_proofs(
 
     let mut note_ids_by_nullifier = BTreeMap::new();
     for chunk in authenticated_nullifiers.chunks(QueryParamNoteCommitmentLimit::LIMIT) {
-        note_ids_by_nullifier.extend(select_note_ids_by_nullifier(tx, chunk)?);
+        note_ids_by_nullifier.extend(tx.select_note_ids_by_nullifier(chunk)?);
     }
 
     // Assemble the final records.

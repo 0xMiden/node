@@ -28,7 +28,7 @@ use crate::db::{NoteRecord, NoteSyncRecord};
 
 /// Maps a row that selects `committed_at, batch_index, note_index, note_id, note_type, sender, tag,
 /// attachment, inclusion_path` to a [`NoteSyncRecord`].
-pub(super) fn note_sync_record_from_row(row: &Row<'_>) -> Result<NoteSyncRecord, DatabaseError> {
+pub(crate) fn note_sync_record_from_row(row: &Row<'_>) -> Result<NoteSyncRecord, DatabaseError> {
     let (metadata, attachments) = note_metadata_from_row(row, 4)?;
 
     Ok(NoteSyncRecord {

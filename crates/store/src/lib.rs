@@ -48,22 +48,13 @@ pub use errors::{
     ApplyBlockError,
     ApplyBlockWithProvingInputsError,
     DatabaseError,
-    GetBlockHeaderError,
     NoteSyncError,
     RangeBelowRetention,
     RangeBeyondTip,
     StateSyncError,
 };
 pub use genesis::GenesisState;
-pub use state::{
-    BlockWriter,
-    LoadedState,
-    ProofWriter,
-    ScopedBlockNum,
-    State,
-    StateView,
-    WriterTask,
-};
+pub use state::{BlockWriter, LoadedState, ProofWriter, State, WriterTask};
 
 /// Returns the store crate version.
 pub fn version() -> &'static str {

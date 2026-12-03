@@ -345,11 +345,9 @@ async fn cancellation_waits_for_a_block_write_and_observes_its_commit() {
         // attributed to a blocked chain-tip query.
         assert_eq!(
             state
-                .view()
-                .get_block_header(None, false)
+                .read(|view| view.tx.select_block_header(view.snapshot.block_num))
                 .await
                 .unwrap()
-                .0
                 .unwrap()
                 .validator_config()
                 .quorum(),

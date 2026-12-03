@@ -145,7 +145,7 @@ mod tests {
 
     #[test]
     fn pruning_follows_cached_generations_and_readers_after_eviction() {
-        use crate::state::view::PublishedGenerations;
+        use crate::state::snapshot::PublishedGenerations;
 
         let initial = Arc::new(0);
         let mut published = PublishedGenerations::new();

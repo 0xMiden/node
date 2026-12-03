@@ -67,19 +67,11 @@ pub(crate) use insert_block_header::insert_block_header;
 mod select_all_block_header_commitments;
 pub(crate) use select_all_block_header_commitments::select_all_block_header_commitments;
 
-mod select_chain_tip;
-pub(crate) use select_chain_tip::select_chain_tip;
-
-pub(crate) use crate::read::select_block_header;
-
 // PROTOCOL CONFIG QUERIES
 // =================================================================================================
 
 mod insert_protocol_config;
 pub(crate) use insert_protocol_config::insert_protocol_config;
-
-mod select_protocol_config_by_commitment;
-pub(crate) use select_protocol_config_by_commitment::select_protocol_config_by_commitment;
 
 // NOTE QUERIES
 // =================================================================================================
@@ -91,15 +83,6 @@ mod insert_notes;
 pub(crate) use insert_notes::insert_notes;
 
 pub(crate) mod note_row;
-
-mod select_notes_since_block_by_tag;
-pub(crate) use select_notes_since_block_by_tag::select_notes_since_block_by_tag;
-
-mod select_note_ids_by_nullifier;
-pub(crate) use select_note_ids_by_nullifier::select_note_ids_by_nullifier;
-
-mod select_note_sync_records;
-pub(crate) use select_note_sync_records::select_note_sync_records;
 
 // NULLIFIER QUERIES
 // =================================================================================================

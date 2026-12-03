@@ -144,13 +144,17 @@ async fn cancel(
 }
 
 async fn chain_tip(admin: &ValidatorConfigState) -> Result<BlockHeader, ApiError> {
-    let (header, _) = admin.state.view().get_block_header(None, false).await.map_err(|cause| {
-        error!(&cause, "sequencer admin chain tip query failed");
-        ApiError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "failed to read the chain tip".into(),
-        }
-    })?;
+    let header = admin
+        .state
+        .read(|view| view.tx.select_block_header(view.snapshot.block_num))
+        .await
+        .map_err(|cause| {
+            error!(&cause, "sequencer admin chain tip query failed");
+            ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: "failed to read the chain tip".into(),
+            }
+        })?;
     header.ok_or_else(|| ApiError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "sequencer database has no chain tip".into(),

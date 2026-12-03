@@ -476,10 +476,7 @@ async fn recover_forest(
         if let miden_protocol::account::AccountUpdateDetails::Public(_) = update.details() {
             let id = update.account_id();
             let (account, storage) = db
-                .select_account_header_with_storage_header_at_block(
-                    id,
-                    super::ScopedBlockNum::new(height),
-                )
+                .select_account_header_with_storage_header_at_block(id, height)
                 .await?
                 .ok_or_else(|| BlockRecovery(format!("missing account {id} at block {height}")))?;
             if verify_account_state_forest_record(forest, id, account.vault_root(), &storage)
@@ -520,10 +517,7 @@ async fn replay_forest(
         .map_err(|e| BlockRecovery(e.to_string()))?;
     for (&id, roots) in &update.account_states {
         let (account, storage) = db
-            .select_account_header_with_storage_header_at_block(
-                id,
-                super::ScopedBlockNum::new(height),
-            )
+            .select_account_header_with_storage_header_at_block(id, height)
             .await?
             .ok_or_else(|| BlockRecovery(format!("missing account {id} at block {height}")))?;
         if roots.vault_root != account.vault_root()

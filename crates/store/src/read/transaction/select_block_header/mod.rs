@@ -1,4 +1,3 @@
-use miden_node_db::sqlite::ReadTx;
 use miden_protocol::block::{BlockHeader, BlockNumber};
 
 use super::ReadTransaction;
@@ -14,16 +13,8 @@ impl ReadTransaction<'_> {
         &self,
         block_num: BlockNumber,
     ) -> Result<Option<BlockHeader>, DatabaseError> {
-        select_block_header(self.inner, block_num)
+        Ok(self.inner.query(SQL, &[&block_num], |row| row.get(0))?.into_iter().next())
     }
-}
-
-/// Reads an explicit block header for transaction methods and legacy database callers.
-pub(crate) fn select_block_header(
-    tx: &ReadTx<'_>,
-    block_num: BlockNumber,
-) -> Result<Option<BlockHeader>, DatabaseError> {
-    Ok(tx.query(SQL, &[&block_num], |row| row.get(0))?.into_iter().next())
 }
 
 #[cfg(test)]

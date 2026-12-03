@@ -925,14 +925,10 @@ async fn recovery_stops_at_common_parent_even_when_only_the_longer_fork_has_inpu
         for block in [&left, &right] {
             assert!(error.contains(&block.header().commitment().to_string()), "{error}");
         }
-        assert_eq!(state.committed_tip(), common.header().block_num());
+        let tip = state.committed_tip();
+        assert_eq!(tip, common.header().block_num());
         assert_eq!(
-            state
-                .view()
-                .get_block_header(Some(state.committed_tip()), false)
-                .await?
-                .0
-                .as_ref(),
+            state.read(move |view| view.tx.select_block_header(tip)).await?.as_ref(),
             Some(common.header())
         );
         assert!(state.load_proving_inputs(2.into()).await?.is_none());

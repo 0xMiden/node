@@ -5,7 +5,6 @@ mod snapshot;
 mod transaction;
 
 pub use snapshot::StateSnapshot;
-pub(crate) use transaction::select_block_header;
 #[cfg(test)]
 pub(crate) use transaction::{NOTE_SYNC_BLOCK_OVERHEAD_BYTES, NOTE_SYNC_RECORD_BYTES};
 pub use transaction::{ReadTransaction, StorageMapValue};
