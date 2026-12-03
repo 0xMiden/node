@@ -4,9 +4,8 @@
 //! each faucet, and, for tokens that come from L1, the balance the bridge contract on L1 holds of
 //! the token.
 //!
-//! On an apparent deficit, the monitor rechecks the faucet supply at the latest Miden tip. A
-//! withdrawal can burn tokens after the registry snapshot and release them on L1 before the
-//! balance is read.
+//! A deposit or withdrawal can change either amount between reads. On an apparent deficit, the
+//! monitor reads the supply at the latest Miden tip and the L1 bridge balance once more.
 
 mod l1_bridge;
 mod network_names;
@@ -196,9 +195,13 @@ impl Service for AgglayerTokensService {
             } else {
                 None
             };
-            let faucet_id = token.faucet_id;
             let mut read = TokenRead { token, supply, l1_balance };
-            read.confirm_deficit(self.latest_supply(faucet_id, registry.block_num)).await;
+            read.confirm_deficit(async |token| {
+                let supply = self.latest_supply(token.faucet_id, registry.block_num).await;
+                let balance = self.l1_bridge.balance(token.origin_token_address, token.scale).await;
+                (supply, balance)
+            })
+            .await;
             reads.push(read);
         }
         let chain_id = self.l1_bridge.chain_id().await.map_err(|err| error_chain(&err));
@@ -216,19 +219,20 @@ struct TokenRead {
 }
 
 impl TokenRead {
-    /// Replaces a possibly stale supply with the confirmation read before publishing the
-    /// comparison.
+    /// Rechecks both amounts once when the initial supply exceeds the L1 balance.
     async fn confirm_deficit(
         &mut self,
-        latest_supply: impl Future<Output = Result<AgglayerTokenSupply>>,
+        reread: impl AsyncFnOnce(&RegisteredToken) -> (Result<AgglayerTokenSupply>, Result<u128>),
     ) {
         if let (Ok(supply), Some(Ok(balance))) = (&self.supply, &self.l1_balance)
             && u128::from(supply.amount) > *balance
         {
-            self.supply = latest_supply
-                .await
+            let (supply, balance) = reread(&self.token).await;
+            self.supply = supply
                 .context("failed to confirm faucet supply")
                 .map_err(|err| error_chain(&err));
+            self.l1_balance =
+                Some(balance.context("failed to confirm balance").map_err(|err| error_chain(&err)));
         }
     }
 }
@@ -408,18 +412,21 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::withdrawal(900, None)]
+    #[case::withdrawal(900, 1_000, None)]
+    #[case::deposit_during_confirmation(1_200, 1_200, None)]
     #[case::still_in_deficit(
         1_001,
-        Some("the ETH supply of 1001 base units exceeds the L1 bridge balance of 1000 base units")
+        990,
+        Some("the ETH supply of 1001 base units exceeds the L1 bridge balance of 990 base units")
     )]
     #[tokio::test]
-    async fn apparent_deficit_uses_the_confirmed_supply(
+    async fn apparent_deficit_uses_both_confirmed_amounts(
         #[case] current: u64,
+        #[case] balance: u128,
         #[case] expected_error: Option<&str>,
     ) {
         let mut read = from_l1(Ok(supply(1_100)), Ok(1_000));
-        read.confirm_deficit(async { Ok(supply(current)) }).await;
+        read.confirm_deficit(async |_| (Ok(supply(current)), Ok(balance))).await;
         let status = status(Ok(1), vec![read]);
         assert_eq!(status.error.as_deref(), expected_error);
         assert_eq!(
@@ -431,26 +438,42 @@ mod tests {
             }
         );
         assert_eq!(tokens(&status)[0].supply, Some(supply(current)));
+        assert_eq!(tokens(&status)[0].l1_balance, Some(balance));
     }
 
     #[tokio::test]
     async fn covered_supply_needs_no_confirmation() {
         let mut read = from_l1(Ok(supply(1_000)), Ok(1_000));
-        read.confirm_deficit(async { panic!("unexpected supply lookup") }).await;
+        read.confirm_deficit(async |_| panic!("unexpected confirmation")).await;
         assert_eq!(status(Ok(1), vec![read]).status, Status::Healthy);
     }
 
     #[tokio::test]
-    async fn failed_confirmation_reports_a_read_failure() {
+    async fn failed_supply_confirmation_reports_a_read_failure() {
         let mut read = from_l1(Ok(supply(1_100)), Ok(1_000));
-        read.confirm_deficit(async { anyhow::bail!("offline") }).await;
+        read.confirm_deficit(async |_| (Err(anyhow::anyhow!("offline")), Ok(950))).await;
         let status = status(Ok(1), vec![read]);
         assert_eq!(status.status, Status::Unhealthy);
         let err = status.error.as_deref().unwrap();
         assert!(err.contains("failed to confirm faucet supply: offline"));
         assert!(!err.contains("exceeds"));
         assert_eq!(tokens(&status)[0].supply, None);
-        assert_eq!(tokens(&status)[0].l1_balance, Some(1_000));
+        assert_eq!(tokens(&status)[0].l1_balance, Some(950));
+    }
+
+    #[tokio::test]
+    async fn failed_balance_confirmation_reports_a_read_failure() {
+        let mut read = from_l1(Ok(supply(1_100)), Ok(1_000));
+        read.confirm_deficit(async |_| (Ok(supply(1_200)), Err(anyhow::anyhow!("offline"))))
+            .await;
+        let status = status(Ok(1), vec![read]);
+        assert_eq!(status.status, Status::Unhealthy);
+        assert_eq!(
+            status.error.as_deref(),
+            Some("ETH: L1 bridge: failed to confirm balance: offline")
+        );
+        assert_eq!(tokens(&status)[0].supply, Some(supply(1_200)));
+        assert_eq!(tokens(&status)[0].l1_balance, None);
     }
 
     #[test]
