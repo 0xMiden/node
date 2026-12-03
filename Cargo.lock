@@ -4954,6 +4954,7 @@ dependencies = [
  "rand 0.10.4",
  "rand_chacha 0.10.0",
  "rayon",
+ "rstest",
  "rusqlite",
  "serde",
  "sha2 0.10.9",

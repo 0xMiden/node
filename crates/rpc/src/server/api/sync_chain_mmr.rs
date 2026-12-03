@@ -258,9 +258,9 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
                 "expected start <= target <= selected tip, got {start}, {target}, {tip}"
             )));
         }
-        let view = self.state.view();
-        let checkpoint = view
-            .first_validator_transition(start, target)
+        let checkpoint = self
+            .state
+            .read(move |view| view.tx.select_first_validator_transition(start..=target))
             .await
             .map_err(|err| log_internal_error(&err))?
             .unwrap_or(target);

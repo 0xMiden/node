@@ -697,6 +697,7 @@ mod tests {
     use miden_protocol::transaction::PublicTransactionLogs;
     use tempfile::TempDir;
 
+    use crate::db::HISTORICAL_BLOCK_RETENTION;
     use crate::errors::{ApplyBlockError, DatabaseError};
     use crate::genesis::GenesisState;
     use crate::state::{BlockWriter, State, WriterTask};
@@ -829,15 +830,46 @@ mod tests {
             let block = empty_block_with_config(&state, &config, validators).await;
             writer.apply_block(block, None).await.unwrap();
         }
-        let view = state.view();
         for (start, target, expected) in
-            [(0, 4, Some(1)), (1, 4, Some(2)), (2, 3, Some(3)), (3, 4, None)]
+            [(0u32, 4u32, Some(1u32)), (1, 4, Some(2)), (2, 3, Some(3)), (3, 4, None)]
         {
-            assert_eq!(
-                view.first_validator_transition(start.into(), target.into()).await.unwrap(),
-                expected.map(Into::into)
-            );
+            let transition = state
+                .read(move |view| {
+                    view.tx.select_first_validator_transition(start.into()..=target.into())
+                })
+                .await
+                .unwrap();
+            assert_eq!(transition, expected.map(Into::into));
         }
+        writer.stop(task).await;
+    }
+
+    /// Chain MMR syncs can stop at a validator transition below the account history retention
+    /// window, so the transition and its header must remain readable after that history is pruned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validator_transitions_remain_readable_below_the_retention_window() {
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        let block = empty_block_with_config(&state, &config, Some(next_validator_config())).await;
+        writer.apply_block(block, None).await.unwrap();
+        for _ in 0..HISTORICAL_BLOCK_RETENTION + 10 {
+            let block = empty_block(&state, &config).await;
+            writer.apply_block(block, None).await.unwrap();
+        }
+
+        let (oldest_retained, transition, header) = state
+            .read(|view| {
+                let tip = view.snapshot.block_num;
+                let oldest_retained = tip.as_u32() - HISTORICAL_BLOCK_RETENTION;
+                let transition =
+                    view.tx.select_first_validator_transition(BlockNumber::GENESIS..=tip)?;
+                let header = view.tx.select_block_header(1.into())?;
+                Ok::<_, DatabaseError>((oldest_retained, transition, header))
+            })
+            .await
+            .unwrap();
+        assert!(1 < oldest_retained);
+        assert_eq!(transition, Some(1.into()));
+        assert_eq!(header.map(|header| header.block_num()), Some(1.into()));
         writer.stop(task).await;
     }
 
@@ -866,10 +898,11 @@ mod tests {
         let other = alternate_protocol_config();
         let replacement = empty_block(&state, &other).await;
         writer.apply_block(replacement, Some(other)).await.unwrap();
-        assert_eq!(
-            state.view().first_validator_transition(0.into(), 1.into()).await.unwrap(),
-            None
-        );
+        let transition = state
+            .read(|view| view.tx.select_first_validator_transition(0.into()..=1.into()))
+            .await
+            .unwrap();
+        assert_eq!(transition, None);
         writer.stop(task).await;
     }
 
