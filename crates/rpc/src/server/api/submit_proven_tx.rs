@@ -1,6 +1,6 @@
 use miden_node_block_producer::store::get_tx_inputs;
 use miden_node_block_producer::{MempoolSubmissionError, ensure_transaction_has_fee};
-use miden_node_proto::clients::{SequencerClient, ValidatorClient};
+use miden_node_proto::clients::SequencerClient;
 use miden_node_proto::domain::sequencer::TransactionCandidate;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as proto};
 use miden_node_store::State;
@@ -17,6 +17,7 @@ use miden_protocol::transaction::{
 use tonic::{Request, Status};
 
 use super::{RpcBackend, RpcService, load_protocol_config, submit_tx_to_validators};
+use crate::server::ValidatorClients;
 
 #[cfg(test)]
 mod tests;
@@ -145,12 +146,8 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
-                submit_tx_to_validators(
-                    validators.as_slice(),
-                    &request,
-                    self.state.validator_quorum(),
-                )
-                .await?;
+                submit_tx_to_validators(validators, &request, self.state.validator_quorum())
+                    .await?;
                 block_producer
                     .submit_proven_tx(rebuilt_tx)
                     .await
@@ -161,7 +158,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
                 // Pre-authenticated transactions: validate and authenticate locally, then submit
                 // the authenticated transaction to the sequencer's pre-authenticated API.
                 self.submit_authenticated_to_sequencer(
-                    pre_auth.validators().as_slice(),
+                    pre_auth.validators(),
                     pre_auth.sequencer().clone(),
                     request,
                     rebuilt_tx,
@@ -201,7 +198,7 @@ impl RpcService {
     /// pre-authenticated API.
     async fn submit_authenticated_to_sequencer(
         &self,
-        validators: &[ValidatorClient],
+        validators: &ValidatorClients,
         sequencer: SequencerClient,
         request: proto::submission::ProvenTransactionSubmission,
         rebuilt_tx: ProvenTransaction,

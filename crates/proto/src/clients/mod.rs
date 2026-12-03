@@ -650,7 +650,8 @@ impl Builder<WantsConnection> {
 
 impl ValidatorClient {
     /// Submits each transaction in the batch to the validator for re-execution. Each transaction
-    /// has its own retry deadline; a failed transaction stops submission to this validator.
+    /// has its own retry deadline, with attempts bounded by `request_timeout`; a failed
+    /// transaction stops submission to this validator.
     ///
     /// # Errors
     ///
@@ -659,6 +660,7 @@ impl ValidatorClient {
         &self,
         proposed_batch: &ProposedBatch,
         sealed_transaction_inputs: &[SealedTransactionInputs],
+        request_timeout: Duration,
     ) -> Result<(), Status> {
         if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
             return Err(Status::invalid_argument(
@@ -666,7 +668,7 @@ impl ValidatorClient {
             ));
         }
         for (tx, inputs) in proposed_batch.transactions().iter().zip(sealed_transaction_inputs) {
-            self.submit_transaction(tx.as_ref(), inputs).await?;
+            self.submit_transaction(tx.as_ref(), inputs, request_timeout).await?;
         }
         Ok(())
     }

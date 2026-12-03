@@ -54,11 +54,17 @@ pub struct BatchBuilder {
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
     validators: Vec<ValidatorClient>,
+    /// Deadline for one transaction-validation request to a validator.
+    validator_request_timeout: Duration,
     state: Arc<State>,
 }
 
 impl BatchBuilder {
     /// Creates a batch builder with the given worker limit and validator clients.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is independent configuration"
+    )]
     pub async fn new(
         state: Arc<State>,
         num_workers: NonZeroUsize,
@@ -67,6 +73,7 @@ impl BatchBuilder {
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
         validators: Vec<ValidatorClient>,
+        validator_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let fee_collector = FeeCollectorTransactionBuilder::new(
             builder_account_id,
@@ -84,6 +91,7 @@ impl BatchBuilder {
             batch_prover,
             fee_collector,
             validators,
+            validator_request_timeout,
             state,
         })
     }
@@ -141,6 +149,7 @@ impl BatchBuilder {
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
             validators: self.validators.clone(),
+            validator_request_timeout: self.validator_request_timeout,
         };
 
         self.active_jobs.spawn(
@@ -200,6 +209,7 @@ struct BatchJob {
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
     validators: Vec<ValidatorClient>,
+    validator_request_timeout: Duration,
     mempool: SharedMempool,
 }
 
@@ -411,6 +421,7 @@ impl BatchJob {
         );
         crate::transaction_validation::validate_transaction(
             &self.validators,
+            self.validator_request_timeout,
             transaction,
             inputs,
             trusted,
@@ -555,6 +566,7 @@ mod tests {
             batch_prover: BatchProver::new(),
             fee_collector,
             validators: Vec::new(),
+            validator_request_timeout: crate::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
             mempool,
         };
 

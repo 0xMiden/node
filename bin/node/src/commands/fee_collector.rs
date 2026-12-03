@@ -1,12 +1,10 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::Context;
-use miden_node_block_producer::{DEFAULT_VALIDATOR_TIMEOUT, deploy_fee_collector};
+use miden_node_block_producer::deploy_fee_collector;
 use miden_node_store::{DataDirectory, State};
 use miden_node_tracing::info;
-use miden_node_utils::clap::duration_to_human_readable_string;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_objects::account_file::AccountFile;
 use miden_protocol::account::auth::AuthSecretKey;
@@ -17,6 +15,7 @@ use url::Url;
 
 use super::ENV_DATA_DIRECTORY;
 use super::store::StoreOptions;
+use super::validator::ValidatorTimeoutOptions;
 
 #[cfg(test)]
 mod tests;
@@ -138,15 +137,8 @@ pub struct DeployCommand {
     )]
     validator_urls: Vec<Url>,
 
-    /// Total timeout for a validator operation, including retries.
-    #[arg(
-        long = "validator.timeout",
-        env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
-        default_value = duration_to_human_readable_string(DEFAULT_VALIDATOR_TIMEOUT),
-        value_parser = humantime::parse_duration,
-        value_name = "DURATION"
-    )]
-    validator_timeout: Duration,
+    #[command(flatten)]
+    validator_timeouts: ValidatorTimeoutOptions,
 
     #[command(flatten)]
     store: StoreOptions,
@@ -154,6 +146,8 @@ pub struct DeployCommand {
 
 impl DeployCommand {
     async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        self.validator_timeouts.validate()?;
+        let validator_timeouts = self.validator_timeouts.timeouts();
         let account = self.fee_collector.read(&self.data_directory)?;
         let loaded = State::load_with_database_options(
             &self.data_directory,
@@ -177,7 +171,7 @@ impl DeployCommand {
                     &mut proof_writer,
                     account,
                     self.validator_urls,
-                    self.validator_timeout,
+                    validator_timeouts,
                     self.grpc.max_decoding_message_size.get(),
                 )) => result,
             }

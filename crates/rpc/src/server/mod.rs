@@ -1,6 +1,7 @@
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use accept::AcceptHeaderLayer;
 use anyhow::Context;
@@ -145,19 +146,36 @@ impl RpcBackend {
 /// Submissions are sent to every validator and require a quorum of acknowledgements. Shared
 /// state, such as the transaction encryption key, can be served by any member.
 #[derive(Clone, Debug)]
-pub struct ValidatorClients(Vec<ValidatorClient>);
+pub struct ValidatorClients {
+    clients: Vec<ValidatorClient>,
+    transaction_request_timeout: Duration,
+}
 
 impl ValidatorClients {
+    /// Creates a validator set whose transaction submissions bound each request to a validator by
+    /// `transaction_request_timeout`.
+    ///
     /// # Errors
     ///
     /// Fails if `validators` is empty.
-    pub fn new(validators: Vec<ValidatorClient>) -> anyhow::Result<Self> {
+    pub fn new(
+        validators: Vec<ValidatorClient>,
+        transaction_request_timeout: Duration,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(!validators.is_empty(), "at least one validator is required");
-        Ok(Self(validators))
+        Ok(Self {
+            clients: validators,
+            transaction_request_timeout,
+        })
     }
 
     pub(crate) fn as_slice(&self) -> &[ValidatorClient] {
-        &self.0
+        &self.clients
+    }
+
+    /// Returns the deadline for one transaction-validation request to a validator.
+    pub(crate) fn transaction_request_timeout(&self) -> Duration {
+        self.transaction_request_timeout
     }
 }
 
@@ -173,14 +191,18 @@ pub struct PreAuthSubmission {
 }
 
 impl PreAuthSubmission {
+    /// Creates the submission path from its validator and sequencer clients. Each transaction
+    /// request to a validator is bounded by `transaction_request_timeout`.
+    ///
     /// # Errors
     ///
     /// Fails if `validators` is empty; every submission must be re-executed by the validator set.
     pub fn new(
         validators: Vec<ValidatorClient>,
+        transaction_request_timeout: Duration,
         sequencer: SequencerClient,
     ) -> anyhow::Result<Self> {
-        let validators = ValidatorClients::new(validators)
+        let validators = ValidatorClients::new(validators, transaction_request_timeout)
             .context("pre-authenticated submission requires at least one validator")?;
         Ok(Self {
             validators,

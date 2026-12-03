@@ -28,12 +28,18 @@ use miden_protocol::transaction::{
 use tonic::{Code, Request, Response, Status};
 
 use super::{submit_batch_to_validators, submit_tx_to_validators};
+use crate::server::ValidatorClients;
+
+/// Deadline for one transaction-validation request unless a test overrides it.
+const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default)]
 struct Service {
     calls: Arc<Mutex<Vec<Vec<u8>>>>,
     responses: Arc<Mutex<VecDeque<Code>>>,
     stalled: Arc<AtomicBool>,
+    /// Time the validator spends on each transaction before responding.
+    processing_time: Arc<Mutex<Duration>>,
 }
 
 #[tonic::async_trait]
@@ -48,6 +54,8 @@ impl ValidatorService for Service {
         if self.stalled.load(Ordering::SeqCst) {
             futures::future::pending::<()>().await;
         }
+        let processing_time = *self.processing_time.lock().unwrap();
+        tokio::time::sleep(processing_time).await;
         let code = self.responses.lock().unwrap().pop_front().unwrap_or(Code::Ok);
         if code != Code::Ok {
             let message = match code {
@@ -212,10 +220,21 @@ impl Submission {
         batch: bool,
         quorum: u16,
     ) -> Result<(), Status> {
+        self.submit_with_request_timeout(clients, batch, quorum, REQUEST_TIMEOUT).await
+    }
+
+    async fn submit_with_request_timeout(
+        &self,
+        clients: &[ValidatorClient],
+        batch: bool,
+        quorum: u16,
+        request_timeout: Duration,
+    ) -> Result<(), Status> {
+        let validators = ValidatorClients::new(clients.to_vec(), request_timeout).unwrap();
         if batch {
-            submit_batch_to_validators(clients, &self.batch, &self.sealed, quorum).await
+            submit_batch_to_validators(&validators, &self.batch, &self.sealed, quorum).await
         } else {
-            submit_tx_to_validators(clients, &self.transaction(0), quorum).await
+            submit_tx_to_validators(&validators, &self.transaction(0), quorum).await
         }
     }
 }
@@ -302,6 +321,41 @@ async fn validator_submission_stops_retrying_at_the_deadline() {
     assert!(server.calls().len() > 1);
     assert!(server.calls().iter().all(|call| *call == submission.encoded(0)));
     server.stop().await;
+}
+
+#[tokio::test]
+async fn transaction_request_timeout_must_cover_validator_processing_time() {
+    let submission = Submission::new();
+    for batch in [false, true] {
+        let server = Server::new(vec![], None).await;
+        *server.service.processing_time.lock().unwrap() = Duration::from_millis(300);
+        let client = server.client.clone().with_timeout(Duration::from_secs(1));
+
+        submission
+            .submit_with_request_timeout(
+                std::slice::from_ref(&client),
+                batch,
+                1,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let expected: Vec<_> =
+            (0..if batch { 2 } else { 1 }).map(|i| submission.encoded(i)).collect();
+        assert_eq!(server.calls(), expected);
+
+        let error = submission
+            .submit_with_request_timeout(
+                std::slice::from_ref(&client),
+                batch,
+                1,
+                Duration::from_millis(100),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        server.stop().await;
+    }
 }
 
 #[tokio::test]

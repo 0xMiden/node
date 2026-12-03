@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context, ensure};
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::{
@@ -9,10 +11,11 @@ use miden_protocol::utils::serde::Serializable;
 
 /// Seals execution inputs and requires a validator quorum to accept the transaction.
 ///
-/// The quorum is read after submission so batch validation observes changes committed while
-/// validators were processing the transaction.
+/// Each submission attempt is bounded by `request_timeout`. The quorum is read after submission so
+/// batch validation observes changes committed while validators were processing the transaction.
 pub(crate) async fn validate_transaction(
     validators: &[ValidatorClient],
+    request_timeout: Duration,
     transaction: &ProvenTransaction,
     inputs: &TransactionInputs,
     trusted: TrustedTransactionEncryptionState<'_>,
@@ -30,7 +33,7 @@ pub(crate) async fn validate_transaction(
     let responses = futures::future::join_all(
         validators
             .iter()
-            .map(|validator| validator.submit_transaction(transaction, &sealed)),
+            .map(|validator| validator.submit_transaction(transaction, &sealed, request_timeout)),
     )
     .await;
     let quorum = quorum();
