@@ -120,6 +120,7 @@ impl Tasks {
             config.funding_service_url.clone().expect("Funding service URL exists"),
             config.status_check_interval,
             config.request_timeout,
+            config.funding_backlog_unhealthy_after,
         );
         self.spawn_service(svc)
     }

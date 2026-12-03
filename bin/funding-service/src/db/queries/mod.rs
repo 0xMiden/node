@@ -29,6 +29,12 @@ pub use select_pending_requests::select_pending_requests;
 mod update_request_delivery;
 pub use update_request_delivery::update_request_delivery;
 
+mod select_backlog;
+pub use select_backlog::select_backlog;
+
+mod select_last_delivery;
+pub use select_last_delivery::select_last_delivery;
+
 mod insert_attempt;
 pub use insert_attempt::insert_attempt;
 
@@ -133,4 +139,15 @@ fn read_timestamp(row: &Row<'_>, column: usize) -> Result<SystemTime, DatabaseEr
             std::io::Error::other("timestamp exceeds SystemTime range"),
         )
     })
+}
+
+/// Decodes a nullable timestamp, such as an aggregate over no rows.
+fn read_optional_timestamp(
+    row: &Row<'_>,
+    column: usize,
+) -> Result<Option<SystemTime>, DatabaseError> {
+    if row.get::<Option<i64>>(column)?.is_none() {
+        return Ok(None);
+    }
+    read_timestamp(row, column).map(Some)
 }

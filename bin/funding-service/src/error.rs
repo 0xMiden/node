@@ -56,6 +56,18 @@ impl RequestFundsError {
     }
 }
 
+/// The status endpoint could not read the service's state.
+#[derive(Debug, thiserror::Error)]
+#[error("internal error")]
+pub struct StatusError(#[source] pub anyhow::Error);
+
+impl IntoResponse for StatusError {
+    fn into_response(self) -> Response {
+        let error = ErrorResponse { error: self.to_string() };
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+    }
+}
+
 /// The body of a failed funding request.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ErrorResponse {

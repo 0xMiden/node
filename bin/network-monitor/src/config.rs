@@ -104,6 +104,21 @@ pub struct MonitorConfig {
     )]
     pub wallet_funding_amount: NonZeroU64,
 
+    /// How long a funding request may wait for delivery before the funding service card is marked
+    /// unhealthy.
+    ///
+    /// The default matches how long the transaction cards wait for a funding note before they turn
+    /// unhealthy, so the funding service card reports the cause at the same time.
+    #[arg(
+        long = "funding-backlog-unhealthy-after",
+        env = "MIDEN_MONITOR_FUNDING_BACKLOG_UNHEALTHY_AFTER",
+        default_value = "5m",
+        value_parser = parse_positive_duration,
+        help = "Mark the funding service unhealthy when a funding request waits for delivery longer \
+                than this"
+    )]
+    pub funding_backlog_unhealthy_after: Duration,
+
     /// The interval at which to test the remote provers services.
     #[arg(
         long = "remote-prover-test-interval",

@@ -1,5 +1,7 @@
 //! Renders funding account status and native asset metadata.
 
+use std::time::Duration;
+
 use maud::{Markup, html};
 
 use super::super::helpers::{copyable_value, metric_row, token_amount};
@@ -38,6 +40,22 @@ pub(in crate::view) fn render_funding_service(
                     }
                 }
             }
+            @if let Some(status) = &details.status
+                && let Some(backlog) = &status.backlog
+            {
+                div class="nested-status" {
+                    strong { "Delivery Backlog:" }
+                    div class=(metrics_class) {
+                        (metric_row("Pending Requests:", &format!("{} ({} in flight)", backlog.requests, backlog.in_flight)))
+                        (metric_row("Pending Amount:", &token_amount(backlog.amount, status.native_asset.decimals, &status.native_asset.symbol)))
+                        (metric_row("Oldest Request Waiting:", &backlog.oldest_wait_secs.map_or_else(|| "-".to_owned(), seconds)))
+                        (metric_row("Last Delivery:", &status.last_delivery.as_ref().map_or_else(
+                            || "none yet".to_owned(),
+                            |delivery| format!("block {}, {} ago", delivery.committed_in_block, seconds(delivery.age_secs)),
+                        )))
+                    }
+                }
+            }
             @if let Some(status) = &details.status {
                 div class="nested-status" {
                     strong { "Native Asset:" }
@@ -54,4 +72,9 @@ pub(in crate::view) fn render_funding_service(
             }
         }
     }
+}
+
+/// Formats a number of seconds as a human-readable duration, such as `2m 13s`.
+fn seconds(secs: u64) -> String {
+    humantime::format_duration(Duration::from_secs(secs)).to_string()
 }
