@@ -4794,9 +4794,14 @@ dependencies = [
 name = "miden-node-code-registry"
 version = "0.18.4"
 dependencies = [
+ "fs-err",
  "miden-core",
+ "miden-node-persistence",
+ "miden-node-tracing",
  "miden-protocol",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
