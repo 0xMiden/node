@@ -16,6 +16,7 @@ workspace = true
 doctest = false
 
 [dependencies]
+crc32c                 = { workspace = true }
 fs-err                 = { workspace = true }
 miden-core             = { workspace = true }
 miden-node-persistence = { workspace = true }
