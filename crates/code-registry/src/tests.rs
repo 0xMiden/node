@@ -266,3 +266,21 @@ async fn checkpoint_io_errors_reach_the_caller() {
     assert_eq!(task.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::NotFound);
     assert_eq!(writer.publish(checkpoint).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+#[tokio::test]
+async fn checkpoint_rejects_a_corrupt_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("code-registry.checkpoint");
+    let (writer, task) = crate::CheckpointWriter::spawn(path.clone());
+    writer.publish(CodeRegistry::default().checkpoint()).unwrap();
+    drop(writer);
+    task.await.unwrap().unwrap();
+
+    let mut bytes = fs_err::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs_err::write(&path, bytes).unwrap();
+
+    let err = CodeRegistry::from_checkpoint(&path, 0).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "code registry checkpoint checksum mismatch");
+}

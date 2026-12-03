@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crc32c::crc32c;
 use miden_node_persistence::generated;
 use miden_node_persistence::prost::Message;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
@@ -11,6 +12,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 /// A merged executable forest queued for persistence.
+///
+/// The file stores the protobuf payload followed by its little-endian CRC32C.
 #[derive(Clone, Debug)]
 pub struct RegistryCheckpoint {
     pub(super) forest: Arc<MastForest>,
@@ -22,7 +25,16 @@ impl RegistryCheckpoint {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        let forest = generated::MastForest::decode(bytes.as_slice())?;
+        let (payload, checksum) = bytes.split_last_chunk::<4>().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "code registry checkpoint checksum missing")
+        })?;
+        if crc32c(payload).to_le_bytes() != *checksum {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "code registry checkpoint checksum mismatch",
+            ));
+        }
+        let forest = generated::MastForest::decode(payload)?;
         let forest = MastForest::read_from_bytes(&forest.encoded)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         Ok(Some(forest))
@@ -32,8 +44,11 @@ impl RegistryCheckpoint {
         let directory =
             path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let message = generated::MastForest { encoded: self.forest.to_bytes() };
+        let bytes = message.encode_to_vec();
+        let checksum = crc32c(&bytes).to_le_bytes();
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        file.write_all(&message.encode_to_vec())?;
+        file.write_all(&bytes)?;
+        file.write_all(&checksum)?;
         file.as_file().sync_all()?;
         file.persist(path)?;
         fs_err::File::open(directory)?.sync_all()
