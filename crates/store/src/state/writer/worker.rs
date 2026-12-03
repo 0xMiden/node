@@ -744,8 +744,8 @@ mod tests {
     ) -> SignedBlock {
         let headers = state
             .read(|view| {
-                let chain_tip = view.snapshot.block_num.as_u32();
-                view.tx.select_block_headers((0..=chain_tip).map(BlockNumber::from))
+                let chain_tip = view.block_num().as_u32();
+                view.select_block_headers((0..=chain_tip).map(BlockNumber::from))
             })
             .await
             .unwrap();
@@ -833,7 +833,7 @@ mod tests {
         {
             let transition = state
                 .read(move |view| {
-                    view.tx.select_first_validator_transition(start.into()..=target.into())
+                    view.select_first_validator_transition(start.into()..=target.into())
                 })
                 .await
                 .unwrap();
@@ -856,11 +856,11 @@ mod tests {
 
         let (oldest_retained, transition, header) = state
             .read(|view| {
-                let tip = view.snapshot.block_num;
+                let tip = view.block_num();
                 let oldest_retained = tip.as_u32() - HISTORICAL_BLOCK_RETENTION;
                 let transition =
-                    view.tx.select_first_validator_transition(BlockNumber::GENESIS..=tip)?;
-                let header = view.tx.select_block_header(1.into())?;
+                    view.select_first_validator_transition(BlockNumber::GENESIS..=tip)?;
+                let header = view.select_block_header(1.into())?;
                 Ok::<_, DatabaseError>((oldest_retained, transition, header))
             })
             .await
@@ -897,7 +897,7 @@ mod tests {
         let replacement = empty_block(&state, &other).await;
         writer.apply_block(replacement, Some(other)).await.unwrap();
         let transition = state
-            .read(|view| view.tx.select_first_validator_transition(0.into()..=1.into()))
+            .read(|view| view.select_first_validator_transition(0.into()..=1.into()))
             .await
             .unwrap();
         assert_eq!(transition, None);
@@ -960,7 +960,7 @@ mod tests {
         assert_eq!(*pending.lock().await, None);
         assert_eq!(
             state
-                .read(|view| view.tx.select_block_header(view.snapshot.block_num))
+                .read(|view| view.select_block_header(view.block_num()))
                 .await
                 .unwrap()
                 .unwrap()
@@ -1026,10 +1026,7 @@ mod tests {
         assert_eq!(state.committed_tip(), 1.into());
         let commitment = protocol_config.to_commitment();
         assert_eq!(
-            state
-                .read(move |view| view.tx.select_protocol_config(commitment))
-                .await
-                .unwrap(),
+            state.read(move |view| view.select_protocol_config(commitment)).await.unwrap(),
             Some(protocol_config)
         );
         writer.stop(writer_task).await;
@@ -1052,7 +1049,7 @@ mod tests {
         let active = state
             .read(|view| {
                 (0..=5)
-                    .map(|height| view.tx.select_protocol_config_commitment_at(height.into()))
+                    .map(|height| view.select_protocol_config_commitment_at(height.into()))
                     .collect::<Result<Vec<_>, DatabaseError>>()
             })
             .await
@@ -1193,9 +1190,9 @@ mod tests {
         let (stored_config, active_commitment, header) = state
             .read(move |view| {
                 Ok::<_, DatabaseError>((
-                    view.tx.select_protocol_config(commitment)?,
-                    view.tx.select_protocol_config_commitment_at(1.into())?,
-                    view.tx.select_block_header(1.into())?,
+                    view.select_protocol_config(commitment)?,
+                    view.select_protocol_config_commitment_at(1.into())?,
+                    view.select_block_header(1.into())?,
                 ))
             })
             .await
@@ -1327,7 +1324,7 @@ mod tests {
         assert!(!notifications.has_changed().unwrap());
         assert!(state.load_block(1.into()).await.unwrap().is_none());
         let witness = state
-            .read(move |view| Ok::<_, DatabaseError>(view.snapshot.account_tree.open_latest(id)))
+            .read(move |view| Ok::<_, DatabaseError>(view.account_tree().open_latest(id)))
             .await
             .unwrap();
         assert_eq!(witness.state_commitment(), Word::empty());
@@ -1341,7 +1338,7 @@ mod tests {
         notifications.changed().await.unwrap();
         assert_eq!(state.committed_tip(), 1.into());
         let witness = state
-            .read(move |view| Ok::<_, DatabaseError>(view.snapshot.account_tree.open_latest(id)))
+            .read(move |view| Ok::<_, DatabaseError>(view.account_tree().open_latest(id)))
             .await
             .unwrap();
         assert_eq!(witness.state_commitment(), commitment);
@@ -1405,7 +1402,7 @@ mod tests {
         assert_eq!(stored.header().commitment(), block.header().commitment());
         assert_eq!(stored.body().public_logs(), block.body().public_logs());
         let witness = reopened
-            .read(move |view| Ok::<_, DatabaseError>(view.snapshot.account_tree.open_latest(id)))
+            .read(move |view| Ok::<_, DatabaseError>(view.account_tree().open_latest(id)))
             .await
             .unwrap();
         assert_eq!(witness.state_commitment(), commitment);

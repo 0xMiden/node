@@ -59,9 +59,9 @@ impl proto::server::miden_node_v1_node_service::SyncAccountStorageMaps for RpcSe
         let (chain_tip, page) = self
             .state
             .read(move |view| {
-                let chain_tip = view.snapshot.block_num;
-                view.snapshot.check_account_history_range(&block_range)?;
-                let page = view.tx.select_account_storage_map_values_paged(
+                let chain_tip = view.block_num();
+                view.snapshot().check_account_history_range(&block_range)?;
+                let page = view.select_account_storage_map_values_paged(
                     account_id,
                     block_range,
                     default_storage_map_entries_limit(),

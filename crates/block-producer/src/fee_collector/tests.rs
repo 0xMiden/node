@@ -183,7 +183,7 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
     assert_eq!(state.committed_tip(), BlockNumber::from(1));
     assert_eq!(state.proven_tip(), BlockNumber::from(1));
     let (header, signatures) = state
-        .read(|view| view.tx.select_block_header_and_signatures(1.into()))
+        .read(|view| view.select_block_header_and_signatures(1.into()))
         .await
         .unwrap()
         .unwrap();

@@ -206,7 +206,7 @@ async fn recover_from_validators(
     // both a quorum and usable proving inputs.
     let tip_num = state.committed_tip();
     let tip = state
-        .read(move |view| view.tx.select_block_header(tip_num))
+        .read(move |view| view.select_block_header(tip_num))
         .await?
         .context("missing recovered tip")?;
     info!(
@@ -255,7 +255,7 @@ async fn restore_range(
 ) -> anyhow::Result<()> {
     let retained = state.committed_tip();
     let mut parent = state
-        .read(move |view| view.tx.select_block_header(retained))
+        .read(move |view| view.select_block_header(retained))
         .await?
         .context("missing recovery parent")?;
     let mut workers = JoinSet::new();

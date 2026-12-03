@@ -146,7 +146,7 @@ async fn cancel(
 async fn chain_tip(admin: &ValidatorConfigState) -> Result<BlockHeader, ApiError> {
     let header = admin
         .state
-        .read(|view| view.tx.select_block_header(view.snapshot.block_num))
+        .read(|view| view.select_block_header(view.block_num()))
         .await
         .map_err(|cause| {
             error!(&cause, "sequencer admin chain tip query failed");

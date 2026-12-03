@@ -379,7 +379,7 @@ async fn replicate(
                 downstream.proven_tip()
             )
         })??;
-        let header = downstream.read(|view| view.tx.select_block_header(1.into())).await?;
+        let header = downstream.read(|view| view.select_block_header(1.into())).await?;
         ensure!(header.as_ref() == Some(block.header()));
         ensure!(downstream.load_proof(1.into()).await? == Some(proof));
         anyhow::Ok(())
@@ -921,7 +921,7 @@ async fn restore_rotating_quorums_across_activation() -> anyhow::Result<()> {
     ensure!(state.committed_tip() == 2.into());
     ensure!(
         state
-            .read(|view| view.tx.select_block_header(2.into()))
+            .read(|view| view.select_block_header(2.into()))
             .await?
             .unwrap()
             .commitment()

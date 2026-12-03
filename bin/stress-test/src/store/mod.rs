@@ -164,39 +164,39 @@ fn read_vault_and_storage_map(
     account_id: AccountId,
     slot_name: StorageSlotName,
 ) -> Result<(AccountVaultDetails, AccountStorageMapDetails), DatabaseError> {
-    let block_num = view.snapshot.block_num;
+    let block_num = view.block_num();
 
     let forest_vault = view
-        .snapshot
+        .snapshot()
         .get_vault_details(account_id, block_num)
         .map_err(|err| DatabaseError::DataCorrupted(err.to_string()))?;
     let vault = if let Some(details) = forest_vault {
         details
     } else {
-        let assets = view.tx.select_vault_at_block(account_id, block_num)?;
+        let assets = view.select_vault_at_block(account_id, block_num)?;
         if assets.len() > AccountVaultDetails::MAX_RETURN_ENTRIES {
             AccountVaultDetails::LimitExceeded
         } else {
-            view.snapshot.cache_vault_keys(assets.iter().map(Asset::id));
+            view.snapshot().cache_vault_keys(assets.iter().map(Asset::id));
             AccountVaultDetails::from_assets(assets)
         }
     };
 
     let forest_storage_map = view
-        .snapshot
+        .snapshot()
         .get_storage_map_details_for_all_entries(account_id, slot_name.clone(), block_num)
         .map_err(DatabaseError::MerkleError)?;
     let storage_map = match forest_storage_map {
         AccountStorageMapResult::Details(details) => details,
         AccountStorageMapResult::CannotReconstructKeysFromCache => {
-            let details = view.tx.select_storage_map_at_block(
+            let details = view.select_storage_map_at_block(
                 account_id,
                 slot_name,
                 block_num,
                 AccountStorageMapDetails::MAX_RETURN_ENTRIES,
             )?;
             if let StorageMapEntries::AllEntries(entries) = &details.entries {
-                view.snapshot.cache_storage_map_keys(entries.iter().map(|(key, _)| *key));
+                view.snapshot().cache_storage_map_keys(entries.iter().map(|(key, _)| *key));
             }
             details
         },
@@ -267,14 +267,13 @@ pub async fn sync_notes(
     state
         .read(move |view| {
             let block_to = BlockNumber::from(chain_tip);
-            let page = view.tx.select_note_sync_updates(
+            let page = view.select_note_sync_updates(
                 &note_tags,
                 BlockNumber::GENESIS..=block_to,
                 MAX_RESPONSE_PAYLOAD_BYTES,
             )?;
             for update in page.items {
-                view.snapshot
-                    .blockchain
+                view.blockchain()
                     .open_at(update.block_header.block_num(), block_to + 1)
                     .unwrap();
             }
@@ -329,11 +328,7 @@ pub async fn bench_sync_nullifiers(
         let block_range = BlockNumber::from(current_block_num)..=BlockNumber::from(chain_tip);
         let page = store_state
             .read(move |view| {
-                view.tx.select_note_sync_updates(
-                    &note_tags,
-                    block_range,
-                    MAX_RESPONSE_PAYLOAD_BYTES,
-                )
+                view.select_note_sync_updates(&note_tags, block_range, MAX_RESPONSE_PAYLOAD_BYTES)
             })
             .await
             .unwrap();
@@ -355,7 +350,7 @@ pub async fn bench_sync_nullifiers(
             note_ids.iter().take(NOTE_IDS_PER_NULLIFIERS_CHECK).copied().collect();
         if !note_ids_to_fetch.is_empty() {
             let notes = store_state
-                .read(move |view| view.tx.select_notes_by_id(&note_ids_to_fetch))
+                .read(move |view| view.select_notes_by_id(&note_ids_to_fetch))
                 .await
                 .unwrap();
 
@@ -409,7 +404,7 @@ async fn sync_nullifiers(
     let start = Instant::now();
     let page = state
         .read(move |view| {
-            view.tx.select_nullifiers_by_prefix(
+            view.select_nullifiers_by_prefix(
                 &nullifiers_prefixes,
                 BlockNumber::GENESIS..=BlockNumber::from(chain_tip),
             )
@@ -531,11 +526,11 @@ pub async fn sync_transactions(
     let block_to = BlockNumber::from(block_to);
     let (chain_tip, page) = state
         .read(move |view| {
-            let page = view.tx.select_transactions_records(
+            let page = view.select_transactions_records(
                 &account_ids,
                 BlockNumber::from(block_from)..=block_to,
             )?;
-            Ok::<_, DatabaseError>((view.snapshot.block_num, page))
+            Ok::<_, DatabaseError>((view.block_num(), page))
         })
         .await
         .unwrap();
@@ -655,12 +650,12 @@ async fn sync_chain_mmr(state: &Arc<State>, current_client_block_height: u32) ->
     state
         .read(move |view| {
             let block_from = BlockNumber::from(current_client_block_height);
-            let block_to = view.snapshot.block_num;
-            view.tx.select_block_header_and_signatures(block_to)?;
+            let block_to = view.block_num();
+            view.select_block_header_and_signatures(block_to)?;
             if block_from < block_to {
                 let from_forest = Forest::new((block_from + 1).as_usize()).unwrap();
                 let to_forest = Forest::new(block_to.as_usize()).unwrap();
-                view.snapshot.blockchain.as_mmr().get_delta(from_forest, to_forest).unwrap();
+                view.blockchain().as_mmr().get_delta(from_forest, to_forest).unwrap();
             }
             Ok::<_, DatabaseError>(())
         })

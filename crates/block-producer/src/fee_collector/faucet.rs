@@ -17,22 +17,18 @@ impl FeeFaucet {
     pub(super) async fn load(state: &State) -> anyhow::Result<Self> {
         state
             .read(|view| {
-                let block_num = view.snapshot.block_num;
+                let block_num = view.block_num();
                 let commitment = view
-                    .tx
                     .select_protocol_config_commitment_at(block_num)?
                     .context("protocol configuration commitment is missing")?;
                 let config = view
-                    .tx
                     .select_protocol_config(commitment)?
                     .context("protocol configuration is missing")?;
                 let id = config.fee_asset_id().faucet_id();
                 let (header, _) = view
-                    .tx
                     .select_account_header_with_storage_header(id, block_num)?
                     .context("native faucet account is missing")?;
                 let code = view
-                    .tx
                     .select_account_code(header.code_commitment())?
                     .context("native faucet account code is missing")?;
                 Ok(Self { id, code })
@@ -51,12 +47,10 @@ impl FeeFaucet {
         block: BlockNumber,
     ) -> anyhow::Result<AccountInputs> {
         let witness = view
-            .snapshot
-            .account_tree
+            .account_tree()
             .open_at(self.id, block)
             .context("native faucet witness is not available at the reference block")?;
         let (header, storage_header) = view
-            .tx
             .select_account_header_with_storage_header(self.id, block)?
             .context("native faucet account is missing")?;
         anyhow::ensure!(

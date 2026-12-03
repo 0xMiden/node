@@ -260,16 +260,16 @@ impl BlockBuilder {
         // witnesses read from the same view.
         let inputs = state
             .read(move |view| {
-                let reference_block = view.snapshot.block_num;
+                let reference_block = view.block_num();
                 let chain = read_chain_inputs(&view, reference_block, block_numbers, &note_ids)?;
                 let account_witnesses = account_ids
                     .into_iter()
-                    .map(|id| (id, view.snapshot.account_tree.open_latest(id)))
+                    .map(|id| (id, view.account_tree().open_latest(id)))
                     .collect();
                 // Block proposal checks whether each nullifier is spent.
                 let nullifier_witnesses = created_nullifiers
                     .into_iter()
-                    .map(|nullifier| (nullifier, view.snapshot.nullifier_tree.open(&nullifier)))
+                    .map(|nullifier| (nullifier, view.nullifier_tree().open(&nullifier)))
                     .collect();
                 Ok::<_, StoreError>(BlockInputs::new(
                     chain.reference_block_header,
@@ -346,7 +346,7 @@ impl BlockBuilder {
             .map_err(BuildBlockError::ProposeBlockFailed)?;
         let commitment = header.protocol_config_commitment();
         let protocol_config = state
-            .read(move |view| view.tx.select_protocol_config(commitment))
+            .read(move |view| view.select_protocol_config(commitment))
             .await
             .map_err(|err: DatabaseError| BuildBlockError::other(err.to_string()))?
             .ok_or_else(|| {

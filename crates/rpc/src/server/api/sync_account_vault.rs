@@ -60,9 +60,9 @@ impl proto::server::miden_node_v1_node_service::SyncAccountVault for RpcService 
         let (chain_tip, page) = self
             .state
             .read(move |view| {
-                let chain_tip = view.snapshot.block_num;
-                view.snapshot.check_account_history_range(&block_range)?;
-                let page = view.tx.select_account_vault_assets(account_id, block_range)?;
+                let chain_tip = view.block_num();
+                view.snapshot().check_account_history_range(&block_range)?;
+                let page = view.select_account_vault_assets(account_id, block_range)?;
                 Ok::<_, DatabaseError>((chain_tip, page))
             })
             .await

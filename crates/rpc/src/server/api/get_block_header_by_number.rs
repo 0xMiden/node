@@ -44,24 +44,22 @@ impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcSe
         let (block_header, mmr_proof, protocol_config) = self
             .state
             .read(move |view| {
-                let block_num =
-                    request.block_num.map_or(view.snapshot.block_num, BlockNumber::from);
-                if block_num > view.snapshot.block_num {
+                let block_num = request.block_num.map_or(view.block_num(), BlockNumber::from);
+                if block_num > view.block_num() {
                     return Ok::<_, GetBlockHeaderError>((None, None, None));
                 }
-                let Some(header) = view.tx.select_block_header(block_num)? else {
+                let Some(header) = view.select_block_header(block_num)? else {
                     return Ok((None, None, None));
                 };
                 let proof = if request.include_mmr_proof.unwrap_or(false) {
-                    Some(view.snapshot.blockchain.open(block_num)?)
+                    Some(view.blockchain().open(block_num)?)
                 } else {
                     None
                 };
                 let config = if request.include_protocol_config.unwrap_or(false) {
                     let commitment = header.protocol_config_commitment();
                     Some(
-                        view.tx
-                            .select_protocol_config(commitment)?
+                        view.select_protocol_config(commitment)?
                             .ok_or(DatabaseError::ProtocolConfigNotFound(commitment))?,
                     )
                 } else {

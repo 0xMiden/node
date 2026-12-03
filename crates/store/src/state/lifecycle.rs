@@ -466,7 +466,7 @@ mod tests {
         let loaded = State::load(temp_dir.path(), StorageOptions::default()).await.unwrap();
         let protocol_config = loaded
             .state
-            .read(move |view| view.tx.select_protocol_config(commitment))
+            .read(move |view| view.select_protocol_config(commitment))
             .await
             .unwrap();
 
@@ -528,9 +528,9 @@ mod read_acquisition_tests {
         let observed_calls = std::sync::Arc::clone(&calls);
         let read = state.read(move |view| -> Result<(), DatabaseError> {
             observed_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(view.snapshot.block_num, BlockNumber::from(1));
-            let header = view.tx.select_block_header(view.snapshot.block_num)?.unwrap();
-            assert_eq!(view.snapshot.blockchain.as_mmr().get(1).unwrap(), header.commitment());
+            assert_eq!(view.block_num(), BlockNumber::from(1));
+            let header = view.select_block_header(view.block_num())?.unwrap();
+            assert_eq!(view.blockchain().as_mmr().get(1).unwrap(), header.commitment());
             Ok(())
         });
         tokio::pin!(read);
@@ -568,11 +568,11 @@ mod retained_snapshot_tests {
             .unwrap();
         state
             .read(|view| -> Result<(), DatabaseError> {
-                assert_eq!(view.snapshot.block_num, BlockNumber::GENESIS);
-                assert_eq!(view.snapshot.blockchain.chain_tip(), Some(BlockNumber::GENESIS));
-                let header = view.tx.select_block_header(BlockNumber::GENESIS)?.unwrap();
-                assert_eq!(view.snapshot.blockchain.as_mmr().get(0).unwrap(), header.commitment());
-                assert_eq!(view.tx.select_block_header(1.into())?, None);
+                assert_eq!(view.block_num(), BlockNumber::GENESIS);
+                assert_eq!(view.blockchain().chain_tip(), Some(BlockNumber::GENESIS));
+                let header = view.select_block_header(BlockNumber::GENESIS)?.unwrap();
+                assert_eq!(view.blockchain().as_mmr().get(0).unwrap(), header.commitment());
+                assert_eq!(view.select_block_header(1.into())?, None);
                 Ok(())
             })
             .await

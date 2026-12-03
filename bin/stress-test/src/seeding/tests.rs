@@ -164,9 +164,8 @@ async fn seed_store_persists_one_public_account_and_applies_one_map_update() {
     let (state, block_writer, writer_task) = load_state(data_directory).await;
     let (map_slots, map_details) = state
         .read(move |view| {
-            let block_num = view.snapshot.block_num;
+            let block_num = view.block_num();
             let (_, storage_header) = view
-                .tx
                 .select_account_header_with_storage_header(account_id, block_num)?
                 .expect("the seeded account should exist");
             let map_slots = storage_header
@@ -174,7 +173,7 @@ async fn seed_store_persists_one_public_account_and_applies_one_map_update() {
                 .filter(|slot| slot.slot_type() == StorageSlotType::Map)
                 .map(|slot| slot.name().clone())
                 .collect::<Vec<_>>();
-            let map_details = view.tx.select_storage_map_at_block(
+            let map_details = view.select_storage_map_at_block(
                 account_id,
                 benchmark_storage_map_slot(),
                 block_num,
@@ -215,9 +214,7 @@ async fn seed_store_handles_map_larger_than_transaction_account_update_limit() {
 
     let (state, block_writer, writer_task) = load_state(data_directory).await;
     let witness = state
-        .read(move |view| {
-            Ok::<_, DatabaseError>(view.snapshot.account_tree.open_latest(account_id))
-        })
+        .read(move |view| Ok::<_, DatabaseError>(view.account_tree().open_latest(account_id)))
         .await
         .unwrap();
     assert_ne!(witness.state_commitment(), Word::empty());

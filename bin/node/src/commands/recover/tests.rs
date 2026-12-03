@@ -661,7 +661,7 @@ async fn recovery_preserves_scheduled_protocol_transition() {
         let block_num = block.header().block_num();
         assert_eq!(
             state
-                .read(move |view| view.tx.select_protocol_config_commitment_at(block_num))
+                .read(move |view| view.select_protocol_config_commitment_at(block_num))
                 .await
                 .unwrap(),
             Some(first.to_commitment())
@@ -669,10 +669,7 @@ async fn recovery_preserves_scheduled_protocol_transition() {
     }
     let commitment = first.to_commitment();
     assert_eq!(
-        state
-            .read(move |view| view.tx.select_protocol_config(commitment))
-            .await
-            .unwrap(),
+        state.read(move |view| view.select_protocol_config(commitment)).await.unwrap(),
         Some(first)
     );
     assert_eq!(state.committed_tip(), 2.into());
@@ -738,8 +735,8 @@ async fn recovery_uses_active_configuration_after_legacy_activation() {
     let (stored_config, active_commitment) = state
         .read(move |view| {
             Ok::<_, DatabaseError>((
-                view.tx.select_protocol_config(commitment)?,
-                view.tx.select_protocol_config_commitment_at(2.into())?,
+                view.select_protocol_config(commitment)?,
+                view.select_protocol_config_commitment_at(2.into())?,
             ))
         })
         .await
@@ -928,7 +925,7 @@ async fn recovery_stops_at_common_parent_even_when_only_the_longer_fork_has_inpu
         let tip = state.committed_tip();
         assert_eq!(tip, common.header().block_num());
         assert_eq!(
-            state.read(move |view| view.tx.select_block_header(tip)).await?.as_ref(),
+            state.read(move |view| view.select_block_header(tip)).await?.as_ref(),
             Some(common.header())
         );
         assert!(state.load_proving_inputs(2.into()).await?.is_none());

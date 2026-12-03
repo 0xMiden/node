@@ -62,19 +62,18 @@ fn get_account_witness(
     // Historical query: a block beyond the snapshot block is unknown, so a missing tree entry below
     // can only mean it was pruned.
     if let Some(requested_block) = block_num {
-        if requested_block > view.snapshot.block_num {
+        if requested_block > view.block_num() {
             return Err(GetAccountError::UnknownBlock(requested_block));
         }
         let witness = view
-            .snapshot
-            .account_tree
+            .account_tree()
             .open_at(account_id, requested_block)
             .ok_or(GetAccountError::BlockPruned(requested_block))?;
         Ok((requested_block, witness))
     } else {
         // Latest query: the tree's latest state is the snapshot block.
-        let witness = view.snapshot.account_tree.open_latest(account_id);
-        Ok((view.snapshot.block_num, witness))
+        let witness = view.account_tree().open_latest(account_id);
+        Ok((view.block_num(), witness))
     }
 }
 
@@ -91,7 +90,7 @@ fn get_storage_map_details_from_forest(
     block_num: BlockNumber,
 ) -> Result<Option<AccountStorageMapDetails>, DatabaseError> {
     match view
-        .snapshot
+        .snapshot()
         .get_storage_map_details_for_all_entries(account_id, slot_name.clone(), block_num)
         .map_err(DatabaseError::MerkleError)?
     {
@@ -111,13 +110,13 @@ fn reconstruct_vault_details_from_db(
     account_id: AccountId,
     block_num: BlockNumber,
 ) -> Result<AccountVaultDetails, DatabaseError> {
-    let assets = view.tx.select_vault_at_block(account_id, block_num)?;
+    let assets = view.select_vault_at_block(account_id, block_num)?;
 
     if assets.len() > AccountVaultDetails::MAX_RETURN_ENTRIES {
         return Ok(AccountVaultDetails::LimitExceeded);
     }
 
-    view.snapshot
+    view.snapshot()
         .cache_vault_keys(assets.iter().map(miden_protocol::asset::Asset::id));
 
     Ok(AccountVaultDetails::from_assets(assets))
@@ -130,7 +129,7 @@ fn reconstruct_storage_map_details_from_db(
     slot_name: StorageSlotName,
     block_num: BlockNumber,
 ) -> Result<AccountStorageMapDetails, DatabaseError> {
-    let details = view.tx.select_storage_map_at_block(
+    let details = view.select_storage_map_at_block(
         account_id,
         slot_name,
         block_num,
@@ -138,7 +137,7 @@ fn reconstruct_storage_map_details_from_db(
     )?;
 
     if let StorageMapEntries::AllEntries(entries) = &details.entries {
-        view.snapshot
+        view.snapshot()
             .cache_storage_map_keys(entries.iter().map(|(raw_key, _)| *raw_key));
     }
 
@@ -170,7 +169,6 @@ fn fetch_public_account_details(
 
     // Query account header and storage header together in a single DB call
     let (account_header, storage_header) = view
-        .tx
         .select_account_header_with_storage_header(account_id, block_num)?
         .ok_or(GetAccountError::AccountNotFound(account_id, block_num))?;
 
@@ -181,7 +179,7 @@ fn fetch_public_account_details(
 
     let account_code = match code_commitment {
         Some(commitment) if commitment == account_header.code_commitment() => None,
-        Some(_) => view.tx.select_account_code(account_header.code_commitment())?,
+        Some(_) => view.select_account_code(account_header.code_commitment())?,
         None => None,
     };
 
@@ -191,7 +189,7 @@ fn fetch_public_account_details(
         },
         AccountVaultRequest::All(_) => {
             let forest_details =
-                view.snapshot.get_vault_details(account_id, block_num).map_err(|err| {
+                view.snapshot().get_vault_details(account_id, block_num).map_err(|err| {
                     DatabaseError::DataCorrupted(format!(
                         "failed to reconstruct vault for account {account_id} at block {block_num}: {err}",
                     ))
@@ -204,7 +202,7 @@ fn fetch_public_account_details(
         },
         AccountVaultRequest::None => AccountVaultDetails::empty(),
         AccountVaultRequest::Assets(asset_ids) => view
-            .snapshot
+            .snapshot()
             .get_vault_details_for_assets(account_id, block_num, asset_ids)
             .map_err(|err| {
                 DatabaseError::DataCorrupted(format!(
@@ -217,7 +215,7 @@ fn fetch_public_account_details(
     for StorageMapRequest { slot_name, slot_data } in storage_requests {
         let details = match slot_data {
             SlotData::MapKeys(keys) => view
-                .snapshot
+                .snapshot()
                 .get_storage_map_details_for_keys(account_id, slot_name.clone(), block_num, keys)
                 .ok_or_else(|| DatabaseError::StorageRootNotFound {
                     account_id,
