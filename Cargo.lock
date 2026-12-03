@@ -1691,6 +1691,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32c"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a47af21622d091a8f0fb295b88bc886ac74efcc613efc19f5d0b21de5c89e47"
+dependencies = [
+ "rustc_version 0.4.1",
+]
+
+[[package]]
 name = "criterion"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4794,6 +4803,7 @@ dependencies = [
 name = "miden-node-code-registry"
 version = "0.18.4"
 dependencies = [
+ "crc32c",
  "fs-err",
  "miden-core",
  "miden-node-persistence",
