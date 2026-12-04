@@ -28,4 +28,5 @@ tokio                  = { features = ["rt", "sync"], workspace = true }
 
 [dev-dependencies]
 miden-protocol = { features = ["testing"], workspace = true }
+rstest         = { workspace = true }
 tokio          = { features = ["macros"], workspace = true }
