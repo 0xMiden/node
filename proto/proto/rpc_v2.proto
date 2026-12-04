@@ -117,6 +117,7 @@ service NodeService {
     // Use this endpoint for account event discovery, including externally submitted transactions whose
     // IDs are unknown locally. Records preserve erased output commitments and consumed public-note references.
     // These references support recovery of previously untracked public notes consumed by an account.
+    // Records arrive in block order and, within a block, in execution order.
     // Pin the target to SyncChainMmr and apply results only after successful stream completion.
     rpc SyncTransactions(SyncTransactionsRequest) returns (stream SyncTransactionsResponse) {}
 }
@@ -299,6 +300,9 @@ message TransactionRecord {
     // resolve. Authenticated inputs in `header.input_notes` carry only a nullifier, so this lets a
     // follower recover the consumed note via `GetNotesById`. Private notes are absent.
     repeated ConsumedNoteRef consumed_note_refs = 4;
+
+    // Position of the transaction in the block's execution order, starting from 0.
+    uint32 transaction_index = 5;
 }
 
 message ConsumedNoteRef {

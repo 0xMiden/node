@@ -5,17 +5,16 @@ use miden_node_db::sqlite::{InList, ReadTx};
 use miden_node_utils::limiter::{QueryParamAccountIdLimit, QueryParamLimiter};
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::transaction::TransactionId;
 
 use super::transaction_page::{MAX_PAGE_ROWS, load_page, summary_from_row};
 use crate::state::ScopedBlockRange;
 use crate::{DatabaseError, TransactionRecord};
 
-/// Inclusive block-and-transaction position where the next page starts.
+/// Inclusive block and in-block transaction position where the next page starts.
 #[derive(Clone, Copy)]
 pub struct TransactionCursor {
     pub(crate) block: BlockNumber,
-    pub(crate) id: TransactionId,
+    pub(crate) index: u32,
 }
 
 /// A bounded page of complete transaction history.
@@ -44,20 +43,20 @@ pub(crate) fn transaction_records_page(
     let ids = InList::from_values(ids);
     let next = cursor.as_ref().filter(|next| next.block >= *range.start());
     let block = next.map_or(*range.start(), |next| next.block);
-    let key = next.map_or_else(Vec::new, |next| next.id.as_bytes().to_vec());
+    let index = next.map_or(0, |next| next.index);
     let limit = i64::try_from(MAX_PAGE_ROWS + 1).expect("page size fits i64");
     let summaries = tx.query(
         include_str!("select_page.sql"),
-        &[range.end(), &ids, &limit, &block, &key],
+        &[range.end(), &ids, &limit, &block, &index],
         summary_from_row,
     )?;
     let (mut records, next) = load_page(tx, summaries, byte_limit)?;
-    records.sort_unstable_by_key(|record| (record.block_num, record.header.id().as_bytes()));
+    records.sort_unstable_by_key(|record| (record.block_num, record.transaction_index));
     Ok(TransactionRecordsPage {
         records,
         next_cursor: next.map(|row| TransactionCursor {
             block: row.block_num,
-            id: row.transaction_id,
+            index: row.transaction_index,
         }),
     })
 }

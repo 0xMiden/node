@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use super::*;
 use crate::db::queries::VALID_FOREVER;
 
-const EXPECTED_SCHEMA_HASHES: [SchemaHash; 12] = [
+const EXPECTED_SCHEMA_HASHES: [SchemaHash; 13] = [
     SchemaHash::from_hex("cc92cb332410e6f63036b52cf953acb446c142d5c0fbbdbd6d3b4f466510b210"),
     SchemaHash::from_hex("7c783947d0bb2c9745d28f4bdcf329f84ad970c36aa07ea85441e62718d8bbbb"),
     SchemaHash::from_hex("e026a70464e897ae9a217f45c80d72341b1bfb757200e57e41145348473a9961"),
@@ -18,6 +18,7 @@ const EXPECTED_SCHEMA_HASHES: [SchemaHash; 12] = [
     SchemaHash::from_hex("a04651b1907a2ac3ac35106475510faa5ef0f596c7a10d335bd1313764369e92"),
     SchemaHash::from_hex("985ac87b975392c87f2487cbb1f40c0b865f80c0e277e258c913b17a58098901"),
     SchemaHash::from_hex("a33a2de2e51265644c95e339851cf3f4015c2d799c9410ab955eb889086a9c06"),
+    SchemaHash::from_hex("d94882c05f694d178ae0a0b7016bdc70abb43dbc73e9ac3ed696d5f55c15853c"),
 ];
 
 #[test]

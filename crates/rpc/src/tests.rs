@@ -4143,7 +4143,7 @@ async fn transaction_history_stream_returns_a_whole_block_larger_than_four_mebib
         .await
         .unwrap()
         .into_inner();
-    let mut actual = HashSet::new();
+    let mut actual = vec![];
     let mut total_bytes = 0;
     while let Some(item) = stream.message().await.unwrap() {
         assert!(item.encoded_len() < 4 * 1024 * 1024);
@@ -4153,10 +4153,12 @@ async fn transaction_history_stream_returns_a_whole_block_larger_than_four_mebib
         assert_eq!(record.output_note_proofs.len(), 1024);
         let header: TransactionHeader =
             record.header.unwrap().decode_fields().unwrap().build_unchecked().unwrap();
-        assert!(actual.insert(header.id()));
+        actual.push((record.transaction_index, header.id()));
     }
     assert!(total_bytes > 4 * 1024 * 1024);
-    assert_eq!(actual, headers.iter().map(TransactionHeader::id).collect());
+    // Records arrive in execution order, which is the seeding order.
+    let expected: Vec<_> = (0..).zip(headers.iter().map(TransactionHeader::id)).collect();
+    assert_eq!(actual, expected);
 }
 
 /// Event discovery must enforce account limits and validate the target of an empty delta.
@@ -4334,6 +4336,7 @@ fn v2_record_wire_compatibility() {
             nullifier: Some(word.clone()),
             note_id: None,
         }],
+        transaction_index: 7,
     };
     let decoded = v1::TransactionRecord::decode(record.encode_to_vec().as_slice()).unwrap();
     assert_eq!(decoded.block_num, 31);
