@@ -11,7 +11,7 @@ impl State {
     /// Spawns a background task that periodically records the on-disk size of every store data path
     /// as `OTel` span attributes.
     pub fn spawn_disk_monitor(&self, shutdown: CancellationToken) -> tokio::task::JoinHandle<()> {
-        let data_directory = self.data_directory.clone();
+        let data_directory = self.data_directory.as_path().to_path_buf();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_mins(5));

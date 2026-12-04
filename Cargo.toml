@@ -50,6 +50,7 @@ debug = true
 [workspace.dependencies]
 # Workspace crates.
 miden-node-block-producer   = { path = "crates/block-producer", version = "0.18.4" }
+miden-node-code-registry    = { path = "crates/code-registry", version = "0.18.4" }
 miden-node-db               = { path = "crates/db", version = "0.18.4" }
 miden-node-grpc-error-macro = { path = "crates/grpc-error-macro", version = "0.18.4" }
 miden-node-persistence      = { path = "crates/persistence", version = "0.18.4" }

@@ -9,6 +9,8 @@ pub enum PersistenceError {
     MastForest(#[from] miden_protocol::utils::serde::DeserializationError),
     #[error("invalid persisted account code")]
     AccountCode(#[from] miden_protocol::errors::AccountError),
+    #[error("invalid persisted block code patch")]
+    CodePatch(#[from] miden_protocol::errors::CodePatchError),
     #[error("unsupported {format} version {version}; recreate this data with the current node")]
     UnsupportedVersion { format: &'static str, version: u32 },
 }

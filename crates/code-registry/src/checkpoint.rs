@@ -6,6 +6,7 @@ use crc32c::crc32c;
 use miden_node_persistence::generated;
 use miden_node_persistence::prost::Message;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
+use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::MastForest;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use tokio::sync::watch;
@@ -20,11 +21,10 @@ pub struct RegistryCheckpoint {
 }
 
 impl RegistryCheckpoint {
-    pub(super) fn read_forest(path: &Path) -> io::Result<Option<MastForest>> {
-        let bytes = match fs_err::read(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            result => result?,
-        };
+    #[instrument(name = "read_checkpoint_forest", level = "info")]
+    pub(super) fn read_forest(path: &Path) -> io::Result<MastForest> {
+        let bytes = fs_err::read(path)?;
+        miden_span_record!(code_registry.checkpoint.size_bytes = bytes.len());
         let (payload, checksum) = bytes.split_last_chunk::<4>().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "code registry checkpoint checksum missing")
         })?;
@@ -37,16 +37,29 @@ impl RegistryCheckpoint {
         let forest = generated::MastForest::decode(payload)?;
         let forest = MastForest::read_from_bytes(&forest.encoded)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        Ok(Some(forest))
+        miden_span_record!(code_registry.node_count = forest.num_nodes());
+        Ok(forest)
     }
 
-    fn persist(&self, path: &Path) -> io::Result<()> {
+    /// Writes the forest to a durable checkpoint file using atomic replacement.
+    #[instrument(
+        name = "code_registry.save",
+        level = "info",
+        err(level = "warn"),
+        fields(
+            path = path,
+            code_registry.node_count = self.forest.num_nodes(),
+            code_registry.procedure_count = self.forest.num_procedures(),
+        ),
+    )]
+    pub fn save(&self, path: &Path) -> io::Result<()> {
         let directory =
             path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let message = generated::MastForest { encoded: self.forest.to_bytes() };
         let bytes = message.encode_to_vec();
         let checksum = crc32c(&bytes).to_le_bytes();
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        miden_span_record!(code_registry.checkpoint.size_bytes = bytes.len() + checksum.len());
         file.write_all(&bytes)?;
         file.write_all(&checksum)?;
         file.as_file().sync_all()?;
@@ -72,7 +85,7 @@ impl CheckpointWriter {
             while receiver.changed().await.is_ok() {
                 let checkpoint = receiver.borrow_and_update().clone();
                 let path = path.clone();
-                spawn_blocking_in_current_span(move || checkpoint.persist(&path)).await??;
+                spawn_blocking_in_current_span(move || checkpoint.save(&path)).await??;
             }
             Ok(())
         });
