@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use miden_protocol::Word;
+use miden_protocol::block::BlockNumber;
 use miden_protocol::block::code_tree::{CodePatch, CodeTree};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::testing::assembler::assemble_test_package;
@@ -15,14 +18,15 @@ fn procedure(body: &str) -> (ProcedureRoot, CodePatch) {
 
 #[test]
 fn later_patch_resolves_previously_registered_code() {
-    let mut registry = CodeRegistry::default();
+    let mut registry = Arc::new(CodeRegistry::default());
     let (dependency, first) = procedure("push.1 drop");
     let (caller, second) = procedure(&format!("call.{dependency}"));
     let first_root = CodeTree::with_entries([dependency]).unwrap().root();
     let second_root = CodeTree::with_entries([dependency, caller]).unwrap().root();
 
-    registry.apply_patch(&first, first_root).unwrap();
-    registry.apply_patch(&second, second_root).unwrap();
+    registry.apply_patch(BlockNumber::ONE, &first, first_root).unwrap();
+    let tip = 2_u32.into();
+    registry.apply_patch(tip, &second, second_root).unwrap();
 
     let forest = registry.resolve(&caller).unwrap();
     assert!(forest.find_procedure_root(caller.as_word()).is_some());
@@ -31,7 +35,7 @@ fn later_patch_resolves_previously_registered_code() {
 
     let absent = ProcedureRoot::mock(42);
     assert!(registry.resolve(&absent).is_none());
-    let witnesses = registry.witnesses_at(second_root, &[caller, absent, dependency]).unwrap();
+    let witnesses = registry.witnesses_at(tip, second_root, &[caller, absent, dependency]).unwrap();
     let [caller_proof, absent_proof, dependency_proof] = witnesses.as_slice() else {
         panic!("expected one witness per requested root");
     };
@@ -49,29 +53,62 @@ fn later_patch_resolves_previously_registered_code() {
         .verify_presence(&dependency.as_word(), &present, &second_root.as_word())
         .unwrap();
 
+    let historical = registry.witnesses_at(tip, first_root, &[caller, dependency]).unwrap();
+    historical[0]
+        .proof()
+        .verify_unset(&caller.as_word(), &first_root.as_word())
+        .unwrap();
+    historical[1]
+        .proof()
+        .verify_presence(&dependency.as_word(), &present, &first_root.as_word())
+        .unwrap();
+}
+
+#[test]
+fn applying_a_patch_preserves_the_previous_registry_snapshot() {
+    let mut registry = Arc::new(CodeRegistry::default());
+    let old_root = registry.root();
+    let previous = Arc::clone(&registry);
+    let (procedure, patch) = procedure("push.1 drop");
+    let tree = CodeTree::with_entries([procedure]).unwrap();
+
+    let witness = previous
+        .witnesses_at(BlockNumber::GENESIS, old_root, &[procedure])
+        .unwrap()
+        .pop()
+        .unwrap();
+    witness.proof().verify_unset(&procedure.as_word(), &old_root.as_word()).unwrap();
+
+    registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
+    assert!(previous.resolve(&procedure).is_none());
     assert!(matches!(
-        registry.witnesses_at(first_root, &[caller]),
-        Err(CodeRegistryError::UnknownRoot(root)) if root == first_root
+        previous.witnesses_at(BlockNumber::GENESIS, tree.root(), &[procedure]),
+        Err(CodeRegistryError::UnknownRoot(_))
     ));
+    assert_eq!(
+        registry.witnesses_at(BlockNumber::ONE, tree.root(), &[procedure]).unwrap(),
+        [tree.open(&procedure)]
+    );
+    assert!(registry.resolve(&procedure).is_some());
 }
 
 #[test]
 fn failed_update_preserves_registered_code() {
-    let mut registry = CodeRegistry::default();
+    let mut registry = Arc::new(CodeRegistry::default());
     let (dependency, first) = procedure("push.1 drop");
     let (caller, second) = procedure(&format!("call.{dependency}"));
     let first_root = CodeTree::with_entries([dependency]).unwrap().root();
     let combined_root = CodeTree::with_entries([dependency, caller]).unwrap().root();
 
     assert!(matches!(
-        registry.apply_patch(&second, combined_root),
+        registry.apply_patch(BlockNumber::ONE, &second, combined_root),
         Err(CodeRegistryError::MissingDependency(root)) if root == dependency
     ));
     assert!(registry.resolve(&caller).is_none());
-    registry.apply_patch(&first, first_root).unwrap();
+    registry.apply_patch(BlockNumber::ONE, &first, first_root).unwrap();
 
     assert!(matches!(
-        registry.apply_patch(&second, first_root),
+        registry.apply_patch(2_u32.into(), &second, first_root),
         Err(CodeRegistryError::RootMismatch { expected, actual }) if expected == first_root && actual == combined_root
     ));
     assert_eq!(registry.root(), first_root);
@@ -83,24 +120,72 @@ fn failed_update_preserves_registered_code() {
             .find_procedure_root(dependency.as_word())
             .is_some()
     );
-    registry.apply_patch(&second, combined_root).unwrap();
+    registry.apply_patch(2_u32.into(), &second, combined_root).unwrap();
+    assert_eq!(registry.root(), combined_root);
+    assert!(registry.resolve(&caller).is_some());
 }
 
 #[test]
 fn empty_and_repeated_patches_check_the_expected_root() {
-    let mut registry = CodeRegistry::default();
+    let mut registry = Arc::new(CodeRegistry::default());
     let empty_root = registry.root();
     let (procedure, patch) = procedure("push.2 drop");
     let registered_root = CodeTree::with_entries([procedure]).unwrap().root();
-    registry.apply_patch(&patch, registered_root).unwrap();
+    registry.apply_patch(BlockNumber::ONE, &patch, registered_root).unwrap();
 
     for unchanged in [&CodePatch::default(), &patch] {
         assert!(matches!(
-            registry.apply_patch(unchanged, empty_root),
+            registry.apply_patch(2_u32.into(), unchanged, empty_root),
             Err(CodeRegistryError::RootMismatch { expected, actual }) if expected == empty_root && actual == registered_root
         ));
-        registry.apply_patch(unchanged, registered_root).unwrap();
+        registry.apply_patch(2_u32.into(), unchanged, registered_root).unwrap();
         assert_eq!(registry.root(), registered_root);
         assert!(registry.resolve(&procedure).is_some());
     }
+}
+
+#[test]
+fn historical_roots_expire_without_registry_updates() {
+    let mut registry = Arc::new(CodeRegistry::with_history(3));
+    let (first, patch) = procedure("push.1 drop");
+    let (second, addition) = procedure("push.2 drop");
+    let empty = registry.root();
+    let first_tree = CodeTree::with_entries([first]).unwrap();
+    let tip_root = CodeTree::with_entries([first, second]).unwrap().root();
+    let procedures = [first, second];
+
+    registry.apply_patch(BlockNumber::ONE, &patch, first_tree.root()).unwrap();
+    registry.apply_patch(5_u32.into(), &addition, tip_root).unwrap();
+    assert!(matches!(
+        registry.witnesses_at(5_u32.into(), empty, &procedures),
+        Err(CodeRegistryError::UnknownRoot(_))
+    ));
+
+    let expected = procedures.map(|procedure| first_tree.open(&procedure));
+    assert_eq!(
+        registry.witnesses_at(7_u32.into(), first_tree.root(), &procedures).unwrap(),
+        expected
+    );
+    assert!(matches!(
+        registry.witnesses_at(8_u32.into(), first_tree.root(), &procedures),
+        Err(CodeRegistryError::UnknownRoot(_))
+    ));
+    assert!(registry.witnesses_at(8_u32.into(), tip_root, &procedures).is_ok());
+}
+
+#[test]
+fn zero_retention_serves_only_the_current_root() {
+    let mut registry = Arc::new(CodeRegistry::with_history(0));
+    let (procedure, patch) = procedure("push.2 drop");
+    let empty = registry.root();
+    let tree = CodeTree::with_entries([procedure]).unwrap();
+    registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
+    assert!(matches!(
+        registry.witnesses_at(BlockNumber::ONE, empty, &[procedure]),
+        Err(CodeRegistryError::UnknownRoot(_))
+    ));
+    assert_eq!(
+        registry.witnesses_at(BlockNumber::ONE, tree.root(), &[procedure]).unwrap(),
+        [tree.open(&procedure)]
+    );
 }
