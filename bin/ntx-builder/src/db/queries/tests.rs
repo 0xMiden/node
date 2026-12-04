@@ -9,6 +9,7 @@ use std::sync::Arc;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::crypto::merkle::mmr::PartialMmr;
 use miden_protocol::note::NoteId;
 use miden_protocol::transaction::TransactionId;
@@ -453,7 +454,9 @@ async fn reset_sponsored_notes_clears_feature_note_backoff() {
         network_account_updates: vec![],
         account_transactions: vec![],
     };
-    db.apply_committed_block(effects, PartialMmr::default(), None).await.unwrap();
+    db.apply_committed_block(effects, PartialMmr::default(), None, &CodePatch::default())
+        .await
+        .unwrap();
 
     assert_eq!(
         db.note_eligibility(feature.as_note().id()).await,
@@ -481,7 +484,9 @@ async fn reset_sponsored_notes_skips_consumed_feature_notes() {
         network_account_updates: vec![],
         account_transactions: vec![],
     };
-    db.apply_committed_block(effects, PartialMmr::default(), None).await.unwrap();
+    db.apply_committed_block(effects, PartialMmr::default(), None, &CodePatch::default())
+        .await
+        .unwrap();
 
     assert_eq!(
         db.note_eligibility(feature.as_note().id()).await,
@@ -525,7 +530,9 @@ async fn stale_eligibility_is_reported_and_corrected() {
         network_account_updates: vec![],
         account_transactions: vec![],
     };
-    db.apply_committed_block(effects, PartialMmr::default(), None).await.unwrap();
+    db.apply_committed_block(effects, PartialMmr::default(), None, &CodePatch::default())
+        .await
+        .unwrap();
     assert_eq!(
         db.ready_accounts(30, sponsorship_block, vec![], vec![], 10).await.unwrap(),
         vec![account_id],
@@ -875,7 +882,9 @@ async fn apply_committed_block_seeds_genesis_network_account() {
     let account_id = effects.network_account_updates[0].0;
 
     // Genesis account updates have no originating transactions. The update must seed the account.
-    db.apply_committed_block(effects, PartialMmr::default(), None).await.unwrap();
+    db.apply_committed_block(effects, PartialMmr::default(), None, &CodePatch::default())
+        .await
+        .unwrap();
 
     assert!(
         db.get_account(account_id).await.unwrap().is_some(),
@@ -897,7 +906,7 @@ async fn apply_committed_block_fails_on_txless_update_after_genesis() {
     let mut effects = genesis_effects();
     effects.header = mock_block_header(BlockNumber::from(1));
 
-    db.apply_committed_block(effects, PartialMmr::default(), None)
+    db.apply_committed_block(effects, PartialMmr::default(), None, &CodePatch::default())
         .await
         .expect_err("a committed account update with no transaction must fail");
 }
@@ -1012,9 +1021,14 @@ async fn apply_empty_block(db: &NtxDbWriter, block_num: u32, prune_before: Optio
         network_account_updates: vec![],
         account_transactions: vec![],
     };
-    db.apply_committed_block(effects, PartialMmr::default(), prune_before.map(BlockNumber::from))
-        .await
-        .unwrap();
+    db.apply_committed_block(
+        effects,
+        PartialMmr::default(),
+        prune_before.map(BlockNumber::from),
+        &CodePatch::default(),
+    )
+    .await
+    .unwrap();
 }
 
 /// Pruning removes only the notes consumed before the cutoff. A note consumed at the cutoff, a

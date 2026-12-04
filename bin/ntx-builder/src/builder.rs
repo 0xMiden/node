@@ -1,16 +1,17 @@
 use anyhow::Context;
+use miden_node_code_registry::CheckpointWriter;
+use miden_node_tracing::warn;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::tasks::Tasks;
 use tokio::net::TcpListener;
 
 use crate::NtxBuilderConfig;
-use crate::chain_state::ChainState;
 use crate::clients::BlockSubscriptionEvent;
 use crate::db::NtxDbWriter;
 use crate::network_transaction::NetworkTransactionOutcome;
 use crate::scheduler::Scheduler;
 use crate::server::NtxBuilderRpcServer;
-use crate::sync::{BlockFollower, BlockStream};
+use crate::sync::BlockFollower;
 
 /// Discriminator returned by the steady-state `select!` so the dispatch can run on a fully-owned
 /// `&mut self` instead of two concurrent borrows. The `Block` variant is boxed since a
@@ -48,12 +49,9 @@ impl NetworkTransactionBuilder {
     pub(crate) fn new(
         config: NtxBuilderConfig,
         db: NtxDbWriter,
-        block_stream: BlockStream,
-        chain: ChainState,
+        follower: BlockFollower,
         scheduler: Scheduler,
     ) -> Self {
-        let follower =
-            BlockFollower::new(block_stream, chain, config.max_block_count, config.note_retention);
         Self { config, db, follower, scheduler }
     }
 
@@ -93,14 +91,33 @@ impl NetworkTransactionBuilder {
         tasks.join_next_or_cancelled(shutdown).await.context("ntx-builder task failed")
     }
 
-    async fn run_event_loop(mut self, shutdown: CancellationToken) -> anyhow::Result<()> {
+    async fn run_event_loop(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let path = crate::code_registry::checkpoint_path(&self.config.database_filepath);
+        let (checkpoint_writer, checkpoint_task) = CheckpointWriter::spawn(path);
+        let result = self.follow_blocks(shutdown, &checkpoint_writer).await;
+        drop(checkpoint_writer);
+        if let Err(err) =
+            checkpoint_task.await.map_err(std::io::Error::from).and_then(|result| result)
+        {
+            warn!(&err, "code registry checkpoint writer failed");
+        }
+        result
+    }
+
+    async fn follow_blocks(
+        mut self,
+        shutdown: CancellationToken,
+        checkpoint_writer: &CheckpointWriter,
+    ) -> anyhow::Result<()> {
         // Phase 1: catch-up.
         loop {
             let (block, committed_tip, protocol_config) = tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
                 result = self.follower.next_block() => result?,
             };
-            self.follower.apply(&self.db, block, committed_tip, protocol_config).await?;
+            self.follower
+                .apply(&self.db, block, committed_tip, protocol_config, checkpoint_writer)
+                .await?;
             if self.follower.is_synced() {
                 break;
             }
@@ -132,7 +149,7 @@ impl NetworkTransactionBuilder {
                     let (block, committed_tip, protocol_config) = (*block)?;
                     let effects = self
                         .follower
-                        .apply(&self.db, block, committed_tip, protocol_config)
+                        .apply(&self.db, block, committed_tip, protocol_config, checkpoint_writer)
                         .await?;
                     self.scheduler.handle_committed_block(&effects);
                     self.scheduler.dispatch(self.follower.chain()).await?;
