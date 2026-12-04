@@ -109,13 +109,14 @@ pub(super) fn witness_headers(
     account: AccountId,
     target: BlockNumber,
 ) -> Result<(ScopedBlockNum, AccountStorageHeader), GetAccountError> {
-    let block = view.snapshot.scope_block(target).ok_or(GetAccountError::UnknownBlock(target))?;
-    view.snapshot
-        .account_tree
+    let block = view
+        .snapshot()
+        .scope_block(target)
+        .ok_or(GetAccountError::UnknownBlock(target))?;
+    view.account_tree()
         .root_at(target)
         .ok_or(GetAccountError::BlockPruned(target))?;
     let (_, storage) = view
-        .tx
         .select_account_headers(account, block)?
         .ok_or(GetAccountError::AccountNotFound(account, target))?;
     Ok((block, storage))
