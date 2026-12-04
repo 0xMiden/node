@@ -1,7 +1,7 @@
-use miden_protocol::block::BlockNumber;
 use miden_node_proto::domain::account::AccountSyncState;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountCode, AccountHeader, AccountId, AccountStorageHeader};
+use miden_protocol::block::BlockNumber;
 
 use super::ReadTransaction;
 use crate::{AccountSize, DatabaseError};
