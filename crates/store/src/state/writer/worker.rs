@@ -202,8 +202,8 @@ impl WriteWorker {
     ///   modifications.
     /// - the block is saved to the block store. Such blocks are considered candidates and are not
     ///   yet available for reading because the latest block pointer is not updated yet.
-    /// - the DB transaction is committed. Concurrent readers still see the previous in-memory
-    ///   snapshot; queries that combine DB and in-memory data are scoped by block number.
+    /// - the SQLite transaction commits. Reads that observe the new tip wait for its tree
+    ///   snapshot, while active reads keep the matched snapshots they already acquired.
     /// - the in-memory structures owned by the writer are updated. On a crash in between, the trees
     ///   lag the DB by one block, which is detected by the consistency checks at startup (the same
     ///   crash semantics as the previous lock-based implementation).
@@ -279,13 +279,11 @@ impl WriteWorker {
         // considered candidates, not finalized blocks.
         self.block_store.save_block(block_num, &signed_block_bytes).await?;
 
-        // Commit to the DB. Readers continue to see the previous in-memory snapshot while the DB
-        // commits; queries that combine DB and in-memory data are scoped by block number.
+        // Commit the block and prune history in the same SQLite transaction. Active `State::read`
+        // calls keep the SQLite snapshot they acquired and continue to see the same history.
         //
-        // History pruning runs inside the same DB transaction, keyed off the oldest live snapshot
-        // generation rather than the actual tip: unlike the `RocksDB`-backed trees, SQLite reads
-        // have no point-in-time protection, so pruning lags while pinned views can still reach
-        // the history and catches up once they are released.
+        // The pruning policy preserves the retention window of the oldest pinned tree generation
+        // within the lag cap by using that generation's height as the effective tip.
         let generations = self.published_generations.advance(block_num);
         let snapshot_lag = generations
             .oldest_pinned
