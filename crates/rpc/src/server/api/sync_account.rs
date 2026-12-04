@@ -57,16 +57,16 @@ impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
         self.state
             .read(move |view| {
                 let blocks = view
-                    .snapshot
+                    .snapshot()
                     .scope_range(range.from_exclusive.unwrap_or(range.target)..=range.target)?;
                 let target = *blocks.end();
                 let from = range.from_exclusive.map(|_| *blocks.start());
-                let size = view.tx.account_size(account, target)?;
+                let size = view.account_size(account, target)?;
                 if size.total() > u64::from(config.limit.get()) {
                     return Err(SyncAccountError::AccountTooLarge { size, limit: config.limit });
                 }
                 let update = read_account_update(
-                    &view.tx,
+                    &view,
                     account,
                     from,
                     target,
