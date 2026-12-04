@@ -5,7 +5,7 @@ use super::ReadTransaction;
 use crate::DatabaseError;
 
 impl ReadTransaction<'_> {
-    /// Looks up the header pair used to validate a witness request at a tree-scoped height.
+    /// Looks up the header pair used to validate a witness request at a historical height.
     pub fn select_account_headers(
         &self,
         account: AccountId,
