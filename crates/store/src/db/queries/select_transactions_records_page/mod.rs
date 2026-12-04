@@ -1,5 +1,6 @@
 //! Byte-budgeted pages of complete account transaction history.
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 
 use miden_node_db::sqlite::{InList, ReadTx};
 use miden_node_utils::limiter::{QueryParamAccountIdLimit, QueryParamLimiter};
@@ -7,7 +8,6 @@ use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 
 use super::transaction_page::{MAX_PAGE_ROWS, load_page, summary_from_row};
-use crate::state::ScopedBlockRange;
 use crate::{DatabaseError, TransactionRecord};
 
 /// Inclusive block and in-block transaction position where the next page starts.
@@ -31,11 +31,10 @@ pub struct TransactionRecordsPage {
 pub(crate) fn transaction_records_page(
     tx: &ReadTx<'_>,
     ids: Vec<AccountId>,
-    range: ScopedBlockRange,
+    range: RangeInclusive<BlockNumber>,
     cursor: Option<TransactionCursor>,
     byte_limit: NonZeroUsize,
 ) -> Result<TransactionRecordsPage, DatabaseError> {
-    let range = range.into_inner();
     QueryParamAccountIdLimit::check(ids.len())?;
     if range.is_empty() {
         return Err(DatabaseError::InvalidBlockRange { from: *range.start(), to: *range.end() });
