@@ -17,6 +17,7 @@ use miden_node_utils::limiter::{
 use miden_protocol::Word;
 use miden_protocol::account::{AccountHeader, AccountId, AccountStorageHeader};
 use miden_protocol::asset::{Asset, AssetId};
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::{
     BlockAccountUpdate,
     BlockHeader,
@@ -112,6 +113,14 @@ fn insert_genesis(tx: &WriteTx<'_>, genesis: GenesisBlock) -> Result<()> {
         &PrecomputedPublicAccountStates::new(),
         &new_account_ids,
         &PreparedTransactionLogs::from_block(genesis_block.body())?,
+    )?;
+    // TODO(#2999): Use genesis_block.code_patch() when the protocol exposes it.
+    let code_patch = CodePatch::default();
+    queries::insert_block_code_patch(
+        tx,
+        BlockNumber::GENESIS,
+        genesis_block.header().code_tree_root(),
+        &code_patch,
     )?;
     Ok(())
 }
@@ -407,7 +416,9 @@ impl Db {
         unresolved_note_nullifiers: Vec<Nullifier>,
         prune_tip: BlockNumber,
         logs: PreparedTransactionLogs,
+        code_patch: &CodePatch,
     ) -> Result<BTreeMap<Nullifier, NoteId>> {
+        let code_patch = (!code_patch.is_empty()).then(|| code_patch.clone());
         self.writer
             .write::<_, DatabaseError, _>("apply block", move |tx| {
                 if let Some(protocol_config) = activated_protocol_config.as_ref() {
@@ -429,6 +440,14 @@ impl Db {
                     tx.execute(
                         "INSERT INTO validator_transitions (block_num) VALUES (?1)",
                         &[&signed_block.header().block_num()],
+                    )?;
+                }
+                if let Some(patch) = code_patch {
+                    queries::insert_block_code_patch(
+                        tx,
+                        signed_block.header().block_num(),
+                        signed_block.header().code_tree_root(),
+                        &patch,
                     )?;
                 }
                 queries::prune_history(tx, prune_tip)?;

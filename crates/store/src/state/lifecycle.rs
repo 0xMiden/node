@@ -4,8 +4,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+use miden_node_code_registry::{CheckpointWriter, CodeRegistry};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{ErrorReport, instrument};
+use miden_node_tracing::{ErrorReport, error, instrument, warn};
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::shutdown::CancellationToken;
 use tokio::sync::{mpsc, watch};
@@ -99,7 +100,17 @@ impl LoadedState {
         self,
         shutdown: CancellationToken,
     ) -> (Arc<State>, BlockWriter, ProofWriter, WriterTask) {
-        let writer_task = tokio::spawn(self.writer.run(shutdown));
+        let (checkpoint_writer, checkpoint_task) =
+            CheckpointWriter::spawn(self.state.data_directory.code_registry_checkpoint_path());
+        let writer_task = tokio::spawn(async move {
+            self.writer.run(shutdown, &checkpoint_writer).await;
+            drop(checkpoint_writer);
+            if let Err(err) =
+                checkpoint_task.await.map_err(std::io::Error::from).and_then(|result| result)
+            {
+                warn!(&err, "code registry checkpoint writer failed");
+            }
+        });
         let state = Arc::new(self.state);
         let block_writer = BlockWriter {
             block_store: Arc::clone(&state.block_store),
@@ -179,6 +190,32 @@ impl State {
             .await?
             .ok_or(StateInitializationError::GenesisBlockMissing)?;
         let latest_block_num = latest_header.block_num();
+
+        let code_registry_checkpoint = data_directory.code_registry_checkpoint_path();
+        let code_registry = CodeRegistry::from_checkpoint(
+            &code_registry_checkpoint,
+            CodeRegistry::DEFAULT_HISTORY_DEPTH,
+        )
+        .inspect_err(|err| {
+            error!(
+                err,
+                "Failed to load code registry checkpoint, using an empty registry",
+                path = code_registry_checkpoint
+            );
+        })
+        .unwrap_or_default();
+        // TODO: registry sync handled in a follow-up PR.
+        let expected = latest_header.code_tree_root();
+        let actual = code_registry.root();
+        if actual != expected {
+            return Err(StateInitializationError::CodeRegistryRootMismatch {
+                block_num: latest_block_num,
+                expected,
+                actual,
+            });
+        }
+
+        let code_registry = Arc::new(code_registry);
 
         let apply_block_thread_priority = storage_options.apply_block_thread_priority;
 
@@ -293,6 +330,7 @@ impl State {
                 .reader()
                 .map_err(|e| StateInitializationError::AccountStateForestIoError(e.as_report()))?,
             latest_header.validator_config().quorum(),
+            Arc::clone(&code_registry),
         ));
         let snapshots = Arc::new(RecentSnapshots::new(latest_block_num, initial_snapshot));
 
@@ -312,10 +350,11 @@ impl State {
             account_tree,
             blockchain,
             forest,
+            code_registry,
             apply_block_thread_priority,
         );
         let state = Self {
-            data_directory: data_path.to_path_buf(),
+            data_directory,
             db,
             block_store,
             snapshots,
@@ -351,9 +390,11 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use miden_node_code_registry::CodeRegistry;
     use miden_node_db::sqlite::DbWriter;
     use miden_node_utils::clap::StorageOptions;
     use miden_node_utils::fee::{test_fee_params, test_protocol_config};
+    use miden_node_utils::shutdown::CancellationToken;
     use miden_protocol::block::ValidatorConfig;
     use miden_protocol::testing::random_secret_key::random_secret_key;
 
@@ -382,6 +423,63 @@ mod tests {
         let database_path = DataDirectory::load(path.to_path_buf()).unwrap().database_path();
         let (writer, _reader) = miden_node_db::sqlite::open(&database_path).unwrap();
         writer
+    }
+
+    #[tokio::test]
+    async fn bootstrap_creates_a_checkpoint_and_startup_can_load_without_it() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        bootstrap_store(temp_dir.path()).await;
+        let path = DataDirectory::load(temp_dir.path().to_path_buf())
+            .unwrap()
+            .code_registry_checkpoint_path();
+        let initial = CodeRegistry::from_checkpoint(&path, 0).unwrap();
+        assert_eq!(initial.root(), CodeRegistry::default().root());
+
+        fs_err::remove_file(&path).unwrap();
+        let (_, writer, _, task) = State::load(temp_dir.path(), StorageOptions::default())
+            .await
+            .unwrap()
+            .start(CancellationToken::new());
+        writer.stop(task).await;
+        assert_eq!(
+            CodeRegistry::from_checkpoint(&path, 0).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_from_a_corrupt_code_registry_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        bootstrap_store(temp_dir.path()).await;
+        let path = DataDirectory::load(temp_dir.path().to_path_buf())
+            .unwrap()
+            .code_registry_checkpoint_path();
+        fs_err::write(path, [0xff]).unwrap();
+
+        let (state, writer, _, task) = State::load(temp_dir.path(), StorageOptions::default())
+            .await
+            .unwrap()
+            .start(CancellationToken::new());
+        assert_eq!(state.committed_tip(), miden_protocol::block::BlockNumber::GENESIS);
+        writer.stop(task).await;
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_from_an_unreadable_code_registry_checkpoint() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        bootstrap_store(temp_dir.path()).await;
+        let path = DataDirectory::load(temp_dir.path().to_path_buf())
+            .unwrap()
+            .code_registry_checkpoint_path();
+        fs_err::remove_file(&path).unwrap();
+        fs_err::create_dir(path).unwrap();
+
+        let (state, writer, _, task) = State::load(temp_dir.path(), StorageOptions::default())
+            .await
+            .unwrap()
+            .start(CancellationToken::new());
+        assert_eq!(state.committed_tip(), miden_protocol::block::BlockNumber::GENESIS);
+        writer.stop(task).await;
     }
 
     #[tokio::test]

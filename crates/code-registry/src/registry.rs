@@ -3,14 +3,57 @@ use std::path::Path;
 use std::sync::Arc;
 
 use miden_core::mast::MastForestError;
+use miden_node_tracing::{info_span, instrument};
 use miden_protocol::MastForest;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot, CodeWitness};
+use miden_protocol::block::code_tree::{
+    CodeMutationSet,
+    CodePatch,
+    CodeTree,
+    CodeTreeRoot,
+    CodeWitness,
+};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::errors::CodeTreeError;
 
 use crate::RegistryCheckpoint;
 use crate::history::History;
+
+/// A patch and its computed code-tree mutations.
+///
+/// The writer is exclusively borrowed until the update is applied or discarded. Validation
+/// leaves the registry untouched and defers merging the forest until apply.
+pub struct ValidatedCodePatch<'a> {
+    registry: &'a mut Arc<CodeRegistry>,
+    patch: &'a CodePatch,
+    mutations: CodeMutationSet,
+}
+
+impl ValidatedCodePatch<'_> {
+    /// Returns the code tree root that applying the patch will produce.
+    pub fn root(&self) -> CodeTreeRoot {
+        CodeTreeRoot::from_raw(self.mutations.as_mutation_set().root())
+    }
+
+    /// Reports whether the patch registers any new procedure roots.
+    pub fn changes_root(&self) -> bool {
+        !self.mutations.as_mutation_set().is_empty()
+    }
+
+    /// Registers the new code and records the root that the block supersedes.
+    pub fn apply(self, block_num: BlockNumber) -> Result<(), CodeRegistryError> {
+        if !self.changes_root() {
+            return Ok(());
+        }
+
+        let (forest, _) =
+            MastForest::merge([self.registry.forest.as_ref(), self.patch.mast().as_ref()])?;
+        let registry = Arc::make_mut(self.registry);
+        registry.history.apply(&mut registry.tree, block_num, self.mutations)?;
+        registry.forest = Arc::new(forest);
+        Ok(())
+    }
+}
 
 /// A snapshot of the executable forest, code tree, and witness history.
 ///
@@ -35,27 +78,36 @@ impl CodeRegistry {
     /// Creates an empty registry that serves witnesses for the tip and up to `history_depth` blocks
     /// before it. The default depth is 50.
     pub fn with_history(history_depth: u32) -> Self {
+        Self::new(CodeTree::default(), MastForest::default(), history_depth)
+    }
+
+    fn new(tree: CodeTree, forest: MastForest, history_depth: u32) -> Self {
         Self {
-            tree: CodeTree::default(),
-            forest: Arc::default(),
+            tree,
+            forest: Arc::new(forest),
             history: History::new(history_depth),
         }
     }
 
-    /// Reads a trusted local forest and rebuilds its code tree. Returns `None` for a missing file.
+    /// Reads a trusted local forest and rebuilds its code tree. Returns [`io::ErrorKind::NotFound`]
+    /// if the file is missing.
     ///
     /// The caller can use [`Self::root`] to find where to resume replay in its committed blocks.
-    pub fn from_checkpoint(path: &Path, history_depth: u32) -> io::Result<Option<Self>> {
-        let Some(forest) = RegistryCheckpoint::read_forest(path)? else {
-            return Ok(None);
-        };
-        let tree = CodeTree::with_entries(forest.procedure_digests().map(ProcedureRoot::from_raw))
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        Ok(Some(Self {
-            tree,
-            forest: Arc::new(forest),
-            history: History::new(history_depth),
-        }))
+    #[instrument(name = "code_registry.restore", level = "info", fields(path = path))]
+    pub fn from_checkpoint(path: &Path, history_depth: u32) -> io::Result<Self> {
+        let forest = RegistryCheckpoint::read_forest(path)?;
+        Self::from_forest(forest, history_depth)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    /// Builds a registry for the procedure roots in a trusted executable forest.
+    pub fn from_forest(forest: MastForest, history_depth: u32) -> Result<Self, CodeTreeError> {
+        let tree =
+            info_span!("build_code_tree", code_registry.procedure_count = forest.num_procedures(),)
+                .in_scope(|| {
+                    CodeTree::with_entries(forest.procedure_digests().map(ProcedureRoot::from_raw))
+                })?;
+        Ok(Self::new(tree, forest, history_depth))
     }
 
     /// Returns the commitment to the registered procedure roots.
@@ -88,13 +140,14 @@ impl CodeRegistry {
         self.history.witnesses_at(&self.tree, tip, root, procedures)
     }
 
-    /// Checks a patch against the committed code root and registers its new procedures.
-    pub fn apply_patch(
-        self: &mut Arc<Self>,
-        block_num: BlockNumber,
-        patch: &CodePatch,
+    /// Checks the patch's dependencies and verifies the computed root against the block commitment.
+    ///
+    /// Readers can continue using the committed registry while the caller persists the block.
+    pub fn validate_patch<'a>(
+        self: &'a mut Arc<Self>,
+        patch: &'a CodePatch,
         expected_root: CodeTreeRoot,
-    ) -> Result<(), CodeRegistryError> {
+    ) -> Result<ValidatedCodePatch<'a>, CodeRegistryError> {
         if let Some(missing) = patch.dependencies().find(|procedure| !self.tree.contains(procedure))
         {
             return Err(CodeRegistryError::MissingDependency(missing));
@@ -105,15 +158,17 @@ impl CodeRegistry {
         if actual != expected_root {
             return Err(CodeRegistryError::RootMismatch { expected: expected_root, actual });
         }
-        if mutations.as_mutation_set().is_empty() {
-            return Ok(());
-        }
+        Ok(ValidatedCodePatch { registry: self, patch, mutations })
+    }
 
-        let (forest, _) = MastForest::merge([self.forest.as_ref(), patch.mast().as_ref()])?;
-        let registry = Arc::make_mut(self);
-        registry.history.apply(&mut registry.tree, block_num, mutations)?;
-        registry.forest = Arc::new(forest);
-        Ok(())
+    /// Validates and registers the procedures published in a block.
+    pub fn apply_patch(
+        self: &mut Arc<Self>,
+        block_num: BlockNumber,
+        patch: &CodePatch,
+        expected_root: CodeTreeRoot,
+    ) -> Result<(), CodeRegistryError> {
+        self.validate_patch(patch, expected_root)?.apply(block_num)
     }
 }
 
