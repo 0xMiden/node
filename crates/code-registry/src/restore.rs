@@ -21,6 +21,8 @@ pub struct CommittedCodePatch {
 }
 
 /// Reads committed patches for code registry startup.
+///
+/// Implementations read from the same committed tip throughout [`CodeRegistry::restore`].
 pub trait CodePatchReader: Sync {
     type Error: Error + Send + Sync + 'static;
 
@@ -30,7 +32,8 @@ pub trait CodePatchReader: Sync {
         root: CodeTreeRoot,
     ) -> impl Future<Output = Result<Option<BlockNumber>, Self::Error>> + Send;
 
-    /// Reads up to `limit` patches in block order starting at `next_block`, inclusive.
+    /// Reads up to `limit` patches in block order starting at `next_block`, inclusive. An empty
+    /// chunk marks the end of replay.
     ///
     /// The cursor can advance one past the maximum block number after reading the final patch.
     fn next_patch_chunk(
@@ -65,9 +68,10 @@ impl CodeRegistry {
     /// Restores the code registry from committed patches and verifies its root against the tip
     /// header.
     ///
-    /// The method loads the checkpoint's MAST forest and rebuilds its code tree. It looks up the
-    /// rebuilt root in the committed patch index and replays patches after the matching block. If
-    /// it cannot load or locate the checkpoint, it replays from genesis.
+    /// The method rebuilds the checkpoint's code tree from its MAST forest and replays patches
+    /// after the matching block. If it cannot load or locate the checkpoint, it replays from
+    /// genesis. Replay builds witness history from its starting point. After verifying the tip,
+    /// the method refreshes the checkpoint if needed and logs any save failure.
     #[instrument(
         name = "code_registry.sync",
         level = "info",
