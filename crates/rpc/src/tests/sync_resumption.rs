@@ -132,16 +132,9 @@ fn service(store: &TestStore) -> RpcService {
 }
 
 async fn advance_to(store: &mut TestStore, target: u32) {
-    let (header, _) = store.state.view().get_block_header(None, false).await.unwrap();
-    let header = header.unwrap();
-    let config = store
-        .state
-        .view()
-        .get_protocol_config(header.protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
-    while store.state.view().tip().as_u32() < target {
+    let header = store.block_header(None).await;
+    let config = store.protocol_config(header.protocol_config_commitment()).await.unwrap();
+    while store.state.committed_tip().as_u32() < target {
         let block = next_block_with_protocol_config(store, &config).await;
         store.writer.apply_block(block, None).await.unwrap();
     }
@@ -491,7 +484,7 @@ async fn assert_authenticated_account_state(
         .state
         .read(move |view| {
             let block = 51.into();
-            let root = view.tx.select_block_header(block)?.unwrap().account_root();
+            let root = view.select_block_header(block)?.unwrap().account_root();
             crate::server::api::read_account(
                 &view,
                 GetAccountRequest {
