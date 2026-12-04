@@ -218,13 +218,7 @@ fn select_account_storage_map_updates_v2(
     page_size: NonZeroUsize,
 ) -> Result<queries::StorageMapUpdatesPage> {
     db.read(move |tx| {
-        queries::account_storage_map_updates_page(
-            tx,
-            account,
-            crate::ScopedBlockRange::new_unchecked(range),
-            cursor.as_ref(),
-            page_size,
-        )
+        queries::account_storage_map_updates_page(tx, account, range, cursor.as_ref(), page_size)
     })
 }
 
