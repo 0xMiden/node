@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use backon::ExponentialBuilder;
+use miden_node_code_registry::CodeRegistry;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, info, instrument, miden_span_record, warn};
 use miden_node_utils::lru_cache::LruCache;
@@ -339,15 +340,7 @@ impl NtxContext {
                     dropped_sponsorships,
                     scripts_to_cache,
                 ) = spawn_blocking_in_current_span(move || {
-                    let data_store = NtxDataStore::new(
-                        account,
-                        chain_state,
-                        ctx.rpc.clone(),
-                        ctx.script_cache.clone(),
-                        ctx.code_cache.clone(),
-                        ctx.db.clone(),
-                        ctx.request_backoff,
-                    )?;
+                    let data_store = NtxDataStore::new(account, chain_state, &ctx)?;
                     handle.block_on(
                         async {
                             let FilteredNotes {
@@ -702,6 +695,7 @@ struct NtxDataStore {
     /// The chain MMR, wrapped in `Arc` to avoid expensive clones when reading the chain state.
     chain_mmr: Arc<PartialBlockchain>,
     mast_store: TransactionMastStore,
+    code_registry: Arc<CodeRegistry>,
     /// RPC client for retrieving note scripts.
     rpc: RpcClient,
     /// LRU cache for storing retrieved note scripts to avoid repeated RPC calls.
@@ -730,19 +724,20 @@ struct NtxDataStore {
 }
 
 impl NtxDataStore {
-    /// Creates a new `NtxDataStore` with default cache size.
+    /// Pins the transaction's reference block and its code registry.
     fn new(
         account: PartialAccount,
         chain_state: crate::chain_state::ChainState,
-        rpc: RpcClient,
-        script_cache: LruCache<Word, NoteScript>,
-        code_cache: LruCache<AccountId, AccountCode>,
-        db: NtxDbReader,
-        request_backoff: ExponentialBuilder,
+        ctx: &NtxContext,
     ) -> NtxResult<Self> {
         let mast_store = TransactionMastStore::new();
         mast_store.load_account_code(account.code());
-        let (reference_block, chain_mmr, protocol_config) = chain_state.into_parts();
+        let crate::chain_state::ChainState {
+            chain_tip_header: reference_block,
+            chain_mmr,
+            protocol_config,
+            code_registry,
+        } = chain_state;
 
         if protocol_config.to_commitment() != reference_block.protocol_config_commitment() {
             return Err(NtxError::ProtocolConfigCommitmentMismatch);
@@ -770,13 +765,14 @@ impl NtxDataStore {
             protocol_config,
             chain_mmr,
             mast_store,
-            rpc,
-            script_cache,
-            code_cache,
-            db,
+            code_registry,
+            rpc: ctx.rpc.clone(),
+            script_cache: ctx.script_cache.clone(),
+            code_cache: ctx.code_cache.clone(),
+            db: ctx.db.clone(),
             fetched_scripts: Arc::new(Mutex::new(Vec::new())),
             storage_slots: Arc::new(Mutex::new(HashMap::default())),
-            request_backoff,
+            request_backoff: ctx.request_backoff,
         })
     }
 
@@ -956,18 +952,18 @@ impl DataStore for NtxDataStore {
         }
     }
 
-    /// Retrieves a note script by its root hash.
-    ///
-    /// Uses a 3-tier lookup strategy:
-    /// 1. In-memory LRU cache.
-    /// 2. Local SQLite database.
-    /// 3. Remote RPC via gRPC.
     fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { Err(DataStoreError::other("code witnesses are unavailable in this data store")) }
+        async move {
+            self.code_registry
+                .witnesses_at(self.reference_block.block_num(), code_tree_root, &procedure_roots)
+                .map_err(|err| {
+                    DataStoreError::other_with_source("failed to get code witnesses", err)
+                })
+        }
     }
 
     /// This store has no code designated for publication in the code registry.
@@ -978,6 +974,7 @@ impl DataStore for NtxDataStore {
         async move { Ok(Vec::new()) }
     }
 
+    /// Retrieves a note script from the in-memory cache, SQLite, or the remote RPC.
     fn get_note_script(
         &self,
         script_root: NoteScriptRoot,
@@ -1029,7 +1026,11 @@ impl DataStore for NtxDataStore {
 
 impl MastForestStore for NtxDataStore {
     fn get(&self, procedure_hash: &miden_protocol::Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        self.mast_store.get(procedure_hash).or_else(|| {
+            self.code_registry
+                .resolve(&ProcedureRoot::from_raw(*procedure_hash))
+                .map(LoadedMastForest::new)
+        })
     }
 }
 
@@ -1037,12 +1038,11 @@ impl MastForestStore for NtxDataStore {
 mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
-    use std::time::Duration;
 
     use miden_protocol::Felt;
     use miden_protocol::account::PartialAccount;
-    use miden_protocol::block::BlockHeader;
     use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
+    use miden_protocol::block::{BlockHeader, BlockNumber};
     use miden_protocol::crypto::merkle::smt::Smt;
     use miden_protocol::protocol_config::ProtocolConfig;
     use miden_protocol::transaction::AccountInputs;
@@ -1087,20 +1087,10 @@ mod tests {
             block_header.clone(),
             miden_protocol::crypto::merkle::mmr::PartialMmr::default(),
             protocol_config.as_ref().clone(),
+            Arc::default(),
         );
-        let data_store = NtxDataStore::new(
-            account.clone(),
-            chain_state,
-            context.clients.rpc,
-            context.script_cache,
-            context.code_cache,
-            db.reader(),
-            miden_node_utils::retry::exponential(
-                Duration::from_millis(1),
-                Duration::from_millis(10),
-            ),
-        )
-        .unwrap();
+        let data_store =
+            NtxDataStore::new(account.clone(), chain_state, &context.ntx_context()).unwrap();
 
         let (_, returned_header, returned_config, _) = data_store
             .get_transaction_inputs(account.id(), BTreeSet::from([block_header.block_num()]))
@@ -1109,6 +1099,58 @@ mod tests {
 
         assert_eq!(returned_header, block_header);
         assert_eq!(returned_config, *protocol_config);
+    }
+
+    #[tokio::test]
+    async fn data_store_reads_registered_code_at_its_reference_block() {
+        use miden_node_code_registry::CodeRegistry;
+        use miden_protocol::block::code_tree::{CodePatch, CodeTree};
+        use miden_protocol::crypto::merkle::mmr::PartialMmr;
+        use miden_protocol::testing::assembler::assemble_test_package;
+        use miden_tx::MastForestStore;
+
+        let (db, _dir) = crate::db::test_setup().await;
+        let context = crate::network_transaction::NetworkTransactionContext::test(&db.reader());
+        let package = assemble_test_package(
+            "registered-code",
+            "test::registered_code",
+            "pub proc entry push.1 drop end",
+        );
+        let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
+        let procedure = patch.created_procedures().next().unwrap();
+        let tree = CodeTree::with_entries([procedure]).unwrap();
+        let mut registry = Arc::new(CodeRegistry::default());
+        let header = crate::test_utils::mock_block_header_with_code_root(
+            BlockNumber::GENESIS,
+            registry.root(),
+        );
+        let chain = crate::chain_state::ChainState::new(
+            header,
+            PartialMmr::default(),
+            ProtocolConfig::mock(),
+            Arc::clone(&registry),
+        );
+        let script =
+            mock_single_target_note(mock_network_account_id(), 77).as_note().script().root();
+        let account = PartialAccount::from(&mock_network_account([script]));
+        let previous = NtxDataStore::new(account.clone(), chain, &context.ntx_context()).unwrap();
+        registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
+        assert!(previous.get(&procedure.as_word()).is_none());
+        assert!(previous.get_code_witnesses(tree.root(), vec![procedure]).await.is_err());
+
+        let chain = crate::chain_state::ChainState::new(
+            crate::test_utils::mock_block_header_with_code_root(BlockNumber::ONE, tree.root()),
+            PartialMmr::default(),
+            ProtocolConfig::mock(),
+            registry,
+        );
+        let data_store = NtxDataStore::new(account, chain, &context.ntx_context()).unwrap();
+        assert_eq!(
+            data_store.get_code_witnesses(tree.root(), vec![procedure]).await.unwrap(),
+            [tree.open(&procedure)]
+        );
+        let loaded = data_store.get(&procedure.as_word()).unwrap();
+        assert!(loaded.mast_forest().find_procedure_root(procedure.as_word()).is_some());
     }
 
     /// A network account allowlisting a single note script.

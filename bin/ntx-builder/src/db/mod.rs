@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::Context;
+use miden_node_code_registry::CodeRegistry;
 use miden_node_db::DatabaseError;
 #[cfg(test)]
 use miden_node_db::SqlTypeConvert;
@@ -10,6 +12,7 @@ use miden_node_db::sqlite::{DbReader, DbWriter};
 use miden_node_tracing::{info, instrument};
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountId};
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock, ValidatorConfig};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublicKey;
 use miden_protocol::crypto::merkle::mmr::PartialMmr;
@@ -221,6 +224,7 @@ impl NtxDbWriter {
         self.reader.clone()
     }
 
+    #[cfg(test)]
     pub(crate) async fn insert_genesis_chain_state(
         &self,
         genesis_header: BlockHeader,
@@ -233,17 +237,23 @@ impl NtxDbWriter {
             .await
     }
 
-    /// Applies a committed block's effects in a single write transaction. The same transaction
-    /// deletes the notes consumed before `prune_before`, if given.
+    /// Applies a committed block's effects and records its non-empty code patch in one transaction.
+    /// The same transaction deletes notes consumed before `prune_before`, if given.
     pub(crate) async fn apply_committed_block(
         &self,
         effects: CommittedBlockEffects,
         chain_mmr: PartialMmr,
         prune_before: Option<BlockNumber>,
+        code_patch: &CodePatch,
     ) -> Result<(), DatabaseError> {
+        let code_patch = (!code_patch.is_empty()).then(|| code_patch.clone());
         self.writer
             .write("apply_committed_block", move |tx| {
-                queries::apply_committed_block(tx, &effects, &chain_mmr, prune_before)
+                queries::apply_committed_block(tx, &effects, &chain_mmr, prune_before)?;
+                if let Some(patch) = code_patch {
+                    queries::insert_block_code_patch(tx, &effects.header, &patch)?;
+                }
+                Ok(())
             })
             .await
     }
@@ -382,21 +392,35 @@ fn open_with_pool_size(
     err,
 )]
 pub async fn bootstrap(database_filepath: PathBuf, genesis: &SignedBlock) -> anyhow::Result<()> {
+    // TODO(#2999): Use genesis.code_patch() when the protocol exposes it.
+    let code_patch = CodePatch::default();
+    let mut code_registry = Arc::new(CodeRegistry::default());
+    code_registry
+        .apply_patch(BlockNumber::GENESIS, &code_patch, genesis.header().code_tree_root())
+        .context("failed to initialize the genesis code registry")?;
+
     bootstrap_database(&database_filepath).context("failed to bootstrap database schema")?;
     let db =
         open_with_pool_size(&database_filepath, miden_node_db::default_connection_pool_size())?;
 
     let genesis_commitment = genesis.header().commitment();
-    let genesis_header = genesis.header().clone();
-
-    db.insert_genesis_chain_state(genesis_header, genesis_commitment)
-        .await
-        .context("failed to seed genesis chain state")?;
-
     let effects = CommittedBlockEffects::from_signed_block(genesis);
-    db.apply_committed_block(effects, PartialMmr::default(), None)
+    db.writer
+        .write::<_, DatabaseError, _>("insert genesis block", move |tx| {
+            queries::insert_genesis_chain_state(tx, &effects.header, &genesis_commitment)?;
+            queries::apply_committed_block(tx, &effects, &PartialMmr::default(), None)?;
+            queries::insert_block_code_patch(tx, &effects.header, &code_patch)
+        })
         .await
         .context("failed to insert genesis block")?;
+
+    let checkpoint_path = crate::code_registry::checkpoint_path(&database_filepath);
+    code_registry.checkpoint().save(&checkpoint_path).with_context(|| {
+        format!(
+            "failed to save the genesis code registry checkpoint at {}",
+            checkpoint_path.display()
+        )
+    })?;
 
     Ok(())
 }
