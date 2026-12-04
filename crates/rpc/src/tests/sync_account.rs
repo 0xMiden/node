@@ -1019,7 +1019,7 @@ async fn v2_entry_witnesses() {
 async fn v2_entry_witness_rejections() {
     let (account, empty_map, value_slot) = entry_witness_account(1);
     let (store, ..) = fixture(&account).await;
-    let rpc = service(&store);
+    let rpc = service(&store, 100);
     let asset = vault_stream_values(1)[0].0;
     let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
     let private = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
