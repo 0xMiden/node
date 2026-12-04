@@ -29,10 +29,10 @@ use crate::errors::{DatabaseError, RangeBelowRetention, RangeBeyondTip};
 /// having no state, because that resolution would otherwise return the current state for a future
 /// block.
 pub struct StateSnapshot<'a> {
-    pub block_num: BlockNumber,
-    pub blockchain: &'a Blockchain,
-    pub account_tree: &'a AccountTreeWithHistory<RocksDbSnapshotStorage>,
-    pub nullifier_tree: &'a NullifierTree<LargeSmt<RocksDbSnapshotStorage>>,
+    pub(super) block_num: BlockNumber,
+    pub(super) blockchain: &'a Blockchain,
+    pub(super) account_tree: &'a AccountTreeWithHistory<RocksDbSnapshotStorage>,
+    pub(super) nullifier_tree: &'a NullifierTree<LargeSmt<RocksDbSnapshotStorage>>,
     pub(crate) forest: &'a AccountStateForest<AccountStateForestBackendReader>,
 }
 
