@@ -60,7 +60,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
             .read(move |view| {
                 let (block, _) =
                     super::get_account_witnesses::witness_headers(&view, account, target)?;
-                view.snapshot
+                view.snapshot()
                     .vault_witness(account, block, entries)
                     .map_err(GetAccountError::from)
             })
