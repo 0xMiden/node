@@ -100,15 +100,16 @@ async fn v2_account_infos() {
             Info::NotFound(()) => panic!("genesis account should exist"),
         }
     }
-    for (height, accounts) in [
-        (None, vec![existing.clone()]),
-        (Some(0), vec![existing.clone(), existing.clone()]),
-        (
-            Some(0),
-            vec![existing, query(AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap(), None)],
-        ),
+    // Each rejected request carries its account-read detail code.
+    let private = query(AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap(), None);
+    for (height, accounts, detail) in [
+        (None, vec![existing.clone()], 2),
+        (Some(0), vec![existing.clone(), existing.clone()], 1),
+        (Some(0), vec![existing, private], 6),
+        (Some(2), vec![absent], 3),
     ] {
-        assert_eq!(call(height, accounts).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        let status = call(height, accounts).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.details(), [detail]);
     }
-    assert!(call(Some(2), vec![absent]).await.is_err());
 }
