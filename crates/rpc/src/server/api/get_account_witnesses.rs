@@ -54,17 +54,16 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
         let proof = self
             .state
             .read(move |view| {
-                let block = view
-                    .snapshot()
-                    .scope_block(target)
-                    .ok_or(GetAccountError::UnknownBlock(target))?;
+                if target > view.block_num() {
+                    return Err(GetAccountError::UnknownBlock(target));
+                }
                 let proofs = ids
                     .into_iter()
                     .map(|id| {
                         view.account_tree()
-                            .open_at(id, *block)
+                            .open_at(id, target)
                             .map(AccountWitness::into_proof)
-                            .ok_or(GetAccountError::BlockPruned(*block))
+                            .ok_or(GetAccountError::BlockPruned(target))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 PartialSmt::from_proofs(proofs)
