@@ -91,7 +91,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
                 entries
                     .into_iter()
                     .map(|(slot, keys)| {
-                        view.snapshot
+                        view.snapshot()
                             .storage_map_witness(account, block, &slot, keys)
                             .map_err(GetAccountError::from)
                     })
