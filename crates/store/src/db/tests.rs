@@ -204,13 +204,7 @@ fn select_account_vault_updates_v2(
     page_size: NonZeroUsize,
 ) -> Result<super::AccountVaultValuesPage> {
     db.read(move |tx| {
-        queries::account_vault_updates_page(
-            tx,
-            account_id,
-            crate::ScopedBlockRange::new_unchecked(block_range),
-            cursor.as_ref(),
-            page_size,
-        )
+        queries::account_vault_updates_page(tx, account_id, block_range, cursor.as_ref(), page_size)
     })
 }
 

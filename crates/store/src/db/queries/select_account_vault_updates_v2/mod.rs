@@ -1,6 +1,7 @@
 //! Returns a bounded page of final vault values for keys changed within a block range.
 
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 
 use miden_node_db::sqlite::ReadTx;
 use miden_protocol::Word;
@@ -12,7 +13,6 @@ use crate::db::pagination::{Page, key_cursor};
 use crate::db::queries::check_account_history_target;
 use crate::db::{AccountVaultCursor, AccountVaultValue, AccountVaultValuesPage};
 use crate::errors::DatabaseError;
-use crate::state::ScopedBlockRange;
 
 /// Target-state vault updates in block-and-key order, including continuations within a block.
 ///
@@ -21,11 +21,10 @@ use crate::state::ScopedBlockRange;
 pub fn account_vault_updates_page(
     tx: &ReadTx<'_>,
     account: AccountId,
-    range: ScopedBlockRange,
+    range: RangeInclusive<BlockNumber>,
     cursor: Option<&AccountVaultCursor>,
     page_size: NonZeroUsize,
 ) -> Result<AccountVaultValuesPage, DatabaseError> {
-    let range = range.into_inner();
     if !account.is_public() {
         return Err(DatabaseError::AccountNotPublic(account));
     }

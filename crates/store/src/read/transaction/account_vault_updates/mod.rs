@@ -1,16 +1,18 @@
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 
 use miden_protocol::account::AccountId;
+use miden_protocol::block::BlockNumber;
 
 use super::ReadTransaction;
-use crate::{AccountVaultCursor, AccountVaultValuesPage, DatabaseError, ScopedBlockRange};
+use crate::{AccountVaultCursor, AccountVaultValuesPage, DatabaseError};
 
 impl ReadTransaction<'_> {
     /// Reads a bounded page of squashed account vault updates.
     pub fn account_vault_updates_page(
         &self,
         account: AccountId,
-        range: ScopedBlockRange,
+        range: RangeInclusive<BlockNumber>,
         cursor: Option<&AccountVaultCursor>,
         page_size: NonZeroUsize,
     ) -> Result<AccountVaultValuesPage, DatabaseError> {
