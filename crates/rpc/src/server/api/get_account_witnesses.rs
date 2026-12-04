@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
 use miden_node_proto::generated as proto;
+use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadView;
-use miden_node_store::{DatabaseError, ScopedBlockNum};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountIdLimit;
 use miden_protocol::account::{AccountId, AccountStorageHeader};
@@ -108,18 +108,17 @@ pub(super) fn witness_headers(
     view: &ReadView<'_>,
     account: AccountId,
     target: BlockNumber,
-) -> Result<(ScopedBlockNum, AccountStorageHeader), GetAccountError> {
-    let block = view
-        .snapshot()
-        .scope_block(target)
-        .ok_or(GetAccountError::UnknownBlock(target))?;
+) -> Result<AccountStorageHeader, GetAccountError> {
+    if target > view.block_num() {
+        return Err(GetAccountError::UnknownBlock(target));
+    }
     view.account_tree()
         .root_at(target)
         .ok_or(GetAccountError::BlockPruned(target))?;
     let (_, storage) = view
-        .select_account_headers(account, block)?
+        .select_account_headers(account, target)?
         .ok_or(GetAccountError::AccountNotFound(account, target))?;
-    Ok((block, storage))
+    Ok(storage)
 }
 
 #[cfg(test)]

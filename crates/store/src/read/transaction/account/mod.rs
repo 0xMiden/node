@@ -9,8 +9,8 @@ impl ReadTransaction<'_> {
     pub fn select_account_headers(
         &self,
         account: AccountId,
-        block: ScopedBlockNum,
+        block: BlockNumber,
     ) -> Result<Option<(AccountHeader, AccountStorageHeader)>, DatabaseError> {
-        self.select_account_header_with_storage_header(account, *block)
+        self.select_account_header_with_storage_header(account, block)
     }
 }
