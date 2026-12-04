@@ -105,7 +105,7 @@ pub async fn run(patches: u32, procedures_per_patch: u32, procedure_size: u32) -
     let mut sorted = updates.clone();
     sorted.sort_unstable();
     println!(
-        "Live update costs in ms | first {:.3} | last {:.3} | p50 {:.3} | p95 {:.3}",
+        "Live update with a pinned snapshot in ms | first {:.3} | last {:.3} | p50 {:.3} | p95 {:.3}",
         milliseconds(updates[0]),
         milliseconds(updates[updates.len() - 1]),
         milliseconds(sorted[(sorted.len() - 1) / 2]),
@@ -158,9 +158,12 @@ fn populate(
         let mutations = tree.compute_mutations(patch.created_procedures())?;
         tree.apply_mutations(mutations)?;
 
+        // A published chain snapshot keeps the previous registry alive during a live update.
+        let previous_snapshot = Arc::clone(&registry);
         let start = Instant::now();
         registry.apply_patch(height.into(), &patch, tree.root())?;
         updates.push(start.elapsed());
+        drop(previous_snapshot);
         insert(tx, height.into(), tree.root(), &patch)?;
         if height == checkpoint_height {
             registry.checkpoint().save(stale_path)?;

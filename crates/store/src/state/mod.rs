@@ -77,7 +77,7 @@ pub struct State {
 }
 
 impl State {
-    /// Returns presence or absence proofs for the requested procedures at a committed root.
+    /// Returns presence or absence proofs at a root retained by the latest published snapshot.
     pub fn code_witnesses(
         &self,
         root: CodeTreeRoot,
@@ -89,7 +89,7 @@ impl State {
             .witnesses_at(snapshot.latest_block_num(), root, procedures)
     }
 
-    /// Resolves a registered procedure for execution.
+    /// Resolves a registered procedure using the latest published snapshot.
     pub fn resolve_code(&self, procedure: &ProcedureRoot) -> Option<Arc<MastForest>> {
         self.snapshots.latest().code_registry.resolve(procedure)
     }
