@@ -30,6 +30,16 @@ make install-benchmark
 
 ## Usage
 
+### Measure code registry startup and updates
+
+```sh
+miden-benchmark code-registry --patches 256 --procedures-per-patch 16 --procedure-size 64
+```
+
+The benchmark builds a temporary SQLite database from synthetic code patches. It reports the checkpoint size and the
+time to apply a patch while an earlier snapshot remains in use. The startup measurements cover replay from genesis,
+replay from a stale checkpoint, and loading a checkpoint at the tip. Startup timings include any checkpoint refresh.
+
 ### Generate proven transactions
 
 ```sh
