@@ -1,9 +1,9 @@
 //! Bounded transaction lookup at a fixed target.
-use miden_protocol::block::BlockNumber;
 use std::num::NonZeroUsize;
 
 use miden_node_db::sqlite::{InList, ReadTx};
 use miden_node_utils::limiter::{QueryParamLimiter, QueryParamTransactionIdLimit};
+use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::TransactionId;
 
 use super::transaction_page::{MAX_PAGE_ROWS, load_page, summary_from_row};
@@ -33,7 +33,7 @@ pub(crate) fn transactions_by_id_page(
     let limit = i64::try_from(MAX_PAGE_ROWS + 1).expect("page size fits i64");
     let summaries = tx.query(
         include_str!("select_page.sql"),
-        &[&ids, &*target, &key, &limit],
+        &[&ids, &target, &key, &limit],
         summary_from_row,
     )?;
     let (records, next) = load_page(tx, summaries, byte_limit)?;

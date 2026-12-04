@@ -218,13 +218,7 @@ fn select_account_storage_map_updates_v2(
     page_size: NonZeroUsize,
 ) -> Result<Page<StorageMapValue, queries::StorageMapCursor>> {
     db.read(move |tx| {
-        queries::account_storage_map_updates_page(
-            tx,
-            account,
-            range,
-            cursor.as_ref(),
-            page_size,
-        )
+        queries::account_storage_map_updates_page(tx, account, range, cursor.as_ref(), page_size)
     })
 }
 
@@ -5325,13 +5319,7 @@ fn transaction_lookup_stream_returns_only_requested_ids_committed_by_target() {
         let requested = ids.clone();
         let page = db
             .read(move |tx| {
-                queries::transactions_by_id_page(
-                    tx,
-                    requested,
-                    1.into(),
-                    cursor,
-                    NonZeroUsize::MIN,
-                )
+                queries::transactions_by_id_page(tx, requested, 1.into(), cursor, NonZeroUsize::MIN)
             })
             .unwrap();
         if let Some(start) = start {
@@ -5352,13 +5340,7 @@ fn transaction_lookup_stream_returns_only_requested_ids_committed_by_target() {
     assert_eq!(actual, expected);
     let page = db
         .read(move |tx| {
-            queries::transactions_by_id_page(
-                tx,
-                ids,
-                0.into(),
-                None,
-                NonZeroUsize::MIN,
-            )
+            queries::transactions_by_id_page(tx, ids, 0.into(), None, NonZeroUsize::MIN)
         })
         .unwrap();
     assert_eq!(page.records, []);
@@ -5771,13 +5753,7 @@ fn streaming_queries_return_every_page() {
         assert!(empty.records.is_empty() && empty.next_cursor.is_none());
 
         let lookup = |ids, cursor| {
-            queries::transactions_by_id_page(
-                tx,
-                ids,
-                1.into(),
-                cursor,
-                NonZeroUsize::MIN,
-            )
+            queries::transactions_by_id_page(tx, ids, 1.into(), cursor, NonZeroUsize::MIN)
         };
         let ids: Vec<_> = headers.iter().map(TransactionHeader::id).collect();
         let mut cursor = None;
