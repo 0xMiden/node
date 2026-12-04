@@ -1,12 +1,15 @@
+use std::convert::Infallible;
+use std::future::{Future, ready};
 use std::sync::Arc;
 
 use miden_protocol::Word;
-use miden_protocol::block::BlockNumber;
-use miden_protocol::block::code_tree::{CodePatch, CodeTree};
+use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot};
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::testing::assembler::assemble_test_package;
+use rstest::rstest;
 
-use crate::{CodeRegistry, CodeRegistryError};
+use crate::{CodePatchReader, CodeRegistry, CodeRegistryError, CommittedCodePatch};
 
 fn procedure(body: &str) -> (ProcedureRoot, CodePatch) {
     let source = format!("pub proc entry {body} end");
@@ -14,6 +17,109 @@ fn procedure(body: &str) -> (ProcedureRoot, CodePatch) {
     let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
     let root = patch.created_procedures().next().unwrap();
     (root, patch)
+}
+
+struct InMemoryPatchReader([CommittedCodePatch; 3]);
+
+impl CodePatchReader for InMemoryPatchReader {
+    type Error = Infallible;
+
+    fn find_code_patch_height(
+        &self,
+        root: CodeTreeRoot,
+    ) -> impl Future<Output = Result<Option<BlockNumber>, Self::Error>> + Send {
+        ready(Ok(self.0.iter().rfind(|row| row.root == root).map(|row| row.block_num)))
+    }
+
+    fn next_patch_chunk(
+        &self,
+        next_block: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<CommittedCodePatch>, Self::Error>> + Send {
+        ready(Ok(self
+            .0
+            .iter()
+            .filter(|row| row.block_num.as_u64() >= next_block)
+            .take(limit as usize)
+            .map(|row| CommittedCodePatch {
+                block_num: row.block_num,
+                root: row.root,
+                patch: row.patch.clone(),
+            })
+            .collect()))
+    }
+}
+
+const SECOND_PATCH_HEIGHT: u32 = 10;
+const EARLIEST_THIRD_PATCH_HEIGHT: u32 = SECOND_PATCH_HEIGHT + 1;
+const FIRST_ROOT_EXPIRY: u32 = SECOND_PATCH_HEIGHT + CodeRegistry::DEFAULT_HISTORY_DEPTH;
+
+#[rstest]
+#[case::consecutive_patch(EARLIEST_THIRD_PATCH_HEIGHT, EARLIEST_THIRD_PATCH_HEIGHT, true)]
+#[case::last_retained_block(EARLIEST_THIRD_PATCH_HEIGHT, FIRST_ROOT_EXPIRY - 1, true)]
+#[case::expired_after_last_patch(EARLIEST_THIRD_PATCH_HEIGHT, FIRST_ROOT_EXPIRY, false)]
+#[case::retained_at_next_patch(FIRST_ROOT_EXPIRY - 1, FIRST_ROOT_EXPIRY - 1, true)]
+#[case::expired_at_next_patch(FIRST_ROOT_EXPIRY, FIRST_ROOT_EXPIRY, false)]
+#[tokio::test]
+async fn replay_ages_witness_history_by_block_height(
+    #[case] third_patch_height: u32,
+    #[case] tip_height: u32,
+    #[case] first_root_retained: bool,
+) {
+    let (dependency, first) = procedure("push.1 drop");
+    let (caller, second) = procedure(&format!("call.{dependency}"));
+    let (unrelated, third) = procedure("push.2 drop");
+    let first_tree = CodeTree::with_entries([dependency]).unwrap();
+    let second_root = CodeTree::with_entries([dependency, caller]).unwrap().root();
+    let final_root = CodeTree::with_entries([dependency, caller, unrelated]).unwrap().root();
+    let reader = InMemoryPatchReader([
+        CommittedCodePatch {
+            block_num: BlockNumber::GENESIS,
+            root: first_tree.root(),
+            patch: first,
+        },
+        CommittedCodePatch {
+            block_num: BlockNumber::from(SECOND_PATCH_HEIGHT),
+            root: second_root,
+            patch: second,
+        },
+        CommittedCodePatch {
+            block_num: BlockNumber::from(third_patch_height),
+            root: final_root,
+            patch: third,
+        },
+    ]);
+    let header = BlockHeader::mock(tip_height, None, None, &[]);
+    let tip = BlockHeader::new(
+        header.prev_block_commitment(),
+        header.block_num(),
+        header.chain_commitment(),
+        header.account_root(),
+        header.nullifier_root(),
+        final_root,
+        header.note_root(),
+        header.transactions_commitment(),
+        header.validator_config().clone(),
+        header.fee_parameters().clone(),
+        header.protocol_config_commitment(),
+        None,
+        header.timestamp(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("code-registry.checkpoint");
+    let registry = CodeRegistry::restore(&path, &reader, &tip).await.unwrap();
+    let witness = registry.witnesses_at(tip.block_num(), first_tree.root(), &[caller]);
+    assert!(matches!(
+        registry.witnesses_at(tip.block_num(), CodeRegistry::default().root(), &[caller]),
+        Err(CodeRegistryError::UnknownRoot(_))
+    ));
+    if first_root_retained {
+        assert_eq!(witness.unwrap(), [first_tree.open(&caller)]);
+    } else {
+        assert!(
+            matches!(witness, Err(CodeRegistryError::UnknownRoot(root)) if root == first_tree.root())
+        );
+    }
 }
 
 #[test]

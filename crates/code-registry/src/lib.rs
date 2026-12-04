@@ -10,9 +10,11 @@ miden_node_tracing::declare_targets! {
 mod checkpoint;
 mod history;
 mod registry;
+mod restore;
 
 pub use checkpoint::{CheckpointWriter, RegistryCheckpoint};
 pub use registry::{CodeRegistry, CodeRegistryError, ValidatedCodePatch};
+pub use restore::{CodePatchReader, CodeRegistryRestoreError, CommittedCodePatch};
 
 #[cfg(test)]
 mod tests;
