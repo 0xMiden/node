@@ -9,8 +9,8 @@ use miden_protocol::crypto::merkle::{NodeIndex, SparseMerklePath};
 
 use crate::CodeRegistryError;
 
-/// Old leaf contents and subtree hashes along the branches modified by one block.
-#[derive(Debug)]
+/// The previous values of changed leaves and branches, and the last block that committed to them.
+#[derive(Clone, Debug)]
 struct TreeChange {
     root: CodeTreeRoot,
     last_block: BlockNumber,
@@ -19,7 +19,7 @@ struct TreeChange {
 }
 
 impl TreeChange {
-    fn capture(tree: &CodeTree, mutations: &CodeMutationSet, last_block: BlockNumber) -> Self {
+    fn capture(tree: &CodeTree, last_block: BlockNumber, mutations: &CodeMutationSet) -> Self {
         let mut change = Self {
             root: tree.root(),
             last_block,
@@ -46,42 +46,32 @@ impl TreeChange {
     }
 }
 
-/// Retains one reversion per change of root within the block window.
-#[derive(Debug)]
+/// Holds reversions for superseded roots.
+///
+/// The caller's chain tip determines which roots are still within the witness window.
+#[derive(Clone, Debug)]
 pub(super) struct History {
     retention: u32,
     changes: VecDeque<TreeChange>,
-    tip: Option<BlockNumber>,
 }
 
 impl History {
     pub(super) fn new(retention: u32) -> Self {
-        Self {
-            retention,
-            changes: VecDeque::new(),
-            tip: None,
-        }
-    }
-
-    pub(super) fn check_height(&self, block: BlockNumber) -> Result<(), CodeRegistryError> {
-        if let Some(tip) = self.tip
-            && block <= tip
-        {
-            return Err(CodeRegistryError::OutOfOrder { block, tip });
-        }
-        Ok(())
+        Self { retention, changes: VecDeque::new() }
     }
 
     pub(super) fn witnesses_at(
         &self,
         tree: &CodeTree,
+        tip: BlockNumber,
         root: CodeTreeRoot,
         procedures: &[ProcedureRoot],
     ) -> Result<Vec<CodeWitness>, CodeRegistryError> {
+        let oldest_block = tip.saturating_sub(self.retention);
         let start = self
             .changes
             .iter()
-            .position(|change| change.root == root)
+            .position(|change| change.root == root && change.last_block >= oldest_block)
             .ok_or(CodeRegistryError::UnknownRoot(root))?;
         Ok(procedures
             .iter()
@@ -110,27 +100,24 @@ impl History {
             .collect())
     }
 
-    /// Captures changed branches before applying the mutations. History advances only after the
-    /// protocol accepts the tree update.
+    /// Captures the branches of the previous root and prunes reversions outside the block window.
     pub(super) fn apply(
         &mut self,
         tree: &mut CodeTree,
+        block_num: BlockNumber,
         mutations: CodeMutationSet,
-        block: BlockNumber,
     ) -> Result<(), CodeRegistryError> {
-        let change = block
+        let change = block_num
             .parent()
-            .filter(|_| self.retention > 0 && !mutations.as_mutation_set().is_empty())
-            .map(|last_block| TreeChange::capture(tree, &mutations, last_block));
+            .filter(|_| self.retention > 0)
+            .map(|last_block| TreeChange::capture(tree, last_block, &mutations));
         tree.apply_mutations(mutations)?;
         if let Some(change) = change {
+            let oldest_block = block_num.saturating_sub(self.retention);
+            let expired = self.changes.partition_point(|entry| entry.last_block < oldest_block);
+            self.changes.drain(..expired);
             self.changes.push_back(change);
         }
-        let oldest = block.saturating_sub(self.retention);
-        while self.changes.front().is_some_and(|change| change.last_block < oldest) {
-            self.changes.pop_front();
-        }
-        self.tip = Some(block);
         Ok(())
     }
 }
@@ -155,13 +142,15 @@ mod tests {
         ];
         let queries = [a, b, c, d, adjacent, distant, absent];
         let mut expected = Vec::new();
-        for (block, additions) in [(1, vec![a, b]), (2, vec![adjacent, distant]), (3, vec![c, d])] {
+        let mut tip = BlockNumber::GENESIS;
+        for additions in [vec![a, b], vec![adjacent, distant], vec![c, d]] {
             expected.push((tree.root(), queries.map(|query| tree.open(&query))));
             let mutations = tree.compute_mutations(additions).unwrap();
-            history.apply(&mut tree, mutations, block.into()).unwrap();
+            tip = tip.child();
+            history.apply(&mut tree, tip, mutations).unwrap();
         }
         for (root, proofs) in expected {
-            assert_eq!(history.witnesses_at(&tree, root, &queries).unwrap(), proofs);
+            assert_eq!(history.witnesses_at(&tree, tip, root, &queries).unwrap(), proofs);
         }
     }
 }
