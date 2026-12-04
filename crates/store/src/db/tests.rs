@@ -5217,7 +5217,7 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
                     queries::nullifier_updates_page(
                         tx,
                         vec![1, 2, 1],
-                        crate::ScopedBlockRange::new_unchecked(0.into()..=1.into()),
+                        0.into()..=1.into(),
                         cursor,
                         page_size,
                     )
@@ -5243,7 +5243,7 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
                         queries::nullifier_updates_page(
                             tx,
                             vec![1],
-                            crate::ScopedBlockRange::new_unchecked(2.into()..=2.into()),
+                            2.into()..=2.into(),
                             earlier_cursor,
                             NonZeroUsize::MIN,
                         )
@@ -5271,7 +5271,7 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
                 queries::nullifier_updates_page(
                     tx,
                     prefixes,
-                    crate::ScopedBlockRange::new_unchecked(0.into()..=1.into()),
+                    0.into()..=1.into(),
                     None,
                     std::num::NonZeroUsize::MIN,
                 )

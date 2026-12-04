@@ -1,5 +1,6 @@
 //! Bounded target-pinned prefix discovery with partial-block cursors.
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 
 use miden_node_db::sqlite::{InList, ReadTx};
 use miden_node_utils::limiter::{QueryParamLimiter, QueryParamNullifierPrefixLimit};
@@ -9,7 +10,6 @@ use miden_protocol::note::Nullifier;
 use crate::DatabaseError;
 use crate::db::NullifierInfo;
 use crate::db::pagination::{Page, key_cursor};
-use crate::state::ScopedBlockRange;
 
 /// Inclusive block-and-nullifier position where the next page starts.
 #[derive(Clone, Copy)]
@@ -28,11 +28,10 @@ pub struct NullifierUpdatesPage {
 pub(crate) fn nullifier_updates_page(
     tx: &ReadTx<'_>,
     prefixes: Vec<u16>,
-    range: ScopedBlockRange,
+    range: RangeInclusive<BlockNumber>,
     cursor: Option<NullifierCursor>,
     page_size: NonZeroUsize,
 ) -> Result<NullifierUpdatesPage, DatabaseError> {
-    let range = range.into_inner();
     QueryParamNullifierPrefixLimit::check(prefixes.len())?;
     if range.is_empty() {
         return Err(DatabaseError::InvalidBlockRange { from: *range.start(), to: *range.end() });
