@@ -71,6 +71,7 @@ fn applying_a_patch_preserves_the_previous_registry_snapshot() {
     let previous = Arc::clone(&registry);
     let (procedure, patch) = procedure("push.1 drop");
     let tree = CodeTree::with_entries([procedure]).unwrap();
+    let validated = registry.validate_patch(&patch, tree.root()).unwrap();
 
     let witness = previous
         .witnesses_at(BlockNumber::GENESIS, old_root, &[procedure])
@@ -79,7 +80,7 @@ fn applying_a_patch_preserves_the_previous_registry_snapshot() {
         .unwrap();
     witness.proof().verify_unset(&procedure.as_word(), &old_root.as_word()).unwrap();
 
-    registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
+    validated.apply(BlockNumber::ONE).unwrap();
     assert!(previous.resolve(&procedure).is_none());
     assert!(matches!(
         previous.witnesses_at(BlockNumber::GENESIS, tree.root(), &[procedure]),
@@ -120,7 +121,14 @@ fn failed_update_preserves_registered_code() {
             .find_procedure_root(dependency.as_word())
             .is_some()
     );
-    registry.apply_patch(2_u32.into(), &second, combined_root).unwrap();
+    assert_eq!(registry.validate_patch(&second, combined_root).unwrap().root(), combined_root);
+    assert_eq!(registry.root(), first_root);
+    assert!(registry.resolve(&caller).is_none());
+    registry
+        .validate_patch(&second, combined_root)
+        .unwrap()
+        .apply(2_u32.into())
+        .unwrap();
     assert_eq!(registry.root(), combined_root);
     assert!(registry.resolve(&caller).is_some());
 }
@@ -207,7 +215,10 @@ async fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root
     let older = registry.checkpoint();
     registry.apply_patch(2_u32.into(), &addition, saved.root()).unwrap();
     let latest = registry.checkpoint();
-    assert!(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap().is_none());
+    assert_eq!(
+        CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 
     writer.publish(older).unwrap();
     tokio::task::yield_now().await;
@@ -215,8 +226,7 @@ async fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root
     drop(writer);
     task.await.unwrap().unwrap();
 
-    let mut restored =
-        Arc::new(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap().unwrap());
+    let mut restored = Arc::new(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap());
     assert_eq!(restored.root(), saved.root());
     assert_eq!(restored.resolve(&second), registry.resolve(&second));
     assert_eq!(
@@ -236,7 +246,7 @@ async fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root
     writer.publish(restored.checkpoint()).unwrap();
     drop(writer);
     task.await.unwrap().unwrap();
-    assert_eq!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).unwrap().unwrap().root(), tip);
+    assert_eq!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).unwrap().root(), tip);
 }
 
 #[tokio::test]
@@ -246,7 +256,10 @@ async fn checkpoint_writer_waits_for_publication() {
     let (writer, task) = crate::CheckpointWriter::spawn(file.clone());
     drop(writer);
     task.await.unwrap().unwrap();
-    assert!(CodeRegistry::from_checkpoint(&file, 0).unwrap().is_none());
+    assert_eq!(
+        CodeRegistry::from_checkpoint(&file, 0).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
 }
 
 #[tokio::test]

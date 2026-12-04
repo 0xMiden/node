@@ -58,6 +58,9 @@ struct InvalidNetworkAccountType(i64);
 // BLOCK QUERIES
 // =================================================================================================
 
+mod block_code_patches;
+pub(crate) use block_code_patches::insert_block_code_patch;
+
 mod insert_transaction_logs;
 pub(crate) use insert_transaction_logs::{PreparedTransactionLogs, insert_transaction_logs};
 
