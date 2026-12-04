@@ -99,12 +99,13 @@ impl Paginator for LookupPaginator {
         let page = self
             .state
             .read(move |view| {
-                let target =
-                    view.snapshot.scope_block(target).ok_or(miden_node_store::RangeBeyondTip {
-                        chain_tip: view.snapshot.block_num,
+                let target = view.snapshot().scope_block(target).ok_or(
+                    miden_node_store::RangeBeyondTip {
+                        chain_tip: view.block_num(),
                         block_to: target,
-                    })?;
-                view.tx.transactions_by_id_page(ids, target, cursor, TRANSACTION_DB_PAGE_BYTES)
+                    },
+                )?;
+                view.transactions_by_id_page(ids, target, cursor, TRANSACTION_DB_PAGE_BYTES)
             })
             .await
             .map_err(|err| match err {
