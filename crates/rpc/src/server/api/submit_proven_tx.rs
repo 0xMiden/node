@@ -1,5 +1,9 @@
 use miden_node_block_producer::store::get_tx_inputs;
-use miden_node_block_producer::{MempoolSubmissionError, ensure_transaction_has_fee};
+use miden_node_block_producer::{
+    MempoolSubmissionError,
+    ensure_transaction_code_patch_size,
+    ensure_transaction_has_fee,
+};
 use miden_node_proto::clients::{SequencerClient, ValidatorClient};
 use miden_node_proto::domain::sequencer::TransactionCandidate;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as proto};
@@ -57,6 +61,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
         let tx = input.transaction;
+        ensure_transaction_code_patch_size(&tx)?;
         let is_authorized_network_tx = self.is_authorized_network_tx(metadata);
         let original_accept_header = metadata.get(http::header::ACCEPT.as_str()).cloned();
 
