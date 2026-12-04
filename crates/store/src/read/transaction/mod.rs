@@ -35,6 +35,7 @@ mod select_transactions_records;
 mod select_vault_at_block;
 
 mod transaction_records_page;
+mod transactions_by_id_page;
 
 /// Typed storage queries within a single read-only database snapshot.
 pub struct ReadTransaction<'a> {
