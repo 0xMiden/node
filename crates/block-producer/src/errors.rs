@@ -93,6 +93,15 @@ pub enum MempoolSubmissionError {
     // Keep new client errors at the end to preserve the gRPC error codes.
     #[error("failed to authenticate transaction")]
     AuthenticationFailed(#[source] StateConflict),
+
+    #[error(
+        "transaction {transaction_id} has a code patch of {size} bytes, exceeding the {limit} byte limit"
+    )]
+    CodePatchTooLarge {
+        transaction_id: TransactionId,
+        size: usize,
+        limit: usize,
+    },
 }
 
 // Mempool submission conflicts with current state

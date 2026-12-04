@@ -123,6 +123,7 @@ mod get_account;
 pub(crate) use get_account::read_account;
 mod get_block_by_number;
 mod get_block_header_by_number;
+mod get_code_witnesses;
 mod get_limits;
 mod get_network_note_status;
 mod get_note_script_by_root;
