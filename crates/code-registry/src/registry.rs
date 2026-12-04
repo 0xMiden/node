@@ -9,8 +9,10 @@ use miden_protocol::errors::CodeTreeError;
 
 use crate::history::History;
 
-/// Holds the executable code for every procedure registered in the code tree.
-#[derive(Debug)]
+/// A snapshot of the executable forest, code tree, and witness history.
+///
+/// Chain snapshots share the registry until a patch registers new code.
+#[derive(Clone, Debug)]
 pub struct CodeRegistry {
     tree: CodeTree,
     forest: Arc<MastForest>,
@@ -19,18 +21,21 @@ pub struct CodeRegistry {
 
 impl Default for CodeRegistry {
     fn default() -> Self {
-        Self::with_history(50)
+        Self::with_history(Self::DEFAULT_HISTORY_DEPTH)
     }
 }
 
 impl CodeRegistry {
-    /// Creates an empty registry that serves the tip and the preceding number of blocks. The
-    /// default window covers the previous 50 blocks.
-    pub fn with_history(previous_blocks: u32) -> Self {
+    /// Number of previous blocks kept by the default registry.
+    pub const DEFAULT_HISTORY_DEPTH: u32 = 50;
+
+    /// Creates an empty registry that serves witnesses for the tip and up to `history_depth` blocks
+    /// before it. The default depth is 50.
+    pub fn with_history(history_depth: u32) -> Self {
         Self {
             tree: CodeTree::default(),
             forest: Arc::default(),
-            history: History::new(previous_blocks),
+            history: History::new(history_depth),
         }
     }
 
@@ -44,32 +49,28 @@ impl CodeRegistry {
         self.tree.contains(procedure).then(|| Arc::clone(&self.forest))
     }
 
-    /// Opens the requested procedures in input order. Each witness proves presence or absence
-    /// against the requested root.
+    /// Opens the requested procedures in input order at a root retained at `tip`.
+    ///
+    /// The tip is the block height of the chain snapshot that holds this registry.
     pub fn witnesses_at(
         &self,
+        tip: BlockNumber,
         root: CodeTreeRoot,
         procedures: &[ProcedureRoot],
     ) -> Result<Vec<CodeWitness>, CodeRegistryError> {
-        if root == self.root() {
+        if root == self.tree.root() {
             return Ok(procedures.iter().map(|procedure| self.tree.open(procedure)).collect());
         }
-        self.history.witnesses_at(&self.tree, root, procedures)
+        self.history.witnesses_at(&self.tree, tip, root, procedures)
     }
 
-    /// Registers the procedures in a patch if its dependencies are available and the resulting code
-    /// tree root matches the expected commitment. An error preserves the previous registry.
-    ///
-    /// Supply blocks in increasing height order. During replay, heights with empty patches may
-    /// be skipped. Apply an empty patch at the final tip if needed to check its root and advance
-    /// the retention window.
+    /// Checks a patch against the committed code root and registers its new procedures.
     pub fn apply_patch(
-        &mut self,
-        block: BlockNumber,
+        self: &mut Arc<Self>,
+        block_num: BlockNumber,
         patch: &CodePatch,
         expected_root: CodeTreeRoot,
     ) -> Result<(), CodeRegistryError> {
-        self.history.check_height(block)?;
         if let Some(missing) = patch.dependencies().find(|procedure| !self.tree.contains(procedure))
         {
             return Err(CodeRegistryError::MissingDependency(missing));
@@ -80,15 +81,14 @@ impl CodeRegistry {
         if actual != expected_root {
             return Err(CodeRegistryError::RootMismatch { expected: expected_root, actual });
         }
-        let merged = if mutations.as_mutation_set().is_empty() {
-            None
-        } else {
-            Some(MastForest::merge([self.forest.as_ref(), patch.mast().as_ref()])?.0)
-        };
-        self.history.apply(&mut self.tree, mutations, block)?;
-        if let Some(forest) = merged {
-            self.forest = Arc::new(forest);
+        if mutations.as_mutation_set().is_empty() {
+            return Ok(());
         }
+
+        let (forest, _) = MastForest::merge([self.forest.as_ref(), patch.mast().as_ref()])?;
+        let registry = Arc::make_mut(self);
+        registry.history.apply(&mut registry.tree, block_num, mutations)?;
+        registry.forest = Arc::new(forest);
         Ok(())
     }
 }
@@ -96,8 +96,6 @@ impl CodeRegistry {
 /// An error updating the registry or querying a witness.
 #[derive(Debug, thiserror::Error)]
 pub enum CodeRegistryError {
-    #[error("block {block} must follow registry tip {tip}")]
-    OutOfOrder { block: BlockNumber, tip: BlockNumber },
     #[error("code tree root {0} is unavailable")]
     UnknownRoot(CodeTreeRoot),
     #[error("patch depends on unregistered procedure {0}")]
