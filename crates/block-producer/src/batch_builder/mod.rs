@@ -481,7 +481,7 @@ mod tests {
             )?,
             chain.protocol_config().clone(),
         )?;
-        State::bootstrap(genesis, directory.path()).await?;
+        State::bootstrap_mock_genesis(genesis, directory.path()).await?;
         let (state, ..) = State::for_tests(directory.path()).await;
         let inputs = get_tx_inputs(&state, &transaction).await?;
         let transaction =

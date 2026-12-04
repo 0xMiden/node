@@ -4965,6 +4965,7 @@ dependencies = [
  "indexmap 2.14.2",
  "libsqlite3-sys",
  "miden-crypto",
+ "miden-node-code-registry",
  "miden-node-db",
  "miden-node-persistence",
  "miden-node-proto",

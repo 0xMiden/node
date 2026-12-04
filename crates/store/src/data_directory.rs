@@ -1,5 +1,5 @@
 use std::ops::Not;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use miden_node_tracing::RecordAttribute;
 
@@ -27,6 +27,14 @@ impl DataDirectory {
 
     pub fn database_path(&self) -> PathBuf {
         self.0.join("miden-store.sqlite3")
+    }
+
+    pub(crate) fn code_registry_checkpoint_path(&self) -> PathBuf {
+        self.0.join("code-registry.checkpoint")
+    }
+
+    pub(crate) fn as_path(&self) -> &Path {
+        &self.0
     }
 
     pub fn allowlist_database_path(&self) -> PathBuf {
