@@ -340,9 +340,7 @@ fn database_error_to_status(err: &DatabaseError) -> Status {
         DatabaseError::RangeBelowRetention(_) | DatabaseError::InvalidBlockRange { .. } => {
             SyncErrorCode::InvalidBlockRange.invalid_argument(message)
         },
-        DatabaseError::RangeBeyondTip(_) | DatabaseError::BlockPruned { .. } => {
-            Status::invalid_argument(message)
-        },
+        DatabaseError::RangeBeyondTip(_) => Status::invalid_argument(message),
         _ => log_internal_error(err),
     }
 }
@@ -461,17 +459,5 @@ mod tests {
         let status = database_error_to_status(&error);
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.details(), &[SyncErrorCode::InvalidBlockRange as u8]);
-    }
-
-    /// Unavailable retained history must remain a client target failure instead of an internal
-    /// failure.
-    #[test]
-    fn block_pruned_database_error_is_invalid_argument() {
-        let status = database_error_to_status(&DatabaseError::BlockPruned {
-            block_num: BlockNumber::from(49),
-            oldest_available: BlockNumber::from(50),
-        });
-
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 }

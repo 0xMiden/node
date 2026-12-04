@@ -107,7 +107,7 @@ use crate::db::queries::{
     insert_transactions as insert_transaction_records,
 };
 use crate::db::{AccountVaultValue, BlockHeaderCommitment, NoteSyncUpdate, Result, TestDb, utils};
-use crate::errors::DatabaseError;
+use crate::errors::{DatabaseError, RangeBelowRetention};
 use crate::read::{
     NOTE_SYNC_BLOCK_OVERHEAD_BYTES,
     NOTE_SYNC_RECORD_BYTES,
@@ -968,10 +968,10 @@ fn sync_account_vault_v2_rejects_targets_below_pruning_horizon_between_pages() {
     );
     assert_matches!(
         next_page,
-        Err(DatabaseError::BlockPruned {
-            block_num,
-            oldest_available: cutoff,
-        }) if block_num == target && cutoff == oldest_available
+        Err(DatabaseError::RangeBelowRetention(RangeBelowRetention {
+            oldest_retained,
+            block_to,
+        })) if block_to == target && oldest_retained == oldest_available
     );
 
     // The cutoff block itself remains queryable because pruning keeps rows whose validity extends
@@ -5052,5 +5052,31 @@ fn streaming_history_queries_validate_retention_before_empty_selection() {
     create_block(&db, (HISTORICAL_BLOCK_RETENTION + 2).into());
     let vault =
         select_account_vault_updates_v2(&db, account, 0.into()..=1.into(), None, NonZeroUsize::MIN);
-    assert_matches!(vault, Err(DatabaseError::BlockPruned { .. }));
+    assert_matches!(vault, Err(DatabaseError::RangeBelowRetention(_)));
+}
+
+/// Account history is readable from `chain_tip - HISTORICAL_BLOCK_RETENTION` onwards, and from
+/// genesis while the chain is shorter than the retention window.
+#[rstest::rstest]
+#[case::below_the_window(HISTORICAL_BLOCK_RETENTION + 10, 9, Some(10))]
+#[case::at_the_oldest_retained_block(HISTORICAL_BLOCK_RETENTION + 10, 10, None)]
+#[case::tip_inside_the_window(HISTORICAL_BLOCK_RETENTION - 1, 0, None)]
+fn account_history_targets_must_be_inside_the_retention_window(
+    #[case] chain_tip: u32,
+    #[case] target: u32,
+    #[case] oldest_retained: Option<u32>,
+) {
+    let db = TestDb::new();
+    create_block(&db, chain_tip.into());
+    let result = db.read(move |tx| queries::check_account_history_target(tx, target.into()));
+    match oldest_retained {
+        None => result.expect("a target inside the retention window is accepted"),
+        Some(oldest) => assert_matches!(
+            result,
+            Err(DatabaseError::RangeBelowRetention(RangeBelowRetention {
+                oldest_retained,
+                block_to,
+            })) if oldest_retained == oldest.into() && block_to == target.into()
+        ),
+    }
 }

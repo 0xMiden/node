@@ -60,7 +60,8 @@ impl proto::server::miden_node_v1_node_service::SyncAccountStorageMaps for RpcSe
             .state
             .read(move |view| {
                 let chain_tip = view.block_num();
-                view.snapshot().check_account_history_range(&block_range)?;
+                let scoped = view.snapshot().scope_range(block_range.clone())?;
+                view.check_account_history_target(scoped.scoped_end())?;
                 let page = view.select_account_storage_map_values_paged(
                     account_id,
                     block_range,

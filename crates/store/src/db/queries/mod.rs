@@ -133,7 +133,7 @@ pub(crate) use select_public_account_state_roots_paged::PublicAccountStateRootsP
 mod account_row;
 
 mod check_account_history_target;
-use check_account_history_target::check_account_history_target;
+pub(crate) use check_account_history_target::check_account_history_target;
 
 mod select_account_vault_updates_v2;
 pub(crate) use select_account_vault_updates_v2::account_vault_updates_page;
