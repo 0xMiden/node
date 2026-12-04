@@ -6,8 +6,8 @@ use miden_node_db::sqlite::{InList, ReadTx, Row};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::TransactionId;
 
-use crate::read::ReadTransaction;
 use super::transaction_record::{transaction_row_from_row, with_output_note_proofs};
+use crate::read::ReadTransaction;
 use crate::{DatabaseError, TransactionRecord};
 
 /// Maximum records reconstructed per page, including when size estimates are too small.
