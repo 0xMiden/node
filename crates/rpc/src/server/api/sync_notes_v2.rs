@@ -96,7 +96,8 @@ impl Paginator for NotePaginator {
         let (frames, next_cursor, last_block) = self
             .state
             .read(move |view| {
-                let blocks = view.snapshot().scope_range(range.unwrap_or(target..=target))?;
+                let blocks = range.unwrap_or(target..=target);
+                view.snapshot().check_range_within_tip(&blocks)?;
                 let checkpoint =
                     target.as_u32().checked_add(1).ok_or(NoteSyncError::TargetOverflow)?;
                 let page = view.note_sync_page(tags, blocks, cursor, DB_PAGE_SIZE)?;

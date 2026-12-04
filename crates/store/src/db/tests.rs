@@ -5134,7 +5134,7 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
                     queries::note_sync_page(
                         tx,
                         vec![42, 99, 42],
-                        crate::ScopedBlockRange::new_unchecked(0.into()..=3.into()),
+                        0.into()..=3.into(),
                         cursor,
                         page_size,
                     )
@@ -5164,7 +5164,7 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
             db.read(move |tx| queries::note_sync_page(
                 tx,
                 tags,
-                crate::ScopedBlockRange::new_unchecked(0.into()..=3.into()),
+                0.into()..=3.into(),
                 None,
                 NonZeroUsize::MIN
             ))
@@ -5178,7 +5178,7 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
             queries::note_sync_page(
                 tx,
                 vec![42],
-                crate::ScopedBlockRange::new_unchecked(0.into()..=1.into()),
+                0.into()..=1.into(),
                 None,
                 NonZeroUsize::new(10).unwrap(),
             )

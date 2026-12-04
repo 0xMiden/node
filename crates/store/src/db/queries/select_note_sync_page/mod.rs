@@ -1,6 +1,7 @@
 //! Bounded note synchronization pages, including continuations within a block.
 
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 
 use miden_node_db::sqlite::{InList, ReadTx};
 use miden_node_utils::limiter::{QueryParamLimiter, QueryParamNoteTagLimit};
@@ -8,7 +9,6 @@ use miden_protocol::block::{BlockNoteIndex, BlockNumber};
 
 use super::note_row::note_sync_record_from_row;
 use crate::db::pagination::Page;
-use crate::state::ScopedBlockRange;
 use crate::{DatabaseError, NoteSyncRecord};
 
 /// Inclusive note position where the next page starts.
@@ -29,11 +29,10 @@ pub struct NoteSyncPage {
 pub(crate) fn note_sync_page(
     tx: &ReadTx<'_>,
     tags: Vec<u32>,
-    range: ScopedBlockRange,
+    range: RangeInclusive<BlockNumber>,
     cursor: Option<NoteSyncCursor>,
     page_size: NonZeroUsize,
 ) -> Result<NoteSyncPage, DatabaseError> {
-    let range = range.into_inner();
     QueryParamNoteTagLimit::check(tags.len())?;
     if range.is_empty() {
         return Err(DatabaseError::InvalidBlockRange { from: *range.start(), to: *range.end() });
