@@ -56,6 +56,17 @@ impl QueryParamLimiter for QueryParamAccountIdLimit {
     const LIMIT: usize = GENERAL_REQUEST_LIMIT;
 }
 
+/// Bounds the accounts in one `GetAccountInfos` request.
+///
+/// Each result can carry a full storage header. With 255 slots and 255-byte slot names, one
+/// header encodes to about 76 KiB, so this limit keeps a response of worst-case accounts within
+/// the 4 MiB message budget.
+pub struct QueryParamAccountInfoLimit;
+impl QueryParamLimiter for QueryParamAccountInfoLimit {
+    const PARAM_NAME: &str = "account_id";
+    const LIMIT: usize = 50;
+}
+
 /// Used for the following RPC endpoints:
 /// * `sync_nullifiers`
 ///
