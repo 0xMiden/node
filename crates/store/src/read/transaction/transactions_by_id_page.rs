@@ -1,11 +1,11 @@
-use miden_protocol::block::BlockNumber;
 use std::num::NonZeroUsize;
 
+use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::TransactionId;
 
 use super::ReadTransaction;
-use crate::db::TransactionsByIdPage;
 use crate::DatabaseError;
+use crate::db::TransactionsByIdPage;
 
 impl ReadTransaction<'_> {
     /// Reads one bounded page of get transactions by id results at the requested target.
