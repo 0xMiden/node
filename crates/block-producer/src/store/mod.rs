@@ -32,12 +32,12 @@ pub(crate) fn read_chain_inputs(
     mut block_numbers: BTreeSet<BlockNumber>,
     note_ids: &BTreeSet<NoteId>,
 ) -> Result<ChainInputs, StoreError> {
-    let chain_tip = view.snapshot.block_num;
+    let chain_tip = view.block_num();
     if reference_block > chain_tip {
         return Err(StoreError::ReferenceBlockAfterTip { reference_block, chain_tip });
     }
 
-    let note_inclusion_proofs = view.tx.select_note_inclusion_proofs(note_ids, reference_block)?;
+    let note_inclusion_proofs = view.select_note_inclusion_proofs(note_ids, reference_block)?;
     block_numbers.extend(note_inclusion_proofs.values().map(|proof| proof.location().block_num()));
     if let Some(&block_num) = block_numbers.last()
         && block_num > reference_block
@@ -47,15 +47,13 @@ pub(crate) fn read_chain_inputs(
     block_numbers.remove(&reference_block);
 
     let partial_mmr = view
-        .snapshot
-        .blockchain
+        .blockchain()
         .partial_mmr_from_blocks(&block_numbers, reference_block)
         .expect("all requested blocks precede the reference block");
-    let headers = view.tx.select_block_headers(block_numbers.iter().copied())?;
+    let headers = view.select_block_headers(block_numbers.iter().copied())?;
     let partial_blockchain = PartialBlockchain::new_unchecked(partial_mmr, headers)
         .expect("the partial MMR and the headers cover the same blocks");
     let reference_block_header = view
-        .tx
         .select_block_header(reference_block)?
         .expect("the reference block is at or below the chain tip, so its header is stored");
 
@@ -73,11 +71,9 @@ pub(crate) fn read_fee_collection_inputs(
     reference_block_header: &BlockHeader,
 ) -> Result<(ProtocolConfig, Word), StoreError> {
     let protocol_config = view
-        .tx
         .select_protocol_config(reference_block_header.protocol_config_commitment())?
         .expect("the reference block's protocol configuration is stored");
     let genesis = view
-        .tx
         .select_block_header(BlockNumber::GENESIS)?
         .expect("the genesis block header is stored")
         .commitment();
@@ -115,14 +111,13 @@ pub async fn get_tx_inputs(
     let creates_account = proven_tx.account_update().initial_state_commitment().is_empty();
     let tx_inputs = state
         .read(move |view| -> Result<_, MempoolSubmissionError> {
-            let commitment = view.snapshot.account_tree.get_latest_commitment(account_id);
+            let commitment = view.account_tree().get_latest_commitment(account_id);
             // An empty commitment means this account ID is not registered on-chain, so the
             // transaction would create it. Account ID prefixes must be unique across registered
             // accounts; a collision rejects the transaction regardless of its nullifiers or notes.
             if commitment.is_empty()
                 && view
-                    .snapshot
-                    .account_tree
+                    .account_tree()
                     .contains_account_id_prefix_in_latest(account_id.prefix())
             {
                 debug_assert!(
@@ -137,19 +132,19 @@ pub async fn get_tx_inputs(
             let nullifiers = nullifiers
                 .into_iter()
                 .map(|nullifier| {
-                    let block_num = view.snapshot.nullifier_tree.get_block_num(&nullifier);
+                    let block_num = view.nullifier_tree().get_block_num(&nullifier);
                     (nullifier, block_num.and_then(|number| NonZeroU32::new(number.as_u32())))
                 })
                 .collect();
             let found_unauthenticated_notes =
-                view.tx.select_existing_note_ids(&unauthenticated_note_ids)?;
+                view.select_existing_note_ids(&unauthenticated_note_ids)?;
 
             Ok(TransactionInputs {
                 account_id,
                 account_commitment: (!commitment.is_empty()).then_some(commitment),
                 nullifiers,
                 found_unauthenticated_notes,
-                current_block_height: view.snapshot.block_num,
+                current_block_height: view.block_num(),
             })
         })
         .await?;

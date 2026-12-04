@@ -261,10 +261,9 @@ async fn transition_block(
 
     let inputs = state
         .read(|view| {
-            let tip = view.snapshot.block_num;
-            let parent = view.tx.select_block_header(tip)?.unwrap();
-            let mmr =
-                view.snapshot.blockchain.partial_mmr_from_blocks(&BTreeSet::new(), tip).unwrap();
+            let tip = view.block_num();
+            let parent = view.select_block_header(tip)?.unwrap();
+            let mmr = view.blockchain().partial_mmr_from_blocks(&BTreeSet::new(), tip).unwrap();
             let chain =
                 miden_protocol::transaction::PartialBlockchain::new_unchecked(mmr, vec![]).unwrap();
             Ok::<_, miden_node_store::DatabaseError>(BlockInputs::new(
@@ -345,7 +344,7 @@ async fn cancellation_waits_for_a_block_write_and_observes_its_commit() {
         // attributed to a blocked chain-tip query.
         assert_eq!(
             state
-                .read(|view| view.tx.select_block_header(view.snapshot.block_num))
+                .read(|view| view.select_block_header(view.block_num()))
                 .await
                 .unwrap()
                 .unwrap()

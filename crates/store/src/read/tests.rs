@@ -93,11 +93,10 @@ async fn reads_header_and_configuration_from_the_snapshot() {
     let (_directory, state, _writer) = state().await;
     state
         .read(|view| -> Result<(), DatabaseError> {
-            assert_eq!(view.snapshot.block_num, BlockNumber::GENESIS);
-            let header = view.tx.select_block_header(view.snapshot.block_num)?.unwrap();
-            assert_eq!(view.snapshot.blockchain.as_mmr().get(0).unwrap(), header.commitment());
-            let config =
-                view.tx.select_protocol_config(header.protocol_config_commitment())?.unwrap();
+            assert_eq!(view.block_num(), BlockNumber::GENESIS);
+            let header = view.select_block_header(view.block_num())?.unwrap();
+            assert_eq!(view.blockchain().as_mmr().get(0).unwrap(), header.commitment());
+            let config = view.select_protocol_config(header.protocol_config_commitment())?.unwrap();
             assert_eq!(config, test_protocol_config());
             Ok(())
         })
@@ -126,7 +125,7 @@ async fn forest_reads_resolve_only_up_to_the_snapshot_block() {
     let (_directory, state, _writer, _task) = state_with_writer_task(2, vec![account]).await;
     state
         .read(move |view| -> Result<(), DatabaseError> {
-            let snapshot = &view.snapshot;
+            let snapshot = view.snapshot();
             let tip = snapshot.block_num;
             let future = tip.child();
 
@@ -179,14 +178,14 @@ pub(crate) async fn next_block(state: &State) -> miden_protocol::block::SignedBl
 
     state
         .read(|view| -> Result<_, DatabaseError> {
-            let parent = view.tx.select_block_header(view.snapshot.block_num)?.unwrap();
+            let parent = view.select_block_header(view.block_num())?.unwrap();
             let body =
                 BlockBody::new(vec![], vec![], vec![], vec![], PublicTransactionLogs::default())
                     .unwrap();
             let header = BlockHeader::new(
                 parent.commitment(),
                 parent.block_num().child(),
-                view.snapshot.blockchain.commitment(),
+                view.blockchain().commitment(),
                 parent.account_root(),
                 parent.nullifier_root(),
                 parent.code_tree_root(),
@@ -208,7 +207,7 @@ pub(crate) async fn next_block(state: &State) -> miden_protocol::block::SignedBl
 async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note) -> SignedBlock {
     state
         .read(move |view| -> Result<_, DatabaseError> {
-            let parent = view.tx.select_block_header(BlockNumber::GENESIS)?.unwrap();
+            let parent = view.select_block_header(BlockNumber::GENESIS)?.unwrap();
             let accounts = AccountTree::with_entries([(id, commitment)]).unwrap();
             let nullifiers = NullifierTree::with_entries([(note.nullifier(), 1.into())]).unwrap();
             let transaction = TransactionHeader::new(
@@ -239,7 +238,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
             let header = BlockHeader::new(
                 parent.commitment(),
                 1.into(),
-                view.snapshot.blockchain.commitment(),
+                view.blockchain().commitment(),
                 accounts.root(),
                 nullifiers.root(),
                 parent.code_tree_root(),
@@ -277,16 +276,16 @@ async fn held_read_stays_consistent_while_a_block_commits() {
     let read = tokio::spawn(async move {
         reader
             .read(move |view| -> Result<(), DatabaseError> {
-                let before = view.tx.select_block_header(view.snapshot.block_num)?.unwrap();
+                let before = view.select_block_header(view.block_num())?.unwrap();
                 started_tx.send(()).unwrap();
                 resume_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-                let after = view.tx.select_block_header(view.snapshot.block_num)?.unwrap();
+                let after = view.select_block_header(view.block_num())?.unwrap();
                 assert_eq!(before, after);
-                assert_eq!(view.snapshot.blockchain.chain_tip(), Some(BlockNumber::GENESIS));
-                assert_eq!(view.tx.select_block_header(1.into())?, None);
-                assert!(view.snapshot.account_tree.get_latest_commitment(id).is_empty());
-                assert_eq!(view.snapshot.nullifier_tree.get_block_num(&nullifier), None);
-                assert!(view.tx.select_existing_note_ids(&[note_id])?.is_empty());
+                assert_eq!(view.blockchain().chain_tip(), Some(BlockNumber::GENESIS));
+                assert_eq!(view.select_block_header(1.into())?, None);
+                assert!(view.account_tree().get_latest_commitment(id).is_empty());
+                assert_eq!(view.nullifier_tree().get_block_num(&nullifier), None);
+                assert!(view.select_existing_note_ids(&[note_id])?.is_empty());
                 Ok(())
             })
             .await
@@ -297,15 +296,15 @@ async fn held_read_stays_consistent_while_a_block_commits() {
     read.await.unwrap().unwrap();
     state
         .read(move |view| -> Result<(), DatabaseError> {
-            assert_eq!(view.snapshot.block_num, BlockNumber::from(1));
-            assert_eq!(view.snapshot.account_tree.get_latest_commitment(id), commitment);
-            assert_eq!(view.snapshot.nullifier_tree.get_block_num(&nullifier), Some(1.into()));
+            assert_eq!(view.block_num(), BlockNumber::from(1));
+            assert_eq!(view.account_tree().get_latest_commitment(id), commitment);
+            assert_eq!(view.nullifier_tree().get_block_num(&nullifier), Some(1.into()));
             assert_eq!(
-                view.tx.select_existing_note_ids(&[note_id])?,
+                view.select_existing_note_ids(&[note_id])?,
                 std::collections::HashSet::from([note_id])
             );
             assert_eq!(
-                view.tx.select_block_header(1.into())?.unwrap().block_num(),
+                view.select_block_header(1.into())?.unwrap().block_num(),
                 BlockNumber::from(1)
             );
             Ok(())
@@ -327,7 +326,7 @@ async fn pool_wait_and_running_read_can_exceed_the_tree_publication_timeout() {
     let first = state.read(move |view| -> Result<_, DatabaseError> {
         started.send(()).unwrap();
         release.recv().unwrap();
-        Ok(view.snapshot.block_num)
+        Ok(view.block_num())
     });
     tokio::pin!(first);
     tokio::select! {
@@ -335,7 +334,7 @@ async fn pool_wait_and_running_read_can_exceed_the_tree_publication_timeout() {
         result = &mut first => panic!("first read finished before release: {result:?}"),
     }
 
-    let second = state.read(|view| Ok::<_, DatabaseError>(view.snapshot.block_num));
+    let second = state.read(|view| Ok::<_, DatabaseError>(view.block_num()));
     tokio::pin!(second);
     assert!(futures::poll!(&mut second).is_pending());
 
@@ -358,7 +357,7 @@ async fn caller_error_releases_the_read() {
     assert!(matches!(error, DatabaseError::DataCorrupted(message) if message == "caller error"));
     state
         .read(|view| -> Result<(), DatabaseError> {
-            assert!(view.tx.select_block_header(view.snapshot.block_num)?.is_some());
+            assert!(view.select_block_header(view.block_num())?.is_some());
             Ok(())
         })
         .await

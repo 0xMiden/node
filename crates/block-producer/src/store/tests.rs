@@ -60,7 +60,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<State>, BlockWriter, WriterTask) {
 async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note) -> SignedBlock {
     state
         .read(move |view| -> Result<_, DatabaseError> {
-            let parent = view.tx.select_block_header(BlockNumber::GENESIS)?.unwrap();
+            let parent = view.select_block_header(BlockNumber::GENESIS)?.unwrap();
             let accounts = AccountTree::with_entries([(id, commitment)]).unwrap();
             let nullifiers = NullifierTree::with_entries([(note.nullifier(), 1.into())]).unwrap();
             let transaction = TransactionHeader::new(
@@ -91,7 +91,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
             let header = BlockHeader::new(
                 parent.commitment(),
                 1.into(),
-                view.snapshot.blockchain.commitment(),
+                view.blockchain().commitment(),
                 accounts.root(),
                 nullifiers.root(),
                 parent.code_tree_root(),

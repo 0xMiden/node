@@ -78,9 +78,9 @@ impl proto::server::miden_node_v1_node_service::SyncNullifiers for RpcService {
         let (chain_tip, page) = self
             .state
             .read(move |view| {
-                let chain_tip = view.snapshot.block_num;
-                view.snapshot.check_range_within_tip(&block_range)?;
-                let page = view.tx.select_nullifiers_by_prefix(&nullifier_prefixes, block_range)?;
+                let chain_tip = view.block_num();
+                view.snapshot().check_range_within_tip(&block_range)?;
+                let page = view.select_nullifiers_by_prefix(&nullifier_prefixes, block_range)?;
                 Ok::<_, DatabaseError>((chain_tip, page))
             })
             .await

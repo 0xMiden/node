@@ -31,7 +31,7 @@ pub(crate) async fn load_deployed_collector(
 async fn collector_is_deployed(state: &State, account: &Account) -> anyhow::Result<bool> {
     let id = account.id();
     let commitment = state
-        .read(move |view| anyhow::Ok(view.snapshot.account_tree.get_latest_commitment(id)))
+        .read(move |view| anyhow::Ok(view.account_tree().get_latest_commitment(id)))
         .await?;
     if commitment.is_empty() {
         return Ok(false);

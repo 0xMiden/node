@@ -52,10 +52,10 @@ impl proto::server::miden_node_v1_node_service::SyncNotes for RpcService {
         let (chain_tip, results, last_block_checked) = self
             .state
             .read(move |view| {
-                let chain_tip = view.snapshot.block_num;
-                view.snapshot.check_range_within_tip(&block_range)?;
+                let chain_tip = view.block_num();
+                view.snapshot().check_range_within_tip(&block_range)?;
                 let block_to = *block_range.end();
-                let page = view.tx.select_note_sync_updates(
+                let page = view.select_note_sync_updates(
                     &note_tags,
                     block_range,
                     MAX_RESPONSE_PAYLOAD_BYTES,
@@ -69,8 +69,7 @@ impl proto::server::miden_node_v1_node_service::SyncNotes for RpcService {
                 let mut results = Vec::with_capacity(page.items.len());
                 for update in page.items {
                     let mmr_proof = view
-                        .snapshot
-                        .blockchain
+                        .blockchain()
                         .open_at(update.block_header.block_num(), mmr_checkpoint)?;
                     results.push((update, mmr_proof));
                 }

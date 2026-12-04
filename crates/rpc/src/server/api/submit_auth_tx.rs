@@ -52,11 +52,10 @@ impl miden_sequencer_v1_sequencer_service::SubmitAuthenticatedTx for SequencerIn
         let (reference_header, protocol_config) = self
             .state
             .read(move |view| {
-                let Some(header) = view.tx.select_block_header(block_num)? else {
+                let Some(header) = view.select_block_header(block_num)? else {
                     return Ok(None);
                 };
-                let config =
-                    require_protocol_config(&view.tx, header.protocol_config_commitment())?;
+                let config = require_protocol_config(&view, header.protocol_config_commitment())?;
                 Ok(Some((header, config)))
             })
             .await

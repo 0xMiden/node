@@ -49,8 +49,7 @@ impl GetTransactionLogs for RpcService {
         let result = self
             .state
             .read(move |view| {
-                view.tx
-                    .select_transaction_logs(request.native_account_id, request.transaction_id)
+                view.select_transaction_logs(request.native_account_id, request.transaction_id)
             })
             .await
             .map_err(|err| database_error_to_status(&err))?;

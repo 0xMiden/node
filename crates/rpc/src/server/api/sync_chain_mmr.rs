@@ -121,16 +121,16 @@ impl RpcService {
         let (mmr_delta, block_header, block_signatures, protocol_config) = self
             .state
             .read(move |view| {
-                let chain_tip = view.snapshot.block_num;
+                let chain_tip = view.block_num();
                 if sync_target > chain_tip {
                     return Err(RangeBeyondTip { chain_tip, block_to: sync_target }.into());
                 }
                 let (block_header, block_signatures) =
-                    view.tx.select_block_header_and_signatures(sync_target)?.expect(
+                    view.select_block_header_and_signatures(sync_target)?.expect(
                         "the sync target is at or below the chain tip, so its header is stored",
                     );
                 let mmr_delta =
-                    mmr_delta(view.snapshot.blockchain, current_client_block_height, sync_target)?;
+                    mmr_delta(view.blockchain(), current_client_block_height, sync_target)?;
 
                 // Clients syncing from genesis need the configuration. Other clients need it only
                 // if it changed within the range.
@@ -142,7 +142,6 @@ impl RpcService {
                         false
                     } else {
                         let commitment_at_start = view
-                            .tx
                             .select_protocol_config_commitment_at(current_client_block_height)?
                             .ok_or_else(|| {
                                 DatabaseError::DataCorrupted(
@@ -153,7 +152,6 @@ impl RpcService {
                     };
                 let protocol_config = if protocol_config_required {
                     let config = view
-                        .tx
                         .select_protocol_config(commitment)?
                         .ok_or(DatabaseError::ProtocolConfigNotFound(commitment))?;
                     Some(config)
@@ -260,7 +258,7 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
         }
         let checkpoint = self
             .state
-            .read(move |view| view.tx.select_first_validator_transition(start..=target))
+            .read(move |view| view.select_first_validator_transition(start..=target))
             .await
             .map_err(|err| log_internal_error(&err))?
             .unwrap_or(target);

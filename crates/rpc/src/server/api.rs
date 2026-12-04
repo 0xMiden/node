@@ -212,7 +212,7 @@ impl RpcService {
     /// Reads the genesis block header from the local store.
     pub async fn get_genesis_header(&self) -> anyhow::Result<BlockHeader> {
         self.state
-            .read(|view| view.tx.select_block_header(BlockNumber::GENESIS))
+            .read(|view| view.select_block_header(BlockNumber::GENESIS))
             .await
             .context("failed to read genesis block header")?
             .context("genesis block header is missing")
@@ -234,7 +234,7 @@ impl RpcService {
 
         let header = self
             .state
-            .read(move |view| view.tx.select_block_header(block))
+            .read(move |view| view.select_block_header(block))
             .await
             .map_err(|err| database_error_to_status(&err))?
             .ok_or_else(|| Status::invalid_argument(format!("unknown block {block}")))?;
@@ -275,7 +275,7 @@ impl RpcService {
 
         let network_accounts = self
             .state
-            .read(move |view| view.tx.filter_network_accounts(&account_ids))
+            .read(move |view| view.filter_network_accounts(&account_ids))
             .await
             .map_err(|err| database_error_to_status(&err))?;
 
@@ -352,7 +352,7 @@ async fn load_protocol_config(
 ) -> tonic::Result<ProtocolConfig> {
     let commitment = header.protocol_config_commitment();
     state
-        .read(move |view| require_protocol_config(&view.tx, commitment))
+        .read(move |view| require_protocol_config(&view, commitment))
         .await
         .map_err(|err| database_error_to_status(&err))
 }

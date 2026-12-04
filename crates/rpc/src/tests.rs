@@ -175,9 +175,7 @@ impl TestStore {
     /// Returns the header stored at `block_num`, or the latest header when `block_num` is `None`.
     async fn block_header(&self, block_num: Option<BlockNumber>) -> BlockHeader {
         self.state
-            .read(move |view| {
-                view.tx.select_block_header(block_num.unwrap_or(view.snapshot.block_num))
-            })
+            .read(move |view| view.select_block_header(block_num.unwrap_or(view.block_num())))
             .await
             .unwrap()
             .expect("block header should be stored")
@@ -186,7 +184,7 @@ impl TestStore {
     /// Returns the protocol configuration stored under `commitment`, if any.
     async fn protocol_config(&self, commitment: Word) -> Option<ProtocolConfig> {
         self.state
-            .read(move |view| view.tx.select_protocol_config(commitment))
+            .read(move |view| view.select_protocol_config(commitment))
             .await
             .unwrap()
     }
@@ -2718,8 +2716,8 @@ async fn next_sync_test_block(
     let headers = store
         .state
         .read(|view| {
-            let chain_tip = view.snapshot.block_num.as_u32();
-            view.tx.select_block_headers((0..=chain_tip).map(BlockNumber::from))
+            let chain_tip = view.block_num().as_u32();
+            view.select_block_headers((0..=chain_tip).map(BlockNumber::from))
         })
         .await
         .unwrap();

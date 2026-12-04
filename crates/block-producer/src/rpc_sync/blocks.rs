@@ -53,9 +53,7 @@ impl BlockSync {
         let mut parent = self
             .state
             .read(move |view| {
-                view.tx
-                    .select_block_header(local_tip)?
-                    .context("local chain tip header not found")
+                view.select_block_header(local_tip)?.context("local chain tip header not found")
             })
             .await?;
         let mut client = self.source_rpc.clone();

@@ -277,7 +277,7 @@ impl DataStore for FeeCollectorDataStore<'_> {
             self.state
                 .read(move |view| {
                     let proof = view
-                        .snapshot
+                        .snapshot()
                         .open_storage_map_key(account_id, &slot_name, block, map_key)
                         .context(
                             "native faucet storage map is not tracked at the reference block",

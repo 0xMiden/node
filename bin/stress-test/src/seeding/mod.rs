@@ -349,13 +349,12 @@ async fn read_latest_header_until(
         let start = Instant::now();
         let result = state
             .read(|view| {
-                let block_num = view.snapshot.block_num;
+                let block_num = view.block_num();
                 let proof = view
-                    .snapshot
-                    .blockchain
+                    .blockchain()
                     .open(block_num)
                     .expect("the snapshot's blockchain contains its tip");
-                Ok::<_, DatabaseError>((view.tx.select_block_header(block_num)?, proof))
+                Ok::<_, DatabaseError>((view.select_block_header(block_num)?, proof))
             })
             .await;
         match result {
@@ -1153,7 +1152,7 @@ async fn get_note_inclusion_proofs(
     let note_ids: BTreeSet<_> = notes.iter().map(Note::id).collect();
     let reference_block = block_ref.block_num();
     let note_inclusion_proofs = state
-        .read(move |view| view.tx.select_note_inclusion_proofs(&note_ids, reference_block))
+        .read(move |view| view.select_note_inclusion_proofs(&note_ids, reference_block))
         .await
         .unwrap();
     metrics.add_get_note_inclusion_proofs(start.elapsed());
@@ -1184,31 +1183,29 @@ async fn get_block_inputs(
     // it.
     let inputs = state
         .read(move |view| {
-            let reference_block = view.snapshot.block_num;
+            let reference_block = view.block_num();
             let note_inclusion_proofs =
-                view.tx.select_note_inclusion_proofs(&note_ids, reference_block)?;
+                view.select_note_inclusion_proofs(&note_ids, reference_block)?;
             block_numbers
                 .extend(note_inclusion_proofs.values().map(|proof| proof.location().block_num()));
             block_numbers.remove(&reference_block);
             let partial_mmr = view
-                .snapshot
-                .blockchain
+                .blockchain()
                 .partial_mmr_from_blocks(&block_numbers, reference_block)
                 .expect("all requested blocks precede the reference block");
-            let headers = view.tx.select_block_headers(block_numbers.iter().copied())?;
+            let headers = view.select_block_headers(block_numbers.iter().copied())?;
             let partial_blockchain = PartialBlockchain::new_unchecked(partial_mmr, headers)
                 .expect("the partial MMR and the headers cover the same blocks");
             let reference_block_header = view
-                .tx
                 .select_block_header(reference_block)?
                 .expect("reference block header should exist");
             let account_witnesses = account_ids
                 .into_iter()
-                .map(|id| (id, view.snapshot.account_tree.open_latest(id)))
+                .map(|id| (id, view.account_tree().open_latest(id)))
                 .collect();
             let nullifier_witnesses = nullifiers
                 .into_iter()
-                .map(|nullifier| (nullifier, view.snapshot.nullifier_tree.open(&nullifier)))
+                .map(|nullifier| (nullifier, view.nullifier_tree().open(&nullifier)))
                 .collect();
             Ok::<_, DatabaseError>(BlockInputs::new(
                 reference_block_header,

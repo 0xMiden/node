@@ -84,7 +84,7 @@ impl DeploymentTransaction {
         let fee_faucet = builder.fee_faucet().clone();
         let (inputs, config, genesis, fee_faucet_inputs) = state
             .read(move |view| {
-                let reference_block = view.snapshot.block_num;
+                let reference_block = view.block_num();
                 let inputs =
                     read_chain_inputs(&view, reference_block, BTreeSet::new(), &BTreeSet::new())?;
                 let (config, genesis) =
