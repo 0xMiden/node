@@ -9,14 +9,14 @@ use miden_protocol::block::{BlockNumber, Blockchain};
 use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::smt::{LargeSmt, SmtProof};
 
+use crate::AccountTreeWithHistory;
 use crate::account_state_forest::{
     AccountStateForest,
     AccountStateForestBackendReader,
     AccountStorageMapResult,
     WitnessError,
 };
-use crate::errors::{DatabaseError, RangeBeyondTip};
-use crate::{AccountTreeWithHistory, ScopedBlockNum, ScopedBlockRange};
+use crate::errors::RangeBeyondTip;
 
 /// Immutable chain state at the block selected when a read is acquired.
 ///
@@ -36,26 +36,6 @@ pub struct StateSnapshot<'a> {
 }
 
 impl StateSnapshot<'_> {
-    /// Validates a height for a block-bounded query.
-    pub fn scope_block(&self, block: BlockNumber) -> Option<ScopedBlockNum> {
-        (block <= self.block_num).then(|| ScopedBlockNum::new(block))
-    }
-
-    /// Validates both ends of a range for a block-bounded query.
-    pub fn scope_range(
-        &self,
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<ScopedBlockRange, DatabaseError> {
-        if range.is_empty() {
-            return Err(DatabaseError::InvalidBlockRange {
-                from: *range.start(),
-                to: *range.end(),
-            });
-        }
-        self.check_range_within_tip(&range)?;
-        Ok(ScopedBlockRange::new(range))
-    }
-
     /// Checks that `block_range` ends at or below the snapshot block.
     pub fn check_range_within_tip(
         &self,

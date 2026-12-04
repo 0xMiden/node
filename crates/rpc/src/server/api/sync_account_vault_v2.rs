@@ -114,7 +114,7 @@ impl Paginator for VaultPaginator {
         let page = self
             .state
             .read(move |view| {
-                let blocks = view.snapshot().scope_range(blocks)?;
+                view.snapshot().check_range_within_tip(&blocks)?;
                 view.account_vault_updates_page(account, blocks, cursor.as_ref(), page_size)
             })
             .await
