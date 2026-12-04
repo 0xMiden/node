@@ -4,7 +4,7 @@ use tokio::net::TcpListener;
 use tonic::transport::Server;
 use tonic::transport::server::TcpIncoming;
 
-const HTTP2_RECEIVE_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
+const HTTP2_RECEIVE_WINDOW_SIZE: u32 = 8 * 1024 * 1024;
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
