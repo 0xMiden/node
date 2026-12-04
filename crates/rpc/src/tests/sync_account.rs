@@ -287,6 +287,27 @@ async fn v2_entry_witnesses() {
                 .is_ok()
         );
         assert!(vault(vec![present; 65]).await.is_err());
+
+        // Each rejected request carries its account-read detail code.
+        let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
+        let private = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+        for (account_id, height, detail) in [
+            (account.id(), None, 2),
+            (account.id(), Some(2), 3),
+            (private, Some(0), 6),
+            (missing, Some(0), 7),
+        ] {
+            let status = rpc
+                .get_account_vault_witnesses(Request::new(v2::GetAccountVaultWitnessesRequest {
+                    account_id: Some(account_id.into()),
+                    block_num: height,
+                    asset_ids: vec![present.into()],
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(status.details(), [detail]);
+        }
     }
 }
 
