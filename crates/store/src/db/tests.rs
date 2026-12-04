@@ -4600,7 +4600,7 @@ fn db_roundtrip_transactions_filters_missing_output_note_sync_records() {
             queries::transaction_records_page(
                 tx_db,
                 vec![bob],
-                crate::ScopedBlockRange::new_unchecked(BlockNumber::GENESIS..=block_num),
+                BlockNumber::GENESIS..=block_num,
                 None,
                 NonZeroUsize::MIN,
             )
@@ -4662,7 +4662,7 @@ fn select_transactions_records_resolves_consumed_public_note_refs() {
             queries::transaction_records_page(
                 tx_db,
                 vec![bob],
-                crate::ScopedBlockRange::new_unchecked(BlockNumber::GENESIS..=block_num),
+                BlockNumber::GENESIS..=block_num,
                 None,
                 NonZeroUsize::MIN,
             )
@@ -5248,7 +5248,7 @@ fn transaction_history_stream_continues_within_blocks_with_oversized_estimates()
                 queries::transaction_records_page(
                     tx,
                     vec![account, account],
-                    crate::ScopedBlockRange::new_unchecked(0.into()..=1.into()),
+                    0.into()..=1.into(),
                     cursor,
                     NonZeroUsize::MIN,
                 )
@@ -5392,7 +5392,7 @@ fn transaction_history_byte_pages_preserve_order_across_blocks() {
                 queries::transaction_records_page(
                     tx,
                     vec![account, other, account],
-                    crate::ScopedBlockRange::new_unchecked(0.into()..=2.into()),
+                    0.into()..=2.into(),
                     cursor,
                     NonZeroUsize::new(250).unwrap(),
                 )

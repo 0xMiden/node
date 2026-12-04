@@ -100,7 +100,8 @@ impl Paginator for TransactionPaginator {
         let page = self
             .state
             .read(move |view| {
-                let range = view.snapshot().scope_range(range.unwrap_or(target..=target))?;
+                let range = range.unwrap_or(target..=target);
+                view.snapshot().check_range_within_tip(&range)?;
                 view.transaction_records_page(ids, range, cursor, TRANSACTION_DB_PAGE_BYTES)
             })
             .await
