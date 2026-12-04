@@ -106,8 +106,8 @@ impl Paginator for NullifierPaginator {
         let page = self
             .state
             .read(move |view| {
-                let range = view.snapshot.scope_range(range.unwrap_or(target..=target))?;
-                view.tx.nullifier_updates_page(ids, range, cursor, DB_PAGE_SIZE)
+                let range = view.snapshot().scope_range(range.unwrap_or(target..=target))?;
+                view.nullifier_updates_page(ids, range, cursor, DB_PAGE_SIZE)
             })
             .await
             .map_err(|err| match err {

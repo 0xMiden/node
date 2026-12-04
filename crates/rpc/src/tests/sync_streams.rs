@@ -41,14 +41,8 @@ async fn sync_readers_preserve_targets_and_leave_block_writes_available() {
         expected.iter().copied().collect(),
     )
     .await;
-    let (genesis, _) = store.state.view().get_block_header(Some(0.into()), false).await.unwrap();
-    let config = store
-        .state
-        .view()
-        .get_protocol_config(genesis.unwrap().protocol_config_commitment())
-        .await
-        .unwrap()
-        .unwrap();
+    let genesis = store.block_header(Some(0.into())).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     let service = RpcService::new(
         Arc::clone(&store.state),
         RpcBackend::full_node(source_rpc_client(), None),
@@ -85,7 +79,7 @@ async fn sync_readers_preserve_targets_and_leave_block_writes_available() {
     .expect("fast readers and block writes progress while slow reader blocks");
     assert_eq!(found_a, expected);
     assert_eq!(found_b, expected);
-    assert_eq!(*store.state.view().tip(), BlockNumber::from(1));
+    assert_eq!(store.state.committed_tip(), BlockNumber::from(1));
     // The reserved terminal slot must report timeout instead of successful truncation.
     tokio::time::sleep(Duration::from_secs(11)).await;
     let mut count = 0;
