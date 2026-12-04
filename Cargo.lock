@@ -4791,6 +4791,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "miden-node-code-registry"
+version = "0.18.4"
+dependencies = [
+ "miden-core",
+ "miden-protocol",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "miden-node-db"
 version = "0.18.4"
 dependencies = [
