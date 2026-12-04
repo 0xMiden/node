@@ -227,13 +227,16 @@ async fn v2_account_witnesses() {
             );
         }
     }
-    for (height, ids) in [
-        (None, vec![id]),
-        (Some(0), vec![]),
-        (Some(0), vec![id, id]),
-        (Some(2), vec![id]),
-        (Some(0), vec![id; 1001]),
+    // Each rejected request carries its account-read detail code.
+    for (height, ids, detail) in [
+        (None, vec![id], 2),
+        (Some(0), vec![], 1),
+        (Some(0), vec![id, id], 1),
+        (Some(2), vec![id], 3),
     ] {
-        assert!(call(height, ids).await.is_err());
+        let status = call(height, ids).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.details(), [detail]);
     }
+    assert_eq!(call(Some(0), vec![id; 1001]).await.unwrap_err().code(), tonic::Code::OutOfRange);
 }
