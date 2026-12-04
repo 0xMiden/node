@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use miden_node_code_registry::{CheckpointWriter, CodeRegistry};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{ErrorReport, error, instrument, warn};
+use miden_node_tracing::{ErrorReport, instrument, warn};
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::shutdown::CancellationToken;
 use tokio::sync::{mpsc, watch};
@@ -192,30 +192,10 @@ impl State {
         let latest_block_num = latest_header.block_num();
 
         let code_registry_checkpoint = data_directory.code_registry_checkpoint_path();
-        let code_registry = CodeRegistry::from_checkpoint(
-            &code_registry_checkpoint,
-            CodeRegistry::DEFAULT_HISTORY_DEPTH,
-        )
-        .inspect_err(|err| {
-            error!(
-                err,
-                "Failed to load code registry checkpoint, using an empty registry",
-                path = code_registry_checkpoint
-            );
-        })
-        .unwrap_or_default();
-        // TODO: registry sync handled in a follow-up PR.
-        let expected = latest_header.code_tree_root();
-        let actual = code_registry.root();
-        if actual != expected {
-            return Err(StateInitializationError::CodeRegistryRootMismatch {
-                block_num: latest_block_num,
-                expected,
-                actual,
-            });
-        }
-
-        let code_registry = Arc::new(code_registry);
+        let code_registry =
+            CodeRegistry::restore(&code_registry_checkpoint, db.as_ref(), &latest_header)
+                .await
+                .map_err(StateInitializationError::CodeRegistryRestore)?;
 
         let apply_block_thread_priority = storage_options.apply_block_thread_priority;
 
@@ -390,6 +370,8 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use miden_node_code_registry::CodeRegistry;
     use miden_node_db::sqlite::DbWriter;
     use miden_node_utils::clap::StorageOptions;
@@ -426,7 +408,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bootstrap_creates_a_checkpoint_and_startup_can_load_without_it() {
+    async fn startup_recreates_a_missing_genesis_checkpoint() {
         let temp_dir = tempfile::tempdir().unwrap();
         bootstrap_store(temp_dir.path()).await;
         let path = DataDirectory::load(temp_dir.path().to_path_buf())
@@ -441,10 +423,37 @@ mod tests {
             .unwrap()
             .start(CancellationToken::new());
         writer.stop(task).await;
-        assert_eq!(
-            CodeRegistry::from_checkpoint(&path, 0).unwrap_err().kind(),
-            std::io::ErrorKind::NotFound
-        );
+        assert_eq!(CodeRegistry::from_checkpoint(&path, 0).unwrap().root(), initial.root());
+    }
+
+    #[tokio::test]
+    async fn startup_reuses_the_empty_checkpoint_without_a_genesis_patch() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        bootstrap_store(temp_dir.path()).await;
+        database_writer(temp_dir.path())
+            .write::<_, DatabaseError, _>("remove genesis patch", |tx| {
+                tx.execute("DELETE FROM block_code_patches", &[])?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let path = DataDirectory::load(temp_dir.path().to_path_buf())
+            .unwrap()
+            .code_registry_checkpoint_path();
+        fs_err::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+
+        let (_, writer, _, task) = State::load(temp_dir.path(), StorageOptions::default())
+            .await
+            .unwrap()
+            .start(CancellationToken::new());
+        writer.stop(task).await;
+
+        assert_eq!(fs_err::metadata(&path).unwrap().modified().unwrap(), UNIX_EPOCH);
     }
 
     #[tokio::test]
@@ -454,7 +463,7 @@ mod tests {
         let path = DataDirectory::load(temp_dir.path().to_path_buf())
             .unwrap()
             .code_registry_checkpoint_path();
-        fs_err::write(path, [0xff]).unwrap();
+        fs_err::write(&path, [0xff]).unwrap();
 
         let (state, writer, _, task) = State::load(temp_dir.path(), StorageOptions::default())
             .await
@@ -462,6 +471,10 @@ mod tests {
             .start(CancellationToken::new());
         assert_eq!(state.committed_tip(), miden_protocol::block::BlockNumber::GENESIS);
         writer.stop(task).await;
+        assert_eq!(
+            CodeRegistry::from_checkpoint(&path, 0).unwrap().root(),
+            CodeRegistry::default().root()
+        );
     }
 
     #[tokio::test]
