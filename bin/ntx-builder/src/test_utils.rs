@@ -1,8 +1,10 @@
 //! Shared test helpers for the NTX builder crate.
 
+use miden_node_code_registry::CodeRegistry;
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountComponent, AccountId, AccountType};
-use miden_protocol::block::BlockNumber;
+use miden_protocol::block::code_tree::CodeTreeRoot;
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::note::{NoteId, NoteScriptRoot};
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
@@ -217,13 +219,33 @@ pub fn mock_block_header(block_num: BlockNumber) -> miden_protocol::block::Block
     miden_protocol::block::BlockHeader::mock(block_num, None, None, &[])
 }
 
+pub fn mock_block_header_with_code_root(block_num: BlockNumber, root: CodeTreeRoot) -> BlockHeader {
+    let header = mock_block_header(block_num);
+    BlockHeader::new(
+        header.prev_block_commitment(),
+        header.block_num(),
+        header.chain_commitment(),
+        header.account_root(),
+        header.nullifier_root(),
+        root,
+        header.note_root(),
+        header.transactions_commitment(),
+        header.validator_config().clone(),
+        header.fee_parameters().clone(),
+        header.protocol_config_commitment(),
+        header.next_protocol_config().cloned(),
+        header.timestamp(),
+    )
+}
+
 /// Creates a mock genesis [`SignedBlock`] with an empty body.
 ///
 /// Like a real genesis block, it carries no signatures.
 pub fn mock_genesis_block() -> miden_protocol::block::SignedBlock {
     use miden_protocol::block::{BlockBody, BlockSignatures, SignedBlock};
 
-    let header = mock_block_header(BlockNumber::GENESIS);
+    let header =
+        mock_block_header_with_code_root(BlockNumber::GENESIS, CodeRegistry::default().root());
     let body = BlockBody::default();
     let signatures = BlockSignatures::new(Vec::new()).unwrap();
     SignedBlock::new_unchecked(header, body, signatures)
@@ -256,7 +278,8 @@ pub fn mock_genesis_block_with_network_account() -> (miden_protocol::block::Sign
     let update = BlockAccountUpdate::new(account_id, account.to_commitment(), details)
         .expect("test account update should be valid");
 
-    let header = mock_block_header(BlockNumber::GENESIS);
+    let header =
+        mock_block_header_with_code_root(BlockNumber::GENESIS, CodeRegistry::default().root());
     let body = BlockBody::new_unchecked(
         vec![update],
         Vec::new(),

@@ -18,27 +18,28 @@ workspace = true
 doctest = false
 
 [dependencies]
-anyhow                 = { workspace = true }
-backon                 = { workspace = true }
-clap                   = { features = ["env", "string"], workspace = true }
-futures                = { workspace = true }
-miden-node-db          = { workspace = true }
-miden-node-persistence = { workspace = true }
-miden-node-proto       = { workspace = true }
-miden-node-proto-build = { features = ["internal"], workspace = true }
-miden-node-store       = { workspace = true }
-miden-node-tracing     = { workspace = true }
-miden-node-utils       = { workspace = true }
-miden-protocol         = { default-features = true, workspace = true }
-miden-standards        = { workspace = true }
-miden-tx               = { features = ["concurrent"], workspace = true }
-rand                   = { workspace = true }
-thiserror              = { workspace = true }
-tokio                  = { features = ["macros", "net", "rt-multi-thread"], workspace = true }
-tokio-stream           = { features = ["net"], workspace = true }
-tonic                  = { workspace = true }
-tonic-reflection       = { workspace = true }
-url                    = { workspace = true }
+anyhow                   = { workspace = true }
+backon                   = { workspace = true }
+clap                     = { features = ["env", "string"], workspace = true }
+futures                  = { workspace = true }
+miden-node-code-registry = { workspace = true }
+miden-node-db            = { workspace = true }
+miden-node-persistence   = { workspace = true }
+miden-node-proto         = { workspace = true }
+miden-node-proto-build   = { features = ["internal"], workspace = true }
+miden-node-store         = { workspace = true }
+miden-node-tracing       = { workspace = true }
+miden-node-utils         = { workspace = true }
+miden-protocol           = { default-features = true, workspace = true }
+miden-standards          = { workspace = true }
+miden-tx                 = { features = ["concurrent"], workspace = true }
+rand                     = { workspace = true }
+thiserror                = { workspace = true }
+tokio                    = { features = ["macros", "net", "rt-multi-thread"], workspace = true }
+tokio-stream             = { features = ["net"], workspace = true }
+tonic                    = { workspace = true }
+tonic-reflection         = { workspace = true }
+url                      = { workspace = true }
 
 [build-dependencies]
 build-rs      = { workspace = true }

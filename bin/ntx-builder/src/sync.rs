@@ -1,13 +1,17 @@
 //! Follows committed blocks and publishes chain snapshots after their database writes commit.
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures::{Stream, StreamExt};
-use miden_node_tracing::{debug, info, instrument, warn};
+use miden_node_code_registry::CodeRegistry;
+use miden_node_tracing::{ErrorReport, debug, info, instrument, warn};
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::protocol_config::ProtocolConfig;
+use tokio::sync::watch;
 
 use crate::chain_state::ChainState;
 use crate::clients::{BlockSubscriptionEvent, RpcClient, RpcError};
@@ -26,6 +30,7 @@ pub(crate) type BlockStream =
 pub(crate) struct BlockFollower {
     stream: BlockStream,
     chain: ChainState,
+    code_registry: watch::Sender<Arc<CodeRegistry>>,
     max_block_count: usize,
     /// Number of blocks a consumed note is kept before it is pruned.
     note_retention: u32,
@@ -42,6 +47,7 @@ impl BlockFollower {
     ) -> Self {
         Self {
             stream,
+            code_registry: watch::Sender::new(Arc::clone(&chain.code_registry)),
             chain,
             max_block_count,
             note_retention,
@@ -51,6 +57,10 @@ impl BlockFollower {
 
     pub(crate) fn chain(&self) -> &ChainState {
         &self.chain
+    }
+
+    pub(crate) fn subscribe_code_registry(&self) -> watch::Receiver<Arc<CodeRegistry>> {
+        self.code_registry.subscribe()
     }
 
     pub(crate) fn is_synced(&self) -> bool {
@@ -77,17 +87,23 @@ impl BlockFollower {
         let block_num = block.header().block_num();
         let next_chain =
             self.chain.next_chain_tip(&block, protocol_config, self.max_block_count)?;
+        // TODO(#2999): Use block.code_patch() when the protocol exposes it.
+        let code_patch = CodePatch::default();
         let effects = CommittedBlockEffects::from_signed_block(&block);
         // Nothing is old enough to prune while the chain is shorter than the retention window.
         let prune_before = block_num.checked_sub(self.note_retention);
-        persist_and_publish_chain_state(
+        let code_root_changed = persist_and_publish_chain_state(
             db,
             &mut self.chain,
             effects.clone(),
             next_chain,
             prune_before,
+            &code_patch,
         )
         .await?;
+        if code_root_changed {
+            self.code_registry.send_replace(Arc::clone(&self.chain.code_registry));
+        }
         if !self.is_synced && block_num == committed_tip {
             self.is_synced = true;
             info!("ntx-builder is now in sync", block.number = committed_tip);
@@ -212,19 +228,37 @@ async fn persist_and_publish_chain_state(
     db: &NtxDbWriter,
     chain: &mut ChainState,
     effects: CommittedBlockEffects,
-    next_chain: ChainState,
+    mut next_chain: ChainState,
     prune_before: Option<BlockNumber>,
-) -> anyhow::Result<()> {
+    code_patch: &CodePatch,
+) -> anyhow::Result<bool> {
     let next_mmr = next_chain.current_mmr();
-    db.apply_committed_block(effects, next_mmr, prune_before)
+    let block_num = next_chain.chain_tip_header.block_num();
+    let expected_root = next_chain.chain_tip_header.code_tree_root();
+    let validated_code_patch = next_chain
+        .code_registry
+        .validate_patch(code_patch, expected_root)
+        .context("invalid committed block code patch")?;
+    let code_root_changed = validated_code_patch.changes_root();
+    db.apply_committed_block(effects, next_mmr, prune_before, code_patch)
         .await
         .context("failed to apply committed block to DB")?;
+    validated_code_patch.apply(block_num).unwrap_or_else(|err| {
+        panic!(
+            "code registry update failed after committing block {block_num}: {}",
+            err.as_report()
+        )
+    });
     *chain = next_chain;
-    Ok(())
+    Ok(code_root_changed)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use miden_node_code_registry::CodeRegistryError;
+    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
     use miden_protocol::protocol_config::ProtocolConfig;
 
@@ -240,8 +274,12 @@ mod tests {
     async fn failed_database_write_does_not_publish_chain_snapshot() {
         let (db, _dir) = test_setup().await;
         let config = ProtocolConfig::mock();
-        let mut chain =
-            ChainState::new(mock_block_header(0_u32.into()), PartialMmr::default(), config);
+        let mut chain = ChainState::new(
+            mock_block_header(0_u32.into()),
+            PartialMmr::default(),
+            config,
+            Arc::default(),
+        );
         let next_header = mock_block_header(1_u32.into());
         let next = chain.next_tip_from_header(next_header.clone(), None, 4).unwrap();
         let (account, details) = mock_network_account_update();
@@ -258,9 +296,16 @@ mod tests {
             account_transactions: vec![],
         };
 
-        persist_and_publish_chain_state(&db, &mut chain, effects, next, None)
-            .await
-            .expect_err("a post-genesis account update without a transaction must fail");
+        persist_and_publish_chain_state(
+            &db,
+            &mut chain,
+            effects,
+            next,
+            None,
+            &CodePatch::default(),
+        )
+        .await
+        .expect_err("a post-genesis account update without a transaction must fail");
 
         assert_eq!(chain.chain_tip_header.block_num(), 0_u32.into());
     }
@@ -315,7 +360,7 @@ mod tests {
         db.insert_genesis_chain_state(header.clone(), header.commitment())
             .await
             .unwrap();
-        let chain = ChainState::new(header, PartialMmr::default(), config);
+        let chain = ChainState::new(header, PartialMmr::default(), config, Arc::default());
         let follower =
             super::BlockFollower::new(Box::pin(futures::stream::empty()), chain, 4, note_retention);
         (follower, signer)
@@ -323,11 +368,26 @@ mod tests {
 
     #[tokio::test]
     async fn block_follower_publishes_commits_and_only_marks_valid_catch_up() {
+        use miden_node_proto::DecodeMessageExt;
         use miden_protocol::block::{BlockSignatures, SignedBlock};
 
         let (db, _dir) = test_setup().await;
         let (mut follower, signer) = follower_at_genesis(&db, u32::MAX).await;
         let first = signed_child(follower.chain(), &signer);
+        let mut wire = miden_node_proto::generated::blockchain::SignedBlock::from(first.clone());
+        wire.header.as_mut().unwrap().code_tree_root =
+            Some(miden_protocol::Word::from([1_u32; 4]).into());
+        let changed = wire.decode_and_build_unchecked().unwrap();
+        let (header, body, _) = changed.into_parts();
+        let signatures = BlockSignatures::sign(std::slice::from_ref(&signer), header.commitment());
+        let changed = SignedBlock::new_unchecked(header, body, signatures);
+        let err = follower.apply(&db, changed, 1_u32.into(), None).await.unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<CodeRegistryError>(),
+            Some(CodeRegistryError::RootMismatch { .. })
+        ));
+        assert_eq!(db.select_chain_state().await.unwrap().unwrap().0, 0_u32.into());
+
         let unsigned = SignedBlock::new_unchecked(
             first.header().clone(),
             first.body().clone(),
