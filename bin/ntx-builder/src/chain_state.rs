@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use miden_node_code_registry::CodeRegistry;
 use miden_protocol::block::{BlockHeader, SignedBlock};
 use miden_protocol::crypto::merkle::mmr::PartialMmr;
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -32,6 +33,8 @@ pub struct ChainState {
     pub chain_mmr: Arc<PartialBlockchain>,
     /// The active protocol configuration for the chain tip.
     pub protocol_config: Arc<ProtocolConfig>,
+    /// The executable code and witness history at the chain tip.
+    pub(crate) code_registry: Arc<CodeRegistry>,
 }
 
 impl ChainState {
@@ -40,6 +43,7 @@ impl ChainState {
         chain_tip_header: BlockHeader,
         chain_mmr: PartialMmr,
         protocol_config: ProtocolConfig,
+        code_registry: Arc<CodeRegistry>,
     ) -> Self {
         debug_assert_eq!(
             chain_tip_header.protocol_config_commitment(),
@@ -51,12 +55,8 @@ impl ChainState {
             chain_tip_header,
             chain_mmr: Arc::new(chain_mmr),
             protocol_config: Arc::new(protocol_config),
+            code_registry,
         }
-    }
-
-    /// Consumes the chain state and returns its header, partial blockchain, and protocol config.
-    pub fn into_parts(self) -> (BlockHeader, Arc<PartialBlockchain>, Arc<ProtocolConfig>) {
-        (self.chain_tip_header, self.chain_mmr, self.protocol_config)
     }
 
     /// Returns a clone of the current partial chain MMR.
@@ -124,6 +124,8 @@ impl ChainState {
 
 #[cfg(test)]
 mod protocol_config_tests {
+    use std::sync::Arc;
+
     use miden_node_utils::fee::test_protocol_config;
     use miden_protocol::block::{BlockHeader, BlockNumber};
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
@@ -166,8 +168,12 @@ mod protocol_config_tests {
     fn next_tip_keeps_old_snapshot_immutable() {
         let config = test_protocol_config();
         let next_config = other_protocol_config();
-        let old =
-            ChainState::new(mock_block_header(0_u32.into()), PartialMmr::default(), config.clone());
+        let old = ChainState::new(
+            mock_block_header(0_u32.into()),
+            PartialMmr::default(),
+            config.clone(),
+            Arc::default(),
+        );
 
         let next = old
             .next_tip_from_header(
@@ -188,7 +194,12 @@ mod protocol_config_tests {
     fn next_tip_rejects_omitted_config_transition() {
         let config = test_protocol_config();
         let next_config = other_protocol_config();
-        let old = ChainState::new(mock_block_header(0_u32.into()), PartialMmr::default(), config);
+        let old = ChainState::new(
+            mock_block_header(0_u32.into()),
+            PartialMmr::default(),
+            config,
+            Arc::default(),
+        );
         let changed = header_for_config(1_u32.into(), &next_config);
 
         assert!(old.next_tip_from_header(changed, None, 4).is_err());
@@ -221,8 +232,12 @@ mod tests {
         .into_block()
         .unwrap();
         let parent = genesis.inner().header();
-        let mut chain =
-            ChainState::new(parent.clone(), PartialMmr::default(), test_protocol_config());
+        let mut chain = ChainState::new(
+            parent.clone(),
+            PartialMmr::default(),
+            test_protocol_config(),
+            Arc::default(),
+        );
         let initial_mmr = chain.current_mmr();
         let inputs = BlockInputs::new(
             parent.clone(),

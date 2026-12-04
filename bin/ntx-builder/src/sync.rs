@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use futures::{Stream, StreamExt};
-use miden_node_tracing::{debug, info, instrument, warn};
+use miden_node_code_registry::CheckpointWriter;
+use miden_node_tracing::{ErrorReport, debug, info, instrument, warn};
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::protocol_config::ProtocolConfig;
 
@@ -73,21 +75,31 @@ impl BlockFollower {
         block: SignedBlock,
         committed_tip: BlockNumber,
         protocol_config: Option<ProtocolConfig>,
+        checkpoint_writer: &CheckpointWriter,
     ) -> anyhow::Result<CommittedBlockEffects> {
         let block_num = block.header().block_num();
         let next_chain =
             self.chain.next_chain_tip(&block, protocol_config, self.max_block_count)?;
+        // TODO(#2999): Use block.code_patch() when the protocol exposes it and the registry can
+        // grow without rebuilding the full forest.
+        let code_patch = CodePatch::default();
         let effects = CommittedBlockEffects::from_signed_block(&block);
         // Nothing is old enough to prune while the chain is shorter than the retention window.
         let prune_before = block_num.checked_sub(self.note_retention);
-        persist_and_publish_chain_state(
+        let code_root_changed = persist_and_publish_chain_state(
             db,
             &mut self.chain,
             effects.clone(),
             next_chain,
             prune_before,
+            &code_patch,
         )
         .await?;
+        if code_root_changed
+            && let Err(err) = checkpoint_writer.publish(self.chain.code_registry.checkpoint())
+        {
+            warn!(&err, "failed to queue code registry checkpoint");
+        }
         if !self.is_synced && block_num == committed_tip {
             self.is_synced = true;
             info!("ntx-builder is now in sync", block.number = committed_tip);
@@ -212,19 +224,37 @@ async fn persist_and_publish_chain_state(
     db: &NtxDbWriter,
     chain: &mut ChainState,
     effects: CommittedBlockEffects,
-    next_chain: ChainState,
+    mut next_chain: ChainState,
     prune_before: Option<BlockNumber>,
-) -> anyhow::Result<()> {
+    code_patch: &CodePatch,
+) -> anyhow::Result<bool> {
     let next_mmr = next_chain.current_mmr();
-    db.apply_committed_block(effects, next_mmr, prune_before)
+    let block_num = next_chain.chain_tip_header.block_num();
+    let expected_root = next_chain.chain_tip_header.code_tree_root();
+    let validated_code_patch = next_chain
+        .code_registry
+        .validate_patch(code_patch, expected_root)
+        .context("invalid committed block code patch")?;
+    let code_root_changed = validated_code_patch.changes_root();
+    db.apply_committed_block(effects, next_mmr, prune_before, code_patch)
         .await
         .context("failed to apply committed block to DB")?;
+    validated_code_patch.apply(block_num).unwrap_or_else(|err| {
+        panic!(
+            "code registry update failed after committing block {block_num}: {}",
+            err.as_report()
+        )
+    });
     *chain = next_chain;
-    Ok(())
+    Ok(code_root_changed)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use miden_node_code_registry::{CheckpointWriter, CodeRegistryError};
+    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
     use miden_protocol::protocol_config::ProtocolConfig;
 
@@ -240,8 +270,12 @@ mod tests {
     async fn failed_database_write_does_not_publish_chain_snapshot() {
         let (db, _dir) = test_setup().await;
         let config = ProtocolConfig::mock();
-        let mut chain =
-            ChainState::new(mock_block_header(0_u32.into()), PartialMmr::default(), config);
+        let mut chain = ChainState::new(
+            mock_block_header(0_u32.into()),
+            PartialMmr::default(),
+            config,
+            Arc::default(),
+        );
         let next_header = mock_block_header(1_u32.into());
         let next = chain.next_tip_from_header(next_header.clone(), None, 4).unwrap();
         let (account, details) = mock_network_account_update();
@@ -258,9 +292,16 @@ mod tests {
             account_transactions: vec![],
         };
 
-        persist_and_publish_chain_state(&db, &mut chain, effects, next, None)
-            .await
-            .expect_err("a post-genesis account update without a transaction must fail");
+        persist_and_publish_chain_state(
+            &db,
+            &mut chain,
+            effects,
+            next,
+            None,
+            &CodePatch::default(),
+        )
+        .await
+        .expect_err("a post-genesis account update without a transaction must fail");
 
         assert_eq!(chain.chain_tip_header.block_num(), 0_u32.into());
     }
@@ -315,7 +356,7 @@ mod tests {
         db.insert_genesis_chain_state(header.clone(), header.commitment())
             .await
             .unwrap();
-        let chain = ChainState::new(header, PartialMmr::default(), config);
+        let chain = ChainState::new(header, PartialMmr::default(), config, Arc::default());
         let follower =
             super::BlockFollower::new(Box::pin(futures::stream::empty()), chain, 4, note_retention);
         (follower, signer)
@@ -323,36 +364,72 @@ mod tests {
 
     #[tokio::test]
     async fn block_follower_publishes_commits_and_only_marks_valid_catch_up() {
+        use miden_node_proto::DecodeMessageExt;
         use miden_protocol::block::{BlockSignatures, SignedBlock};
 
-        let (db, _dir) = test_setup().await;
+        let (db, dir) = test_setup().await;
+        let (checkpoint_writer, checkpoint_task) =
+            CheckpointWriter::spawn(dir.path().join("code-registry.checkpoint"));
         let (mut follower, signer) = follower_at_genesis(&db, u32::MAX).await;
         let first = signed_child(follower.chain(), &signer);
+        let mut wire = miden_node_proto::generated::blockchain::SignedBlock::from(first.clone());
+        wire.header.as_mut().unwrap().code_tree_root =
+            Some(miden_protocol::Word::from([1_u32; 4]).into());
+        let changed = wire.decode_and_build_unchecked().unwrap();
+        let (header, body, _) = changed.into_parts();
+        let signatures = BlockSignatures::sign(std::slice::from_ref(&signer), header.commitment());
+        let changed = SignedBlock::new_unchecked(header, body, signatures);
+        let err = follower
+            .apply(&db, changed, 1_u32.into(), None, &checkpoint_writer)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<CodeRegistryError>(),
+            Some(CodeRegistryError::RootMismatch { .. })
+        ));
+        assert_eq!(db.select_chain_state().await.unwrap().unwrap().0, 0_u32.into());
+
         let unsigned = SignedBlock::new_unchecked(
             first.header().clone(),
             first.body().clone(),
             BlockSignatures::new(vec![]).unwrap(),
         );
-        assert!(follower.apply(&db, unsigned, 1_u32.into(), None).await.is_err());
+        assert!(
+            follower
+                .apply(&db, unsigned, 1_u32.into(), None, &checkpoint_writer)
+                .await
+                .is_err()
+        );
         assert!(!follower.is_synced());
         assert_eq!(follower.chain().chain_tip_header.block_num(), 0_u32.into());
         assert_eq!(db.select_chain_state().await.unwrap().unwrap().0, 0_u32.into());
 
-        follower.apply(&db, first, 2_u32.into(), None).await.unwrap();
+        follower
+            .apply(&db, first, 2_u32.into(), None, &checkpoint_writer)
+            .await
+            .unwrap();
         assert!(!follower.is_synced());
         assert_eq!(follower.chain().chain_tip_header.block_num(), 1_u32.into());
         assert_eq!(db.select_chain_state().await.unwrap().unwrap().0, 1_u32.into());
 
         let second = signed_child(follower.chain(), &signer);
-        follower.apply(&db, second, 2_u32.into(), None).await.unwrap();
+        follower
+            .apply(&db, second, 2_u32.into(), None, &checkpoint_writer)
+            .await
+            .unwrap();
         assert!(follower.is_synced());
         assert_eq!(db.select_chain_state().await.unwrap().unwrap().0, 2_u32.into());
 
         let third = signed_child(follower.chain(), &signer);
-        follower.apply(&db, third, 5_u32.into(), None).await.unwrap();
+        follower
+            .apply(&db, third, 5_u32.into(), None, &checkpoint_writer)
+            .await
+            .unwrap();
         assert!(follower.is_synced());
         assert_eq!(follower.chain().chain_tip_header.block_num(), 3_u32.into());
         assert_eq!(db.select_chain_state().await.unwrap().unwrap().0, 3_u32.into());
+        drop(checkpoint_writer);
+        checkpoint_task.await.unwrap().unwrap();
     }
 
     /// A consumed note stays reportable for the retention window after the block that consumed it,
@@ -361,7 +438,9 @@ mod tests {
     async fn block_follower_prunes_notes_consumed_before_the_retention_window() {
         use crate::test_utils::{mock_network_account_id, mock_single_target_note};
 
-        let (db, _dir) = test_setup().await;
+        let (db, dir) = test_setup().await;
+        let (checkpoint_writer, checkpoint_task) =
+            CheckpointWriter::spawn(dir.path().join("code-registry.checkpoint"));
         let (mut follower, signer) = follower_at_genesis(&db, 2).await;
 
         let account_id = mock_network_account_id();
@@ -378,13 +457,21 @@ mod tests {
         // Blocks 1 and 2 are within two blocks of the block that consumed the old note.
         for _ in 0..2 {
             let block = signed_child(follower.chain(), &signer);
-            follower.apply(&db, block, 3_u32.into(), None).await.unwrap();
+            follower
+                .apply(&db, block, 3_u32.into(), None, &checkpoint_writer)
+                .await
+                .unwrap();
             assert!(db.get_note_status(old.as_note().id()).await.unwrap().is_some());
         }
 
         let block = signed_child(follower.chain(), &signer);
-        follower.apply(&db, block, 3_u32.into(), None).await.unwrap();
+        follower
+            .apply(&db, block, 3_u32.into(), None, &checkpoint_writer)
+            .await
+            .unwrap();
         assert!(db.get_note_status(old.as_note().id()).await.unwrap().is_none());
         assert!(db.get_note_status(recent.as_note().id()).await.unwrap().is_some());
+        drop(checkpoint_writer);
+        checkpoint_task.await.unwrap().unwrap();
     }
 }
