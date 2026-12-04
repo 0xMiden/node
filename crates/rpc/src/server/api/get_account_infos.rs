@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_tracing::{instrument, miden_span_record};
-use miden_node_utils::limiter::QueryParamAccountIdLimit;
+use miden_node_utils::limiter::QueryParamAccountInfoLimit;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
@@ -35,7 +35,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
 
     fn decode(request: v2::GetAccountInfosRequest) -> tonic::Result<Self::Input> {
         let target = required_height(request.block_num)?;
-        check::<QueryParamAccountIdLimit>(request.accounts.len())?;
+        check::<QueryParamAccountInfoLimit>(request.accounts.len())?;
         let mut seen = HashSet::new();
         let accounts = request
             .accounts
@@ -105,5 +105,81 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
             .map_err(|err| database_error_to_status(&err))?;
 
         Ok(v2::GetAccountInfosResponse { block_num: target.as_u32(), accounts })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use miden_node_proto::prost::Message;
+    use miden_node_utils::limiter::{
+        MAX_RESPONSE_PAYLOAD_BYTES,
+        QueryParamAccountInfoLimit,
+        QueryParamLimiter,
+    };
+    use miden_protocol::account::{
+        AccountHeader,
+        AccountIdVersion,
+        AccountStorage,
+        AccountStorageHeader,
+        AccountType,
+        AssetCallbackFlag,
+        StorageSlotHeader,
+        StorageSlotName,
+        StorageSlotType,
+    };
+    use miden_protocol::{Felt, Word};
+    use proto::server::miden_node_v2_node_service::GetAccountInfos;
+    use v2::get_account_infos_request::AccountQuery;
+
+    use super::*;
+
+    /// Builds the largest headers result: every storage slot is present and has a maximal name.
+    fn largest_account_info() -> AccountInfo {
+        let word = Word::from([Felt::MAX; 4]);
+        let id = AccountId::dummy(
+            [255; 15],
+            AccountIdVersion::Version1,
+            AccountType::Public,
+            AssetCallbackFlag::Disabled,
+        );
+        let mut slots: Vec<_> = (0..AccountStorage::MAX_NUM_STORAGE_SLOTS)
+            .map(|index| {
+                let name = StorageSlotName::new(format!("a::{}{index:03}", "b".repeat(249)))
+                    .expect("slot name has the maximum length");
+                StorageSlotHeader::new(name, StorageSlotType::Map, word)
+            })
+            .collect();
+        slots.sort_by_key(StorageSlotHeader::id);
+        let storage = AccountStorageHeader::new(slots).unwrap();
+        let account = AccountHeader::new(id, Felt::MAX, word, word, word);
+        AccountInfo {
+            account_id: Some(id.into()),
+            result: Some(Info::Headers(v2::AccountHeaders {
+                account_header: Some(account.into()),
+                storage_header: Some(storage.into()),
+            })),
+        }
+    }
+
+    #[test]
+    fn response_at_the_account_limit_fits_the_message_budget() {
+        let response = v2::GetAccountInfosResponse {
+            block_num: u32::MAX,
+            accounts: vec![largest_account_info(); QueryParamAccountInfoLimit::LIMIT],
+        };
+
+        assert!(response.encoded_len() <= MAX_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn requests_above_the_account_limit_are_rejected() {
+        let request = v2::GetAccountInfosRequest {
+            block_num: Some(0),
+            accounts: vec![AccountQuery::default(); QueryParamAccountInfoLimit::LIMIT + 1],
+        };
+
+        let status = <RpcService as GetAccountInfos>::decode(request).unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::OutOfRange);
     }
 }
