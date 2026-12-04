@@ -5132,6 +5132,7 @@ dependencies = [
  "clap",
  "fs-err",
  "futures",
+ "miden-node-code-registry",
  "miden-node-db",
  "miden-node-persistence",
  "miden-node-proto",

@@ -1,16 +1,19 @@
+use std::sync::Arc;
+
 use anyhow::Context;
+use miden_node_code_registry::spawn_checkpoint_task;
+use miden_node_tracing::warn;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::tasks::Tasks;
 use tokio::net::TcpListener;
 
 use crate::NtxBuilderConfig;
-use crate::chain_state::ChainState;
 use crate::clients::BlockSubscriptionEvent;
 use crate::db::NtxDbWriter;
 use crate::network_transaction::NetworkTransactionOutcome;
 use crate::scheduler::Scheduler;
 use crate::server::NtxBuilderRpcServer;
-use crate::sync::{BlockFollower, BlockStream};
+use crate::sync::BlockFollower;
 
 /// Discriminator returned by the steady-state `select!` so the dispatch can run on a fully-owned
 /// `&mut self` instead of two concurrent borrows. The `Block` variant is boxed since a
@@ -48,12 +51,9 @@ impl NetworkTransactionBuilder {
     pub(crate) fn new(
         config: NtxBuilderConfig,
         db: NtxDbWriter,
-        block_stream: BlockStream,
-        chain: ChainState,
+        follower: BlockFollower,
         scheduler: Scheduler,
     ) -> Self {
-        let follower =
-            BlockFollower::new(block_stream, chain, config.max_block_count, config.note_retention);
         Self { config, db, follower, scheduler }
     }
 
@@ -93,7 +93,25 @@ impl NetworkTransactionBuilder {
         tasks.join_next_or_cancelled(shutdown).await.context("ntx-builder task failed")
     }
 
-    async fn run_event_loop(mut self, shutdown: CancellationToken) -> anyhow::Result<()> {
+    async fn run_event_loop(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        let path = crate::code_registry::checkpoint_path(&self.config.database_filepath);
+        let registry = self.follower.subscribe_code_registry();
+        let checkpoint_shutdown = shutdown.child_token();
+        let stop_checkpoint = checkpoint_shutdown.clone().drop_guard();
+        let checkpoint_task = spawn_checkpoint_task(
+            path,
+            move || Arc::clone(&registry.borrow()),
+            checkpoint_shutdown.cancelled_owned(),
+        );
+        let result = self.follow_blocks(shutdown).await;
+        drop(stop_checkpoint);
+        if let Err(err) = checkpoint_task.await {
+            warn!(&err, "code registry checkpoint task failed");
+        }
+        result
+    }
+
+    async fn follow_blocks(mut self, shutdown: CancellationToken) -> anyhow::Result<()> {
         // Phase 1: catch-up.
         loop {
             let (block, committed_tip, protocol_config) = tokio::select! {
