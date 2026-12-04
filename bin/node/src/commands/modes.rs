@@ -147,6 +147,7 @@ impl SequencerCommand {
                 .into(),
             grpc_options: runtime.grpc_options,
             network_tx_auth,
+            sync_account: self.runtime.rpc.sync_account.into(),
         };
         let mut tasks = Tasks::new();
         tasks.spawn("sequencer", sequencer.wait());
@@ -161,12 +162,7 @@ impl SequencerCommand {
             "ntx-builder connection monitor",
             ntx_builder_monitor.monitor::<NtxBuilderClient>("ntx-builder", shutdown.clone()),
         );
-        for (name, monitor) in prover_monitors {
-            tasks.spawn_infallible(
-                format!("{name} connection monitor"),
-                monitor.monitor::<RemoteProverClient>(name, shutdown.clone()),
-            );
-        }
+        spawn_prover_monitors(&mut tasks, prover_monitors, &shutdown);
         if let Some(internal_listen) = self.internal {
             let sequencer_internal = SequencerInternal {
                 listener: bind_rpc(internal_listen).await?,
@@ -416,6 +412,7 @@ impl FullNodeCommand {
                 .into(),
             grpc_options: runtime.grpc_options,
             network_tx_auth,
+            sync_account: self.runtime.rpc.sync_account.into(),
         };
         let mut tasks = Tasks::new();
         tasks.spawn("RPC server", rpc.serve(shutdown.clone()));
@@ -565,6 +562,19 @@ fn remote_prover_monitors(
         }
     }
     Ok(monitors)
+}
+
+fn spawn_prover_monitors(
+    tasks: &mut Tasks,
+    prover_monitors: Vec<(&'static str, Builder<WantsConnection>)>,
+    shutdown: &CancellationToken,
+) {
+    for (name, monitor) in prover_monitors {
+        tasks.spawn_infallible(
+            format!("{name} connection monitor"),
+            monitor.monitor::<RemoteProverClient>(name, shutdown.clone()),
+        );
+    }
 }
 
 fn spawn_validator_monitors(
