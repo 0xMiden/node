@@ -3736,8 +3736,8 @@ async fn note_stream_emits_one_block_frame_across_pages_and_pins_mmr_proofs() {
     let (genesis, config) = store
         .state
         .read(|view| {
-            let genesis = view.tx.select_block_header(BlockNumber::GENESIS)?.unwrap();
-            let config = view.tx.select_protocol_config(genesis.protocol_config_commitment())?;
+            let genesis = view.select_block_header(BlockNumber::GENESIS)?.unwrap();
+            let config = view.select_protocol_config(genesis.protocol_config_commitment())?;
             Ok::<_, miden_node_store::DatabaseError>((genesis, config.unwrap()))
         })
         .await
