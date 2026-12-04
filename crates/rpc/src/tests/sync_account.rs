@@ -201,7 +201,7 @@ async fn v2_account_witnesses() {
     )
     .unwrap();
     apply(&mut store, &genesis, &config, &mut other, patch).await;
-    let latest = store.state.view().get_block_header(None, false).await.unwrap().0.unwrap();
+    let latest = store.block_header(None).await;
     assert_ne!(genesis.header().account_root(), latest.account_root());
     let rpc = service(&store);
     let call = |height, ids: Vec<AccountId>| {
