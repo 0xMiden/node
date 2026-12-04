@@ -246,7 +246,9 @@ fn select_notes_since_block_by_tag(
     block_range: RangeInclusive<BlockNumber>,
 ) -> Result<Vec<NoteSyncRecord>> {
     let note_tags = note_tags.to_vec();
-    db.read(move |tx| queries::select_notes_since_block_by_tag(tx, &note_tags, block_range))
+    db.read(move |tx| {
+        ReadTransaction::new(tx).select_notes_since_block_by_tag(&note_tags, block_range)
+    })
 }
 
 fn select_notes_by_id(db: &TestDb, note_ids: &[NoteId]) -> Result<Vec<NoteRecord>> {
@@ -275,11 +277,11 @@ fn select_note_sync_updates(
 }
 
 fn select_block_header(db: &TestDb, block_num: BlockNumber) -> Result<Option<BlockHeader>> {
-    db.read(move |tx| queries::select_block_header(tx, block_num))
+    db.read(move |tx| ReadTransaction::new(tx).select_block_header(block_num))
 }
 
 fn select_chain_tip(db: &TestDb) -> Result<Option<BlockHeader>> {
-    db.read(queries::select_chain_tip)
+    db.read(|tx| ReadTransaction::new(tx).select_chain_tip())
 }
 
 fn select_block_headers(db: &TestDb, blocks: Vec<BlockNumber>) -> Result<Vec<BlockHeader>> {
@@ -478,7 +480,7 @@ fn bootstrap_rolls_back_protocol_config_when_genesis_insert_fails() {
 
     assert!(db.write(move |tx| super::insert_genesis(tx, empty_genesis_block())).is_err());
     assert_eq!(
-        db.read(move |tx| queries::select_protocol_config_by_commitment(tx, commitment))
+        db.read(move |tx| ReadTransaction::new(tx).select_protocol_config(commitment))
             .unwrap(),
         None
     );

@@ -921,10 +921,8 @@ async fn restore_rotating_quorums_across_activation() -> anyhow::Result<()> {
     ensure!(state.committed_tip() == 2.into());
     ensure!(
         state
-            .view()
-            .get_block_header(Some(2.into()), false)
+            .read(|view| view.tx.select_block_header(2.into()))
             .await?
-            .0
             .unwrap()
             .commitment()
             == commitments[1]

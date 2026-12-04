@@ -5,7 +5,6 @@ use miden_protocol::block::BlockNumber;
 use super::ReadTransaction;
 use crate::db::NoteSyncUpdate;
 use crate::db::pagination::Page;
-use crate::db::queries::select_notes_since_block_by_tag;
 use crate::errors::DatabaseError;
 
 /// Estimated byte size of a [`NoteSyncUpdate`] excluding its notes.
@@ -40,7 +39,7 @@ impl ReadTransaction<'_> {
 
         loop {
             let notes =
-                select_notes_since_block_by_tag(self.inner, note_tags, current_from..=block_end)?;
+                self.select_notes_since_block_by_tag(note_tags, current_from..=block_end)?;
 
             let Some(block_num) = notes.first().map(|note| note.block_num) else {
                 // No more matching notes exist in the range.

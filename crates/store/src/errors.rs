@@ -295,14 +295,6 @@ pub struct RangeBelowRetention {
 }
 
 #[derive(Error, Debug)]
-pub enum GetBlockHeaderError {
-    #[error("database error")]
-    DatabaseError(#[from] DatabaseError),
-    #[error("error retrieving the merkle proof for the block")]
-    MmrError(#[from] MmrError),
-}
-
-#[derive(Error, Debug)]
 pub enum StateSyncError {
     #[error("database error")]
     DatabaseError(#[from] DatabaseError),

@@ -1,12 +1,12 @@
 use miden_protocol::block::{BlockHeader, BlockSignatures};
 
-use super::select_chain_tip;
+use super::ReadTransaction;
 use crate::db::{TestDb, queries};
 
 #[test]
 fn empty_database_has_no_tip() {
     let db = TestDb::new();
-    assert_eq!(db.read(select_chain_tip).unwrap(), None);
+    assert_eq!(db.read(|tx| ReadTransaction::new(tx).select_chain_tip()).unwrap(), None);
 }
 
 #[test]
@@ -22,5 +22,8 @@ fn returns_the_header_with_the_highest_block_number() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(db.read(select_chain_tip).unwrap(), Some(expected));
+    assert_eq!(
+        db.read(|tx| ReadTransaction::new(tx).select_chain_tip()).unwrap(),
+        Some(expected)
+    );
 }

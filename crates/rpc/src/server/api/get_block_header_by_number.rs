@@ -1,9 +1,9 @@
 use miden_node_proto::generated as proto;
-use miden_node_store::{DatabaseError, GetBlockHeaderError};
+use miden_node_store::DatabaseError;
 use miden_node_tracing::{debug, instrument};
 use miden_protocol::block::BlockNumber;
 
-use super::RpcService;
+use super::{GetBlockHeaderError, RpcService};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcService {

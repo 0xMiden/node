@@ -22,7 +22,6 @@ use miden_protocol::block::{
     BlockHeader,
     BlockNoteIndex,
     BlockNumber,
-    BlockSignatures,
     SignedBlock,
 };
 use miden_protocol::crypto::merkle::SparseMerklePath;
@@ -41,7 +40,6 @@ pub use crate::db::queries::{
 use crate::errors::DatabaseError;
 use crate::genesis::GenesisBlock;
 use crate::read::ReadTransaction;
-use crate::state::ScopedBlockNum;
 
 const STORAGE_MAP_VALUE_PER_ROW_BYTES: usize =
     2 * size_of::<Word>() + size_of::<u32>() + size_of::<u8>();
@@ -284,19 +282,7 @@ impl Db {
     ) -> Result<Option<ProtocolConfig>> {
         self.reader
             .read("protocol config by commitment", move |tx| {
-                queries::select_protocol_config_by_commitment(tx, commitment)
-            })
-            .await
-    }
-
-    /// Selects the configuration commitment active at the specified block.
-    pub async fn select_protocol_config_commitment_at(
-        &self,
-        block_number: ScopedBlockNum,
-    ) -> Result<Option<Word>> {
-        self.reader
-            .read("protocol config commitment at block", move |tx| {
-                ReadTransaction::new(tx).select_protocol_config_commitment_at(*block_number)
+                ReadTransaction::new(tx).select_protocol_config(commitment)
             })
             .await
     }
@@ -340,43 +326,18 @@ impl Db {
         })
     }
 
-    /// Returns the header stored at the given block number.
-    #[instrument(level = "debug", err(level = "debug"))]
-    pub async fn select_block_header(
-        &self,
-        block_number: ScopedBlockNum,
-    ) -> Result<Option<BlockHeader>> {
-        self.reader
-            .read("block header by block number", move |tx| {
-                queries::select_block_header(tx, *block_number)
-            })
-            .await
-    }
-
     /// Returns the latest stored block header for acquisition, startup, and writer validation.
     pub(crate) async fn select_chain_tip(&self) -> Result<Option<BlockHeader>> {
-        self.reader.read("chain tip", queries::select_chain_tip).await
+        self.reader
+            .read("chain tip", |tx| ReadTransaction::new(tx).select_chain_tip())
+            .await
     }
 
     /// Selects the genesis block header for state initialization.
     pub(crate) async fn select_genesis_block_header(&self) -> Result<Option<BlockHeader>> {
         self.reader
             .read("genesis block header", |tx| {
-                queries::select_block_header(tx, BlockNumber::GENESIS)
-            })
-            .await
-    }
-
-    /// Search for a [`BlockHeader`] and its [`BlockSignatures`] from the database by its
-    /// `block_num`.
-    #[instrument(level = "debug", err(level = "debug"))]
-    pub async fn select_block_header_and_signatures_by_block_num(
-        &self,
-        block_number: ScopedBlockNum,
-    ) -> Result<Option<(BlockHeader, BlockSignatures)>> {
-        self.reader
-            .read("block headers and signatures by block number", move |tx| {
-                ReadTransaction::new(tx).select_block_header_and_signatures(*block_number)
+                ReadTransaction::new(tx).select_block_header(BlockNumber::GENESIS)
             })
             .await
     }
@@ -405,12 +366,12 @@ impl Db {
     pub async fn select_account_header_with_storage_header_at_block(
         &self,
         account_id: AccountId,
-        block_num: ScopedBlockNum,
+        block_num: BlockNumber,
     ) -> Result<Option<(AccountHeader, AccountStorageHeader)>> {
         self.reader
             .read("Get account header with storage header at block", move |tx| {
                 ReadTransaction::new(tx)
-                    .select_account_header_with_storage_header(account_id, *block_num)
+                    .select_account_header_with_storage_header(account_id, block_num)
             })
             .await
     }
@@ -493,7 +454,7 @@ impl Db {
             let result = self
                 .reader
                 .read("resolve consumed note ids", move |tx| {
-                    queries::select_note_ids_by_nullifier(tx, &chunk)
+                    ReadTransaction::new(tx).select_note_ids_by_nullifier(&chunk)
                 })
                 .await;
 

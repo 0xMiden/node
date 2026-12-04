@@ -4,11 +4,10 @@
 //! by the block writer after each committed block. The writer remembers each published generation
 //! in [`PublishedGenerations`]. Recent generations are also retained by
 //! [`RecentSnapshots`](crate::state::RecentSnapshots). The oldest still-pinned height feeds history
-//! pruning, since legacy view queries open separate SQLite transactions. Caller-composed reads
-//! retain a SQLite snapshot for the whole operation.
+//! pruning.
 //!
 //! Everything here operates on whole generations. Readers acquire a snapshot through
-//! [`StateView`](super::StateView) or [`crate::state::State::read`].
+//! [`crate::state::State::read`].
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
@@ -105,14 +104,13 @@ impl<T> PublishedGenerations<T> {
 
     /// Discards generations no longer pinned by any reader and reports on those that remain.
     ///
-    /// The prune tip is the effective chain tip for history pruning. The store's SQLite reads are
-    /// scoped only by an upper block bound, with no point-in-time protection equivalent to the
-    /// `RocksDB` snapshots backing the trees. Pruning therefore treats the oldest still-pinned
-    /// generation as the tip: a generation pinned at height `H` keeps the same retention window it
-    /// had when `H` was the tip, and pruning simply lags until it is released. The lag is capped
-    /// at [`SNAPSHOT_PRUNE_LAG_CAP`] blocks so a leaked reader cannot stall pruning indefinitely:
-    /// generations below the cap's floor no longer hold pruning back, but stay recorded so
-    /// [`GenerationsStatus::oldest_pinned`] keeps reporting them for as long as they are pinned.
+    /// The prune tip is the effective chain tip for history pruning. Pruning treats the oldest
+    /// still-pinned generation as the tip: a generation pinned at height `H` keeps the same
+    /// retention window it had when `H` was the tip, and pruning simply lags until it is released.
+    /// The lag is capped at [`SNAPSHOT_PRUNE_LAG_CAP`] blocks so a leaked reader cannot stall
+    /// pruning indefinitely: generations below the cap's floor no longer hold pruning back, but
+    /// stay recorded so [`GenerationsStatus::oldest_pinned`] keeps reporting them for as long as
+    /// they are pinned.
     pub(in crate::state) fn advance(&mut self, chain_tip: BlockNumber) -> GenerationsStatus {
         self.entries.retain(|generation| generation.pinned.strong_count() > 0);
         let oldest = self.entries.front();
@@ -165,9 +163,8 @@ pub(in crate::state) struct GenerationsStatus {
 /// itself continues. A pinned snapshot also holds back SQLite history pruning (see
 /// [`PublishedGenerations::advance`]).
 ///
-/// The writer and lifecycle construct snapshots via [`Self::new`]. Legacy views access the trees
-/// within this module; caller-composed reads borrow the trees and blockchain through
-/// [`crate::read::ReadView`].
+/// The writer and lifecycle construct snapshots via [`Self::new`]. Readers borrow the trees and
+/// blockchain through [`crate::read::ReadView`].
 pub(crate) struct StateSnapshot {
     pub(in crate::state) validator_quorum: u16,
     pub(crate) nullifier_tree: NullifierTree<LargeSmt<TreeStorageReader>>,

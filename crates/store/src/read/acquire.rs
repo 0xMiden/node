@@ -59,7 +59,7 @@ where
             .read("store read", move |tx| -> Result<_, DatabaseError> {
                 let acquisition = acquisition.entered();
                 // The first query establishes the SQLite snapshot used by the caller.
-                let header = crate::db::queries::select_chain_tip(tx)?.ok_or_else(|| {
+                let header = ReadTransaction::new(tx).select_chain_tip()?.ok_or_else(|| {
                     DatabaseError::DataCorrupted("block headers table is empty".into())
                 })?;
                 let block_num = header.block_num();

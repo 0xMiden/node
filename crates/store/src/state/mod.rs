@@ -9,9 +9,9 @@ mod disk_monitor;
 mod lifecycle;
 mod loader;
 mod replica;
+mod snapshot;
 mod snapshots;
 mod tip;
-mod view;
 mod writer;
 
 use std::path::PathBuf;
@@ -20,10 +20,9 @@ use std::sync::Arc;
 pub use lifecycle::LoadedState;
 use miden_protocol::block::BlockNumber;
 pub use replica::{BlockCache, BlockNotification, ProofCache, ProofNotification};
+pub(crate) use snapshot::StateSnapshot;
 pub(crate) use snapshots::RecentSnapshots;
 use tokio::sync::watch;
-pub(crate) use view::StateSnapshot;
-pub use view::{ScopedBlockNum, StateView};
 pub use writer::{BlockWriter, ProofWriter, WriterTask};
 
 use crate::blocks::BlockStore;
@@ -38,9 +37,8 @@ use crate::proven_tip::ProvenTipWriter;
 /// Mutations go through the [`BlockWriter`] and [`ProofWriter`] capabilities returned by
 /// [`LoadedState::start`]; every holder of this type can only query and subscribe.
 ///
-/// Caller-composed reads use [`State::read`] to acquire matching database and tree snapshots.
-/// Endpoints awaiting migration use [`State::view`]. This type also exposes chain-tip queries,
-/// subscriptions, and block-store access.
+/// Reads use [`State::read`] to acquire matching database and tree snapshots. This type also
+/// exposes chain-tip queries, subscriptions, and block-store access.
 pub struct State {
     /// Root directory containing the store's on-disk data.
     data_directory: PathBuf,
@@ -54,8 +52,8 @@ pub struct State {
 
     /// Recent immutable tree generations, shared with the block writer.
     ///
-    /// Readers look up the generation matching their SQLite transaction's tip. Legacy views load
-    /// the latest generation; acquired readers keep their generation alive after cache eviction.
+    /// Readers look up the generation matching their SQLite transaction's tip and keep it alive
+    /// after cache eviction.
     snapshots: Arc<RecentSnapshots>,
 
     /// The latest proven-in-sequence block number, updated by the proof scheduler or `apply_proof`.
@@ -95,5 +93,10 @@ impl State {
             read,
         )
         .await
+    }
+
+    /// Returns the validator quorum from the latest committed header without database I/O.
+    pub fn validator_quorum(&self) -> u16 {
+        self.snapshots.latest().validator_quorum
     }
 }

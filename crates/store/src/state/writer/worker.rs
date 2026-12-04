@@ -40,8 +40,8 @@ use crate::db::{Db, NoteRecord};
 use crate::errors::{ApplyBlockError, InvalidBlockError};
 use crate::state::block_lifecycle::{BlockLifecycle, lifecycle_events_enabled};
 use crate::state::loader::TreeStorage;
+use crate::state::snapshot::{PublishedGenerations, StateSnapshot};
 use crate::state::snapshots::EvictedSnapshots;
-use crate::state::view::{PublishedGenerations, StateSnapshot};
 use crate::state::{BlockCache, BlockNotification, RecentSnapshots};
 
 // WRITE WORKER
@@ -202,8 +202,8 @@ impl WriteWorker {
     ///   modifications.
     /// - the block is saved to the block store. Such blocks are considered candidates and are not
     ///   yet available for reading because the latest block pointer is not updated yet.
-    /// - the DB transaction is committed. Concurrent readers still see the previous in-memory
-    ///   snapshot; queries that combine DB and in-memory data are scoped by block number.
+    /// - the SQLite transaction commits. Reads that observe the new tip wait for its tree
+    ///   snapshot, while active reads keep the matched snapshots they already acquired.
     /// - the in-memory structures owned by the writer are updated. On a crash in between, the trees
     ///   lag the DB by one block, which is detected by the consistency checks at startup (the same
     ///   crash semantics as the previous lock-based implementation).
@@ -279,13 +279,11 @@ impl WriteWorker {
         // considered candidates, not finalized blocks.
         self.block_store.save_block(block_num, &signed_block_bytes).await?;
 
-        // Commit to the DB. Readers continue to see the previous in-memory snapshot while the DB
-        // commits; queries that combine DB and in-memory data are scoped by block number.
+        // Commit the block and prune history in the same SQLite transaction. Active `State::read`
+        // calls keep the SQLite snapshot they acquired and continue to see the same history.
         //
-        // History pruning runs inside the same DB transaction, keyed off the oldest live snapshot
-        // generation rather than the actual tip: unlike the `RocksDB`-backed trees, SQLite reads
-        // have no point-in-time protection, so pruning lags while pinned views can still reach
-        // the history and catches up once they are released.
+        // The pruning policy preserves the retention window of the oldest pinned tree generation
+        // within the lag cap by using that generation's height as the effective tip.
         let generations = self.published_generations.advance(block_num);
         let snapshot_lag = generations
             .oldest_pinned
@@ -962,11 +960,9 @@ mod tests {
         assert_eq!(*pending.lock().await, None);
         assert_eq!(
             state
-                .view()
-                .get_block_header(None, false)
+                .read(|view| view.tx.select_block_header(view.snapshot.block_num))
                 .await
                 .unwrap()
-                .0
                 .unwrap()
                 .validator_config()
                 .quorum(),
@@ -1040,10 +1036,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn writer_records_reactivations_and_scopes_history() {
+    async fn writer_records_protocol_config_reactivations() {
         let (_temp_dir, state, mut writer, writer_task, first) = start_store().await;
         let second = alternate_protocol_config();
-        let pinned = state.view();
         for (config, supplied) in [
             (&first, false),
             (&second, true),
@@ -1054,23 +1049,17 @@ mod tests {
             let block = empty_block(&state, config).await;
             writer.apply_block(block, supplied.then(|| config.clone())).await.unwrap();
         }
-        assert_eq!(
-            pinned.get_protocol_config_commitment_at(0.into()).await.unwrap(),
-            Some(first.to_commitment())
-        );
-        assert!(matches!(
-            pinned.get_protocol_config_commitment_at(1.into()).await,
-            Err(DatabaseError::RangeBeyondTip(_))
-        ));
-        let view = state.view();
-        for (height, config) in
-            [(0, &first), (1, &first), (2, &second), (3, &second), (4, &first), (5, &second)]
-        {
-            assert_eq!(
-                view.get_protocol_config_commitment_at(height.into()).await.unwrap(),
-                Some(config.to_commitment())
-            );
-        }
+        let active = state
+            .read(|view| {
+                (0..=5)
+                    .map(|height| view.tx.select_protocol_config_commitment_at(height.into()))
+                    .collect::<Result<Vec<_>, DatabaseError>>()
+            })
+            .await
+            .unwrap();
+        let expected = [&first, &first, &second, &second, &first, &second]
+            .map(|config| Some(config.to_commitment()));
+        assert_eq!(active, expected);
         let activations: Vec<i64> = state
             .db
             .writer()
@@ -1084,8 +1073,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(activations, vec![0, 2, 4, 5]);
-        drop(view);
-        drop(pinned);
         writer.stop(writer_task).await;
     }
 

@@ -1,19 +1,15 @@
-//! Live chain-tip queries and tip subscriptions, deliberately kept off
-//! [`StateView`](super::StateView).
+//! Live chain-tip queries and tip subscriptions, deliberately kept outside [`State::read`].
 //!
 //! Both tips are published through watch channels by their single writers (the block writer for
 //! the committed tip, the proof scheduler or proof sync for the proven tip). Everything here
 //! reads or subscribes to those channels; none of it touches state snapshots — trees, forest, or
-//! DB — so these values advance independently of any `StateView`.
+//! DB — so these values advance independently of any read.
 //!
-//! This lives on [`State`] rather than `StateView` on purpose, not just because the values are
-//! live. A `StateView` pins a whole `StateSnapshot` (including the `RocksDB` snapshots backing
-//! the trees) and is meant to be released as soon as possible; a tip read never needs that
-//! snapshot, so routing it through a view would pin one for no reason. The `subscribe_*`
-//! receivers go further: they are meant to be held for the lifetime of a long-running task (a
-//! proof-sync loop, a subscription stream), which is the opposite of a `StateView`'s
-//! request-scoped, drop-it-immediately lifetime — so they could not live on `StateView` even if
-//! the values themselves needed one.
+//! A read acquires a whole `StateSnapshot` (including the `RocksDB` snapshots backing the trees)
+//! and releases it as soon as its closure returns; a tip read never needs that snapshot, so
+//! routing it through [`State::read`] would acquire one for no reason. The `subscribe_*`
+//! receivers are meant to be held for the lifetime of a long-running task (a proof-sync loop, a
+//! subscription stream), which a request-scoped read cannot provide.
 
 use miden_protocol::block::BlockNumber;
 use tokio::sync::watch;
@@ -26,13 +22,13 @@ use super::State;
 impl State {
     /// Returns the latest committed (but not necessarily proven) block number.
     ///
-    /// This is a live value: it advances independently of any [`StateView`](super::StateView).
-    /// Reads that must be consistent with data must use a view's tip instead.
+    /// This is a live value: it advances independently of any [`State::read`]. Reads that must be
+    /// consistent with data must use the read's snapshot height instead.
     ///
-    /// Ordering matters when combining this with a view: read the tip *before* creating the view.
-    /// Tips are monotonic and the committed tip is published after its snapshot, so a view
-    /// created afterwards can always serve a tip read earlier. Reading a live tip *after*
-    /// creating a view is racy — the tip may have advanced past the view's pinned snapshot.
+    /// Ordering matters when combining this with a read: read the tip *before* calling
+    /// [`State::read`]. Tips are monotonic and the committed tip is published after its snapshot,
+    /// so a read started afterwards can always serve a tip read earlier. Reading a live tip
+    /// *inside* the read is racy — the tip may have advanced past the read's snapshot.
     pub fn committed_tip(&self) -> BlockNumber {
         *self.committed_tip_tx.borrow()
     }
@@ -42,11 +38,11 @@ impl State {
     /// This is a live value published by the proof scheduler (sequencer mode) or the proof sync
     /// loop (full-node mode); it is always at or behind the committed tip.
     ///
-    /// Ordering matters when combining this with a view: read the tip *before* creating the view.
-    /// Proofs are only applied to committed blocks and each committed tip is published after its
-    /// snapshot, so a view created afterwards can always serve a proven tip read earlier. Reading
-    /// it *after* creating a view is racy — a block may commit and prove concurrently, putting
-    /// the proven tip past the view's pinned snapshot.
+    /// Ordering matters when combining this with a read: read the tip *before* calling
+    /// [`State::read`]. Proofs are only applied to committed blocks and each committed tip is
+    /// published after its snapshot, so a read started afterwards can always serve a proven tip
+    /// read earlier. Reading it *inside* the read is racy — a block may commit and prove
+    /// concurrently, putting the proven tip past the read's snapshot.
     pub fn proven_tip(&self) -> BlockNumber {
         self.proven_tip.read()
     }
