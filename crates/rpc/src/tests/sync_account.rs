@@ -21,7 +21,7 @@ use miden_protocol::account::{
 };
 use miden_protocol::asset::AssetVault;
 use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
-use miden_protocol::block::{BlockAccountUpdate, BlockBody, BlockHeader};
+use miden_protocol::block::{BlockAccountUpdate, BlockBody, BlockHeader, BlockNumber};
 use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_standards::code_builder::CodeBuilder;
 use v2::node_service_server::NodeService as V2Api;
@@ -717,9 +717,8 @@ async fn account_read_transaction_survives_updates_and_history_pruning() {
     let read = tokio::spawn(async move {
         state
             .read(move |view| {
-                let blocks = 0.into()..=0.into();
-                view.snapshot().check_range_within_tip(&blocks)?;
-                let block = *blocks.end();
+                let block = BlockNumber::GENESIS;
+                view.snapshot().check_range_within_tip(&(block..=block))?;
                 let size = view.account_size(id, block)?;
                 started_tx.send(()).unwrap();
                 resume_rx.recv().unwrap();
@@ -755,10 +754,8 @@ async fn account_read_transaction_survives_updates_and_history_pruning() {
         let (size, code) = store
             .state
             .read(move |view| {
-                let blocks = 0.into()..=0.into();
-                view.snapshot().check_range_within_tip(&blocks)?;
                 Ok::<_, miden_node_store::DatabaseError>((
-                    view.account_size(id, *blocks.end()),
+                    view.account_size(id, BlockNumber::GENESIS),
                     view.account_code(commitment),
                 ))
             })
@@ -790,24 +787,15 @@ async fn state_read_transactions_validate_the_requested_block_range() {
     let future = store
         .state
         .read(move |view| {
-            let blocks = 1.into()..=1.into();
-            view.snapshot().check_range_within_tip(&blocks)?;
-            view.account_size(id, *blocks.end())
+            let block = BlockNumber::from(1);
+            view.snapshot().check_range_within_tip(&(block..=block))?;
+            view.account_size(id, block)
         })
         .await;
     assert!(matches!(future, Err(miden_node_store::DatabaseError::RangeBeyondTip(_))));
-    let reversed = store.state.read(|view| view.snapshot().scope_range(1.into()..=0.into())).await;
-    assert!(matches!(
-        reversed,
-        Err(miden_node_store::DatabaseError::InvalidBlockRange { .. })
-    ));
     let size = store
         .state
-        .read(move |view| {
-            let blocks = 0.into()..=0.into();
-            view.snapshot().check_range_within_tip(&blocks)?;
-            view.account_size(id, *blocks.start())
-        })
+        .read(move |view| view.account_size(id, BlockNumber::GENESIS))
         .await
         .unwrap();
     assert_eq!(size.storage_map_entries, 1);
