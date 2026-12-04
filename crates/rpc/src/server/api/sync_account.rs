@@ -157,7 +157,9 @@ fn account_headers_at(
 ) -> Result<Option<(AccountHeader, AccountStorageHeader)>, DatabaseError> {
     match tx.account_headers(account, block) {
         Ok(headers) => Ok(Some(headers)),
-        Err(DatabaseError::BlockPruned { .. } | DatabaseError::AccountNotFoundInDb(_)) => Ok(None),
+        Err(DatabaseError::RangeBelowRetention(_) | DatabaseError::AccountNotFoundInDb(_)) => {
+            Ok(None)
+        },
         Err(err) => Err(err),
     }
 }
@@ -241,7 +243,7 @@ fn database_error_to_sync_status(err: DatabaseError) -> Status {
         ),
         DatabaseError::AccountNotPublic(_) => ErrorCode::AccountNotPublic.invalid_argument(err),
         DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-        DatabaseError::BlockPruned { .. } | DatabaseError::RangeBelowRetention(_) => {
+        DatabaseError::RangeBelowRetention(_) => {
             ErrorCode::HistoryUnavailable.invalid_argument(err)
         },
         _ => database_error_to_status(&err),
