@@ -769,7 +769,10 @@ async fn account_read_transaction_survives_updates_and_history_pruning() {
         }
         assert!(store.state.committed_tip().as_u32() < 128, "superseded code was never pruned");
     };
-    assert!(matches!(current_size, Err(miden_node_store::DatabaseError::BlockPruned { .. })));
+    assert!(matches!(
+        current_size,
+        Err(miden_node_store::DatabaseError::RangeBelowRetention(_))
+    ));
 
     resume_tx.send(()).unwrap();
     let (size, snapshot, code) = read.await.unwrap().unwrap();
