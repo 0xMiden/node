@@ -9,6 +9,7 @@ use miden_node_store::{AccountSize, DatabaseError};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::Word;
 use miden_protocol::account::{AccountHeader, AccountId, AccountStorageHeader};
+use miden_protocol::block::BlockNumber;
 use tonic::{Code, Status};
 
 use super::error_codes::SyncAccountErrorCode as ErrorCode;
@@ -56,11 +57,11 @@ impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
         let config = self.sync_account;
         self.state
             .read(move |view| {
-                let blocks = view
-                    .snapshot()
-                    .scope_range(range.from_exclusive.unwrap_or(range.target)..=range.target)?;
-                let target = *blocks.end();
-                let from = range.from_exclusive.map(|_| *blocks.start());
+                let target = range.target;
+                view.snapshot()
+                    .check_range_within_tip(&(target..=target))
+                    .map_err(DatabaseError::from)?;
+                let from = range.from_exclusive;
                 let size = view.account_size(account, target)?;
                 if size.total() > u64::from(config.limit.get()) {
                     return Err(SyncAccountError::AccountTooLarge { size, limit: config.limit });
@@ -198,7 +199,7 @@ fn read_account_delta(
         vault: BTreeMap::new(),
     };
     // Page queries take an inclusive range; the client's starting block is exclusive.
-    let range = target.range_from(from.child())?;
+    let range = from.child()..=target;
     let maps = tx.account_storage_map_updates_page(account, range.clone(), None, entry_limit)?;
     // More map entries remain than the delta budget allows; return a snapshot instead.
     if maps.next_cursor.is_some() {
