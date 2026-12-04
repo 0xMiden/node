@@ -6,10 +6,11 @@ use miden_protocol::account::AccountId;
 use miden_protocol::asset::AssetId;
 use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2;
-use tonic::Status;
 
-use super::get_account::{GetAccountError, get_account_error_to_status};
+use super::error_codes::AccountReadErrorCode as ErrorCode;
+use super::get_account::GetAccountError;
 use super::get_account_infos::{account_id, required_height};
+use super::get_account_witnesses::account_witness_error_to_status;
 use super::{RpcService, check};
 
 #[tonic::async_trait]
@@ -21,7 +22,8 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
         let target = required_height(request.block_num)?;
         let account = account_id(request.account_id)?;
         if !account.is_public() {
-            return Err(Status::invalid_argument("public account required"));
+            return Err(ErrorCode::AccountNotPublic
+                .invalid_argument(format!("account {account} is not public")));
         }
         check::<QueryParamVaultAssetLimit>(request.asset_ids.len())?;
         let entries = request
@@ -30,7 +32,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
             .map(|asset| {
                 asset
                     .decode_and_verify()
-                    .map_err(|err| Status::invalid_argument(err.to_string()))
+                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -64,7 +66,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
                     .map_err(GetAccountError::from)
             })
             .await
-            .map_err(get_account_error_to_status)?;
+            .map_err(account_witness_error_to_status)?;
         let AccountVaultDetails::Partial { vault, .. } = details else {
             return Err(super::error_codes::internal_error("missing requested vault proof"));
         };
