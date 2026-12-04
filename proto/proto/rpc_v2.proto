@@ -38,6 +38,11 @@ service NodeService {
     // both.
     rpc GetBlockHeaderByNumber(GetBlockHeaderByNumberRequest) returns (GetBlockHeaderByNumberResponse) {}
 
+    // Proves presence or absence for each procedure at the requested committed code tree root.
+    // The latest root is always available. Older roots are served from in-memory history, which
+    // may cover fewer blocks after a restart. Returns NOT_FOUND for an unavailable root.
+    rpc GetCodeWitnesses(GetCodeWitnessesRequest) returns (GetCodeWitnessesResponse) {}
+
     // Returns committed notes matching the requested IDs, with their inclusion proofs. Unknown IDs
     // are omitted.
     rpc GetNotesById(GetNotesByIdRequest) returns (GetNotesByIdResponse) {}
@@ -53,10 +58,12 @@ service NodeService {
 
     // Submits a proven transaction and its sealed inputs. The response reports the node's current
     // block height. Use GetTransactionsById to check when the transaction commits.
+    // The code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTx(SubmitProvenTxRequest) returns (SubmitProvenTxResponse) {}
 
     // Submits a proven batch and its sealed transaction inputs for atomic inclusion. The response
     // reports the node's current block height at submission.
+    // Each transaction code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTxBatch(SubmitProvenTxBatchRequest) returns (SubmitProvenTxBatchResponse) {}
 
     // Streams signed blocks in height order starting at block_from, inclusive. After replaying
@@ -150,6 +157,18 @@ message GetBlockHeaderByNumberResponse {
 
     // Included when requested and the header exists. Verify its commitment against that header.
     optional protocol_config.ProtocolConfig protocol_config = 4;
+}
+
+message GetCodeWitnessesRequest {
+    // Required. The code tree root committed by the reference block header.
+    primitives.Word code_tree_root = 1;
+    // Procedure roots to open. GetLimits reports the maximum count.
+    repeated primitives.Word procedure_roots = 2;
+}
+
+message GetCodeWitnessesResponse {
+    // One opening per requested procedure root, in request order.
+    repeated primitives.SmtOpening openings = 1;
 }
 
 message GetNotesByIdRequest {

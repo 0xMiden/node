@@ -52,7 +52,7 @@ use crate::state::{BlockCache, BlockNotification, RecentSnapshots};
 /// Single-task owner of the mutable trees. Processes [`WriteRequest`]s serially.
 ///
 /// The writer owns the account and nullifier trees directly and publishes a [`StateSnapshot`]
-/// after committing. It publishes code registry updates only after the block commits.
+/// after committing. Readers keep using the previous snapshot while the block commits.
 pub(in crate::state) struct WriteWorker {
     db: Arc<Db>,
     block_store: Arc<BlockStore>,
@@ -279,8 +279,7 @@ impl WriteWorker {
         } = prepared;
         let precomputed_public_states = account_forest_update.account_states.clone();
 
-        // TODO(#2999): Use signed_block.code_patch() when the protocol exposes it and the registry
-        // can grow without rebuilding the full forest.
+        // TODO(#2999): Use signed_block.code_patch() when the protocol exposes it.
         let code_patch = CodePatch::default();
         let validated_code_patch = self
             .code_registry

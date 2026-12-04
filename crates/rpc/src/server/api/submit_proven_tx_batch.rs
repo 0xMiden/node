@@ -1,4 +1,8 @@
 use miden_node_block_producer::store::get_tx_inputs;
+use miden_node_block_producer::{
+    MAX_TRANSACTION_CODE_PATCH_BYTES,
+    ensure_transaction_code_patch_size,
+};
 use miden_node_proto::clients::{SequencerClient, ValidatorClient};
 use miden_node_proto::{
     DecodeExecution,
@@ -25,9 +29,25 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
     fn decode(
         request: proto::miden::node::v1::SubmitProvenTxBatchRequest,
     ) -> tonic::Result<Self::Input> {
-        request
+        let submission = request
             .submission
-            .ok_or_else(|| tonic::Status::invalid_argument("missing submission"))?
+            .ok_or_else(|| Status::invalid_argument("missing submission"))?;
+        for transaction in submission.proposed_batch.iter().flat_map(|batch| &batch.transactions) {
+            let encoded_forest =
+                transaction.code_patch.as_ref().and_then(|patch| patch.mast.as_ref());
+            if encoded_forest
+                .is_some_and(|forest| forest.encoded.len() > MAX_TRANSACTION_CODE_PATCH_BYTES)
+            {
+                // A wire forest can include hashes. Measure its hashless form before verifying any
+                // transaction proofs in the batch.
+                let transaction = transaction
+                    .clone()
+                    .decode_and_build_unchecked()
+                    .map_err(miden_node_proto::errors::ConversionError::into_status)?;
+                ensure_transaction_code_patch_size(&transaction)?;
+            }
+        }
+        submission
             .decode_and_verify()
             .map_err(miden_node_proto::errors::ConversionError::into_status)
     }
@@ -45,6 +65,9 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
         metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
+        for tx in submission.proposed_batch.transactions() {
+            ensure_transaction_code_patch_size(tx)?;
+        }
         let is_authorized_network_tx = self.is_authorized_network_tx(metadata);
         let original_accept_header = metadata.get(http::header::ACCEPT.as_str()).cloned();
         trace!(
