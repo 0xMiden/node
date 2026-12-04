@@ -78,12 +78,12 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
         let accounts = self
             .state
             .read(move |view| {
-                let range = view.snapshot.scope_range(target..=target)?;
-                view.tx.check_account_history_target(range.scoped_end())?;
+                let range = view.snapshot().scope_range(target..=target)?;
+                view.check_account_history_target(range.scoped_end())?;
                 accounts
                     .into_iter()
                     .map(|(id, known)| {
-                        let result = match view.tx.account_headers(id, range.scoped_end()) {
+                        let result = match view.account_headers(id, range.scoped_end()) {
                             Ok((header, _)) if Some(header.to_commitment()) == known => {
                                 Info::Unchanged(())
                             },
