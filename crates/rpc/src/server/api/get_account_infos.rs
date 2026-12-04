@@ -10,22 +10,34 @@ use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2::get_account_infos_response::AccountInfo;
 use proto::miden::node::v2::get_account_infos_response::account_info::Result as Info;
 use proto::miden::node::v2::{self};
-use tonic::Status;
 
+use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::{RpcService, check, database_error_to_status};
 
 pub(super) fn required_height(height: Option<u32>) -> tonic::Result<BlockNumber> {
     height
         .map(Into::into)
-        .ok_or_else(|| Status::invalid_argument("block_num is required"))
+        .ok_or_else(|| ErrorCode::MissingTarget.invalid_argument("block_num is required"))
 }
 
 pub(super) fn account_id(raw: Option<proto::account::AccountId>) -> tonic::Result<AccountId> {
-    raw.ok_or_else(|| Status::invalid_argument("account_id is required"))?
+    raw.ok_or_else(|| ErrorCode::DeserializationFailed.invalid_argument("account_id is required"))?
         .decode_fields()
-        .map_err(|err| Status::invalid_argument(err.to_string()))?
+        .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?
         .verify()
-        .map_err(|err| Status::invalid_argument(err.to_string()))
+        .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
+}
+
+/// Maps database failures of a historical account read to its status and detail code.
+pub(super) fn account_read_error_to_status(err: &DatabaseError) -> tonic::Status {
+    match err {
+        DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
+        DatabaseError::RangeBelowRetention(_) => {
+            ErrorCode::HistoryUnavailable.invalid_argument(err)
+        },
+        DatabaseError::AccountNotPublic(_) => ErrorCode::AccountNotPublic.invalid_argument(err),
+        _ => database_error_to_status(err),
+    }
 }
 
 #[tonic::async_trait]
@@ -42,14 +54,19 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
             .into_iter()
             .map(|query| {
                 let id = account_id(query.account_id)?;
-                if !id.is_public() || !seen.insert(id) {
-                    return Err(Status::invalid_argument("expected distinct public account IDs"));
+                if !id.is_public() {
+                    return Err(ErrorCode::AccountNotPublic
+                        .invalid_argument(format!("account {id} is not public")));
+                }
+                if !seen.insert(id) {
+                    return Err(ErrorCode::DeserializationFailed
+                        .invalid_argument(format!("account {id} is requested more than once")));
                 }
                 let known = query
                     .known_commitment
                     .map(DecodeMessage::decode_fields)
                     .transpose()
-                    .map_err(|err| Status::invalid_argument(err.to_string()))?;
+                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
                 Ok((id, known))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -102,7 +119,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
                     .collect::<Result<Vec<_>, DatabaseError>>()
             })
             .await
-            .map_err(|err| database_error_to_status(&err))?;
+            .map_err(|err| account_read_error_to_status(&err))?;
 
         Ok(v2::GetAccountInfosResponse { block_num: target.as_u32(), accounts })
     }
@@ -169,6 +186,29 @@ mod tests {
         };
 
         assert!(response.encoded_len() <= MAX_RESPONSE_PAYLOAD_BYTES);
+    }
+
+    /// Clients tell a future height from pruned history by the detail code.
+    #[rstest::rstest]
+    #[case::future_target(
+        DatabaseError::RangeBeyondTip(miden_node_store::RangeBeyondTip {
+            chain_tip: 1.into(),
+            block_to: 2.into(),
+        }),
+        3
+    )]
+    #[case::history_unavailable(
+        DatabaseError::RangeBelowRetention(miden_node_store::RangeBelowRetention {
+            oldest_retained: 2.into(),
+            block_to: 1.into(),
+        }),
+        4
+    )]
+    fn read_failures_carry_account_read_codes(#[case] err: DatabaseError, #[case] detail: u8) {
+        let status = account_read_error_to_status(&err);
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.details(), [detail]);
     }
 
     #[test]

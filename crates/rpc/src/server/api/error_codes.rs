@@ -121,6 +121,16 @@ error_codes!(SyncTransactionsV2ErrorCode {
     FutureTarget = 3,
 });
 
+// Historical account reads share one numbering, aligned with the finite synchronization streams.
+
+error_codes!(AccountReadErrorCode {
+    DeserializationFailed = 1,
+    MissingTarget = 2,
+    FutureTarget = 3,
+    HistoryUnavailable = 4,
+    AccountNotPublic = 6,
+});
+
 error_codes!(SyncNullifiersV2ErrorCode {
     DeserializationFailed = 1,
     InvalidRange = 2,

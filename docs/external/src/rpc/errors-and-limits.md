@@ -141,6 +141,13 @@ V2 `SyncChainMmr` returns `INVALID_ARGUMENT` for a target below the starting hei
 above the requested finality tip. If the node has pruned account state at the authenticated height, select a newer
 authenticated block and repeat all account reads there.
 
+Historical account reads report request and height failures as `INVALID_ARGUMENT` with the following detail codes. Code
+`4` is the pruned-history case described above.
+
+| Method            | Codes with `INVALID_ARGUMENT`                                                                       |
+| ----------------- | --------------------------------------------------------------------------------------------------- |
+| `GetAccountInfos` | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history, `6` private ID |
+
 ## Finite synchronization stream errors
 
 The following methods belong to `miden.node.v2.NodeService`. On v2, look up each method by its bare name in `GetLimits`.
