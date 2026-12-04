@@ -246,7 +246,7 @@ async fn v2_account_witnesses() {
 async fn v2_entry_witnesses() {
     use miden_protocol::account::{StorageMapPatch, StorageMapPatchEntries, StorageSlotPatch};
     for count in [1, 65] {
-        let (account, empty_map, value_slot) = entry_witness_account(count);
+        let (account, empty_map, _) = entry_witness_account(count);
         let (mut store, genesis, config) = fixture(&account).await;
         let asset = account.vault().assets().next().unwrap();
         let mut updated = account.clone();
@@ -295,26 +295,6 @@ async fn v2_entry_witnesses() {
         );
         assert!(vault(vec![present; 65]).await.is_err());
 
-        // Each rejected request carries its account-read detail code.
-        let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
-        let private = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
-        for (account_id, height, detail) in [
-            (account.id(), None, 2),
-            (account.id(), Some(2), 3),
-            (private, Some(0), 6),
-            (missing, Some(0), 7),
-        ] {
-            let status = rpc
-                .get_account_vault_witnesses(Request::new(v2::GetAccountVaultWitnessesRequest {
-                    account_id: Some(account_id.into()),
-                    block_num: height,
-                    asset_ids: vec![present.into()],
-                }))
-                .await
-                .unwrap_err();
-            assert_eq!(status.code(), tonic::Code::InvalidArgument);
-            assert_eq!(status.details(), [detail]);
-        }
         let map = StorageSlotName::mock(0);
         let query = |name: &StorageSlotName, keys: Vec<StorageMapKey>| {
             v2::get_account_storage_witnesses_request::MapQuery {
@@ -356,14 +336,65 @@ async fn v2_entry_witnesses() {
         );
         assert_eq!(proof.get_value(&key(0).hash().into()).unwrap(), word(1));
         assert_eq!(proof.get_value(&key(3).hash().into()).unwrap(), Word::empty());
-        for queries in [
-            vec![query(&map, vec![key(0); 64]), query(&empty_map, vec![key(1)])],
-            vec![query(&value_slot, vec![])],
-            vec![query(&map, vec![]), query(&map, vec![])],
-            vec![query(&StorageSlotName::mock(31), vec![key(0)])],
-        ] {
-            assert!(maps(queries).await.is_err());
+    }
+}
+
+/// Rejected entry-witness requests carry their account-read detail codes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_entry_witness_rejections() {
+    let (account, empty_map, value_slot) = entry_witness_account(1);
+    let (store, ..) = fixture(&account).await;
+    let rpc = service(&store);
+    let asset = vault_stream_values(1)[0].0;
+    let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
+    let private = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    for (account_id, height, detail) in [
+        (account.id(), None, 2),
+        (account.id(), Some(1), 3),
+        (private, Some(0), 6),
+        (missing, Some(0), 7),
+    ] {
+        let status = rpc
+            .get_account_vault_witnesses(Request::new(v2::GetAccountVaultWitnessesRequest {
+                account_id: Some(account_id.into()),
+                block_num: height,
+                asset_ids: vec![asset.into()],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.details(), [detail]);
+    }
+
+    let map = StorageSlotName::mock(0);
+    let query = |name: &StorageSlotName, keys: Vec<StorageMapKey>| {
+        v2::get_account_storage_witnesses_request::MapQuery {
+            slot_name: name.to_string(),
+            keys: keys.into_iter().map(|key| Word::from(key).into()).collect(),
         }
+    };
+    let maps = |maps| {
+        rpc.get_account_storage_witnesses(Request::new(v2::GetAccountStorageWitnessesRequest {
+            account_id: Some(account.id().into()),
+            block_num: Some(0),
+            maps,
+        }))
+    };
+    assert_eq!(
+        maps(vec![query(&map, vec![key(0); 64]), query(&empty_map, vec![key(1)])])
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::OutOfRange
+    );
+    for (queries, detail) in [
+        (vec![query(&map, vec![]), query(&map, vec![])], 1),
+        (vec![query(&StorageSlotName::mock(31), vec![key(0)])], 8),
+        (vec![query(&value_slot, vec![])], 9),
+    ] {
+        let status = maps(queries).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.details(), [detail]);
     }
 }
 
