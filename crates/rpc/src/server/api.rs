@@ -122,6 +122,7 @@ mod get_account;
 #[cfg(test)]
 pub(crate) use get_account::read_account;
 mod get_account_infos;
+mod get_account_storage_witnesses;
 mod get_account_vault_witnesses;
 mod get_account_witnesses;
 mod get_block_by_number;
