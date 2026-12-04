@@ -39,7 +39,8 @@ service NodeService {
     rpc GetBlockHeaderByNumber(GetBlockHeaderByNumberRequest) returns (GetBlockHeaderByNumberResponse) {}
 
     // Proves presence or absence for each procedure at the requested committed code tree root.
-    // Returns NOT_FOUND when the node cannot serve witnesses for that root.
+    // The latest root is always available. Older roots are served from in-memory history, which
+    // may cover fewer blocks after a restart. Returns NOT_FOUND for an unavailable root.
     rpc GetCodeWitnesses(GetCodeWitnessesRequest) returns (GetCodeWitnessesResponse) {}
 
     // Returns committed notes matching the requested IDs, with their inclusion proofs. Unknown IDs
@@ -57,12 +58,12 @@ service NodeService {
 
     // Submits a proven transaction and its sealed inputs. The response reports the node's current
     // block height. Use GetTransactionsById to check when the transaction commits.
-    // The code patch may contain up to 32 KiB of serialized MAST.
+    // The code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTx(SubmitProvenTxRequest) returns (SubmitProvenTxResponse) {}
 
     // Submits a proven batch and its sealed transaction inputs for atomic inclusion. The response
     // reports the node's current block height at submission.
-    // Each transaction code patch may contain up to 32 KiB of serialized MAST.
+    // Each transaction code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTxBatch(SubmitProvenTxBatchRequest) returns (SubmitProvenTxBatchResponse) {}
 
     // Streams signed blocks in height order starting at block_from, inclusive. After replaying
