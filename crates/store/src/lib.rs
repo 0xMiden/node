@@ -57,13 +57,7 @@ pub use errors::{
 };
 pub use genesis::GenesisState;
 pub use read::StorageMapValue;
-pub use state::{
-    BlockWriter,
-    LoadedState,
-    ProofWriter,
-    State,
-    WriterTask,
-};
+pub use state::{BlockWriter, LoadedState, ProofWriter, State, WriterTask};
 
 /// Returns the store crate version.
 pub fn version() -> &'static str {

@@ -1,6 +1,7 @@
 //! Bounded pages of target-state storage-map updates.
 
 use std::num::NonZeroUsize;
+use std::ops::RangeInclusive;
 
 use miden_node_db::sqlite::ReadTx;
 use miden_protocol::Word;
@@ -11,7 +12,6 @@ use super::check_account_history_target;
 use crate::StorageMapValue;
 use crate::db::pagination::{Page, key_cursor};
 use crate::errors::DatabaseError;
-use crate::state::ScopedBlockRange;
 
 /// Inclusive position of the first value in the next storage-map page.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,11 +33,10 @@ pub struct StorageMapUpdatesPage {
 pub fn account_storage_map_updates_page(
     tx: &ReadTx<'_>,
     account: AccountId,
-    range: ScopedBlockRange,
+    range: RangeInclusive<BlockNumber>,
     cursor: Option<&StorageMapCursor>,
     page_size: NonZeroUsize,
 ) -> Result<StorageMapUpdatesPage, DatabaseError> {
-    let range = range.into_inner();
     if !account.is_public() {
         return Err(DatabaseError::AccountNotPublic(account));
     }

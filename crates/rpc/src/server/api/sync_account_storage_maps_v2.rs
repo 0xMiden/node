@@ -115,7 +115,7 @@ impl Paginator for StorageMapPaginator {
         let page = self
             .state
             .read(move |view| {
-                let blocks = view.snapshot().scope_range(blocks)?;
+                view.snapshot().check_range_within_tip(&blocks)?;
                 view.account_storage_map_updates_page(account, blocks, cursor.as_ref(), page_size)
             })
             .await
