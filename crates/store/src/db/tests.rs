@@ -5216,7 +5216,9 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
 fn transaction_history_stream_continues_within_blocks_with_oversized_estimates() {
     let db = &TestDb::new();
     let account = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
-    let headers: Vec<_> = (1..=4).map(|n| mock_block_transaction(account, n)).collect();
+    let mut headers: Vec<_> = (1..=4).map(|n| mock_block_transaction(account, n)).collect();
+    // Execution order in block 1 is the reverse of transaction-ID order.
+    headers[..3].sort_by_key(|header| std::cmp::Reverse(header.id()));
     for height in 1..=2 {
         create_block(db, height.into());
         upsert_mock_account(db, account, u64::from(height), height.into()).unwrap();
@@ -5254,22 +5256,20 @@ fn transaction_history_stream_continues_within_blocks_with_oversized_estimates()
             .unwrap();
         if let Some(start) = start {
             assert_eq!(
-                (page.records[0].block_num, page.records[0].header.id()),
-                (start.block, start.id)
+                (page.records[0].block_num, page.records[0].transaction_index),
+                (start.block, start.index)
             );
         }
         actual.extend(page.records.into_iter().map(|r| {
             assert_eq!(r.block_num, 1.into());
-            r.header
+            (r.transaction_index, r.header)
         }));
         match page.next_cursor {
             Some(next) => cursor = Some(next),
             None => break,
         }
     }
-    actual.sort_by_key(TransactionHeader::id);
-    let mut expected = headers[..3].to_vec();
-    expected.sort_by_key(TransactionHeader::id);
+    let expected: Vec<_> = (0..).zip(headers[..3].iter().cloned()).collect();
     assert_eq!(actual, expected);
 }
 

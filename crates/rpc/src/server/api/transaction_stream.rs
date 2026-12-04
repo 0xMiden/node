@@ -33,6 +33,7 @@ pub(super) fn encode(
             "stored transaction exceeds protocol record limits",
         ));
     }
+    let transaction_index = record.transaction_index;
     let record = super::sync_transactions::transaction_record_to_proto(record);
     if record.encoded_len().saturating_add(6) > MAX_RESPONSE_PAYLOAD_BYTES {
         return Err(super::error_codes::internal_error(
@@ -51,6 +52,7 @@ pub(super) fn encode(
                 note_id: entry.note_id,
             })
             .collect(),
+        transaction_index,
     })
 }
 

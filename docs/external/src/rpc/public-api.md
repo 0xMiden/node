@@ -121,7 +121,7 @@ delta after target validation.
 | `SyncNullifiers`         | Streams every matching 16-bit-prefix consumption through the target.              |
 | `SyncAccountVault`       | Streams the final target value of every changed vault key.                        |
 | `SyncAccountStorageMaps` | Streams the final target value of every changed storage-map key.                  |
-| `SyncTransactions`       | Streams complete account transaction events in the requested range.               |
+| `SyncTransactions`       | Streams complete account transaction events in block and execution order.         |
 
 Vault, storage-map, and nullifier stream items report the block of their last update in `last_updated_at`. This is a
 block number, not a timestamp or the authenticated target.

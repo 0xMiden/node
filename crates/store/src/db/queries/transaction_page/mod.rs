@@ -19,6 +19,7 @@ pub(super) struct TransactionSummary {
     pub block_num: BlockNumber,
     pub transaction_id: TransactionId,
     size_in_bytes: i64,
+    pub transaction_index: u32,
 }
 
 pub(super) fn summary_from_row(
@@ -28,14 +29,15 @@ pub(super) fn summary_from_row(
         transaction_id: row.get(0)?,
         block_num: row.get(1)?,
         size_in_bytes: row.get(2)?,
+        transaction_index: row.get(3)?,
     })
 }
 
 /// Loads a prefix of the metadata page within the estimated byte budget and row cap.
 ///
 /// Always includes the first record so an oversized estimate cannot stall continuation. Only
-/// selected records load their note blobs. Records are returned in transaction-ID database order;
-/// the continuation position is the first omitted summary in input metadata order.
+/// selected records load their note blobs. Records are returned in database order, which callers
+/// must not rely on; the continuation position is the first omitted summary in input order.
 pub(super) fn load_page(
     tx: &ReadTx<'_>,
     mut summaries: Vec<TransactionSummary>,
