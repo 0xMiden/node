@@ -137,6 +137,11 @@ fall into the ordinary-gRPC-status bucket described above:
 
 ## Historical account and chain reads
 
+V2 `GetAccountInfos` accepts up to 50 distinct IDs and `GetAccountWitnesses` up to 1000. Account witnesses require at
+least one ID. Headers and entry witnesses require public accounts. All account reads require an explicit height, with
+zero selecting genesis. Only an absent public account produces the per-ID `not_found` result from `GetAccountInfos`. A
+missing height, invalid ID or private ID in a header request fails the whole batch.
+
 V2 `SyncChainMmr` returns `INVALID_ARGUMENT` for a target below the starting height and `OUT_OF_RANGE` for a target
 above the requested finality tip. If the node has pruned account state at the authenticated height, select a newer
 authenticated block and repeat all account reads there.
@@ -144,9 +149,10 @@ authenticated block and repeat all account reads there.
 Historical account reads report request and height failures as `INVALID_ARGUMENT` with the following detail codes. Code
 `4` is the pruned-history case described above.
 
-| Method            | Codes with `INVALID_ARGUMENT`                                                                       |
-| ----------------- | --------------------------------------------------------------------------------------------------- |
-| `GetAccountInfos` | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history, `6` private ID |
+| Method                | Codes with `INVALID_ARGUMENT`                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------------- |
+| `GetAccountInfos`     | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history, `6` private ID |
+| `GetAccountWitnesses` | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history                 |
 
 ## Finite synchronization stream errors
 
