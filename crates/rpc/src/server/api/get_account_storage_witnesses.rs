@@ -80,11 +80,11 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
         let details = self
             .state
             .read(move |view| {
-                let (block, storage) =
+                let storage =
                     super::get_account_witnesses::witness_headers(&view, account, target)?;
                 super::get_account::read::validate_storage_map_slots(
                     account,
-                    *block,
+                    target,
                     entries.iter().map(|(slot, _)| slot),
                     &storage,
                 )?;
@@ -92,7 +92,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
                     .into_iter()
                     .map(|(slot, keys)| {
                         view.snapshot()
-                            .storage_map_witness(account, block, &slot, keys)
+                            .storage_map_witness(account, target, &slot, keys)
                             .map_err(GetAccountError::from)
                     })
                     .collect::<Result<Vec<_>, _>>()
