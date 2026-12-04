@@ -4,12 +4,14 @@ use miden_node_db::sqlite::ReadTx;
 use miden_protocol::block::BlockNumber;
 
 use super::HISTORICAL_BLOCK_RETENTION;
-use crate::errors::DatabaseError;
+use crate::errors::{DatabaseError, RangeBelowRetention};
 
-/// Checks that the target remains in the retained account-history window.
+/// Checks that account history at `target` remains inside the retention window.
 ///
-/// Use the same read transaction for this check and the page query so pruning cannot
-/// change the database snapshot between validation and selection.
+/// The store deletes account history rows that stop being valid at or below
+/// `chain_tip - HISTORICAL_BLOCK_RETENTION`, so a read at an older block can miss state. Run this
+/// check in the same read transaction as the account history query, so pruning cannot change the
+/// data between validation and selection.
 pub fn check_account_history_target(
     tx: &ReadTx<'_>,
     target: BlockNumber,
@@ -19,11 +21,11 @@ pub fn check_account_history_target(
         .into_iter()
         .next()
         .ok_or_else(|| DatabaseError::DataCorrupted("block headers table is empty".to_owned()))?;
-    let oldest_available = chain_tip
+    let oldest_retained = chain_tip
         .checked_sub(HISTORICAL_BLOCK_RETENTION)
         .unwrap_or(BlockNumber::GENESIS);
-    if target < oldest_available {
-        return Err(DatabaseError::BlockPruned { block_num: target, oldest_available });
+    if target < oldest_retained {
+        return Err(RangeBelowRetention { oldest_retained, block_to: target }.into());
     }
     Ok(())
 }

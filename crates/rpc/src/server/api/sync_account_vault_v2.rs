@@ -120,7 +120,7 @@ impl Paginator for VaultPaginator {
             .await
             .map_err(|err| match err {
                 DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-                DatabaseError::BlockPruned { .. } => {
+                DatabaseError::RangeBelowRetention(_) => {
                     ErrorCode::HistoryUnavailable.invalid_argument(err)
                 },
                 _ => database_error_to_status(&err),
