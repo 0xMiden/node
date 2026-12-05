@@ -49,48 +49,85 @@ enum NoChangelog {
     None,
 }
 
+#[derive(Clone, Copy)]
+struct MarkdownFence {
+    marker: u8,
+    length: usize,
+}
+
+impl MarkdownFence {
+    fn opening(line: &str) -> Option<(Self, &str)> {
+        let line = line.trim_start();
+        let marker = *line.as_bytes().first()?;
+        if !matches!(marker, b'`' | b'~') {
+            return None;
+        }
+
+        let length = line.bytes().take_while(|&byte| byte == marker).count();
+        let info = &line[length..];
+        if length < 3 || (marker == b'`' && info.contains('`')) {
+            return None;
+        }
+
+        Some((Self { marker, length }, info))
+    }
+
+    fn closes(self, line: &str) -> bool {
+        let line = line.trim();
+        line.len() >= self.length && line.bytes().all(|byte| byte == self.marker)
+    }
+}
+
+/// Removes HTML comments outside fenced code blocks while preserving line breaks.
 fn strip_html_comments(source: &str) -> String {
     let mut stripped = String::with_capacity(source.len());
-    let mut remaining = source;
+    let mut in_comment = false;
+    let mut fence: Option<MarkdownFence> = None;
 
-    loop {
-        let Some(start) = remaining.find("<!--") else {
-            stripped.push_str(remaining);
-            break;
-        };
+    for mut line in source.split_inclusive('\n') {
+        if let Some(open_fence) = fence {
+            stripped.push_str(line);
+            if open_fence.closes(line) {
+                fence = None;
+            }
+            continue;
+        }
 
-        stripped.push_str(&remaining[..start]);
-        let comment = &remaining[start + "<!--".len()..];
+        if !in_comment && let Some((open_fence, _)) = MarkdownFence::opening(line) {
+            stripped.push_str(line);
+            fence = Some(open_fence);
+            continue;
+        }
 
-        let Some(end) = comment.find("-->") else {
-            preserve_newlines(&mut stripped, comment);
-            break;
-        };
+        let line_start = stripped.len();
+        while let Some((before, after)) = line.split_once(if in_comment { "-->" } else { "<!--" }) {
+            if !in_comment {
+                stripped.push_str(before);
+            }
+            in_comment = !in_comment;
+            line = after;
+        }
 
-        preserve_newlines(&mut stripped, &comment[..end]);
-        remaining = &comment[end + "-->".len()..];
+        if !in_comment {
+            stripped.push_str(line);
+            fence = MarkdownFence::opening(&stripped[line_start..]).map(|(fence, _)| fence);
+        } else if line.ends_with('\n') {
+            stripped.push('\n');
+        }
     }
 
     stripped
 }
 
-fn preserve_newlines(output: &mut String, source: &str) {
-    for byte in source.bytes() {
-        if byte == b'\n' {
-            output.push('\n');
-        }
-    }
-}
-
 fn changelog_section(source: &str) -> Result<String> {
     let mut found = false;
-    let mut in_fence = false;
+    let mut fence: Option<MarkdownFence> = None;
     let mut section = String::new();
 
     for line in source.lines() {
-        let trimmed = line.trim_start();
-
-        if !in_fence && let Some((level, title)) = markdown_heading(line) {
+        if fence.is_none()
+            && let Some((level, title)) = markdown_heading(line)
+        {
             if level == 2 && title.eq_ignore_ascii_case("changelog") {
                 found = true;
                 continue;
@@ -106,8 +143,12 @@ fn changelog_section(source: &str) -> Result<String> {
             section.push('\n');
         }
 
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
+        if let Some(open_fence) = fence {
+            if open_fence.closes(line) {
+                fence = None;
+            }
+        } else {
+            fence = MarkdownFence::opening(line).map(|(fence, _)| fence);
         }
     }
 
@@ -134,38 +175,26 @@ fn markdown_heading(line: &str) -> Option<(usize, &str)> {
 
 fn changelog_toml_block(section: &str) -> Result<String> {
     let mut current_block = String::new();
-    let mut in_fence = false;
+    let mut fence: Option<MarkdownFence> = None;
     let mut capture_toml = false;
 
     for line in section.lines() {
-        let trimmed = line.trim_start();
-
-        if in_fence {
-            if trimmed.starts_with("```") {
+        if let Some(open_fence) = fence {
+            if open_fence.closes(line) {
                 if capture_toml {
                     return Ok(current_block);
                 }
 
-                in_fence = false;
-                capture_toml = false;
-                continue;
-            }
-
-            if capture_toml {
+                fence = None;
+            } else if capture_toml {
                 current_block.push_str(line);
                 current_block.push('\n');
             }
-
-            continue;
+        } else if let Some((open_fence, info)) = MarkdownFence::opening(line) {
+            fence = Some(open_fence);
+            let language = info.split_whitespace().next().unwrap_or_default();
+            capture_toml = language.eq_ignore_ascii_case("toml");
         }
-
-        let Some(info) = trimmed.strip_prefix("```") else {
-            continue;
-        };
-
-        in_fence = true;
-        let language = info.split_whitespace().next().unwrap_or_default();
-        capture_toml = language.eq_ignore_ascii_case("toml");
     }
 
     if capture_toml {

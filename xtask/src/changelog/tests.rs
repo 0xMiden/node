@@ -159,6 +159,51 @@ reason    = "Internal refactor only."
 }
 
 #[test]
+fn preserves_html_comment_literals_in_toml() {
+    for description in
+        ["Documented the `<!-- example -->` syntax.", "Documented the `<!--` opener."]
+    {
+        let body = valid_body(&format!(
+            r#"[[entry]]
+scope       = "docs"
+impact      = "fixed"
+description = "{description}"
+"#,
+        ));
+
+        let document = pr::changelog_document_from_pr_body(&body).unwrap();
+        let pr::ChangelogDocument::Entries(entries) = document else {
+            panic!("expected changelog entries");
+        };
+
+        assert_eq!(entries[0].description, description);
+    }
+}
+
+#[test]
+fn preserves_comment_literals_after_shorter_fence_markers() {
+    let body = r#"## Changelog
+
+~~~~toml
+[[entry]]
+scope       = "docs"
+impact      = "fixed"
+description = '''
+~~~
+<!-- example -->
+'''
+~~~~
+"#;
+
+    let document = pr::changelog_document_from_pr_body(body).unwrap();
+    let pr::ChangelogDocument::Entries(entries) = document else {
+        panic!("expected changelog entries");
+    };
+
+    assert_eq!(entries[0].description, "~~~\n<!-- example -->\n");
+}
+
+#[test]
 fn ignores_toml_examples_in_html_comments() {
     let body = r#"## Summary
 
@@ -179,7 +224,12 @@ description = "Fixed the operator migration instructions."
 ```
 "#;
 
-    verify_pr_body(body).unwrap();
+    let document = pr::changelog_document_from_pr_body(body).unwrap();
+    let pr::ChangelogDocument::Entries(entries) = document else {
+        panic!("expected changelog entries");
+    };
+
+    assert_eq!(entries[0].description, "Fixed the operator migration instructions.");
 }
 
 #[test]
