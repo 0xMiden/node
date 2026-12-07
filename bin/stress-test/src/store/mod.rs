@@ -18,7 +18,7 @@ use miden_protocol::account::{AccountId, StorageSlotName};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::merkle::mmr::Forest;
-use miden_protocol::note::NoteTag;
+use miden_protocol::note::{NoteTag, Nullifier};
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use tokio::fs;
@@ -27,6 +27,8 @@ use crate::seeding::{ACCOUNTS_FILENAME, start_store};
 use crate::store::metrics::print_summary;
 
 pub(crate) mod metrics;
+#[cfg(test)]
+mod tests;
 
 // CONSTANTS
 // ================================================================================================
@@ -34,7 +36,7 @@ pub(crate) mod metrics;
 /// Number of accounts used in each `sync_notes` call.
 const ACCOUNTS_PER_SYNC_NOTES: usize = 15;
 
-/// Number of note IDs used in each `sync_nullifiers` call.
+/// Maximum number of notes sampled from each note sync page.
 const NOTE_IDS_PER_NULLIFIERS_CHECK: usize = 20;
 
 // ACCOUNT VAULT AND MAP
@@ -307,65 +309,22 @@ pub async fn bench_sync_nullifiers(
     let accounts = fs::read_to_string(&accounts_file)
         .await
         .unwrap_or_else(|e| panic!("missing file {}: {e:?}", accounts_file.display()));
-    let account_ids: Vec<AccountId> = accounts
+    let note_tags: Vec<u32> = accounts
         .lines()
         .take(ACCOUNTS_PER_SYNC_NOTES)
         .map(|a| AccountId::from_hex(a).unwrap())
+        .map(|id| u32::from(NoteTag::with_account_target(id)))
         .collect();
 
-    // Get the latest block number to determine the range
-    let chain_tip = store_state.committed_tip().as_u32();
-
-    // Get all nullifier prefixes from the store using sync_notes
-    let mut nullifier_prefixes: Vec<u16> = vec![];
-    let mut current_block_num = 0;
-    loop {
-        // Get the accounts notes using sync_notes
-        let note_tags: Vec<u32> = account_ids
-            .iter()
-            .map(|id| u32::from(NoteTag::with_account_target(*id)))
-            .collect();
-        let block_range = BlockNumber::from(current_block_num)..=BlockNumber::from(chain_tip);
-        let page = store_state
-            .read(move |view| {
-                view.select_note_sync_updates(&note_tags, block_range, MAX_RESPONSE_PAYLOAD_BYTES)
-            })
-            .await
-            .unwrap();
-        let last_block_checked = page.last_block_included(BlockNumber::from(chain_tip));
-        let blocks = page.items;
-
-        if blocks.is_empty() || last_block_checked.as_u32() >= chain_tip {
-            break;
-        }
-
-        // Collect note IDs from all blocks in the response.
-        let note_ids: Vec<_> = blocks
-            .iter()
-            .flat_map(|block| block.notes.iter().map(|note| note.note_id))
-            .collect();
-
-        // Get the notes nullifiers, limiting to 20 notes maximum.
-        let note_ids_to_fetch: Vec<_> =
-            note_ids.iter().take(NOTE_IDS_PER_NULLIFIERS_CHECK).copied().collect();
-        if !note_ids_to_fetch.is_empty() {
-            let notes = store_state
-                .read(move |view| view.select_notes_by_id(&note_ids_to_fetch))
-                .await
-                .unwrap();
-
-            nullifier_prefixes.extend(notes.iter().filter_map(|n| {
-                let details = n.details.as_ref()?;
-                let metadata = n.metadata;
-                let nullifier =
-                    miden_protocol::note::Nullifier::from_details_and_metadata(details, &metadata);
-                Some(nullifier.prefix())
-            }));
-        }
-
-        // Resume from the next block after the last one checked.
-        current_block_num = last_block_checked.as_u32() + 1;
-    }
+    let chain_tip = store_state.committed_tip();
+    let nullifier_prefixes =
+        collect_nullifier_prefixes(&store_state, &note_tags, chain_tip, MAX_RESPONSE_PAYLOAD_BYTES)
+            .await;
+    assert!(
+        !nullifier_prefixes.is_empty(),
+        "no nullifier prefixes found for accounts in {}; seed the store with matching public notes",
+        accounts_file.display()
+    );
     let mut nullifiers = nullifier_prefixes.into_iter().cycle();
 
     // Each request will have `prefixes_per_request` prefixes and block number 0
@@ -393,21 +352,62 @@ pub async fn bench_sync_nullifiers(
     println!("Average nullifiers per response: {average_nullifiers_per_response}");
 }
 
+/// Collects nullifier prefixes from a bounded sample of matching notes on each page.
+async fn collect_nullifier_prefixes(
+    state: &State,
+    note_tags: &[u32],
+    chain_tip: BlockNumber,
+    max_response_payload_bytes: usize,
+) -> Vec<u16> {
+    let mut prefixes = Vec::new();
+    let mut block_from = BlockNumber::GENESIS;
+    loop {
+        let note_tags = note_tags.to_vec();
+        let page = state
+            .read(move |view| {
+                view.select_note_sync_updates(
+                    &note_tags,
+                    block_from..=chain_tip,
+                    max_response_payload_bytes,
+                )
+            })
+            .await
+            .unwrap();
+
+        let note_ids: Vec<_> = page
+            .items
+            .into_iter()
+            .flat_map(|block| block.notes.into_iter().map(|note| note.note_id))
+            .take(NOTE_IDS_PER_NULLIFIERS_CHECK)
+            .collect();
+        if !note_ids.is_empty() {
+            let notes = state.read(move |view| view.select_notes_by_id(&note_ids)).await.unwrap();
+            prefixes.extend(notes.iter().filter_map(|note| {
+                let details = note.details.as_ref()?;
+                Some(Nullifier::from_details_and_metadata(details, &note.metadata).prefix())
+            }));
+        }
+
+        let Some(next) = page.next else {
+            break;
+        };
+        block_from = next;
+    }
+    prefixes
+}
+
 /// Sends a single `sync_nullifiers` request to the store and returns:
 /// - the elapsed time.
 /// - the response.
 async fn sync_nullifiers(
     state: &Arc<State>,
     nullifiers_prefixes: Vec<u16>,
-    chain_tip: u32,
+    chain_tip: BlockNumber,
 ) -> (Duration, usize) {
     let start = Instant::now();
     let page = state
         .read(move |view| {
-            view.select_nullifiers_by_prefix(
-                &nullifiers_prefixes,
-                BlockNumber::GENESIS..=BlockNumber::from(chain_tip),
-            )
+            view.select_nullifiers_by_prefix(&nullifiers_prefixes, BlockNumber::GENESIS..=chain_tip)
         })
         .await
         .unwrap();
