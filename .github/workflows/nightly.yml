@@ -61,7 +61,7 @@ jobs:
       - name: Install rust
         run: rustup toolchain install --no-self-update
       - name: Install cargo-hack
-        uses: taiki-e/install-action@v2.90.8
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-hack@0.6.45
       - name: Check all feature combinations
