@@ -1,16 +1,15 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use futures::{TryStream, stream};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_store::read::Page;
 use miden_node_store::{DatabaseError, State, StorageMapCursor, StorageMapValue};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::account::AccountId;
 
 use super::error_codes::SyncAccountStorageMapsV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
-use super::sync_stream::{self, SyncPage, SyncResponseStream};
+use super::sync_stream::{self, PageSource, SyncResponseStream};
 use super::{RpcService, database_error_to_status};
 
 type RequestInput = (AccountId, SyncRange);
@@ -70,41 +69,47 @@ impl proto::server::miden_node_v2_node_service::SyncAccountStorageMaps for RpcSe
                 .invalid_argument(format!("account {account_id} is not public")));
         }
 
-        sync_stream::start(
-            storage_map_pages(Arc::clone(&self.state), account_id, block_range),
-            STREAM_BUFFER_SIZE,
-            SEND_TIMEOUT,
-        )
-        .await
+        let source = StorageMapPageSource {
+            state: Arc::clone(&self.state),
+            account_id,
+            block_range,
+        };
+        sync_stream::start(source.into_pages(), STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
     }
 }
 
-/// Streams bounded pages of storage-map updates, opening a new read view for each continuation.
-fn storage_map_pages(
+/// Reads the public account's storage-map changes at the requested target.
+struct StorageMapPageSource {
     state: Arc<State>,
-    account: AccountId,
+    account_id: AccountId,
     block_range: SyncRange,
-) -> impl TryStream<Ok = SyncPage<StorageMapValue>, Error = tonic::Status> {
-    stream::try_unfold(Some((state, None::<StorageMapCursor>)), move |scan| async move {
-        let Some((state, cursor)) = scan else {
-            return Ok(None);
-        };
+}
 
-        // Even an empty delta must validate its target and retention horizon. Query one bounded
-        // target row to reuse the same snapshot validation, then discard it.
-        let range = block_range.database_range();
-        let is_first_page = cursor.is_none();
-        let blocks = range.clone().unwrap_or(block_range.target..=block_range.target);
-        let page_size = if range.is_some() {
-            DB_PAGE_SIZE
-        } else {
-            NonZeroUsize::MIN
-        };
+impl PageSource for StorageMapPageSource {
+    type Item = StorageMapValue;
+    type Cursor = StorageMapCursor;
 
-        let page = state
+    async fn fetch_page(
+        &self,
+        cursor: Option<Self::Cursor>,
+    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+        let account = self.account_id;
+        let range = self.block_range;
+        self.state
             .read(move |view| {
+                let Some(blocks) = range.database_range() else {
+                    // An empty delta still requires a committed target with retained history.
+                    view.snapshot().check_range_within_tip(&(range.target..=range.target))?;
+                    view.check_account_history_target(range.target)?;
+                    return Ok(Page { items: Vec::new(), next: None });
+                };
                 view.snapshot().check_range_within_tip(&blocks)?;
-                view.account_storage_map_updates_page(account, blocks, cursor.as_ref(), page_size)
+                view.account_storage_map_updates_page(
+                    account,
+                    blocks,
+                    cursor.as_ref(),
+                    DB_PAGE_SIZE,
+                )
             })
             .await
             .map_err(|err| match err {
@@ -113,16 +118,8 @@ fn storage_map_pages(
                     ErrorCode::HistoryUnavailable.invalid_argument(err)
                 },
                 _ => database_error_to_status(&err),
-            })?;
-
-        // A continuation cursor points to a value already found on the previous read.
-        if range.is_none() || (is_first_page && page.next.is_none() && page.items.is_empty()) {
-            return Ok(None);
-        }
-
-        let next = page.next.map(|cursor| (state, Some(cursor)));
-        Ok(Some((SyncPage::new(page.items)?, next)))
-    })
+            })
+    }
 }
 
 #[cfg(test)]
