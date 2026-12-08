@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use miden_protocol::Word;
+use miden_core::mast::{BasicBlockNodeBuilder, DenseMastForestBuilder};
+use miden_core::operations::Operation;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::block::code_tree::{CodePatch, CodeTree};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::testing::assembler::assemble_test_package;
+use miden_protocol::{Felt, Word};
 
 use crate::{CodeRegistry, CodeRegistryError};
 
@@ -188,4 +190,127 @@ fn zero_retention_serves_only_the_current_root() {
         registry.witnesses_at(BlockNumber::ONE, tree.root(), &[procedure]).unwrap(),
         [tree.open(&procedure)]
     );
+}
+
+#[tokio::test]
+async fn checkpoint_restores_a_forest_with_repeated_procedure_digests() {
+    let mut builder = DenseMastForestBuilder::new();
+    for error_code in [Felt::ONE, Felt::from_u32(2)] {
+        let root = builder
+            .push_node(BasicBlockNodeBuilder::new(vec![Operation::Assert(error_code)]))
+            .unwrap();
+        builder.mark_root(root);
+    }
+    let forest = Arc::new(builder.build().unwrap());
+    let digests: Vec<_> = forest.procedure_digests().collect();
+    assert_eq!(digests, [digests[0]; 2]);
+    let procedure = ProcedureRoot::from_raw(digests[0]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("code-registry.checkpoint");
+    let (writer, task) = crate::CheckpointWriter::spawn(path.clone());
+    writer
+        .publish(crate::RegistryCheckpoint { forest: Arc::clone(&forest) })
+        .unwrap();
+    drop(writer);
+    task.await.unwrap().unwrap();
+
+    let restored = CodeRegistry::from_checkpoint(&path, 0).unwrap().unwrap();
+    assert_eq!(restored.root(), CodeTree::with_entries([procedure]).unwrap().root());
+    assert_eq!(restored.resolve(&procedure).unwrap(), forest);
+}
+
+#[tokio::test]
+async fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint_file = dir.path().join("code-registry.checkpoint");
+    let mut registry = Arc::new(CodeRegistry::default());
+    let (writer, task) = crate::CheckpointWriter::spawn(checkpoint_file.clone());
+    let (first, patch) = procedure("push.1 drop");
+    let (second, addition) = procedure(&format!("call.{first}"));
+    let (third, later) = procedure("push.3 drop");
+    let first_root = CodeTree::with_entries([first]).unwrap().root();
+    let saved = CodeTree::with_entries([first, second]).unwrap();
+    let tip = CodeTree::with_entries([first, second, third]).unwrap().root();
+
+    registry.apply_patch(BlockNumber::ONE, &patch, first_root).unwrap();
+    let older = registry.checkpoint();
+    registry.apply_patch(2_u32.into(), &addition, saved.root()).unwrap();
+    let latest = registry.checkpoint();
+    assert!(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap().is_none());
+
+    writer.publish(older).unwrap();
+    tokio::task::yield_now().await;
+    writer.publish(latest).unwrap();
+    drop(writer);
+    task.await.unwrap().unwrap();
+
+    let mut restored =
+        Arc::new(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap().unwrap());
+    assert_eq!(restored.root(), saved.root());
+    assert_eq!(restored.resolve(&second), registry.resolve(&second));
+    assert_eq!(
+        restored.witnesses_at(2_u32.into(), saved.root(), &[first]).unwrap(),
+        [saved.open(&first)]
+    );
+    assert!(matches!(
+        restored.witnesses_at(2_u32.into(), first_root, &[first]),
+        Err(CodeRegistryError::UnknownRoot(_))
+    ));
+    let (writer, task) = crate::CheckpointWriter::spawn(checkpoint_file.clone());
+    restored.apply_patch(3_u32.into(), &later, tip).unwrap();
+    assert_eq!(
+        restored.witnesses_at(3_u32.into(), saved.root(), &[third]).unwrap(),
+        [saved.open(&third)]
+    );
+    writer.publish(restored.checkpoint()).unwrap();
+    drop(writer);
+    task.await.unwrap().unwrap();
+    assert_eq!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).unwrap().unwrap().root(), tip);
+}
+
+#[tokio::test]
+async fn checkpoint_writer_waits_for_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("code-registry.checkpoint");
+    let (writer, task) = crate::CheckpointWriter::spawn(file.clone());
+    drop(writer);
+    task.await.unwrap().unwrap();
+    assert!(CodeRegistry::from_checkpoint(&file, 0).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn checkpoint_io_errors_reach_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint_file = dir.path().join("code-registry.checkpoint");
+    fs_err::write(&checkpoint_file, b"truncated").unwrap();
+    assert!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).is_err());
+
+    let mut registry = Arc::new(CodeRegistry::default());
+    let (writer, task) = crate::CheckpointWriter::spawn(dir.path().join("missing/registry"));
+    let (procedure, patch) = procedure("push.1 drop");
+    let tip = CodeTree::with_entries([procedure]).unwrap().root();
+    registry.apply_patch(BlockNumber::ONE, &patch, tip).unwrap();
+    let checkpoint = registry.checkpoint();
+    writer.publish(checkpoint.clone()).unwrap();
+    assert_eq!(task.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(writer.publish(checkpoint).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+}
+
+#[tokio::test]
+async fn checkpoint_rejects_a_corrupt_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("code-registry.checkpoint");
+    let (writer, task) = crate::CheckpointWriter::spawn(path.clone());
+    writer.publish(CodeRegistry::default().checkpoint()).unwrap();
+    drop(writer);
+    task.await.unwrap().unwrap();
+
+    let mut bytes = fs_err::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs_err::write(&path, bytes).unwrap();
+
+    let err = CodeRegistry::from_checkpoint(&path, 0).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), "code registry checkpoint checksum mismatch");
 }
