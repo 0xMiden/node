@@ -75,58 +75,51 @@ service NodeService {
     // reconnect from the first height whose proof is still missing locally.
     rpc ProofSubscription(ProofSubscriptionRequest) returns (stream ProofSubscriptionResponse) {}
 
-    // Streams the final target asset for each public account vault key changed in the requested range.
+    // Streams the final value of every vault key that changed in the requested block range.
     //
-    // Use this endpoint to update a local vault after its authenticated account state changes.
-    // Repeated changes to a key produce one absolute target value. An absent asset marks deletion.
-    // Items are ordered by the block in which each vault key was last updated, earliest first.
-    // Multiple items can share a block. Keep the authenticated target fixed per request.
-    // Interrupted scans may resume at the incomplete block with the same or a newer authenticated
-    // target. Publish only after OK completion and final vault verification against authenticated
-    // account details at the completed target.
+    // Each key appears once, with its value at `to_block_inclusive`. Items are ordered by
+    // `last_updated_at`, lowest block number first. After the stream completes successfully,
+    // verify the reconstructed vault root against the authenticated account header at the
+    // target before saving the vault.
     rpc SyncAccountVault(SyncAccountVaultRequest) returns (stream SyncAccountVaultResponse) {}
 }
 
-// Changes after an exclusive lower bound, materialized at the target block.
-//
-// Vault and storage-map streams also accept a completed scan checkpoint as their lower bound.
-// Such a checkpoint does not represent synchronized account state at that block.
+// A block range with an exclusive start and an inclusive target.
 message SyncRange {
-    // Absence includes genesis. A present value excludes that block.
+    // Omit to include genesis.
     optional fixed32 from_block_exclusive = 1;
 
-    // Target block, inclusive. Zero or omission selects genesis.
+    // Zero or omission selects genesis.
     fixed32 to_block_inclusive = 2;
 }
 
-// Account vault synchronization request with squashed, server-streaming responses.
-//
-// Authenticate the target with SyncChainMmr. Clients may stage completed block prefixes and
-// replay an interrupted block at the same or a newer target on that chain. A scan checkpoint
-// is not an account state at that block; publish only after completion and commitment verification.
 message SyncAccountVaultRequest {
-    // Changes over (C, N], where C is the synchronized baseline or a completed scan checkpoint.
-    // After interruption in block B, use C = B - 1 to replay B; omit C for genesis. Keep N fixed
-    // during each request. N must remain within retained history; C may be older.
+    // Set `from_block_exclusive` to the block your local vault was last synced to.
+    // If the stream fails and the last item received was from block B, keep items from earlier blocks
+    // and replay B by setting `from_block_exclusive` to B - 1. Omit it if B is genesis.
+    // If the stream fails before the first item, reuse the original lower bound.
+    //
+    // Authenticate the target block with SyncChainMmr. To resume, use the same target or a
+    // later authenticated block on the same chain. The node must still retain account history
+    // at the target. The lower bound may precede that history window.
     SyncRange range = 1;
 
-    // Public account whose asset vault should be synchronized.
+    // Public account whose vault to sync.
     account.AccountId account_id = 2;
 }
 
-// One absolute vault value at the requested target.
+// The value of one vault key at the target block.
 //
-// The first item from a later block completes the preceding block's scan. Only OK termination
-// completes the final block and any empty suffix through the requested target.
+// An item with a higher `last_updated_at` confirms that all items from earlier blocks in the
+// range have arrived. Successful completion covers every block through `to_block_inclusive`.
+// A successful empty stream means no vault keys changed in the requested range.
 message SyncAccountVaultResponse {
-    // Vault key associated with the asset.
     primitives.Word vault_key = 1;
 
-    // Asset value related to the vault key.
-    // If not present, the asset was removed from the vault.
+    // Absent if the asset was removed from the vault.
     optional asset.Asset asset = 2;
 
-    // Block number at which the above asset was updated in the account vault.
+    // Block in which this key's value was last set or removed.
     fixed32 last_updated_at = 3;
 }
 
