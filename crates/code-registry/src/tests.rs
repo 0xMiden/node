@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
-use miden_protocol::Word;
+use miden_core::mast::{BasicBlockNodeBuilder, DenseMastForestBuilder};
+use miden_core::operations::Operation;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::block::code_tree::{CodePatch, CodeTree};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::testing::assembler::assemble_test_package;
+use miden_protocol::{Felt, Word};
 
 use crate::{CodeRegistry, CodeRegistryError};
 
@@ -188,6 +190,34 @@ fn zero_retention_serves_only_the_current_root() {
         registry.witnesses_at(BlockNumber::ONE, tree.root(), &[procedure]).unwrap(),
         [tree.open(&procedure)]
     );
+}
+
+#[tokio::test]
+async fn checkpoint_restores_a_forest_with_repeated_procedure_digests() {
+    let mut builder = DenseMastForestBuilder::new();
+    for error_code in [Felt::ONE, Felt::from_u32(2)] {
+        let root = builder
+            .push_node(BasicBlockNodeBuilder::new(vec![Operation::Assert(error_code)]))
+            .unwrap();
+        builder.mark_root(root);
+    }
+    let forest = Arc::new(builder.build().unwrap());
+    let digests: Vec<_> = forest.procedure_digests().collect();
+    assert_eq!(digests, [digests[0]; 2]);
+    let procedure = ProcedureRoot::from_raw(digests[0]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("code-registry.checkpoint");
+    let (writer, task) = crate::CheckpointWriter::spawn(path.clone());
+    writer
+        .publish(crate::RegistryCheckpoint { forest: Arc::clone(&forest) })
+        .unwrap();
+    drop(writer);
+    task.await.unwrap().unwrap();
+
+    let restored = CodeRegistry::from_checkpoint(&path, 0).unwrap().unwrap();
+    assert_eq!(restored.root(), CodeTree::with_entries([procedure]).unwrap().root());
+    assert_eq!(restored.resolve(&procedure).unwrap(), forest);
 }
 
 #[tokio::test]
