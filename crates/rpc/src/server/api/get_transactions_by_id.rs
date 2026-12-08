@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use futures::{TryStream, stream};
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_store::read::Page;
 use miden_node_store::{DatabaseError, State, TransactionRecord};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamTransactionIdLimit;
@@ -14,7 +14,7 @@ use super::stream_settings::{
     TRANSACTION_DB_PAGE_BYTES,
     TRANSACTION_STREAM_BUFFER_SIZE,
 };
-use super::sync_stream::{self, SyncPage, SyncResponseStream};
+use super::sync_stream::{self, PageSource, SyncResponseStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -63,28 +63,32 @@ impl proto::server::miden_node_v2_node_service::GetTransactionsById for RpcServi
             transaction.ids = super::trace_sample(&ids),
         );
 
-        sync_stream::start(
-            transaction_pages(Arc::clone(&self.state), target, ids),
-            TRANSACTION_STREAM_BUFFER_SIZE,
-            SEND_TIMEOUT,
-        )
-        .await
+        let source = TransactionLookupPageSource {
+            state: Arc::clone(&self.state),
+            target,
+            ids,
+        };
+        sync_stream::start(source.into_pages(), TRANSACTION_STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
     }
 }
 
-/// Streams bounded pages of transaction lookups, opening a new read view for each continuation.
-fn transaction_pages(
+struct TransactionLookupPageSource {
     state: Arc<State>,
     target: BlockNumber,
     ids: Vec<TransactionId>,
-) -> impl TryStream<Ok = SyncPage<TransactionRecord>, Error = tonic::Status> {
-    stream::try_unfold(Some((state, ids, None::<TransactionId>)), move |scan| async move {
-        let Some((state, ids, cursor)) = scan else {
-            return Ok(None);
-        };
-        let is_first_page = cursor.is_none();
-        let query_ids = ids.clone();
-        let page = state
+}
+
+impl PageSource for TransactionLookupPageSource {
+    type Item = TransactionRecord;
+    type Cursor = TransactionId;
+
+    async fn fetch_page(
+        &self,
+        cursor: Option<Self::Cursor>,
+    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+        let target = self.target;
+        let query_ids = self.ids.clone();
+        self.state
             .read(move |view| {
                 view.snapshot().check_range_within_tip(&(target..=target))?;
                 view.transactions_by_id_page(query_ids, target, cursor, TRANSACTION_DB_PAGE_BYTES)
@@ -93,11 +97,6 @@ fn transaction_pages(
             .map_err(|err| match err {
                 DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
                 _ => database_error_to_status(&err),
-            })?;
-        if is_first_page && page.next.is_none() && page.items.is_empty() {
-            return Ok(None);
-        }
-        let next = page.next.map(|cursor| (state, ids, Some(cursor)));
-        Ok(Some((SyncPage::new(page.items)?, next)))
-    })
+            })
+    }
 }
