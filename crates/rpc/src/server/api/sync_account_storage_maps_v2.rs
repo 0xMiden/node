@@ -9,7 +9,7 @@ use miden_protocol::account::AccountId;
 
 use super::error_codes::SyncAccountStorageMapsV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
-use super::sync_stream::{self, PageSource, SyncResponseStream};
+use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
 use super::{RpcService, database_error_to_status};
 
 type RequestInput = (AccountId, SyncRange);
@@ -74,7 +74,7 @@ impl proto::server::miden_node_v2_node_service::SyncAccountStorageMaps for RpcSe
             account_id,
             block_range,
         };
-        sync_stream::start(source.into_pages(), STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
+        SyncStream::new(source, STREAM_BUFFER_SIZE, SEND_TIMEOUT).start().await
     }
 }
 
