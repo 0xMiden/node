@@ -30,7 +30,7 @@ async fn nullifier_prefix_collection_includes_the_final_page() {
     }
 
     let prefixes = collect_nullifier_prefixes(&state, &[], chain_tip, 1).await;
-    assert!(prefixes.is_empty());
+    assert_eq!(prefixes, [] as [u16; 0]);
 
     drop(proof_writer);
     drop(state);
