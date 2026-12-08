@@ -20,7 +20,7 @@ use chain_state::ChainState;
 use clients::{RemoteTransactionProver, RpcClient};
 use miden_node_code_registry::CodeRegistry;
 use miden_node_store::genesis::GenesisBlock;
-use miden_node_tracing::{ErrorReport, error, warn};
+use miden_node_tracing::{ErrorReport, warn};
 use miden_node_utils::lru_cache::LruCache;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::account::AccountId;
@@ -531,24 +531,10 @@ impl NtxBuilderConfig {
             Box::pin(sync::reconnecting_blocks(rpc.clone(), block_from));
 
         let checkpoint_path = code_registry::checkpoint_path(&self.database_filepath);
-        let code_registry =
-            CodeRegistry::from_checkpoint(&checkpoint_path, CodeRegistry::DEFAULT_HISTORY_DEPTH)
-                .inspect_err(|err| {
-                    error!(
-                        err,
-                        "Failed to load code registry checkpoint, using an empty registry",
-                        path = checkpoint_path
-                    );
-                })
-                .unwrap_or_default();
-        // TODO: registry sync handled in a follow-up PR.
-        anyhow::ensure!(
-            code_registry.root() == header.code_tree_root(),
-            "loaded code root {} differs from committed code root {} at block {last_applied_block}",
-            code_registry.root(),
-            header.code_tree_root()
-        );
-        let chain = ChainState::new(header, mmr, protocol_config, Arc::new(code_registry));
+        let code_registry = CodeRegistry::restore(&checkpoint_path, &db.reader(), &header)
+            .await
+            .context("failed to restore the code registry")?;
+        let chain = ChainState::new(header, mmr, protocol_config, code_registry);
         let follower = sync::BlockFollower::new(
             block_stream,
             chain,

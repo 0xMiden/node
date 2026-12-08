@@ -1,9 +1,8 @@
 //! Runs benchmarks.
 //!
-//! Each subcommand's body lives in its own module (`create_proofs`, `submit`).
-//! `main.rs` is just the clap CLI + dispatch + a few shared utilities both
-//! orchestrators need (RPC client setup with genesis metadata and the proofs-bundle directory).
+//! Each subcommand's implementation lives in its own module.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -21,6 +20,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublic
 use url::Url;
 
 mod artifacts;
+mod code_registry;
 mod create_proofs;
 mod inclusion;
 mod prover;
@@ -45,6 +45,18 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Measures code registry updates and startup replay from a populated SQLite database.
+    CodeRegistry {
+        /// Number of non-empty block code patches to persist.
+        #[arg(long, default_value = "256")]
+        patches: NonZeroU32,
+        /// Number of new procedures in each patch.
+        #[arg(long, default_value = "16", value_parser = clap::value_parser!(u32).range(1..=512))]
+        procedures_per_patch: u32,
+        /// Number of push and drop pairs in each synthetic procedure.
+        #[arg(long, default_value = "64")]
+        procedure_size: NonZeroU32,
+    },
     CreateProofs {
         #[command(flatten)]
         grpc: miden_node_utils::clap::GrpcMessageSizeOptions,
@@ -109,6 +121,14 @@ async fn main() -> Result<()> {
 impl Cli {
     async fn run(self) -> Result<()> {
         match self.command {
+            Command::CodeRegistry {
+                patches,
+                procedures_per_patch,
+                procedure_size,
+            } => {
+                code_registry::run(patches.get(), procedures_per_patch, procedure_size.get())
+                    .await?;
+            },
             Command::CreateProofs {
                 grpc,
                 rpc_url,
