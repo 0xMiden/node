@@ -87,7 +87,7 @@ service NodeService {
     rpc SyncAccountVault(SyncAccountVaultRequest) returns (stream SyncAccountVaultResponse) {}
 }
 
-// Changes after an exclusive lower bound, materialized at an explicit target.
+// Changes after an exclusive lower bound, materialized at the target block.
 //
 // Vault and storage-map streams also accept a completed scan checkpoint as their lower bound.
 // Such a checkpoint does not represent synchronized account state at that block.
@@ -95,8 +95,8 @@ message SyncRange {
     // Absence includes genesis. A present value excludes that block.
     optional fixed32 from_block_exclusive = 1;
 
-    // Required by validation. Zero selects genesis.
-    optional fixed32 to_block_inclusive = 2;
+    // Target block, inclusive. Zero or omission selects genesis.
+    fixed32 to_block_inclusive = 2;
 }
 
 // Account vault synchronization request with squashed, server-streaming responses.

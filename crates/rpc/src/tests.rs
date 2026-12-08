@@ -3083,7 +3083,7 @@ async fn sync_endpoints_reject_block_to_beyond_chain_tip() {
             account_id: account_id(),
             range: Some(v2::SyncRange {
                 from_block_exclusive: None,
-                to_block_inclusive: Some(1),
+                to_block_inclusive: 1,
             }),
         })
         .await
@@ -3291,7 +3291,7 @@ async fn v2_sync_account_vault_validates_requests_and_completes_empty_stream() {
             account_id: Some(private_account.into()),
             range: Some(v2::SyncRange {
                 from_block_exclusive: None,
-                to_block_inclusive: Some(0),
+                to_block_inclusive: 0,
             }),
         })
         .await
@@ -3303,7 +3303,7 @@ async fn v2_sync_account_vault_validates_requests_and_completes_empty_stream() {
             account_id: Some(public_account.into()),
             range: Some(v2::SyncRange {
                 from_block_exclusive: None,
-                to_block_inclusive: Some(0),
+                to_block_inclusive: 0,
             }),
         })
         .await
@@ -3333,7 +3333,7 @@ async fn v2_sync_account_vault_streams_squashed_updates() {
             account_id: Some(account_id.into()),
             range: Some(v2::SyncRange {
                 from_block_exclusive: None,
-                to_block_inclusive: Some(0),
+                to_block_inclusive: 0,
             }),
         })
         .await
@@ -3378,7 +3378,7 @@ async fn v2_sync_account_vault_streams_every_key_across_database_pages() {
             account_id: Some(account_id.into()),
             range: Some(v2::SyncRange {
                 from_block_exclusive: None,
-                to_block_inclusive: Some(0),
+                to_block_inclusive: 0,
             }),
         })
         .await
@@ -3431,7 +3431,7 @@ async fn v2_sync_account_vault_accepts_bootstrap_and_empty_delta_ranges() {
                 account_id: Some(account_id.into()),
                 range: Some(v2::SyncRange {
                     from_block_exclusive: from,
-                    to_block_inclusive: Some(0),
+                    to_block_inclusive: 0,
                 }),
             })
             .await
@@ -3450,13 +3450,11 @@ async fn v2_sync_account_vault_accepts_bootstrap_and_empty_delta_ranges() {
 async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets() {
     let (mut client, _, _store, _guard) = start_rpc_v2().await;
     let account_id = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
-    for (from, target, expected_detail) in
-        [(Some(1), Some(0), 2), (Some(1), Some(1), 3), (None, None, 2)]
-    {
+    for (from, target, expected_detail) in [(1, 0, 2), (1, 1, 3)] {
         let request = v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
             range: Some(v2::SyncRange {
-                from_block_exclusive: from,
+                from_block_exclusive: Some(from),
                 to_block_inclusive: target,
             }),
         };
@@ -3548,7 +3546,7 @@ async fn v2_sync_account_vault_accepts_many_concurrent_streams() {
         account_id: Some(account_id.into()),
         range: Some(v2::SyncRange {
             from_block_exclusive: None,
-            to_block_inclusive: Some(0),
+            to_block_inclusive: 0,
         }),
     };
     let mut expected: Vec<_> =
