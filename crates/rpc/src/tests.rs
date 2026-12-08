@@ -3081,7 +3081,7 @@ async fn sync_endpoints_reject_block_to_beyond_chain_tip() {
         .await
         .sync_account_vault(v2::SyncAccountVaultRequest {
             account_id: account_id(),
-            range: Some(v2::StateDeltaRange {
+            range: Some(v2::SyncRange {
                 from_block_exclusive: None,
                 to_block_inclusive: Some(1),
             }),
@@ -3289,7 +3289,7 @@ async fn v2_sync_account_vault_validates_requests_and_completes_empty_stream() {
     let status = rpc_client
         .sync_account_vault(v2::SyncAccountVaultRequest {
             account_id: Some(private_account.into()),
-            range: Some(v2::StateDeltaRange {
+            range: Some(v2::SyncRange {
                 from_block_exclusive: None,
                 to_block_inclusive: Some(0),
             }),
@@ -3301,7 +3301,7 @@ async fn v2_sync_account_vault_validates_requests_and_completes_empty_stream() {
     let mut stream = rpc_client
         .sync_account_vault(v2::SyncAccountVaultRequest {
             account_id: Some(public_account.into()),
-            range: Some(v2::StateDeltaRange {
+            range: Some(v2::SyncRange {
                 from_block_exclusive: None,
                 to_block_inclusive: Some(0),
             }),
@@ -3331,7 +3331,7 @@ async fn v2_sync_account_vault_streams_squashed_updates() {
     let mut stream = rpc_client
         .sync_account_vault(v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
-            range: Some(v2::StateDeltaRange {
+            range: Some(v2::SyncRange {
                 from_block_exclusive: None,
                 to_block_inclusive: Some(0),
             }),
@@ -3376,7 +3376,7 @@ async fn v2_sync_account_vault_streams_every_key_across_database_pages() {
     let mut stream = rpc_client
         .sync_account_vault(v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
-            range: Some(v2::StateDeltaRange {
+            range: Some(v2::SyncRange {
                 from_block_exclusive: None,
                 to_block_inclusive: Some(0),
             }),
@@ -3429,7 +3429,7 @@ async fn v2_sync_account_vault_accepts_bootstrap_and_empty_delta_ranges() {
         let mut stream = client
             .sync_account_vault(v2::SyncAccountVaultRequest {
                 account_id: Some(account_id.into()),
-                range: Some(v2::StateDeltaRange {
+                range: Some(v2::SyncRange {
                     from_block_exclusive: from,
                     to_block_inclusive: Some(0),
                 }),
@@ -3455,7 +3455,7 @@ async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets()
     {
         let request = v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
-            range: Some(v2::StateDeltaRange {
+            range: Some(v2::SyncRange {
                 from_block_exclusive: from,
                 to_block_inclusive: target,
             }),
@@ -3546,7 +3546,7 @@ async fn v2_sync_account_vault_accepts_many_concurrent_streams() {
     );
     let request = v2::SyncAccountVaultRequest {
         account_id: Some(account_id.into()),
-        range: Some(v2::StateDeltaRange {
+        range: Some(v2::SyncRange {
             from_block_exclusive: None,
             to_block_inclusive: Some(0),
         }),

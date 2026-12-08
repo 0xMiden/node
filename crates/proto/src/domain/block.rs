@@ -123,7 +123,7 @@ impl From<RangeInclusive<BlockNumber>> for SyncRange {
     }
 }
 
-impl Verify for proto::miden::node::v2::DecodedStateDeltaRange {
+impl Verify for proto::miden::node::v2::DecodedSyncRange {
     type Verified = SyncRange;
     type Error = InvalidSyncRange;
 
@@ -182,7 +182,7 @@ mod tests {
 
     fn delta_range(from: Option<u32>, target: Option<u32>) -> Result<SyncRange, InvalidSyncRange> {
         use crate::DecodeMessage;
-        proto::miden::node::v2::StateDeltaRange {
+        proto::miden::node::v2::SyncRange {
             from_block_exclusive: from,
             to_block_inclusive: target,
         }

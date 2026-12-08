@@ -91,7 +91,7 @@ service NodeService {
 //
 // Vault and storage-map streams also accept a completed scan checkpoint as their lower bound.
 // Such a checkpoint does not represent synchronized account state at that block.
-message StateDeltaRange {
+message SyncRange {
     // Absence includes genesis. A present value excludes that block.
     optional fixed32 from_block_exclusive = 1;
 
@@ -108,7 +108,7 @@ message SyncAccountVaultRequest {
     // Changes over (C, N], where C is the synchronized baseline or a completed scan checkpoint.
     // After interruption in block B, use C = B - 1 to replay B; omit C for genesis. Keep N fixed
     // during each request. N must remain within retained history; C may be older.
-    StateDeltaRange range = 1;
+    SyncRange range = 1;
 
     // Public account whose asset vault should be synchronized.
     account.AccountId account_id = 2;
