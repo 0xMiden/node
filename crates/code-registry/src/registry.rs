@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,7 +50,11 @@ impl CodeRegistry {
         let Some(forest) = RegistryCheckpoint::read_forest(path)? else {
             return Ok(None);
         };
-        let tree = CodeTree::with_entries(forest.procedure_digests().map(ProcedureRoot::from_raw))
+        // Distinct forest roots can share a digest when assertion error codes differ.
+        // FIXME: Remove this deduplication once the pinned VM includes the fix for
+        // https://github.com/0xMiden/miden-vm/issues/4271.
+        let roots: BTreeSet<_> = forest.procedure_digests().map(ProcedureRoot::from_raw).collect();
+        let tree = CodeTree::with_entries(roots)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
         Ok(Some(Self {
             tree,
