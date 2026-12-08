@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
-use futures::{TryStream, stream};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_store::read::Page;
 use miden_node_store::{DatabaseError, NullifierCursor, NullifierInfo, State};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamNullifierPrefixLimit;
 
 use super::error_codes::SyncNullifiersV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
-use super::sync_stream::{self, SyncPage, SyncResponseStream};
+use super::sync_stream::{self, PageSource, SyncResponseStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -70,30 +70,33 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
             nullifier.prefixes = super::trace_sample(&ids) #[nonstandard],
         );
 
-        sync_stream::start(
-            nullifier_pages(Arc::clone(&self.state), target, ids),
-            STREAM_BUFFER_SIZE,
-            SEND_TIMEOUT,
-        )
-        .await
+        let source = NullifierPageSource {
+            state: Arc::clone(&self.state),
+            block_range: target,
+            prefixes: ids,
+        };
+        sync_stream::start(source.into_pages(), STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
     }
 }
 
-/// Streams bounded pages of nullifiers, opening a new read view for each continuation.
-fn nullifier_pages(
+struct NullifierPageSource {
     state: Arc<State>,
     block_range: SyncRange,
     prefixes: Vec<u16>,
-) -> impl TryStream<Ok = SyncPage<NullifierInfo>, Error = tonic::Status> {
-    stream::try_unfold(Some((state, prefixes, None::<NullifierCursor>)), move |scan| async move {
-        let Some((state, prefixes, cursor)) = scan else {
-            return Ok(None);
-        };
-        let is_first_page = cursor.is_none();
-        let range = block_range.database_range();
-        let target = block_range.target;
-        let query_prefixes = if range.is_some() { prefixes.clone() } else { vec![] };
-        let page = state
+}
+
+impl PageSource for NullifierPageSource {
+    type Item = NullifierInfo;
+    type Cursor = NullifierCursor;
+
+    async fn fetch_page(
+        &self,
+        cursor: Option<Self::Cursor>,
+    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+        let range = self.block_range.database_range();
+        let target = self.block_range.target;
+        let query_prefixes = if range.is_some() { self.prefixes.clone() } else { vec![] };
+        self.state
             .read(move |view| {
                 let range = range.unwrap_or(target..=target);
                 view.snapshot().check_range_within_tip(&range)?;
@@ -103,11 +106,6 @@ fn nullifier_pages(
             .map_err(|err| match err {
                 DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
                 _ => database_error_to_status(&err),
-            })?;
-        if is_first_page && page.next.is_none() && page.items.is_empty() {
-            return Ok(None);
-        }
-        let next = page.next.map(|cursor| (state, prefixes, Some(cursor)));
-        Ok(Some((SyncPage::new(page.items)?, next)))
-    })
+            })
+    }
 }
