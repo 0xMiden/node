@@ -17,13 +17,6 @@ pub struct NullifierCursor {
     pub(crate) block: BlockNumber,
     pub(crate) nullifier: Nullifier,
 }
-/// A bounded page of prefix-matching nullifier events.
-pub struct NullifierUpdatesPage {
-    pub records: Vec<NullifierInfo>,
-    /// First omitted item, or `None` when the range is complete.
-    pub next_cursor: Option<NullifierCursor>,
-}
-
 /// Prefix-matching nullifier events in block-and-nullifier order.
 pub(crate) fn nullifier_updates_page(
     tx: &ReadTx<'_>,
@@ -31,7 +24,7 @@ pub(crate) fn nullifier_updates_page(
     range: RangeInclusive<BlockNumber>,
     cursor: Option<NullifierCursor>,
     page_size: NonZeroUsize,
-) -> Result<NullifierUpdatesPage, DatabaseError> {
+) -> Result<Page<NullifierInfo, NullifierCursor>, DatabaseError> {
     QueryParamNullifierPrefixLimit::check(prefixes.len())?;
     if range.is_empty() {
         return Err(DatabaseError::InvalidBlockRange { from: *range.start(), to: *range.end() });
@@ -52,12 +45,8 @@ pub(crate) fn nullifier_updates_page(
             })
         },
     )?;
-    let page = Page::from_overflow(rows, page_size, |row| NullifierCursor {
+    Ok(Page::from_overflow(rows, page_size, |row| NullifierCursor {
         block: row.block_num,
         nullifier: row.nullifier,
-    });
-    Ok(NullifierUpdatesPage {
-        records: page.items,
-        next_cursor: page.next,
-    })
+    }))
 }

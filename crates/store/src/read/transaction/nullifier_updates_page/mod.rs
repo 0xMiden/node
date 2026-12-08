@@ -4,8 +4,8 @@ use std::ops::RangeInclusive;
 use miden_protocol::block::BlockNumber;
 
 use super::ReadTransaction;
-use crate::db::NullifierUpdatesPage;
-use crate::{DatabaseError, NullifierCursor};
+use crate::read::Page;
+use crate::{DatabaseError, NullifierCursor, NullifierInfo};
 
 impl ReadTransaction<'_> {
     /// Reads one bounded page of sync nullifiers results at the requested target.
@@ -15,7 +15,7 @@ impl ReadTransaction<'_> {
         range: RangeInclusive<BlockNumber>,
         cursor: Option<NullifierCursor>,
         limit: NonZeroUsize,
-    ) -> Result<NullifierUpdatesPage, DatabaseError> {
+    ) -> Result<Page<NullifierInfo, NullifierCursor>, DatabaseError> {
         crate::db::queries::nullifier_updates_page(self.inner, prefixes, range, cursor, limit)
     }
 }

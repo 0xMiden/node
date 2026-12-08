@@ -5225,11 +5225,11 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
                 .unwrap();
             if let Some(start) = start {
                 assert_eq!(
-                    (page.records[0].block_num, page.records[0].nullifier),
+                    (page.items[0].block_num, page.items[0].nullifier),
                     (start.block, start.nullifier)
                 );
             }
-            for row in page.records {
+            for row in page.items {
                 assert_eq!(row.block_num, BlockNumber::from(1));
                 assert!(found.insert(row.nullifier));
                 ordered.push(row.nullifier);
@@ -5237,7 +5237,7 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
             if cursor.is_none() && page_size.get() == 1 {
                 insert_nullifiers_for_block(db, &[num_to_nullifier((1 << 48) + 99)], 2.into())
                     .unwrap();
-                let earlier_cursor = page.next_cursor;
+                let earlier_cursor = page.next;
                 let later = db
                     .read(move |tx| {
                         queries::nullifier_updates_page(
@@ -5249,12 +5249,12 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
                         )
                     })
                     .unwrap();
-                assert_eq!(later.records.len(), 1);
-                assert_eq!(later.records[0].block_num, BlockNumber::from(2));
-                assert_eq!(later.records[0].nullifier, num_to_nullifier((1 << 48) + 99));
-                assert!(later.next_cursor.is_none());
+                assert_eq!(later.items.len(), 1);
+                assert_eq!(later.items[0].block_num, BlockNumber::from(2));
+                assert_eq!(later.items[0].nullifier, num_to_nullifier((1 << 48) + 99));
+                assert!(later.next.is_none());
             }
-            cursor = page.next_cursor;
+            cursor = page.next;
             if cursor.is_none() {
                 break;
             }
@@ -5277,8 +5277,8 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
                 )
             })
             .unwrap();
-        assert_eq!(page.records, [] as [NullifierInfo; 0]);
-        assert!(page.next_cursor.is_none());
+        assert_eq!(page.items, [] as [NullifierInfo; 0]);
+        assert!(page.next.is_none());
     }
 }
 
