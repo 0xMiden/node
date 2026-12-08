@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use futures::{TryStream, stream};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_store::read::Page;
 use miden_node_store::{NoteSyncCursor, NoteSyncError, State};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamNoteTagLimit;
+use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2::sync_notes_response::Item;
 use proto::miden::node::v2::{NoteBlockStart, SyncNotesResponse};
 use tonic::Status;
@@ -13,7 +14,7 @@ use tonic::Status;
 use super::error_codes::{SyncNotesV2ErrorCode as ErrorCode, internal_error};
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
 use super::sync_notes::note_sync_record_to_proto;
-use super::sync_stream::{self, SyncPage, SyncResponseStream};
+use super::sync_stream::{self, PageSource, SyncResponseStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -55,30 +56,41 @@ impl proto::server::miden_node_v2_node_service::SyncNotes for RpcService {
             note.tags = super::trace_sample(&tags),
         );
 
-        sync_stream::start(
-            note_pages(Arc::clone(&self.state), range, tags),
-            STREAM_BUFFER_SIZE,
-            SEND_TIMEOUT,
-        )
-        .await
+        let source = NotePageSource {
+            state: Arc::clone(&self.state),
+            block_range: range,
+            tags,
+        };
+        sync_stream::start(source.into_pages(), STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
     }
 }
 
-/// Streams bounded pages of notes, opening a new read view for each continuation.
-fn note_pages(
+/// Resumes the store scan and suppresses repeated block frames when a page splits a block.
+struct NotePageCursor {
+    position: NoteSyncCursor,
+    last_block: Option<BlockNumber>,
+}
+
+struct NotePageSource {
     state: Arc<State>,
     block_range: SyncRange,
     tags: Vec<u32>,
-) -> impl TryStream<Ok = SyncPage<SyncNotesResponse>, Error = tonic::Status> {
-    stream::try_unfold(Some((state, tags, None::<NoteSyncCursor>, None)), move |scan| async move {
-        let Some((state, tags, cursor, mut last_block)) = scan else {
-            return Ok(None);
-        };
-        let is_first_page = cursor.is_none();
-        let range = block_range.database_range();
-        let target = block_range.target;
-        let query_tags = if range.is_some() { tags.clone() } else { vec![] };
-        let (frames, next_cursor, last_block) = state
+}
+
+impl PageSource for NotePageSource {
+    type Item = SyncNotesResponse;
+    type Cursor = NotePageCursor;
+
+    async fn fetch_page(
+        &self,
+        cursor: Option<Self::Cursor>,
+    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+        let (cursor, mut last_block) =
+            cursor.map_or((None, None), |cursor| (Some(cursor.position), cursor.last_block));
+        let range = self.block_range.database_range();
+        let target = self.block_range.target;
+        let query_tags = if range.is_some() { self.tags.clone() } else { vec![] };
+        self.state
             .read(move |view| {
                 let blocks = range.unwrap_or(target..=target);
                 view.snapshot().check_range_within_tip(&blocks)?;
@@ -107,16 +119,14 @@ fn note_pages(
                         item: Some(Item::Note(note_sync_record_to_proto(note).into())),
                     });
                 }
-                Ok::<_, NoteSyncError>((frames, page.next, last_block))
+                Ok::<_, NoteSyncError>(Page {
+                    items: frames,
+                    next: page.next.map(|position| NotePageCursor { position, last_block }),
+                })
             })
             .await
-            .map_err(note_stream_error_to_status)?;
-        if is_first_page && next_cursor.is_none() && frames.is_empty() {
-            return Ok(None);
-        }
-        let next = next_cursor.map(|cursor| (state, tags, Some(cursor), last_block));
-        Ok(Some((SyncPage::new(frames)?, next)))
-    })
+            .map_err(note_stream_error_to_status)
+    }
 }
 
 /// Maps a note page failure to the status the client receives.
