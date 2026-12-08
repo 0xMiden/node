@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use futures::{StreamExt, TryStream, TryStreamExt, stream};
+use miden_node_store::read::Page;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio_stream::wrappers::ReceiverStream;
@@ -9,6 +10,34 @@ use tracing::Instrument;
 
 #[cfg(test)]
 mod tests;
+
+/// Loads bounded pages using the cursor returned by the preceding read.
+pub(super) trait PageSource: Sized + Send + Sync + 'static {
+    type Item: Send + 'static;
+    type Cursor: Send + 'static;
+
+    fn fetch_page(
+        &self,
+        cursor: Option<Self::Cursor>,
+    ) -> impl Future<Output = tonic::Result<Page<Self::Item, Self::Cursor>>> + Send;
+
+    /// An empty first page with no cursor completes the scan. A continuation cursor promises
+    /// another item.
+    fn into_pages(self) -> impl TryStream<Ok = SyncPage<Self::Item>, Error = Status> + Send {
+        stream::try_unfold(Some((self, None)), |scan| async move {
+            let Some((source, cursor)) = scan else {
+                return Ok(None);
+            };
+            let first_page = cursor.is_none();
+            let Page { items, next } = source.fetch_page(cursor).await?;
+            if first_page && items.is_empty() && next.is_none() {
+                return Ok(None);
+            }
+            let continuation = next.map(|cursor| (source, Some(cursor)));
+            Ok(Some((SyncPage::new(items)?, continuation)))
+        })
+    }
+}
 
 /// A nonempty page of synchronization items.
 pub(super) struct SyncPage<T>(Vec<T>);

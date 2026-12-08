@@ -2,15 +2,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
+use miden_node_store::read::Page;
 use tonic::{Code, Status};
 
-use super::{SyncPage, start};
+use super::{PageSource, SyncPage, start};
+
+struct TestPages<const N: usize>([tonic::Result<Vec<u32>>; N]);
+
+impl<const N: usize> PageSource for TestPages<N> {
+    type Item = u32;
+    type Cursor = usize;
+
+    fn fetch_page(
+        &self,
+        cursor: Option<usize>,
+    ) -> impl Future<Output = tonic::Result<Page<u32, usize>>> {
+        let index = cursor.unwrap_or(0);
+        let items = self.0.get(index).cloned().unwrap_or_else(|| Ok(Vec::new()));
+        std::future::ready(items.map(|items| Page {
+            items,
+            next: (index + 1 < N).then_some(index + 1),
+        }))
+    }
+}
 
 fn pages<const N: usize>(
     values: [tonic::Result<Vec<u32>>; N],
 ) -> impl futures::Stream<Item = tonic::Result<SyncPage<u32>>> {
-    stream::iter(values).map(|items| items.and_then(SyncPage::new))
+    TestPages(values).into_pages().into_stream()
 }
 
 /// An empty result must complete successfully with no records.
