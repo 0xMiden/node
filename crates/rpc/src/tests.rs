@@ -44,6 +44,7 @@ use miden_node_utils::limiter::{
     QueryParamNoteIdLimit,
     QueryParamNoteTagLimit,
     QueryParamNullifierPrefixLimit,
+    QueryParamProcedureRootLimit,
     QueryParamStorageMapKeyTotalLimit,
     QueryParamStorageMapSlotLimit,
     QueryParamVaultAssetLimit,
@@ -361,6 +362,40 @@ fn build_test_proven_tx_with_fee(
         CodePatch::default(),
     )
     .unwrap()
+}
+
+#[test]
+fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
+    use std::fmt::Write;
+
+    use miden_node_proto::generated::server::miden_node_v1_node_service::SubmitProvenTxBatch;
+    use miden_protocol::testing::assembler::assemble_test_package;
+
+    let (account, account_patch) = build_test_account([0; 32]);
+    let transaction = build_test_proven_tx_with_fee(&account, &account_patch, Word::empty(), None);
+    let mut transaction = proto::transaction::ProvenTransaction::from(&transaction);
+
+    let mut source = String::from("pub proc entry\n");
+    for value in 1..=5_000 {
+        writeln!(source, "push.{value} drop").unwrap();
+    }
+    source.push_str("end");
+    let package = assemble_test_package("oversized-patch", "test::oversized_patch", &source);
+    let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
+    transaction.code_patch = Some((&patch).into());
+
+    let request = proto::miden::node::v1::SubmitProvenTxBatchRequest {
+        submission: Some(proto::submission::TransactionBatch {
+            proposed_batch: Some(proto::transaction::ProposedBatch {
+                transactions: vec![transaction],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let error = <RpcService as SubmitProvenTxBatch>::decode(request).unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(error.message().contains("exceeding the 32768 byte limit"));
 }
 
 fn fee_output_note(sender: AccountId, asset: FungibleAsset) -> OutputNote {
@@ -3354,11 +3389,15 @@ async fn v2_service_parity() {
     );
     assert_eq!(
         limits.endpoints.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from(["GetNotesById",]),
+        BTreeSet::from(["GetCodeWitnesses", "GetNotesById"]),
     );
     assert_eq!(
         limits.endpoints["GetNotesById"].parameters,
         previous.endpoints["GetNotesById"].parameters
+    );
+    assert_eq!(
+        limits.endpoints["GetCodeWitnesses"].parameters[QueryParamProcedureRootLimit::PARAM_NAME],
+        QueryParamProcedureRootLimit::LIMIT as u32
     );
     let mut blocks = client
         .block_subscription(v2::BlockSubscriptionRequest { block_from: 0 })
@@ -3366,6 +3405,35 @@ async fn v2_service_parity() {
         .unwrap()
         .into_inner();
     assert!(blocks.message().await.unwrap().unwrap().block.is_some());
+}
+
+#[tokio::test]
+async fn code_witnesses_prove_absence_at_the_requested_root() {
+    let (mut client, _, store, _guard) = start_rpc_v2().await;
+    let root = store.block_header(Some(BlockNumber::GENESIS)).await.code_tree_root();
+    let keys = [Word::from([1, 2, 3, 4u32]), Word::from([5, 6, 7, 8u32])];
+    let request = v2::GetCodeWitnessesRequest {
+        code_tree_root: Some(root.as_word().into()),
+        procedure_roots: keys.map(Into::into).into(),
+    };
+    let response = client.get_code_witnesses(request.clone()).await.unwrap().into_inner();
+    assert_eq!(response.openings.len(), keys.len());
+    for (opening, key) in response.openings.into_iter().zip(keys) {
+        let proof = opening.decode_fields().unwrap().verify().unwrap();
+        proof.verify_unset(&key, &root.as_word()).unwrap();
+    }
+
+    let unknown = v2::GetCodeWitnessesRequest {
+        code_tree_root: Some(Word::from([42u32; 4]).into()),
+        ..request.clone()
+    };
+    assert_eq!(client.get_code_witnesses(unknown).await.unwrap_err().code(), Code::NotFound);
+
+    let oversized = v2::GetCodeWitnessesRequest {
+        procedure_roots: vec![keys[0].into(); QueryParamProcedureRootLimit::LIMIT + 1],
+        ..request
+    };
+    assert_eq!(client.get_code_witnesses(oversized).await.unwrap_err().code(), Code::OutOfRange);
 }
 
 #[tokio::test(flavor = "multi_thread")]

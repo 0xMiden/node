@@ -80,8 +80,7 @@ impl BlockFollower {
         let block_num = block.header().block_num();
         let next_chain =
             self.chain.next_chain_tip(&block, protocol_config, self.max_block_count)?;
-        // TODO(#2999): Use block.code_patch() when the protocol exposes it and the registry can
-        // grow without rebuilding the full forest.
+        // TODO(#2999): Use block.code_patch() when the protocol exposes it.
         let code_patch = CodePatch::default();
         let effects = CommittedBlockEffects::from_signed_block(&block);
         // Nothing is old enough to prune while the chain is shorter than the retention window.

@@ -12,7 +12,7 @@ use miden_protocol::utils::serde::{Deserializable, Serializable};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-/// A merged executable forest queued for persistence.
+/// A shared reference to the executable forest that can be saved as a checkpoint.
 ///
 /// The file stores the protobuf payload followed by its little-endian CRC32C.
 #[derive(Clone, Debug)]
@@ -77,8 +77,9 @@ impl CheckpointWriter {
     /// Starts a task that waits for a published checkpoint and atomically replaces the file in
     /// an existing directory.
     ///
-    /// Run one writer per path. Drop the writer and await the task to flush the latest published
-    /// checkpoint. A write error terminates the task and is returned through its handle.
+    /// The task coalesces pending updates while a save is in progress. Use one writer per path.
+    /// Dropping the writer and awaiting the task flushes the most recent update. A write error
+    /// terminates the task and is returned through its handle.
     pub fn spawn(path: PathBuf) -> (Self, JoinHandle<io::Result<()>>) {
         let (updates, mut receiver) = watch::channel(RegistryCheckpoint { forest: Arc::default() });
         let task = tokio::spawn(async move {
