@@ -11,7 +11,7 @@ use miden_protocol::block::BlockNumber;
 
 use crate::db::pagination::{Page, key_cursor};
 use crate::db::queries::check_account_history_target;
-use crate::db::{AccountVaultCursor, AccountVaultValue, AccountVaultValuesPage};
+use crate::db::{AccountVaultCursor, AccountVaultValue};
 use crate::errors::DatabaseError;
 
 /// Target-state vault updates in block-and-key order, including continuations within a block.
@@ -24,7 +24,7 @@ pub fn account_vault_updates_page(
     range: RangeInclusive<BlockNumber>,
     cursor: Option<&AccountVaultCursor>,
     page_size: NonZeroUsize,
-) -> Result<AccountVaultValuesPage, DatabaseError> {
+) -> Result<Page<AccountVaultValue, AccountVaultCursor>, DatabaseError> {
     if !account.is_public() {
         return Err(DatabaseError::AccountNotPublic(account));
     }
@@ -53,12 +53,8 @@ pub fn account_vault_updates_page(
             })
         })
         .collect::<Result<Vec<_>, DatabaseError>>()?;
-    let page = Page::from_overflow(values, page_size, |value| AccountVaultCursor {
+    Ok(Page::from_overflow(values, page_size, |value| AccountVaultCursor {
         block_num: value.block_num,
         vault_key: value.vault_key,
-    });
-    Ok(AccountVaultValuesPage {
-        values: page.items,
-        next_cursor: page.next,
-    })
+    }))
 }

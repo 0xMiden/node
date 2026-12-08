@@ -5,7 +5,8 @@ use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 
 use super::ReadTransaction;
-use crate::{AccountVaultCursor, AccountVaultValuesPage, DatabaseError};
+use crate::read::Page;
+use crate::{AccountVaultCursor, AccountVaultValue, DatabaseError};
 
 impl ReadTransaction<'_> {
     /// Reads a bounded page of squashed account vault updates.
@@ -15,7 +16,7 @@ impl ReadTransaction<'_> {
         range: RangeInclusive<BlockNumber>,
         cursor: Option<&AccountVaultCursor>,
         page_size: NonZeroUsize,
-    ) -> Result<AccountVaultValuesPage, DatabaseError> {
+    ) -> Result<Page<AccountVaultValue, AccountVaultCursor>, DatabaseError> {
         crate::db::queries::account_vault_updates_page(
             self.inner, account, range, cursor, page_size,
         )

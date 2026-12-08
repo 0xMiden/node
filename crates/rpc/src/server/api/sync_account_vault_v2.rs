@@ -129,12 +129,12 @@ impl Paginator for VaultPaginator {
             self.done = true;
             return Ok(None);
         }
-        self.done = page.next_cursor.is_none();
-        self.cursor = page.next_cursor;
+        self.done = page.next.is_none();
+        self.cursor = page.next;
         // A continuation cursor points to a value already found on the previous read.
-        if is_first_page && self.done && page.values.is_empty() {
+        if is_first_page && self.done && page.items.is_empty() {
             return Ok(None);
         }
-        SyncPage::new(page.values).map(Some)
+        SyncPage::new(page.items).map(Some)
     }
 }

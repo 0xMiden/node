@@ -35,7 +35,6 @@ pub use data_directory::DataDirectory;
 pub use db::{
     AccountVaultCursor,
     AccountVaultValue,
-    AccountVaultValuesPage,
     DatabaseOptions,
     Db,
     NoteRecord,

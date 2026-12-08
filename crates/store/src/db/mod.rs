@@ -152,14 +152,6 @@ pub struct AccountVaultCursor {
     pub(crate) vault_key: AssetId,
 }
 
-/// A bounded page of squashed account-vault updates.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccountVaultValuesPage {
-    pub values: Vec<AccountVaultValue>,
-    /// First omitted value, or `None` when the range is complete.
-    pub next_cursor: Option<AccountVaultCursor>,
-}
-
 #[derive(Debug, PartialEq)]
 pub struct NullifierInfo {
     pub nullifier: Nullifier,

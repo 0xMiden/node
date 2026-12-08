@@ -202,7 +202,7 @@ fn select_account_vault_updates_v2(
     block_range: RangeInclusive<BlockNumber>,
     cursor: Option<super::AccountVaultCursor>,
     page_size: NonZeroUsize,
-) -> Result<super::AccountVaultValuesPage> {
+) -> Result<Page<AccountVaultValue, super::AccountVaultCursor>> {
     db.read(move |tx| {
         queries::account_vault_updates_page(tx, account_id, block_range, cursor.as_ref(), page_size)
     })
@@ -859,8 +859,8 @@ fn sync_account_vault_v2_returns_one_target_value_per_changed_key() {
             let page =
                 select_account_vault_updates_v2(db, account_id, range.clone(), cursor, page_size)
                     .unwrap();
-            values.extend(page.values);
-            let Some(next_cursor) = page.next_cursor else {
+            values.extend(page.items);
+            let Some(next_cursor) = page.next else {
                 break;
             };
             cursor = Some(next_cursor);
@@ -927,8 +927,8 @@ fn sync_account_vault_v2_rejects_targets_below_pruning_horizon_between_pages() {
         page_size,
     )
     .unwrap();
-    assert_eq!(first_page.values.len(), 1);
-    let cursor = first_page.next_cursor.expect("two updates require another page");
+    assert_eq!(first_page.items.len(), 1);
+    let cursor = first_page.next.expect("two updates require another page");
     assert_eq!(cursor.block_num, BlockNumber::from(3));
     assert_eq!(cursor.vault_key, asset_a_at_target.id());
 
@@ -4999,9 +4999,9 @@ fn vault_pages_include_range_start_and_continue_within_one_block() {
                 NonZeroUsize::new(size).unwrap(),
             )
             .unwrap();
-            assert_ne!(page.values, []);
-            actual.extend(page.values);
-            cursor = page.next_cursor;
+            assert_ne!(page.items, []);
+            actual.extend(page.items);
+            cursor = page.next;
             if cursor.is_none() {
                 break;
             }
@@ -5021,8 +5021,8 @@ fn vault_pages_include_range_start_and_continue_within_one_block() {
         NonZeroUsize::new(20).unwrap(),
     )
     .unwrap();
-    assert_eq!(page.values, expected);
-    assert!(page.next_cursor.is_none());
+    assert_eq!(page.items, expected);
+    assert!(page.next.is_none());
     let past_end = super::AccountVaultCursor {
         block_num: 2.into(),
         vault_key: expected[0].vault_key,
@@ -5035,8 +5035,8 @@ fn vault_pages_include_range_start_and_continue_within_one_block() {
         NonZeroUsize::MIN,
     )
     .unwrap();
-    assert_eq!(page.values, []);
-    assert!(page.next_cursor.is_none());
+    assert_eq!(page.items, []);
+    assert!(page.next.is_none());
 }
 
 #[test]
