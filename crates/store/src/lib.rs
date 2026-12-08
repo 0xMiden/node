@@ -35,13 +35,9 @@ pub use data_directory::DataDirectory;
 pub use db::queries::{
     AccountSize,
     NoteSyncCursor,
-    NoteSyncPage,
     NullifierCursor,
-    NullifierUpdatesPage,
     StorageMapCursor,
-    StorageMapUpdatesPage,
     TransactionCursor,
-    TransactionRecordsPage,
 };
 pub use db::{
     AccountVaultCursor,

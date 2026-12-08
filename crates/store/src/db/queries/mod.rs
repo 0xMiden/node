@@ -186,8 +186,8 @@ pub use select_transactions_records_page::TransactionCursor;
 pub(crate) use select_transactions_records_page::transaction_records_page;
 
 mod select_nullifier_updates_page;
+pub use select_nullifier_updates_page::NullifierCursor;
 pub(crate) use select_nullifier_updates_page::nullifier_updates_page;
-pub use select_nullifier_updates_page::{NullifierCursor, NullifierUpdatesPage};
 
 mod load_full_account_at;
 pub(crate) use load_full_account_at::load_full_account_at;
