@@ -102,7 +102,7 @@ impl Paginator for NotePaginator {
                     target.as_u32().checked_add(1).ok_or(NoteSyncError::TargetOverflow)?;
                 let page = view.note_sync_page(tags, blocks, cursor, DB_PAGE_SIZE)?;
                 let mut frames = Vec::new();
-                for note in page.notes {
+                for note in page.items {
                     let block = note.block_num;
                     if last_block != Some(block) {
                         let header = view.select_block_header(block)?.ok_or_else(|| {
@@ -123,7 +123,7 @@ impl Paginator for NotePaginator {
                         item: Some(Item::Note(note_sync_record_to_proto(note).into())),
                     });
                 }
-                Ok::<_, NoteSyncError>((frames, page.next_cursor, last_block))
+                Ok::<_, NoteSyncError>((frames, page.next, last_block))
             })
             .await
             .map_err(note_stream_error_to_status)?;

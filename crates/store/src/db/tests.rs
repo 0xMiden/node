@@ -5142,16 +5142,16 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
                 .unwrap();
             if let Some(start) = cursor {
                 assert_eq!(
-                    (page.notes[0].block_num, page.notes[0].note_index),
+                    (page.items[0].block_num, page.items[0].note_index),
                     (start.block_num, start.index)
                 );
             }
             actual.extend(
-                page.notes
+                page.items
                     .into_iter()
                     .map(|n| (n.block_num, n.note_index, n.note_id, n.metadata.note_type())),
             );
-            cursor = page.next_cursor;
+            cursor = page.next;
             if cursor.is_none() {
                 break;
             }
@@ -5169,7 +5169,7 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
                 NonZeroUsize::MIN
             ))
             .unwrap()
-            .notes,
+            .items,
             []
         );
     }
@@ -5184,7 +5184,7 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
             )
         })
         .unwrap();
-    assert_eq!(before_second_block.notes.len(), 4);
+    assert_eq!(before_second_block.items.len(), 4);
 }
 
 /// Vault pages include the first key at the range start and split a block without omissions.

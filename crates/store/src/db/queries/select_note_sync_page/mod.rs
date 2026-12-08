@@ -18,13 +18,6 @@ pub struct NoteSyncCursor {
     pub(crate) index: BlockNoteIndex,
 }
 
-/// A bounded page of matching note records.
-pub struct NoteSyncPage {
-    pub notes: Vec<NoteSyncRecord>,
-    /// First omitted item, or `None` when the range is complete.
-    pub next_cursor: Option<NoteSyncCursor>,
-}
-
 /// Matching note records in block, batch, and note-index order.
 pub(crate) fn note_sync_page(
     tx: &ReadTx<'_>,
@@ -32,7 +25,7 @@ pub(crate) fn note_sync_page(
     range: RangeInclusive<BlockNumber>,
     cursor: Option<NoteSyncCursor>,
     page_size: NonZeroUsize,
-) -> Result<NoteSyncPage, DatabaseError> {
+) -> Result<Page<NoteSyncRecord, NoteSyncCursor>, DatabaseError> {
     QueryParamNoteTagLimit::check(tags.len())?;
     if range.is_empty() {
         return Err(DatabaseError::InvalidBlockRange { from: *range.start(), to: *range.end() });
@@ -52,12 +45,8 @@ pub(crate) fn note_sync_page(
         &[&tags, range.end(), &block, &batch, &index, &limit],
         note_sync_record_from_row,
     )?;
-    let page = Page::from_overflow(rows, page_size, |row| NoteSyncCursor {
+    Ok(Page::from_overflow(rows, page_size, |row| NoteSyncCursor {
         block_num: row.block_num,
         index: row.note_index,
-    });
-    Ok(NoteSyncPage {
-        notes: page.items,
-        next_cursor: page.next,
-    })
+    }))
 }

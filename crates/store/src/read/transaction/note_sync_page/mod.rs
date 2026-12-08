@@ -4,7 +4,8 @@ use std::ops::RangeInclusive;
 use miden_protocol::block::BlockNumber;
 
 use super::ReadTransaction;
-use crate::{DatabaseError, NoteSyncCursor, NoteSyncPage};
+use crate::read::Page;
+use crate::{DatabaseError, NoteSyncCursor, NoteSyncRecord};
 
 impl ReadTransaction<'_> {
     /// Reads one bounded page of sync notes results at the requested target.
@@ -14,7 +15,7 @@ impl ReadTransaction<'_> {
         range: RangeInclusive<BlockNumber>,
         cursor: Option<NoteSyncCursor>,
         limit: NonZeroUsize,
-    ) -> Result<NoteSyncPage, DatabaseError> {
+    ) -> Result<Page<NoteSyncRecord, NoteSyncCursor>, DatabaseError> {
         crate::db::queries::note_sync_page(self.inner, tags, range, cursor, limit)
     }
 }

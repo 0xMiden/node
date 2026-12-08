@@ -165,5 +165,5 @@ pub use select_account_storage_map_updates_v2::{
 };
 
 mod select_note_sync_page;
+pub use select_note_sync_page::NoteSyncCursor;
 pub(crate) use select_note_sync_page::note_sync_page;
-pub use select_note_sync_page::{NoteSyncCursor, NoteSyncPage};
