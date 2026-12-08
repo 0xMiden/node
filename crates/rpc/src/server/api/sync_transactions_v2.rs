@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use futures::{TryStream, stream};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_store::read::Page;
 use miden_node_store::{DatabaseError, State, TransactionCursor, TransactionRecord};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountIdLimit;
@@ -14,7 +14,7 @@ use super::stream_settings::{
     TRANSACTION_DB_PAGE_BYTES,
     TRANSACTION_STREAM_BUFFER_SIZE,
 };
-use super::sync_stream::{self, SyncPage, SyncResponseStream};
+use super::sync_stream::{self, PageSource, SyncResponseStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -63,30 +63,33 @@ impl proto::server::miden_node_v2_node_service::SyncTransactions for RpcService 
             account.ids = super::trace_sample(&ids),
         );
 
-        sync_stream::start(
-            transaction_pages(Arc::clone(&self.state), target, ids),
-            TRANSACTION_STREAM_BUFFER_SIZE,
-            SEND_TIMEOUT,
-        )
-        .await
+        let source = TransactionHistoryPageSource {
+            state: Arc::clone(&self.state),
+            block_range: target,
+            accounts: ids,
+        };
+        sync_stream::start(source.into_pages(), TRANSACTION_STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
     }
 }
 
-/// Streams bounded pages of transaction history, opening a new read view for each continuation.
-fn transaction_pages(
+struct TransactionHistoryPageSource {
     state: Arc<State>,
     block_range: SyncRange,
     accounts: Vec<AccountId>,
-) -> impl TryStream<Ok = SyncPage<TransactionRecord>, Error = tonic::Status> {
-    stream::try_unfold(Some((state, accounts, None::<TransactionCursor>)), move |scan| async move {
-        let Some((state, accounts, cursor)) = scan else {
-            return Ok(None);
-        };
-        let is_first_page = cursor.is_none();
-        let range = block_range.database_range();
-        let target = block_range.target;
-        let query_accounts = if range.is_some() { accounts.clone() } else { vec![] };
-        let page = state
+}
+
+impl PageSource for TransactionHistoryPageSource {
+    type Item = TransactionRecord;
+    type Cursor = TransactionCursor;
+
+    async fn fetch_page(
+        &self,
+        cursor: Option<Self::Cursor>,
+    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+        let range = self.block_range.database_range();
+        let target = self.block_range.target;
+        let query_accounts = if range.is_some() { self.accounts.clone() } else { vec![] };
+        self.state
             .read(move |view| {
                 let range = range.unwrap_or(target..=target);
                 view.snapshot().check_range_within_tip(&range)?;
@@ -101,11 +104,6 @@ fn transaction_pages(
             .map_err(|err| match err {
                 DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
                 _ => database_error_to_status(&err),
-            })?;
-        if is_first_page && page.next.is_none() && page.items.is_empty() {
-            return Ok(None);
-        }
-        let next = page.next.map(|cursor| (state, accounts, Some(cursor)));
-        Ok(Some((SyncPage::new(page.items)?, next)))
-    })
+            })
+    }
 }
