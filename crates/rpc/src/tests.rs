@@ -279,7 +279,7 @@ impl TestStore {
             .expect("mock genesis should become a store genesis block after stripping signatures");
         let genesis_commitment = genesis_block.inner().header().commitment();
 
-        State::bootstrap(genesis_block, path)
+        State::bootstrap_mock_genesis(genesis_block, path)
             .await
             .expect("store should bootstrap from mock genesis");
 
@@ -891,7 +891,7 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
     let genesis =
         GenesisBlock::new(fixture.genesis.clone(), fixture.inputs.protocol_config().clone())
             .unwrap();
-    State::bootstrap(genesis, &data_directory).await.unwrap();
+    State::bootstrap_mock_genesis(genesis, &data_directory).await.unwrap();
     let (state, ..) = State::for_tests(&data_directory).await;
     let submissions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (validator, _, _, _guard) =

@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Once};
 
+use miden_node_code_registry::{CheckpointWriter, CodeRegistry};
 use miden_node_tracing::{
     ErrorReport,
     Instrument,
@@ -16,6 +17,7 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountId, AccountUpdateDetails};
 use miden_protocol::block::account_tree::AccountMutationSet;
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::nullifier_tree::{NullifierMutationSet, NullifierTree};
 use miden_protocol::block::{BlockBody, BlockHeader, BlockNumber, Blockchain, SignedBlock};
 use miden_protocol::crypto::merkle::smt::LargeSmt;
@@ -49,9 +51,8 @@ use crate::state::{BlockCache, BlockNotification, RecentSnapshots};
 
 /// Single-task owner of the mutable trees. Processes [`WriteRequest`]s serially.
 ///
-/// The writer owns the writable trees directly, so no locks are held at any point: validation and
-/// mutation-computation read the owned trees, the DB commit runs without touching them, and the
-/// new [`StateSnapshot`] snapshot is published atomically at the end.
+/// The writer owns the account and nullifier trees directly and publishes a [`StateSnapshot`]
+/// after committing. It publishes code registry updates only after the block commits.
 pub(in crate::state) struct WriteWorker {
     db: Arc<Db>,
     block_store: Arc<BlockStore>,
@@ -70,6 +71,7 @@ pub(in crate::state) struct WriteWorker {
     blockchain: Blockchain,
     /// The mutable account state forest owned by this writer.
     forest: AccountStateForest<AccountStateForestBackend>,
+    code_registry: Arc<CodeRegistry>,
     /// Writer-local log of published generations; its oldest still-pinned height feeds the
     /// snapshot-aware history-pruning tip.
     published_generations: PublishedGenerations,
@@ -111,6 +113,7 @@ impl WriteWorker {
         account_tree: AccountTreeWithHistory<TreeStorage>,
         blockchain: Blockchain,
         forest: AccountStateForest<AccountStateForestBackend>,
+        code_registry: Arc<CodeRegistry>,
         apply_block_thread_priority: bool,
     ) -> Self {
         // Seed the generation log with the initial snapshot so its readers hold back pruning
@@ -139,6 +142,7 @@ impl WriteWorker {
             account_tree,
             blockchain,
             forest,
+            code_registry,
             published_generations,
             apply_pool,
         }
@@ -150,7 +154,7 @@ impl WriteWorker {
     /// Cancellation is only observed between requests: an in-flight block write always runs to
     /// completion, so shutdown never leaves the trees lagging the committed database state.
     /// Requests still queued when cancellation fires are dropped, failing their senders.
-    pub async fn run(mut self, shutdown: CancellationToken) {
+    pub async fn run(mut self, shutdown: CancellationToken, checkpoint_writer: &CheckpointWriter) {
         loop {
             let req = tokio::select! {
                 biased;
@@ -169,7 +173,7 @@ impl WriteWorker {
                 })
             });
             let result = self
-                .write_block(req.signed_block, req.protocol_config)
+                .write_block(req.signed_block, req.protocol_config, checkpoint_writer)
                 .instrument(req.span.clone())
                 .await;
             if result.is_ok()
@@ -213,6 +217,7 @@ impl WriteWorker {
         &mut self,
         signed_block: SignedBlock,
         protocol_config: Option<ProtocolConfig>,
+        checkpoint_writer: &CheckpointWriter,
     ) -> Result<(), ApplyBlockError> {
         let header = signed_block.header();
         let body = signed_block.body();
@@ -274,6 +279,15 @@ impl WriteWorker {
         } = prepared;
         let precomputed_public_states = account_forest_update.account_states.clone();
 
+        // TODO(#2999): Use signed_block.code_patch() when the protocol exposes it and the registry
+        // can grow without rebuilding the full forest.
+        let code_patch = CodePatch::default();
+        let validated_code_patch = self
+            .code_registry
+            .validate_patch(&code_patch, header.code_tree_root())
+            .map_err(InvalidBlockError::InvalidCodePatch)?;
+        let code_root_changed = validated_code_patch.changes_root();
+
         // Save the block to the block store. In a case of a failed DB transaction, the in-memory
         // state will be unchanged, but the file might still be written. Such blocks should be
         // considered candidates, not finalized blocks.
@@ -308,12 +322,23 @@ impl WriteWorker {
                 unresolved_note_nullifiers,
                 prune_tip,
                 logs,
+                &code_patch,
             )
             .await
             .map_err(|err| ApplyBlockError::DbUpdateTaskFailed(err.as_report()))?;
 
-        // The DB is committed at this point, so the prepared mutations must be applied and any
-        // failure to do so aborts the process.
+        // A registry update failure after commit leaves the in-memory state behind SQLite.
+        validated_code_patch.apply(block_num).unwrap_or_else(|error| {
+            panic!(
+                "code registry update failed after committing block {block_num}: {}",
+                error.as_report()
+            )
+        });
+        if code_root_changed
+            && let Err(err) = checkpoint_writer.publish(self.code_registry.checkpoint())
+        {
+            warn!(&err, "failed to queue code registry checkpoint");
+        }
         let snapshot = self.apply_prepared_mutations(
             block_num,
             block_commitment,
@@ -481,6 +506,7 @@ impl WriteWorker {
                 self.account_tree.reader(),
                 self.forest.reader().expect("forest snapshot creation should not fail"),
                 validator_quorum,
+                Arc::clone(&self.code_registry),
             ))
         })
     }
@@ -1013,6 +1039,30 @@ mod tests {
         assert_eq!(*pending.lock().await, None);
         assert_eq!(state.committed_tip(), 1.into());
         writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn writer_rejects_a_code_root_without_a_patch_before_commit() {
+        use miden_node_proto::DecodeMessageExt;
+
+        let (_temp_dir, state, mut writer, writer_task, config) = start_store().await;
+        let mut wire = ProtoSignedBlock::from(empty_block(&state, &config).await);
+        wire.header.as_mut().unwrap().code_tree_root = Some(Word::from([1_u32; 4]).into());
+        let block = wire.decode_and_build_unchecked().unwrap();
+
+        assert_matches!(
+            writer.apply_block(block, None).await,
+            Err(ApplyBlockError::InvalidBlockError(
+                crate::errors::InvalidBlockError::InvalidCodePatch(
+                    miden_node_code_registry::CodeRegistryError::RootMismatch { .. }
+                )
+            ))
+        );
+        assert_eq!(state.committed_tip(), BlockNumber::GENESIS);
+        let valid = empty_block(&state, &config).await;
+        writer.apply_block(valid, None).await.unwrap();
+        assert_eq!(state.committed_tip(), BlockNumber::ONE);
+        writer.stop(writer_task).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
