@@ -8,6 +8,7 @@ use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 
 use super::transaction_page::{MAX_PAGE_ROWS, load_page, summary_from_row};
+use crate::db::pagination::Page;
 use crate::{DatabaseError, TransactionRecord};
 
 /// Inclusive block and in-block transaction position where the next page starts.
@@ -15,13 +16,6 @@ use crate::{DatabaseError, TransactionRecord};
 pub struct TransactionCursor {
     pub(crate) block: BlockNumber,
     pub(crate) index: u32,
-}
-
-/// A bounded page of complete transaction history.
-pub struct TransactionRecordsPage {
-    pub records: Vec<TransactionRecord>,
-    /// First omitted transaction, or `None` when the query is complete.
-    pub next_cursor: Option<TransactionCursor>,
 }
 
 /// Byte-budgeted transaction records in database cursor order.
@@ -34,7 +28,7 @@ pub(crate) fn transaction_records_page(
     range: RangeInclusive<BlockNumber>,
     cursor: Option<TransactionCursor>,
     byte_limit: NonZeroUsize,
-) -> Result<TransactionRecordsPage, DatabaseError> {
+) -> Result<Page<TransactionRecord, TransactionCursor>, DatabaseError> {
     QueryParamAccountIdLimit::check(ids.len())?;
     if range.is_empty() {
         return Err(DatabaseError::InvalidBlockRange { from: *range.start(), to: *range.end() });
@@ -51,9 +45,9 @@ pub(crate) fn transaction_records_page(
     )?;
     let (mut records, next) = load_page(tx, summaries, byte_limit)?;
     records.sort_unstable_by_key(|record| (record.block_num, record.transaction_index));
-    Ok(TransactionRecordsPage {
-        records,
-        next_cursor: next.map(|row| TransactionCursor {
+    Ok(Page {
+        items: records,
+        next: next.map(|row| TransactionCursor {
             block: row.block_num,
             index: row.transaction_index,
         }),

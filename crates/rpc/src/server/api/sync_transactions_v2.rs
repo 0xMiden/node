@@ -109,11 +109,11 @@ impl Paginator for TransactionPaginator {
                 DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
                 _ => database_error_to_status(&err),
             })?;
-        self.cursor = page.next_cursor;
-        self.done = page.next_cursor.is_none();
-        if is_first_page && self.done && page.records.is_empty() {
+        self.cursor = page.next;
+        self.done = page.next.is_none();
+        if is_first_page && self.done && page.items.is_empty() {
             return Ok(None);
         }
-        SyncPage::new(page.records).map(Some)
+        SyncPage::new(page.items).map(Some)
     }
 }

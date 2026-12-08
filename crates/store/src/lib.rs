@@ -32,16 +32,7 @@ pub use accounts::{
 };
 pub use blocks::BlockStore;
 pub use data_directory::DataDirectory;
-pub use db::queries::{
-    NoteSyncCursor,
-    NoteSyncPage,
-    NullifierCursor,
-    NullifierUpdatesPage,
-    StorageMapCursor,
-    StorageMapUpdatesPage,
-    TransactionCursor,
-    TransactionRecordsPage,
-};
+pub use db::queries::{NoteSyncCursor, NullifierCursor, StorageMapCursor, TransactionCursor};
 pub use db::{
     AccountVaultCursor,
     AccountVaultValue,

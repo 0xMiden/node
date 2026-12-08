@@ -4617,7 +4617,7 @@ fn db_roundtrip_transactions_filters_missing_output_note_sync_records() {
             )
         })
         .unwrap();
-    assert_eq!(history.records, retrieved.1);
+    assert_eq!(history.items, retrieved.1);
 }
 
 /// A public note whose nullifier matches an authenticated (headerless) input of a transaction is
@@ -4680,7 +4680,7 @@ fn select_transactions_records_resolves_consumed_public_note_refs() {
             )
         })
         .unwrap();
-    assert_eq!(history.records, retrieved.1);
+    assert_eq!(history.items, retrieved.1);
 }
 
 /// Per-output-note contribution to a transaction's recorded `size_in_bytes`, mirroring
@@ -5265,15 +5265,15 @@ fn transaction_history_stream_continues_within_blocks_with_oversized_estimates()
             .unwrap();
         if let Some(start) = start {
             assert_eq!(
-                (page.records[0].block_num, page.records[0].transaction_index),
+                (page.items[0].block_num, page.items[0].transaction_index),
                 (start.block, start.index)
             );
         }
-        actual.extend(page.records.into_iter().map(|r| {
+        actual.extend(page.items.into_iter().map(|r| {
             assert_eq!(r.block_num, 1.into());
             (r.transaction_index, r.header)
         }));
-        match page.next_cursor {
+        match page.next {
             Some(next) => cursor = Some(next),
             None => break,
         }
@@ -5407,9 +5407,9 @@ fn transaction_history_byte_pages_preserve_order_across_blocks() {
                 )
             })
             .unwrap();
-        assert_eq!(page.records.len(), 2);
-        actual.extend(page.records.into_iter().map(|record| (record.block_num, record.header)));
-        match page.next_cursor {
+        assert_eq!(page.items.len(), 2);
+        actual.extend(page.items.into_iter().map(|record| (record.block_num, record.header)));
+        match page.next {
             Some(next) => cursor = Some(next),
             None => break,
         }

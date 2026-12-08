@@ -172,8 +172,8 @@ mod transaction_page;
 pub(crate) mod transaction_record;
 
 mod select_transactions_records_page;
+pub use select_transactions_records_page::TransactionCursor;
 pub(crate) use select_transactions_records_page::transaction_records_page;
-pub use select_transactions_records_page::{TransactionCursor, TransactionRecordsPage};
 
 mod select_nullifier_updates_page;
 pub use select_nullifier_updates_page::NullifierCursor;

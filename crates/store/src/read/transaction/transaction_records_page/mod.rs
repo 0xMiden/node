@@ -5,8 +5,8 @@ use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 
 use super::ReadTransaction;
-use crate::db::TransactionRecordsPage;
-use crate::{DatabaseError, TransactionCursor};
+use crate::read::Page;
+use crate::{DatabaseError, TransactionCursor, TransactionRecord};
 
 impl ReadTransaction<'_> {
     /// Reads one bounded page of sync transactions results at the requested target.
@@ -16,7 +16,7 @@ impl ReadTransaction<'_> {
         range: RangeInclusive<BlockNumber>,
         cursor: Option<TransactionCursor>,
         limit: NonZeroUsize,
-    ) -> Result<TransactionRecordsPage, DatabaseError> {
+    ) -> Result<Page<TransactionRecord, TransactionCursor>, DatabaseError> {
         crate::db::queries::transaction_records_page(self.inner, ids, range, cursor, limit)
     }
 }
