@@ -14,7 +14,7 @@ use tonic::Status;
 use super::error_codes::{SyncNotesV2ErrorCode as ErrorCode, internal_error};
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
 use super::sync_notes::note_sync_record_to_proto;
-use super::sync_stream::{self, PageSource, SyncResponseStream};
+use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -61,7 +61,7 @@ impl proto::server::miden_node_v2_node_service::SyncNotes for RpcService {
             block_range: range,
             tags,
         };
-        sync_stream::start(source.into_pages(), STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
+        SyncStream::new(source, STREAM_BUFFER_SIZE, SEND_TIMEOUT).start().await
     }
 }
 
