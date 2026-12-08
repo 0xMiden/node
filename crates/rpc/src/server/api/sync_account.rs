@@ -202,11 +202,11 @@ fn read_account_delta(
     let range = from.child()..=target;
     let maps = tx.account_storage_map_updates_page(account, range.clone(), None, entry_limit)?;
     // More map entries remain than the delta budget allows; return a snapshot instead.
-    if maps.next_cursor.is_some() {
+    if maps.next.is_some() {
         return Ok(None);
     }
 
-    let remaining = entry_limit.get() - maps.values.len();
+    let remaining = entry_limit.get() - maps.items.len();
     let vault = tx.account_vault_updates_page(
         account,
         range,
@@ -215,15 +215,15 @@ fn read_account_delta(
     )?;
     // A continuation exceeds the remaining budget, as does any vault entry when none remains.
     // Either case requires a snapshot.
-    if vault.next_cursor.is_some() || vault.values.len() > remaining {
+    if vault.next.is_some() || vault.items.len() > remaining {
         return Ok(None);
     }
 
-    for entry in maps.values {
+    for entry in maps.items {
         delta.maps.entry(entry.slot_name).or_default().insert(entry.key, entry.value);
     }
     delta.vault = vault
-        .values
+        .items
         .into_iter()
         .map(|entry| {
             (
