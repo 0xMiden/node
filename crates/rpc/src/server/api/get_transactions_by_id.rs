@@ -14,7 +14,7 @@ use super::stream_settings::{
     TRANSACTION_DB_PAGE_BYTES,
     TRANSACTION_STREAM_BUFFER_SIZE,
 };
-use super::sync_stream::{self, PageSource, SyncResponseStream};
+use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -68,7 +68,9 @@ impl proto::server::miden_node_v2_node_service::GetTransactionsById for RpcServi
             target,
             ids,
         };
-        sync_stream::start(source.into_pages(), TRANSACTION_STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
+        SyncStream::new(source, TRANSACTION_STREAM_BUFFER_SIZE, SEND_TIMEOUT)
+            .start()
+            .await
     }
 }
 
