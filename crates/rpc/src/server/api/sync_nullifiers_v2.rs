@@ -9,7 +9,7 @@ use miden_node_utils::limiter::QueryParamNullifierPrefixLimit;
 
 use super::error_codes::SyncNullifiersV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
-use super::sync_stream::{self, PageSource, SyncResponseStream};
+use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
 use super::{RpcService, check, database_error_to_status};
 
 #[tonic::async_trait]
@@ -75,7 +75,7 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
             block_range: target,
             prefixes: ids,
         };
-        sync_stream::start(source.into_pages(), STREAM_BUFFER_SIZE, SEND_TIMEOUT).await
+        SyncStream::new(source, STREAM_BUFFER_SIZE, SEND_TIMEOUT).start().await
     }
 }
 
