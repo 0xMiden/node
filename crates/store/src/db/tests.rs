@@ -4640,7 +4640,7 @@ fn transaction_records_only_prove_outputs_committed_in_the_transaction_block() {
             queries::transactions_by_id_page(tx, vec![erased_id], second, None, NonZeroUsize::MIN)
         })
         .unwrap();
-    assert_eq!(lookup.records, records);
+    assert_eq!(lookup.items, records);
     assert_eq!(select_transactions_records(db, &[bob], first..=first).unwrap().1, records);
     let [early] = records.as_slice() else {
         panic!("expected only the first transaction")
@@ -4729,7 +4729,7 @@ fn select_transactions_records_resolves_consumed_public_note_refs() {
             )
         })
         .unwrap();
-    assert_eq!(lookup.records, retrieved.1);
+    assert_eq!(lookup.items, retrieved.1);
     let history = db
         .read(move |tx_db| {
             queries::transaction_records_page(
@@ -5323,13 +5323,13 @@ fn transaction_lookup_stream_returns_only_requested_ids_committed_by_target() {
             })
             .unwrap();
         if let Some(start) = start {
-            assert_eq!(page.records[0].header.id(), start);
+            assert_eq!(page.items[0].header.id(), start);
         }
-        actual.extend(page.records.into_iter().map(|r| {
+        actual.extend(page.items.into_iter().map(|r| {
             assert_eq!(r.block_num, 1.into());
             r.header
         }));
-        match page.next_cursor {
+        match page.next {
             Some(next) => cursor = Some(next),
             None => break,
         }
@@ -5343,7 +5343,7 @@ fn transaction_lookup_stream_returns_only_requested_ids_committed_by_target() {
             queries::transactions_by_id_page(tx, ids, 0.into(), None, NonZeroUsize::MIN)
         })
         .unwrap();
-    assert_eq!(page.records, []);
+    assert_eq!(page.items, []);
 }
 
 /// Same-block event pages must remain complete even when stored aggregate byte estimates are large.
@@ -5543,7 +5543,7 @@ fn transaction_stream_pages_respect_byte_budgets_and_make_progress() {
                                 lookup_cursor,
                                 byte_limit,
                             )?;
-                            Ok((page.records, None, page.next_cursor))
+                            Ok((page.items, None, page.next))
                         } else {
                             let page = queries::transaction_records_page(
                                 tx,
@@ -5552,7 +5552,7 @@ fn transaction_stream_pages_respect_byte_budgets_and_make_progress() {
                                 history_cursor,
                                 byte_limit,
                             )?;
-                            Ok((page.records, page.next_cursor, None))
+                            Ok((page.items, page.next, None))
                         }
                     })
                     .unwrap();
@@ -5743,14 +5743,14 @@ fn streaming_queries_return_every_page() {
         let mut found = HashSet::new();
         for expected_size in [2, 2, 1] {
             let page = nullifier_page(vec![1], cursor)?;
-            assert_eq!(page.records.len(), expected_size);
-            found.extend(page.records.into_iter().map(|row| row.nullifier));
-            cursor = page.next_cursor;
+            assert_eq!(page.items.len(), expected_size);
+            found.extend(page.items.into_iter().map(|row| row.nullifier));
+            cursor = page.next;
         }
         assert!(cursor.is_none());
         assert_eq!(found, nullifiers.into_iter().collect());
         let empty = nullifier_page(vec![], None)?;
-        assert!(empty.records.is_empty() && empty.next_cursor.is_none());
+        assert!(empty.items.is_empty() && empty.next.is_none());
 
         let lookup = |ids, cursor| {
             queries::transactions_by_id_page(tx, ids, 1.into(), cursor, NonZeroUsize::MIN)
@@ -5759,13 +5759,13 @@ fn streaming_queries_return_every_page() {
         let mut cursor = None;
         for expected in headers {
             let page = lookup(ids.clone(), cursor)?;
-            assert_eq!(page.records.len(), 1);
-            assert_eq!(page.records[0].header, expected);
-            cursor = page.next_cursor;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].header, expected);
+            cursor = page.next;
         }
         assert!(cursor.is_none());
         let empty = lookup(vec![], None)?;
-        assert!(empty.records.is_empty() && empty.next_cursor.is_none());
+        assert!(empty.items.is_empty() && empty.next.is_none());
         Ok(())
     })
     .unwrap();

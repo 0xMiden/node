@@ -7,14 +7,8 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::TransactionId;
 
 use super::transaction_page::{MAX_PAGE_ROWS, load_page, summary_from_row};
+use crate::db::pagination::Page;
 use crate::{DatabaseError, TransactionRecord};
-
-/// A bounded page of requested transactions committed by the target.
-pub struct TransactionsByIdPage {
-    pub records: Vec<TransactionRecord>,
-    /// First omitted transaction, or `None` when the query is complete.
-    pub next_cursor: Option<TransactionId>,
-}
 
 /// Byte-budgeted transaction records in database cursor order.
 ///
@@ -26,7 +20,7 @@ pub(crate) fn transactions_by_id_page(
     target: BlockNumber,
     cursor: Option<TransactionId>,
     byte_limit: NonZeroUsize,
-) -> Result<TransactionsByIdPage, DatabaseError> {
+) -> Result<Page<TransactionRecord, TransactionId>, DatabaseError> {
     QueryParamTransactionIdLimit::check(ids.len())?;
     let ids = InList::from_values(ids);
     let key = cursor.map_or_else(Vec::new, |id| id.as_bytes().to_vec());
@@ -37,8 +31,8 @@ pub(crate) fn transactions_by_id_page(
         summary_from_row,
     )?;
     let (records, next) = load_page(tx, summaries, byte_limit)?;
-    Ok(TransactionsByIdPage {
-        records,
-        next_cursor: next.map(|row| row.transaction_id),
+    Ok(Page {
+        items: records,
+        next: next.map(|row| row.transaction_id),
     })
 }
