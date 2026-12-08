@@ -130,12 +130,12 @@ impl Paginator for StorageMapPaginator {
             self.done = true;
             return Ok(None);
         }
-        self.done = page.next_cursor.is_none();
-        self.cursor = page.next_cursor;
-        if is_first_page && self.done && page.values.is_empty() {
+        self.done = page.next.is_none();
+        self.cursor = page.next;
+        if is_first_page && self.done && page.items.is_empty() {
             return Ok(None);
         }
-        SyncPage::new(page.values).map(Some)
+        SyncPage::new(page.items).map(Some)
     }
 }
 

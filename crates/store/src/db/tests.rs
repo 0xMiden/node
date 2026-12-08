@@ -216,7 +216,7 @@ fn select_account_storage_map_updates_v2(
     range: RangeInclusive<BlockNumber>,
     cursor: Option<queries::StorageMapCursor>,
     page_size: NonZeroUsize,
-) -> Result<queries::StorageMapUpdatesPage> {
+) -> Result<Page<StorageMapValue, queries::StorageMapCursor>> {
     db.read(move |tx| {
         queries::account_storage_map_updates_page(tx, account, range, cursor.as_ref(), page_size)
     })
@@ -5020,12 +5020,12 @@ fn storage_map_stream_squashes_target_values_and_continues_within_blocks() {
             .unwrap();
             if let Some(start) = start {
                 assert_eq!(
-                    (&page.values[0].block_num, &page.values[0].slot_name, &page.values[0].key),
+                    (&page.items[0].block_num, &page.items[0].slot_name, &page.items[0].key),
                     (&start.block_num, &start.slot_name, &start.key)
                 );
             }
-            values.extend(page.values);
-            match page.next_cursor {
+            values.extend(page.items);
+            match page.next {
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -5073,7 +5073,7 @@ fn storage_map_stream_rechecks_retention_between_pages() {
             NonZeroUsize::MIN,
         )
     };
-    let cursor = page(None).unwrap().next_cursor.expect("must continue within block five");
+    let cursor = page(None).unwrap().next.expect("must continue within block five");
     create_block(db, (5 + HISTORICAL_BLOCK_RETENTION).into());
     assert!(page(Some(cursor.clone())).is_ok());
     create_block(db, (6 + HISTORICAL_BLOCK_RETENTION).into());

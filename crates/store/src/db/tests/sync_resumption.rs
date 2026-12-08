@@ -98,14 +98,14 @@ impl History {
                         cursor,
                         size,
                     )?;
-                    updates.extend(page.values.into_iter().map(|row| {
+                    updates.extend(page.items.into_iter().map(|row| {
                         let key =
                             (0..7).find(|key| Self::asset(*key, 1).id() == row.vault_key).unwrap();
                         let amount =
                             row.asset.map(|asset| asset.as_fungible().unwrap().amount().as_u64());
                         (row.block_num.as_u32(), key, amount)
                     }));
-                    match page.next_cursor {
+                    match page.next {
                         Some(next) => cursor = Some(next),
                         None => break,
                     }
@@ -121,7 +121,7 @@ impl History {
                         cursor,
                         size,
                     )?;
-                    updates.extend(page.values.into_iter().map(|row| {
+                    updates.extend(page.items.into_iter().map(|row| {
                         let key = (0..7)
                             .find(|key| Self::map_key(*key) == (row.slot_name.clone(), row.key))
                             .unwrap();
@@ -129,7 +129,7 @@ impl History {
                             (row.value != Word::empty()).then(|| row.value[3].as_canonical_u64());
                         (row.block_num.as_u32(), key, amount)
                     }));
-                    match page.next_cursor {
+                    match page.next {
                         Some(next) => cursor = Some(next),
                         None => break,
                     }

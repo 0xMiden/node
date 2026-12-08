@@ -21,14 +21,6 @@ pub struct StorageMapCursor {
     pub(crate) key: StorageMapKey,
 }
 
-/// A bounded page of target-state storage-map values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StorageMapUpdatesPage {
-    pub values: Vec<StorageMapValue>,
-    /// First omitted item, or `None` when the range is complete.
-    pub next_cursor: Option<StorageMapCursor>,
-}
-
 /// Target-state storage-map updates in block, slot, and key order.
 pub fn account_storage_map_updates_page(
     tx: &ReadTx<'_>,
@@ -36,7 +28,7 @@ pub fn account_storage_map_updates_page(
     range: RangeInclusive<BlockNumber>,
     cursor: Option<&StorageMapCursor>,
     page_size: NonZeroUsize,
-) -> Result<StorageMapUpdatesPage, DatabaseError> {
+) -> Result<Page<StorageMapValue, StorageMapCursor>, DatabaseError> {
     if !account.is_public() {
         return Err(DatabaseError::AccountNotPublic(account));
     }
@@ -62,13 +54,9 @@ pub fn account_storage_map_updates_page(
             })
         },
     )?;
-    let page = Page::from_overflow(rows, page_size, |row| StorageMapCursor {
+    Ok(Page::from_overflow(rows, page_size, |row| StorageMapCursor {
         block_num: row.block_num,
         slot_name: row.slot_name.clone(),
         key: row.key,
-    });
-    Ok(StorageMapUpdatesPage {
-        values: page.items,
-        next_cursor: page.next,
-    })
+    }))
 }
