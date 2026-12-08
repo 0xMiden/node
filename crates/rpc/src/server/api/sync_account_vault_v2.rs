@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use futures::{TryStream, stream};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::{AccountVaultCursor, AccountVaultValue, DatabaseError, State};
@@ -10,7 +11,7 @@ use miden_protocol::account::AccountId;
 
 use super::error_codes::SyncAccountVaultV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
-use super::sync_stream::{Paginator, SyncPage, SyncResponseStream, SyncStream};
+use super::sync_stream::{self, SyncPage, SyncResponseStream};
 use super::{RpcService, database_error_to_status};
 
 type RequestInput = (AccountId, SyncRange);
@@ -68,14 +69,8 @@ impl proto::server::miden_node_v2_node_service::SyncAccountVault for RpcService 
                 .invalid_argument(format!("account {account_id} is not public")));
         }
 
-        SyncStream::start(
-            VaultPaginator {
-                state: Arc::clone(&self.state),
-                account_id,
-                block_range,
-                cursor: None,
-                done: false,
-            },
+        sync_stream::start(
+            vault_pages(Arc::clone(&self.state), account_id, block_range),
             STREAM_BUFFER_SIZE,
             SEND_TIMEOUT,
         )
@@ -83,36 +78,29 @@ impl proto::server::miden_node_v2_node_service::SyncAccountVault for RpcService 
     }
 }
 
-struct VaultPaginator {
+/// Streams bounded vault pages, opening a new read view for each continuation.
+fn vault_pages(
     state: Arc<State>,
-    account_id: AccountId,
+    account: AccountId,
     block_range: SyncRange,
-    cursor: Option<AccountVaultCursor>,
-    done: bool,
-}
-
-#[tonic::async_trait]
-impl Paginator for VaultPaginator {
-    type Item = AccountVaultValue;
-
-    async fn load_next_page(&mut self) -> tonic::Result<Option<SyncPage<Self::Item>>> {
-        if self.done {
+) -> impl TryStream<Ok = SyncPage<AccountVaultValue>, Error = tonic::Status> {
+    stream::try_unfold(Some((state, None::<AccountVaultCursor>)), move |scan| async move {
+        let Some((state, cursor)) = scan else {
             return Ok(None);
-        }
+        };
+
         // Even an empty delta must validate its target and retention horizon. Query one bounded
         // target row to reuse the same snapshot validation, then discard it.
-        let range = self.block_range.database_range();
-        let is_first_page = self.cursor.is_none();
-        let account = self.account_id;
-        let blocks = range.clone().unwrap_or(self.block_range.target..=self.block_range.target);
-        let cursor = self.cursor.take();
+        let range = block_range.database_range();
+        let is_first_page = cursor.is_none();
+        let blocks = range.clone().unwrap_or(block_range.target..=block_range.target);
         let page_size = if range.is_some() {
             DB_PAGE_SIZE
         } else {
             NonZeroUsize::MIN
         };
-        let page = self
-            .state
+
+        let page = state
             .read(move |view| {
                 view.snapshot().check_range_within_tip(&blocks)?;
                 view.account_vault_updates_page(account, blocks, cursor.as_ref(), page_size)
@@ -125,16 +113,13 @@ impl Paginator for VaultPaginator {
                 },
                 _ => database_error_to_status(&err),
             })?;
-        if range.is_none() {
-            self.done = true;
-            return Ok(None);
-        }
-        self.done = page.next.is_none();
-        self.cursor = page.next;
+
         // A continuation cursor points to a value already found on the previous read.
-        if is_first_page && self.done && page.items.is_empty() {
+        if range.is_none() || (is_first_page && page.next.is_none() && page.items.is_empty()) {
             return Ok(None);
         }
-        SyncPage::new(page.items).map(Some)
-    }
+
+        let next = page.next.map(|cursor| (state, Some(cursor)));
+        Ok(Some((SyncPage::new(page.items)?, next)))
+    })
 }

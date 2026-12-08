@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use futures::{StreamExt, TryStream, TryStreamExt, stream};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio_stream::wrappers::ReceiverStream;
@@ -22,94 +23,59 @@ impl<T> SyncPage<T> {
     }
 }
 
-#[tonic::async_trait]
-pub(super) trait Paginator: Send + 'static {
-    type Item: Send + 'static;
-
-    /// Returns a bounded, nonempty page, or `None` after successful completion.
-    ///
-    /// Page errors must terminate the response with an error. Clients may preserve staged
-    /// progress where the endpoint supports resumption. Do not retain database transactions
-    /// or state views after the page is loaded.
-    async fn load_next_page(&mut self) -> tonic::Result<Option<SyncPage<Self::Item>>>;
-}
-
 pub type SyncResponseStream<T> = ReceiverStream<tonic::Result<T>>;
 
-pub(super) struct SyncStream<P: Paginator> {
-    paginator: P,
-    tx: mpsc::Sender<tonic::Result<P::Item>>,
-    terminal: Option<mpsc::OwnedPermit<tonic::Result<P::Item>>>,
+/// Reads the first page before opening the response, then sends later pages with backpressure.
+///
+/// Each page load must release its database view before yielding. A reserved channel slot lets
+/// the producer report a terminal error even when the data buffer is full.
+pub(super) async fn start<T: Send + 'static>(
+    pages: impl TryStream<Ok = SyncPage<T>, Error = Status> + Send + 'static,
+    buffer_capacity: usize,
     send_timeout: Duration,
-}
+) -> tonic::Result<SyncResponseStream<T>> {
+    let capacity = buffer_capacity
+        .checked_add(1)
+        .filter(|_| buffer_capacity > 0)
+        .ok_or_else(|| Status::internal("invalid synchronization stream buffer capacity"))?;
 
-impl<P: Paginator> SyncStream<P> {
-    /// Validates the first page before exposing a response stream.
-    ///
-    /// Reserves a channel slot for a terminal error so a full data buffer cannot hide failure.
-    pub(super) async fn start(
-        mut paginator: P,
-        buffer_capacity: usize,
-        send_timeout: Duration,
-    ) -> tonic::Result<SyncResponseStream<P::Item>> {
-        let capacity = buffer_capacity
-            .checked_add(1)
-            .filter(|_| buffer_capacity > 0)
-            .ok_or_else(|| Status::internal("invalid synchronization stream buffer capacity"))?;
-
-        // Initial validation errors are RPC statuses, before any stream data is sent.
-        let first_page = paginator.load_next_page().await?;
-        let (tx, rx) = mpsc::channel(capacity);
-        if let Some(page) = first_page {
-            // Keep one slot available for an error even when the data buffer is full.
-            let terminal = tx.clone().try_reserve_owned().expect("new stream has capacity");
-            let producer = Self {
-                paginator,
-                tx,
-                terminal: Some(terminal),
-                send_timeout,
-            };
-            tokio::spawn(producer.run(page).instrument(tracing::Span::current()));
-        }
-        Ok(ReceiverStream::new(rx))
-    }
-
-    /// Sends bounded pages with backpressure and a deadline for each blocked send.
-    ///
-    /// Cancels pending page loads on disconnect. Sends later failures through the reserved terminal slot.
-    async fn run(mut self, mut page: SyncPage<P::Item>) {
-        loop {
-            for item in page.0 {
-                match self.tx.send_timeout(Ok(item), self.send_timeout).await {
-                    Ok(()) => {},
-                    Err(SendTimeoutError::Closed(_)) => return,
-                    Err(SendTimeoutError::Timeout(_)) => {
-                        self.fail(Status::deadline_exceeded(
-                            "synchronization client stopped consuming updates",
-                        ));
-                        return;
-                    },
+    let mut pages = Box::pin(pages.into_stream());
+    let first = pages.try_next().await?;
+    let (tx, rx) = mpsc::channel(capacity);
+    if let Some(first) = first {
+        let terminal = tx.clone().try_reserve_owned().expect("new stream has capacity");
+        let pages = stream::iter([Ok(first)]).chain(pages);
+        tokio::spawn(
+            async move {
+                if let Err(status) = send_pages(pages, tx, send_timeout).await {
+                    terminal.send(Err(status));
                 }
             }
+            .instrument(tracing::Span::current()),
+        );
+    }
+    Ok(ReceiverStream::new(rx))
+}
 
-            let next = tokio::select! {
-                biased;
-                () = self.tx.closed() => return,
-                result = self.paginator.load_next_page() => result,
-            };
-            match next {
-                Ok(Some(next)) => page = next,
-                Ok(None) => return,
-                Err(status) => {
-                    self.fail(status);
-                    return;
+/// Cancels pending page loads on disconnect and limits how long a blocked send can wait.
+async fn send_pages<T>(
+    pages: impl futures::Stream<Item = tonic::Result<SyncPage<T>>>,
+    tx: mpsc::Sender<tonic::Result<T>>,
+    send_timeout: Duration,
+) -> tonic::Result<()> {
+    let mut pages = std::pin::pin!(pages.take_until(tx.closed()));
+    while let Some(page) = pages.try_next().await? {
+        for item in page.0 {
+            match tx.send_timeout(Ok(item), send_timeout).await {
+                Ok(()) => {},
+                Err(SendTimeoutError::Closed(_)) => return Ok(()),
+                Err(SendTimeoutError::Timeout(_)) => {
+                    return Err(Status::deadline_exceeded(
+                        "synchronization client stopped consuming updates",
+                    ));
                 },
             }
         }
     }
-
-    /// Uses the reserved slot to report failure even when the data buffer is full.
-    fn fail(&mut self, status: Status) {
-        self.terminal.take().expect("terminal status is sent once").send(Err(status));
-    }
+    Ok(())
 }
