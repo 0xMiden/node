@@ -59,18 +59,25 @@ pub(crate) fn with_output_note_proofs(
     tx: &ReadTransaction<'_>,
     raw_transactions: Vec<TransactionRow>,
 ) -> Result<Vec<TransactionRecord>, DatabaseError> {
-    // Pre-deserialize output notes to collect IDs for the batch lookup.
+    // A later block can commit the ID of an erased output.
     let mut tx_output_notes = Vec::with_capacity(raw_transactions.len());
-    let mut all_note_ids: Vec<NoteId> = Vec::new();
+    let mut note_ids_by_block: BTreeMap<BlockNumber, Vec<NoteId>> = BTreeMap::new();
     for raw in &raw_transactions {
         let notes: Vec<NoteHeader> = miden_node_persistence::decode(&raw.output_notes)?;
-        all_note_ids.extend(notes.iter().map(NoteHeader::id));
+        note_ids_by_block
+            .entry(raw.block_num)
+            .or_default()
+            .extend(notes.iter().map(NoteHeader::id));
         tx_output_notes.push(notes);
     }
 
-    let mut output_notes_by_id = BTreeMap::new();
-    for chunk in all_note_ids.chunks(QueryParamNoteCommitmentLimit::LIMIT) {
-        output_notes_by_id.extend(tx.select_note_sync_records(chunk)?);
+    let mut committed_outputs = BTreeMap::new();
+    for (block, note_ids) in note_ids_by_block {
+        for chunk in note_ids.chunks(QueryParamNoteCommitmentLimit::LIMIT) {
+            for note in tx.select_note_sync_records(block, chunk)? {
+                committed_outputs.insert((block, note.note_id), note);
+            }
+        }
     }
 
     // Deserialize each transaction's input notes once and reuse them below. Authenticated inputs
@@ -102,11 +109,9 @@ pub(crate) fn with_output_note_proofs(
         .zip(tx_input_notes)
         .map(|((raw, output_notes), input_notes)| {
             let transaction_id = raw.transaction_id;
-            // Collect inclusion proofs for committed output notes. Notes not found in the `notes`
-            // table were erased (created and consumed in the same batch).
             let output_note_proofs = output_notes
                 .iter()
-                .filter_map(|note| output_notes_by_id.get(&note.id()).cloned())
+                .filter_map(|note| committed_outputs.get(&(raw.block_num, note.id())).cloned())
                 .collect();
 
             // Build the side-channel refs. The input note commitments are left untouched, so the
