@@ -5,10 +5,80 @@ sidebar_position: 3
 
 # Errors and Limits
 
-The Miden RPC API uses standard gRPC status codes. Individual methods may also return structured details defined by the
-protobuf schema or encoded by the server implementation.
+The Miden RPC API uses standard gRPC status codes. For a failed call, use the code for the broad failure class and the
+message for developer diagnostics. V2 also supplies a stable reason and recovery context.
 
-## Structured Error Details
+## V2 error details
+
+Public v2 application errors include a serialized `google.rpc.Status` in the binary gRPC status details
+(`grpc-status-details-bin`). Decode that protobuf from your client's status details. Its code and message match the gRPC
+status. Unpack the `google.rpc.ErrorInfo` in `details` and branch on `(domain, reason)`. The domain is
+`miden.node.v2.NodeService`. Use the metadata map for request-specific values. Numeric values in the map are decimal
+strings. A `google.rpc.BadRequest` detail can identify an invalid field.
+
+Use the gRPC code and message when your transport or client library supplies a plain status, or when you receive an
+unrecognized domain or reason. Infrastructure errors, including connection failures and deadlines, can arrive without an
+`ErrorInfo`. Clients can display the message for diagnosis and should use structured values for program logic.
+
+### Request and account errors
+
+| gRPC status           | Reason                    | Metadata keys                          | Recovery                                                                           |
+| --------------------- | ------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT`    | `INVALID_REQUEST`         | `field`                                | Correct the missing or invalid field and resubmit.                                 |
+| `INVALID_ARGUMENT`    | `MISSING_TARGET`          |                                        | Specify the required target block height.                                          |
+| `INVALID_ARGUMENT`    | `INVALID_RANGE`           | `fromBlock`, `targetBlock`             | Supply bounds in ascending order.                                                  |
+| `INVALID_ARGUMENT`    | `INVALID_PREFIX_LENGTH`   | `prefixLength`, `expectedPrefixLength` | Use 16-bit nullifier prefixes.                                                     |
+| `OUT_OF_RANGE`        | `REQUEST_LIMIT_EXCEEDED`  | `field`, `limit`, `actualCount`        | Split the request into smaller batches.                                            |
+| `OUT_OF_RANGE`        | `RESPONSE_LIMIT_EXCEEDED` |                                        | Narrow the request.                                                                |
+| `OUT_OF_RANGE`        | `FUTURE_TARGET`           | `targetBlock`, `chainTip`              | Wait for the selected tip to reach the target, or use a node that can serve it.    |
+| `OUT_OF_RANGE`        | `HISTORY_UNAVAILABLE`     | `targetBlock`, `oldestRetainedBlock`   | Authenticate a newer target and retry.                                             |
+| `FAILED_PRECONDITION` | `ACCOUNT_NOT_PUBLIC`      | `accountId`                            | Use a public account with this method.                                             |
+| `NOT_FOUND`           | `ACCOUNT_NOT_FOUND`       | `accountId`, `targetBlock`             | Check the account and target. The target can be empty if unavailable.              |
+| `NOT_FOUND`           | `ACCOUNTS_NOT_FOUND`      |                                        | Check the requested accounts.                                                      |
+| `NOT_FOUND`           | `STORAGE_SLOT_NOT_FOUND`  | `accountId`, `slotName`, `targetBlock` | Check the storage layout at the target.                                            |
+| `INVALID_ARGUMENT`    | `STORAGE_SLOT_NOT_MAP`    | `accountId`, `slotName`, `targetBlock` | Request a slot that contains a storage map.                                        |
+| `RESOURCE_EXHAUSTED`  | `ACCOUNT_TOO_LARGE`       | `entryCount`, `limit`                  | Use the streaming account synchronization endpoints.                               |
+| `NOT_FOUND`           | `NETWORK_NOTE_NOT_FOUND`  |                                        | The network transaction builder no longer tracks the note or has never tracked it. |
+
+### Submission and admission errors
+
+| gRPC status           | Reason                                                            | Metadata keys                        | Recovery                                                                                           |
+| --------------------- | ----------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT`    | `GENESIS_REQUIRED`                                                |                                      | Include the network's genesis commitment in the `Accept` header.                                   |
+| `FAILED_PRECONDITION` | `GENESIS_MISMATCH`                                                |                                      | Use the genesis commitment of the network served by the node.                                      |
+| `INVALID_ARGUMENT`    | `INVALID_ACCEPT_HEADER`, `UNSUPPORTED_ACCEPT_MEDIA_TYPE`          |                                      | Use a valid `Accept` header with a supported Miden media type.                                     |
+| `PERMISSION_DENIED`   | `SUBMISSION_NOT_AUTHORIZED`                                       |                                      | Check that the account is authorized to submit.                                                    |
+| `NOT_FOUND`           | `REFERENCE_BLOCK_NOT_FOUND`                                       | `referenceBlock`                     | Use a reference block available on the node.                                                       |
+| `INVALID_ARGUMENT`    | `REFERENCE_COMMITMENT_MISMATCH`                                   | `referenceBlock`                     | Use the reference block commitment for this chain.                                                 |
+| `FAILED_PRECONDITION` | `TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE`                          |                                      | Fetch the current key with `GetTransactionEncryptionKey` and seal the inputs again.                |
+| `FAILED_PRECONDITION` | `TRANSACTION_EXPIRED`                                             | `expirationBlock`, `expirationLimit` | Build a new submission with a later expiration. Both values can be empty on a forwarded rejection. |
+| `ABORTED`             | `TRANSACTION_STATE_CONFLICT`, `TRANSACTION_AUTHENTICATION_FAILED` |                                      | Refresh state before building a new submission.                                                    |
+| `RESOURCE_EXHAUSTED`  | `MEMPOOL_CAPACITY_EXCEEDED`                                       |                                      | Retry after a delay.                                                                               |
+| `INVALID_ARGUMENT`    | `MISSING_FEE`, `INVALID_FEE_ASSET`, `INFLIGHT_FEE_NOTE`           |                                      | Correct the fee note or its asset. Use committed fee notes.                                        |
+| `INVALID_ARGUMENT`    | `INVALID_SEALED_INPUTS`                                           |                                      | Include nonempty sealed transaction inputs.                                                        |
+| `INVALID_ARGUMENT`    | `INVALID_PROOF`                                                   |                                      | Provide a valid proof for the submission.                                                          |
+
+Validators can return the same rejection code for invalid sealed inputs and other validation failures. The public API
+can report an opaque rejection as `UPSTREAM_REQUEST_REJECTED` without forwarding validator diagnostics. Use the
+associated gRPC code to handle the failure.
+
+### Streaming and backend errors
+
+| gRPC status                        | Reason                             | Metadata keys                             | Recovery                                                    |
+| ---------------------------------- | ---------------------------------- | ----------------------------------------- | ----------------------------------------------------------- |
+| `OUT_OF_RANGE`                     | `SUBSCRIPTION_START_TOO_FAR_AHEAD` | `startBlock`, `chainTip`, `maxStartBlock` | Start within the node's subscription lookahead.             |
+| `RESOURCE_EXHAUSTED`               | `SUBSCRIBER_TOO_SLOW`              |                                           | Reconnect from the first missing block.                     |
+| `DEADLINE_EXCEEDED`                | `STREAM_SEND_TIMEOUT`              |                                           | Resume synchronization when the client can consume updates. |
+| `UNAVAILABLE`                      | `SERVER_SHUTTING_DOWN`             |                                           | Reconnect to resume.                                        |
+| `ABORTED`                          | `STREAM_ABORTED`                   |                                           | Reconnect if the client still needs updates.                |
+| `UNAVAILABLE`, `DEADLINE_EXCEEDED` | `BACKEND_UNAVAILABLE`              |                                           | Retry after a delay.                                        |
+| `INTERNAL`                         | `INTERNAL_ERROR`                   |                                           | Diagnose the node failure.                                  |
+
+An error can follow valid messages. Treat the stream as incomplete. Vault and storage-map clients can preserve completed
+blocks using [block-level resumption](./public-api.md#resuming-vault-and-storage-map-scans). A terminal
+`HISTORY_UNAVAILABLE` requires a newer authenticated target. Retry the full request for other incomplete finite streams.
+
+## V1 error details
 
 Some methods encode a method-specific error enum in addition to the conventional gRPC error code. This error enum is
 encoded in the gRPC status `details` field, allowing clients to branch on more detailed error conditions.
@@ -96,7 +166,7 @@ requested block. It returns `StorageSlotNotMap` when the named slot is a value s
 
 Unused values remain reserved. Clients must accept unknown detail codes and fall back to the gRPC status code.
 
-## Transaction Submission Errors
+## V1 transaction submission errors
 
 `SubmitProvenTx` and `SubmitProvenTxBatch` share the submission codes in the table above. These codes identify failures
 during submission validation or in the sequencer's mempool.
@@ -142,7 +212,7 @@ unavailable, authenticate a newer target and retry.
 
 The `account_entries` limit advertised by `GetLimits` specifies the maximum storage size supported by `SyncAccount`.
 Accounts whose combined count of storage slots, storage map entries, and vault assets at the target block exceeds this
-limit return `AccountTooLarge` (`RESOURCE_EXHAUSTED`). See
+limit return `ACCOUNT_TOO_LARGE` (`RESOURCE_EXHAUSTED`). See
 [`SyncAccount`](./public-api.md#complete-account-synchronization) for request and response details.
 
 ## Historical account and chain reads
@@ -160,43 +230,16 @@ V2 `SyncChainMmr` returns `INVALID_ARGUMENT` for a target below the starting hei
 above the requested finality tip. If the node has pruned account state at the authenticated height, select a newer
 authenticated block and repeat all account reads there.
 
-Historical account reads report request and height failures as `INVALID_ARGUMENT` with the following detail codes. Code
-`4` is the pruned-history case described above.
+## Finite synchronization stream limits
 
-| Method                       | Codes with `INVALID_ARGUMENT`                                                                                                                                                 |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GetAccountInfos`            | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history, `6` private ID                                                                           |
-| `GetAccountWitnesses`        | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history                                                                                           |
-| `GetAccountVaultWitnesses`   | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history, `6` private ID, `7` account not found                                                    |
-| `GetAccountStorageWitnesses` | `1` malformed input or repeated slot, `2` missing height, `3` future height, `4` unavailable history, `6` private ID, `7` account not found, `8` unknown slot, `9` value slot |
-
-## Finite synchronization stream errors
-
-The following methods belong to `miden.node.v2.NodeService`. On v2, look up each method by its bare name in `GetLimits`.
-Each API version advertises its own methods. `SyncNullifiers` treats prefix values above 65535 as malformed input. For
-the maximum number of prefixes per request, see `GetLimits.endpoints["SyncNullifiers"].parameters["nullifier_prefix"]`.
-
-| Method                                       | Codes with `INVALID_ARGUMENT`                                                                                |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `SyncNullifiers`                             | `1` malformed input or missing range, `2` invalid bounds, `3` future target, `6` prefix length other than 16 |
-| `SyncAccountVault`, `SyncAccountStorageMaps` | `1` malformed input, `2` invalid range, `3` future target, `4` unavailable history, `6` non-public account   |
-| `SyncNotes`, `SyncTransactions`              | `1` malformed input, `2` invalid range, `3` future target                                                    |
-| `GetTransactionsById`                        | `1` malformed input, `2` missing target, `3` future target                                                   |
+V2 exposes limits by bare method name in `GetLimits`. `SyncNullifiers` treats prefix values above 65535 as malformed
+input. For the maximum number of prefixes, see `GetLimits.endpoints["SyncNullifiers"].parameters["nullifier_prefix"]`.
 
 Limits on account IDs, note tags, and nullifier prefixes remain 1000 per request. `GetTransactionsById` accepts at most
 1000 IDs under `GetLimits.endpoints["GetTransactionsById"].parameters["transaction_id"]`. `GetAccountInfos` accepts at
 most 50 accounts under `GetLimits.endpoints["GetAccountInfos"].parameters["account_id"]`, so that a response of full
 storage headers fits in one message. Limits apply to the raw lists before decoding and deduplication and return
 `OUT_OF_RANGE`. Streaming does not relax per-message receive limits.
-
-A stalled producer send returns `DEADLINE_EXCEEDED`. Database or encoding failures use `INTERNAL` with detail `0`.
-Errors can arrive after valid messages; a terminal error means that stream did not complete. Do not interpret a partial
-response as an OK empty suffix or negative transaction lookup. Vault and storage-map clients can preserve completed
-block prefixes using [block-level resumption](./public-api.md#resuming-vault-and-storage-map-scans). For these two
-endpoints, `INVALID_ARGUMENT` with detail `4` requires a newer authenticated target when the old target has left
-retained history. Other `INVALID_ARGUMENT` codes are not instructions to advance a checkpoint. Connection interruptions
-and stalled-reader timeouts can retry the retained target; internal failures require diagnosis. Other incomplete streams
-must be retried in full.
 
 ## Request Limits
 
