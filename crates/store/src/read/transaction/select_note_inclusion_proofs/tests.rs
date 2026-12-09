@@ -23,6 +23,7 @@ fn returns_proofs_of_requested_notes_committed_up_to_the_block() {
                 block_num: number.into(),
                 note_index: BlockNoteIndex::new(0, 0).unwrap(),
                 note_id: note.id().as_word(),
+                details_commitment: note.details_commitment().as_word(),
                 metadata: *note.metadata(),
                 details: None,
                 attachments: note.attachments().clone(),

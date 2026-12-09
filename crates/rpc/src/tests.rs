@@ -2707,13 +2707,14 @@ async fn next_block_with_protocol_config(
     store: &TestStore,
     config: &ProtocolConfig,
 ) -> SignedBlock {
-    next_sync_test_block(store, config, None).await
+    next_sync_test_block(store, config, None, vec![]).await
 }
 
 async fn next_sync_test_block(
     store: &TestStore,
     config: &ProtocolConfig,
     validators: Option<ValidatorConfig>,
+    notes: Vec<OutputNote>,
 ) -> SignedBlock {
     use miden_protocol::block::{BlockBody, BlockHeader};
     use miden_protocol::crypto::merkle::mmr::Mmr;
@@ -2731,8 +2732,14 @@ async fn next_sync_test_block(
     for header in &headers {
         mmr.add(header.commitment()).unwrap();
     }
-    let body = BlockBody::new(vec![], vec![], vec![], Vec::new(), PublicTransactionLogs::default())
-        .unwrap();
+    let batches = if notes.is_empty() {
+        vec![]
+    } else {
+        vec![notes.into_iter().enumerate().collect()]
+    };
+    let body =
+        BlockBody::new(vec![], batches, vec![], Vec::new(), PublicTransactionLogs::default())
+            .unwrap();
 
     let header = BlockHeader::new(
         parent.commitment(),
@@ -2772,7 +2779,7 @@ async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig)
         (both, two_of_two),
     ] {
         let (header, body, _) =
-            next_sync_test_block(store, config, Some(validators)).await.into_parts();
+            next_sync_test_block(store, config, Some(validators), vec![]).await.into_parts();
         let signatures = signers
             .iter()
             .map(|key| {
@@ -2846,7 +2853,7 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
         trusted = header.validator_config().clone();
         assert_eq!(response.protocol_config.is_some(), start == 0);
         if start == 0 {
-            let later = next_sync_test_block(&store, &config, None).await;
+            let later = next_sync_test_block(&store, &config, None, vec![]).await;
             store.writer.apply_block(later, None).await.unwrap();
         }
     }
@@ -3690,6 +3697,184 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
     }
 }
 
+/// Builds tagged public and private notes with distinct identities for exact stream reconciliation.
+fn note_stream_fixture(
+    sender: AccountId,
+    height: u32,
+    count: u32,
+) -> Vec<miden_protocol::note::Note> {
+    use miden_protocol::note::{
+        Note,
+        NoteAttachment,
+        NoteAttachmentScheme,
+        NoteAttachments,
+        PartialNoteMetadata,
+    };
+    let word = Word::from([1_u32, 2, 3, 4]);
+    let attachments = NoteAttachments::new(vec![
+        NoteAttachment::with_word(NoteAttachmentScheme::new(42).unwrap(), word),
+        NoteAttachment::with_words(NoteAttachmentScheme::new(100).unwrap(), vec![word; 2]).unwrap(),
+    ])
+    .unwrap();
+    (0..count)
+        .map(|index| {
+            let base = Note::mock_noop(Word::from([height, index, 0, 0]));
+            let kind = if index % 2 == 0 {
+                NoteType::Private
+            } else {
+                NoteType::Public
+            };
+            Note::with_attachments(
+                base.assets().clone(),
+                PartialNoteMetadata::new(sender, kind).with_tag(42.into()),
+                base.recipient().clone(),
+                attachments.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Reconstructs the note ID from the fields delivered to a sync client.
+fn note_id_from_sync_record(record: &v2::NoteSyncRecord) -> miden_protocol::note::NoteId {
+    use miden_protocol::Hasher;
+    use miden_protocol::note::{NoteAttachments, NoteDetailsCommitment, NoteId};
+    use v2::note_sync_attachment::Payload;
+
+    let metadata = record.metadata.as_ref().unwrap();
+    let mut schemes = Vec::new();
+    let mut commitments = Vec::new();
+    for attachment in &metadata.attachments {
+        schemes.push(attachment.scheme);
+        let commitment = match attachment.payload.as_ref().unwrap() {
+            Payload::Value(value) => {
+                Hasher::hash_elements(Word::try_from(value).unwrap().as_elements())
+            },
+            Payload::Commitment(word) => Word::try_from(word).unwrap(),
+        };
+        commitments.extend_from_slice(commitment.as_elements());
+    }
+    schemes.resize(NoteAttachments::MAX_COUNT, 0);
+    let metadata = proto::note::NoteMetadata {
+        version: metadata.version,
+        sender: metadata.sender,
+        note_type: metadata.note_type,
+        tag: metadata.tag,
+        attachment_schemes: schemes,
+        attachments_commitment: Some(Hasher::hash_elements(&commitments).into()),
+    }
+    .decode_fields()
+    .unwrap()
+    .verify()
+    .unwrap();
+    let details = Word::try_from(record.details_commitment.as_ref().unwrap()).unwrap();
+    NoteId::new(NoteDetailsCommitment::from_raw(details), &metadata)
+}
+
+/// Note frames must preserve every match and authenticate against the selected target after later
+/// commits.
+#[tokio::test(flavor = "multi_thread")]
+async fn note_stream_emits_one_block_frame_across_pages_and_pins_mmr_proofs() {
+    use miden_protocol::crypto::merkle::mmr::Mmr;
+    use miden_protocol::note::Note;
+    use miden_protocol::transaction::RawOutputNote;
+    use v2::sync_notes_response::Item;
+    let mut store = TestStore::start().await;
+    let (genesis, config) = store
+        .state
+        .read(|view| {
+            let genesis = view.select_block_header(BlockNumber::GENESIS)?.unwrap();
+            let config = view.select_protocol_config(genesis.protocol_config_commitment())?;
+            Ok::<_, miden_node_store::DatabaseError>((genesis, config.unwrap()))
+        })
+        .await
+        .unwrap();
+    let sender = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
+    let mut mmr = Mmr::new();
+    mmr.add(genesis.commitment()).unwrap();
+    let mut expected = vec![];
+    for (height, count) in [(1_u32, 300_u32), (2, 2)] {
+        let notes = note_stream_fixture(sender, height, count);
+        let outputs = notes
+            .iter()
+            .cloned()
+            .map(|note| RawOutputNote::Full(note).into_output_note().unwrap())
+            .collect();
+        let block = next_sync_test_block(&store, &config, None, outputs).await;
+        mmr.add(block.header().commitment()).unwrap();
+        expected.extend(notes);
+        store.writer.apply_block(block, None).await.unwrap();
+    }
+    let service = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(source_rpc_client(), None),
+        None,
+        NonZeroUsize::MIN,
+        None,
+    );
+    let mut stream = proto::server::miden_node_v2_node_service::SyncNotes::handle(
+        &service,
+        (
+            miden_node_proto::domain::block::SyncRange { from_exclusive: None, target: 2.into() },
+            vec![42],
+        ),
+        &MetadataMap::new(),
+        &Extensions::new(),
+    )
+    .await
+    .unwrap();
+    // The first page exceeds the stream buffer. Holding the receiver here keeps the second page
+    // from loading until the newer block has committed.
+    let block = next_block_with_protocol_config(&store, &config).await;
+    let mut latest_mmr = mmr.clone();
+    latest_mmr.add(block.header().commitment()).unwrap();
+    assert_ne!(
+        mmr.open(2).unwrap().merkle_path(),
+        latest_mmr.open(2).unwrap().merkle_path(),
+        "the second page must distinguish the requested target from the latest tip"
+    );
+    store.writer.apply_block(block, None).await.unwrap();
+    let mut blocks = vec![];
+    let mut actual = vec![];
+    let mut current_header = None;
+    while let Some(frame) = tokio_stream::StreamExt::next(&mut stream).await {
+        let frame = frame.unwrap();
+        match frame.item.unwrap() {
+            Item::Block(block) => {
+                let header: miden_protocol::block::BlockHeader =
+                    block.block_header.unwrap().decode_fields().unwrap().build_unchecked().unwrap();
+                let path = block.mmr_path.unwrap().decode_fields().unwrap().verify().unwrap();
+                let proof =
+                    mmr.open_at(header.block_num().as_u32() as usize, mmr.forest()).unwrap();
+                assert_eq!(path, *proof.merkle_path());
+                mmr.peaks().verify(header.commitment(), proof).unwrap();
+                blocks.push(header.block_num().as_u32());
+                current_header = Some(header);
+            },
+            Item::Note(note) => {
+                let reconstructed = note_id_from_sync_record(&note);
+                let (id, proof) =
+                    note.inclusion_proof.unwrap().decode_fields().unwrap().verify().unwrap();
+                let header = current_header.as_ref().unwrap();
+                assert_eq!(header.block_num(), proof.location().block_num());
+                let expected_note = &expected[actual.len()];
+                assert_eq!(reconstructed, id);
+                assert_eq!(id, expected_note.id());
+                proof
+                    .note_path()
+                    .verify(
+                        u64::from(proof.location().block_note_tree_index()),
+                        reconstructed.as_word(),
+                        &header.note_root(),
+                    )
+                    .unwrap();
+                actual.push(id);
+            },
+        }
+    }
+    assert_eq!(blocks, vec![1, 2]);
+    assert_eq!(actual, expected.iter().map(Note::id).collect::<Vec<_>>());
+}
+
 #[tokio::test]
 async fn block_header_reads_latest_and_explicit_with_optional_proof() {
     use miden_protocol::block::BlockNumber;
@@ -3777,6 +3962,92 @@ async fn both_node_services_are_discoverable_and_serving() {
     }
 }
 
+/// Both versions serve note sync at the same address. The v2 gRPC-Web stream ends with a success
+/// trailer.
+#[tokio::test]
+async fn sync_notes_serves_v1_pages_and_v2_grpc_web_streams() {
+    use miden_node_proto::prost::Message;
+    let (mut v1, address, _store, _guard) = start_rpc().await;
+    let response = v1
+        .sync_notes(proto::miden::node::v1::SyncNotesRequest {
+            block_range: Some(proto::miden::node::v1::BlockRange { block_from: 0, block_to: 0 }),
+            note_tags: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.pagination_info.unwrap().chain_tip, 0);
+    assert_eq!(response.blocks, []);
+    let request = v2::SyncNotesRequest {
+        range: Some(v2::SyncRange {
+            from_block_exclusive: None,
+            to_block_inclusive: 0,
+        }),
+        note_tags: vec![],
+    }
+    .encode_to_vec();
+    let mut framed = vec![0];
+    framed.extend_from_slice(&u32::try_from(request.len()).unwrap().to_be_bytes());
+    framed.extend_from_slice(&request);
+    let response = miden_node_utils::http::Client::new()
+        .post(format!("http://{address}/miden.node.v2.NodeService/SyncNotes"))
+        .header(CONTENT_TYPE.as_str(), "application/grpc-web+proto")
+        .header(
+            ACCEPT.as_str(),
+            concat!("application/vnd.miden; version=", env!("CARGO_PKG_VERSION")),
+        )
+        .body(framed)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let body = response.bytes().await.unwrap();
+    assert_eq!(body[0], 0x80, "empty successful stream ends with web trailers");
+    let size = usize::try_from(u32::from_be_bytes(body[1..5].try_into().unwrap())).unwrap();
+    assert_eq!(size, body.len() - 5);
+    let trailers = std::str::from_utf8(&body[5..]).unwrap();
+    assert!(
+        trailers
+            .lines()
+            .any(|line| line.trim() == "grpc-status:0" || line.trim() == "grpc-status: 0")
+    );
+}
+
+/// Duplicate tags count toward the request limit. Invalid ranges fail before streaming.
+#[tokio::test]
+async fn note_stream_validates_raw_tag_limit_and_range() {
+    let (mut client, _, _store, _guard) = start_rpc_v2().await;
+    let status = client
+        .sync_notes(v2::SyncNotesRequest { range: None, note_tags: vec![42; 1001] })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    for (range, detail) in [
+        (None, 1),
+        (
+            Some(v2::SyncRange {
+                from_block_exclusive: Some(1),
+                to_block_inclusive: 0,
+            }),
+            2,
+        ),
+        (
+            Some(v2::SyncRange {
+                from_block_exclusive: Some(1),
+                to_block_inclusive: 1,
+            }),
+            3,
+        ),
+    ] {
+        let status = client
+            .sync_notes(v2::SyncNotesRequest { range, note_tags: vec![] })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(status.details(), &[detail]);
+    }
+}
+
 #[tokio::test]
 async fn v2_service_parity() {
     use std::collections::BTreeSet;
@@ -3802,12 +4073,11 @@ async fn v2_service_parity() {
     );
     assert_eq!(
         limits.endpoints.keys().map(String::as_str).collect::<BTreeSet<_>>(),
-        BTreeSet::from(["GetNotesById",]),
+        BTreeSet::from(["GetNotesById", "SyncNotes",]),
     );
-    assert_eq!(
-        limits.endpoints["GetNotesById"].parameters,
-        previous.endpoints["GetNotesById"].parameters
-    );
+    for shared in ["GetNotesById", "SyncNotes"] {
+        assert_eq!(limits.endpoints[shared].parameters, previous.endpoints[shared].parameters);
+    }
     let mut blocks = client
         .block_subscription(v2::BlockSubscriptionRequest { block_from: 0 })
         .await

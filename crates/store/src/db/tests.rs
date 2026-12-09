@@ -664,6 +664,7 @@ fn sql_select_note_script_by_root() {
         block_num,
         note_index: BlockNoteIndex::new(0, 0.try_into().unwrap()).unwrap(),
         note_id: num_to_word(0),
+        details_commitment: new_note.details_commitment().as_word(),
         metadata: *new_note.metadata(),
         details: Some(NoteDetails::from(&new_note)),
         attachments: new_note.attachments().clone(),
@@ -1333,6 +1334,7 @@ fn notes() {
         block_num: block_num_1,
         note_index,
         note_id: new_note.id().as_word(),
+        details_commitment: new_note.details_commitment().as_word(),
         metadata: note_metadata,
         details: Some(NoteDetails::from(&new_note)),
         attachments: NoteAttachments::default(),
@@ -1363,6 +1365,7 @@ fn notes() {
         block_num: block_num_2,
         note_index: note.note_index,
         note_id: new_note.id().as_word(),
+        details_commitment: new_note.details_commitment().as_word(),
         metadata: note.metadata,
         details: None,
         attachments: NoteAttachments::default(),
@@ -1453,6 +1456,7 @@ fn note_sync_across_multiple_blocks() {
             block_num,
             note_index,
             note_id: new_note.id().as_word(),
+            details_commitment: new_note.details_commitment().as_word(),
             metadata: note_metadata,
             details: Some(NoteDetails::from(&new_note)),
             attachments,
@@ -1553,6 +1557,7 @@ fn note_sync_multi_respects_payload_limit() {
             block_num,
             note_index,
             note_id: new_note.id().as_word(),
+            details_commitment: new_note.details_commitment().as_word(),
             metadata: note_metadata,
             details: Some(NoteDetails::from(&new_note)),
             attachments,
@@ -1634,6 +1639,7 @@ fn note_sync_no_matching_tags() {
         block_num,
         note_index,
         note_id: new_note.id().as_word(),
+        details_commitment: new_note.details_commitment().as_word(),
         metadata: note_metadata,
         details: Some(NoteDetails::from(&new_note)),
         attachments: NoteAttachments::default(),
@@ -3140,6 +3146,7 @@ fn db_roundtrip_notes() {
         block_num,
         note_index,
         note_id: new_note.id().as_word(),
+        details_commitment: new_note.details_commitment().as_word(),
         metadata: *new_note.metadata(),
         details: Some(NoteDetails::from(&new_note)),
         attachments: new_note.attachments().clone(),
@@ -3392,6 +3399,7 @@ fn db_roundtrip_note_metadata_attachment() {
         block_num,
         note_index: BlockNoteIndex::new(0, 0).unwrap(),
         note_id: num_to_word(1),
+        details_commitment: Word::empty(),
         metadata,
         details: None,
         attachments: attachments.clone(),
@@ -4235,6 +4243,7 @@ fn transaction_records_preserve_commitments_after_reopen() {
                     block_num,
                     note_index: BlockNoteIndex::new(0, idx).unwrap(),
                     note_id: note.id().as_word(),
+                    details_commitment: note.details_commitment().as_word(),
                     metadata: *note.metadata(),
                     details: None,
                     attachments: NoteAttachments::default(),
@@ -4261,6 +4270,7 @@ fn transaction_records_preserve_commitments_after_reopen() {
             block_num,
             note_index: BlockNoteIndex::new(0, idx).unwrap(),
             note_id: note.id(),
+            details_commitment: note.details_commitment().as_word(),
             metadata: *note.metadata(),
             attachments: NoteAttachments::default(),
             inclusion_path: SparseMerklePath::default(),
@@ -4449,6 +4459,7 @@ fn multi_batch_block_roundtrip_preserves_grouping() {
         block_num: BlockNumber::ONE,
         note_index: BlockNoteIndex::new(1, 0).unwrap(),
         note_id: surviving.id().as_word(),
+        details_commitment: surviving.details_commitment().as_word(),
         metadata: *surviving.metadata(),
         details: None,
         attachments: NoteAttachments::default(),
@@ -4632,6 +4643,7 @@ fn select_transactions_records_resolves_consumed_public_note_refs() {
         block_num,
         note_index: BlockNoteIndex::new(0, 0).unwrap(),
         note_id: note_id.as_word(),
+        details_commitment: note.details_commitment().as_word(),
         metadata: *note.metadata(),
         details: None,
         attachments: NoteAttachments::default(),
@@ -5079,6 +5091,109 @@ fn storage_map_stream_rechecks_retention_between_pages() {
     create_block(db, (6 + HISTORICAL_BLOCK_RETENTION).into());
     prune_history(db, (6 + HISTORICAL_BLOCK_RETENTION).into()).unwrap();
     assert_matches!(page(Some(cursor)), Err(DatabaseError::RangeBelowRetention(_)));
+}
+
+/// Note-page cursors must retain exact tag matches when one block spans several pages.
+#[test]
+fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
+    let db = &TestDb::new();
+    let sender = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    let mut expected = vec![];
+    for block in 1_u32..=3 {
+        create_block(db, block.into());
+        for index in 0..5 {
+            let note = Note::mock_noop(Word::from([block, index, 0, 0]));
+            let kind = if index % 2 == 0 {
+                NoteType::Private
+            } else {
+                NoteType::Public
+            };
+            let tag = match (block, index) {
+                (_, 4) => 100_u32,
+                (2, _) => 99,
+                _ => 42,
+            };
+            let metadata = NoteMetadata::new(
+                PartialNoteMetadata::new(sender, kind).with_tag(tag.into()),
+                note.attachments(),
+            );
+            let record = NoteRecord {
+                block_num: block.into(),
+                note_index: BlockNoteIndex::new(index as usize / 3, index as usize % 3).unwrap(),
+                note_id: note.id().as_word(),
+                details_commitment: note.details_commitment().as_word(),
+                metadata,
+                details: None,
+                attachments: note.attachments().clone(),
+                inclusion_path: SparseMerklePath::default(),
+            };
+            insert_notes(db, &[(record.clone(), None)]).unwrap();
+            if index != 4 {
+                expected.push((record.block_num, record.note_index, note.id(), kind));
+            }
+        }
+    }
+    for size in [1, 2, 3, 20] {
+        let page_size = NonZeroUsize::new(size).unwrap();
+        let mut cursor: Option<queries::NoteSyncCursor> = None;
+        let mut actual = vec![];
+        loop {
+            let page = db
+                .read(move |tx| {
+                    queries::note_sync_page(
+                        tx,
+                        vec![42, 99, 42],
+                        0.into()..=3.into(),
+                        cursor,
+                        page_size,
+                    )
+                })
+                .unwrap();
+            if let Some(start) = cursor {
+                assert_eq!(
+                    (page.items[0].block_num, page.items[0].note_index),
+                    (start.block_num, start.index)
+                );
+            }
+            actual.extend(
+                page.items
+                    .into_iter()
+                    .map(|n| (n.block_num, n.note_index, n.note_id, n.metadata.note_type())),
+            );
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    for tags in [vec![], vec![101]] {
+        assert_eq!(
+            db.read(move |tx| queries::note_sync_page(
+                tx,
+                tags,
+                0.into()..=3.into(),
+                None,
+                NonZeroUsize::MIN
+            ))
+            .unwrap()
+            .items,
+            []
+        );
+    }
+    let before_second_block = db
+        .read(|tx| {
+            queries::note_sync_page(
+                tx,
+                vec![42],
+                0.into()..=1.into(),
+                None,
+                NonZeroUsize::new(10).unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(before_second_block.items.len(), 4);
 }
 
 /// Vault pages include the first key at the range start and split a block without omissions.

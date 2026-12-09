@@ -4,6 +4,7 @@ mod account_history;
 mod account_storage_map_updates;
 mod account_vault_updates;
 mod filter_network_accounts;
+mod note_sync_page;
 mod select_account_code;
 mod select_account_header_with_storage_header;
 mod select_account_storage_map_values_paged;

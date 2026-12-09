@@ -101,6 +101,7 @@ fn insert_note(
             &storage,
             &script_root,
             &serial_num,
+            &note.details_commitment,
         ],
     )?)
 }

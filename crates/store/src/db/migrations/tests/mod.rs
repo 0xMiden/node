@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use super::*;
 use crate::db::queries::VALID_FOREVER;
 
-const EXPECTED_SCHEMA_HASHES: [SchemaHash; 10] = [
+const EXPECTED_SCHEMA_HASHES: [SchemaHash; 12] = [
     SchemaHash::from_hex("cc92cb332410e6f63036b52cf953acb446c142d5c0fbbdbd6d3b4f466510b210"),
     SchemaHash::from_hex("7c783947d0bb2c9745d28f4bdcf329f84ad970c36aa07ea85441e62718d8bbbb"),
     SchemaHash::from_hex("e026a70464e897ae9a217f45c80d72341b1bfb757200e57e41145348473a9961"),
@@ -16,6 +16,8 @@ const EXPECTED_SCHEMA_HASHES: [SchemaHash; 10] = [
     SchemaHash::from_hex("93db886dab52c2175a4572a23823fe3a05138d7f7d08ea55cd5e60ee6d4ec3a8"),
     SchemaHash::from_hex("baaeabe602a81b84ef7161f781fd571750b7baf4afe028cf85ded57d6ca3b373"),
     SchemaHash::from_hex("a04651b1907a2ac3ac35106475510faa5ef0f596c7a10d335bd1313764369e92"),
+    SchemaHash::from_hex("985ac87b975392c87f2487cbb1f40c0b865f80c0e277e258c913b17a58098901"),
+    SchemaHash::from_hex("a33a2de2e51265644c95e339851cf3f4015c2d799c9410ab955eb889086a9c06"),
 ];
 
 #[test]
@@ -23,6 +25,38 @@ fn migration_schema_hashes_are_stable() -> Result<()> {
     let migrator = migrator()?;
 
     pretty_assertions::assert_eq!(migrator.schema_hashes(), SchemaHashes(&EXPECTED_SCHEMA_HASHES));
+    Ok(())
+}
+
+#[test]
+fn migration_012_recovers_private_note_commitment_from_transaction_header() -> Result<()> {
+    use miden_protocol::Word;
+    use miden_protocol::note::Note;
+    use miden_protocol::utils::serde::Serializable;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store.sqlite3");
+    let migrator = migrator()?;
+    migrator.create_database(&path)?.migrate_to(11)?;
+    let conn = Connection::open(&path)?;
+    let private = Note::mock_noop(Word::from([1_u32; 4]));
+    let erased = Note::mock_noop(Word::from([2_u32; 4]));
+    conn.execute(
+        "INSERT INTO transactions (transaction_id, account_id, block_num, initial_state_commitment,
+         final_state_commitment, input_notes, output_notes, size_in_bytes, logs_commitment,
+         code_patch_commitment, transaction_index)
+         VALUES (X'01', X'02', 1, X'', X'', X'', ?1, 0, zeroblob(32), zeroblob(32), 0)",
+        [miden_node_persistence::encode(&vec![*erased.header(), *private.header()])],
+    )?;
+    conn.execute(
+        "INSERT INTO notes (committed_at, batch_index, note_index, note_id, note_type, sender, tag,
+         network_note_type, attachment, inclusion_path) VALUES (1, 0, 0, ?1, 0, X'', 0, 0, X'', X'')",
+        [private.id().as_word().to_bytes()],
+    )?;
+    migrator.open_database(&path)?.migrate_to(12)?;
+    let stored: Vec<u8> =
+        conn.query_row("SELECT details_commitment FROM notes", [], |row| row.get(0))?;
+    assert_eq!(stored, private.details_commitment().as_word().to_bytes());
     Ok(())
 }
 
