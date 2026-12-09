@@ -156,6 +156,18 @@ impl TestValidator {
             .unwrap();
     }
 
+    /// Seeds the `MockChain` reference header used by a submission fixture.
+    async fn seed_reference_header(&self, inputs: &TransactionInputs) {
+        self.server
+            .db
+            .upsert_block_header_with_protocol_config(
+                inputs.block_header().clone(),
+                Some(inputs.protocol_config().clone()),
+            )
+            .await
+            .unwrap();
+    }
+
     /// Calls `submit_proven_transaction` on the validator server.
     async fn call_submit_proven_transaction(
         &self,
@@ -493,9 +505,20 @@ async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
                 .unwrap();
             let chain = chain_builder.build().unwrap();
 
+            let script = miden_standards::code_builder::CodeBuilder::default()
+                .compile_tx_script(
+                    "use miden::protocol::tx
+                     @transaction_script
+                     pub proc main
+                         push.5 exec.tx::update_expiration_block_delta
+                     end",
+                )
+                .unwrap();
+
             let context_a = chain
                 .build_transaction(account_a.id())
                 .authenticated_input_note(note_a.clone())
+                .tx_script(script.clone())
                 .build()
                 .unwrap();
             let executed_a = Box::pin(context_a.execute()).await.unwrap();
@@ -505,6 +528,7 @@ async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
             let context_b = chain
                 .build_transaction(account_b.id())
                 .authenticated_input_note(note_b.clone())
+                .tx_script(script)
                 .build()
                 .unwrap();
             let mismatch_inputs = Box::pin(context_b.execute()).await.unwrap().tx_inputs().clone();
@@ -1355,6 +1379,7 @@ async fn status_reports_backup_while_streaming() {
 async fn transaction_submission_succeeds_during_backup() {
     let fixture = deferred_transaction_fixture().await;
     let tv = TestValidator::new().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let stream = tv.call_block_subscription(0).await;
 
     let tx = &fixture.transaction;
@@ -1580,7 +1605,7 @@ async fn submit_rejects_missing_encrypted_inputs() {
 #[tokio::test]
 async fn submit_rejects_plaintext_inputs() {
     let tv = TestValidator::new().await;
-    let tx = dummy_proven_tx(3);
+    let tx = dummy_proven_tx_at(3, tv.chain_tip.commitment());
     let sealed = proto::submission::SealedTransactionInputs {
         key_id: tv.server.encryption_key_info.key_id.clone(),
         ciphertext: b"not a sealed message, just bytes".to_vec(),
@@ -1626,8 +1651,8 @@ async fn submit_rejects_unknown_key_id() {
 #[tokio::test]
 async fn submit_rejects_inputs_sealed_for_a_different_transaction() {
     let tv = TestValidator::new().await;
-    let tx_a = dummy_proven_tx(6);
-    let tx_b = dummy_proven_tx(7);
+    let tx_a = dummy_proven_tx_at(6, tv.chain_tip.commitment());
+    let tx_b = dummy_proven_tx_at(7, tv.chain_tip.commitment());
     assert_ne!(tx_a.id(), tx_b.id());
 
     let sealed_for_a = tv.seal(tx_a.id(), b"transaction inputs");
@@ -1644,7 +1669,7 @@ async fn submit_rejects_inputs_sealed_for_a_different_transaction() {
 #[tokio::test]
 async fn correctly_sealed_inputs_reach_the_deserialization_stage() {
     let tv = TestValidator::new().await;
-    let tx = dummy_proven_tx(10);
+    let tx = dummy_proven_tx_at(10, tv.chain_tip.commitment());
     let sealed = tv.seal(tx.id(), b"not really transaction inputs");
 
     let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
@@ -1667,7 +1692,7 @@ async fn correctly_sealed_inputs_reach_the_deserialization_stage() {
 #[tokio::test]
 async fn legacy_native_transaction_inputs_are_rejected_without_persistence() {
     let tv = TestValidator::new().await;
-    let tx = dummy_proven_tx(10);
+    let tx = dummy_proven_tx_at(10, tv.chain_tip.commitment());
     let bytes = include_bytes!("tests/transaction-inputs-v0.18.bin");
     let envelope = tv.seal(tx.id(), bytes);
     let status = tv.call_submit_proven_transaction(&tx, envelope).await.unwrap_err();
@@ -1680,8 +1705,12 @@ async fn legacy_native_transaction_inputs_are_rejected_without_persistence() {
 #[tokio::test]
 async fn failed_proof_verification_does_not_store_inputs() {
     let tv = TestValidator::new().await;
-    let tx = dummy_proven_tx(11);
     let fixture = proven_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
+    let tx = replace_transaction_proof(
+        &fixture.transaction,
+        miden_protocol::testing::dummy_execution_proof(),
+    );
     let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
 
     let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
@@ -1696,6 +1725,7 @@ async fn failed_proof_verification_does_not_store_inputs() {
 async fn invalid_deferred_proof_does_not_store_inputs() {
     let tv = TestValidator::new().await;
     let fixture = proven_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let transaction = replace_transaction_proof(
         &fixture.transaction,
         miden_protocol::testing::dummy_deferred_execution_proof(),
@@ -1713,6 +1743,7 @@ async fn invalid_deferred_proof_does_not_store_inputs() {
 async fn valid_deferred_proof_stores_a_record() {
     let tv = TestValidator::new().await;
     let fixture = deferred_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = &fixture.transaction;
     tv.call_submit_proven_transaction(
         tx,
@@ -1731,6 +1762,7 @@ async fn valid_deferred_proof_stores_a_record() {
 async fn stored_record_holds_the_transaction_effects() {
     let tv = TestValidator::new().await;
     let fixture = deferred_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = &fixture.transaction;
     tv.call_submit_proven_transaction(
         tx,
@@ -1762,6 +1794,7 @@ async fn stored_record_holds_the_transaction_effects() {
 async fn missing_deferred_witness_does_not_store_inputs() {
     let tv = TestValidator::new().await;
     let fixture = deferred_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = replace_transaction_proof(
         &fixture.transaction,
         proof_with_missing_deferred_witness(&fixture.transaction),
@@ -1783,6 +1816,7 @@ async fn missing_deferred_witness_does_not_store_inputs() {
 async fn failed_reexecution_does_not_store_inputs() {
     let tv = TestValidator::new().await;
     let fixture = proven_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = &fixture.transaction;
     let sealed =
         tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.execution_failure_inputs));
@@ -1799,6 +1833,7 @@ async fn failed_reexecution_does_not_store_inputs() {
 async fn header_mismatch_does_not_store_inputs() {
     let tv = TestValidator::new().await;
     let fixture = proven_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = &fixture.transaction;
     let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
 
@@ -1814,6 +1849,7 @@ async fn header_mismatch_does_not_store_inputs() {
 async fn valid_submission_stores_one_protected_record() {
     let tv = TestValidator::new().await;
     let fixture = proven_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = &fixture.transaction;
     let first = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
     let second = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
@@ -1837,6 +1873,7 @@ async fn valid_submission_stores_one_protected_record() {
 async fn failed_batch_item_does_not_store_inputs() {
     let tv = TestValidator::new().await;
     let fixture = proven_transaction_fixture().await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let valid_tx = &fixture.transaction;
     let rejected_tx = dummy_proven_tx(12);
 
@@ -2126,6 +2163,7 @@ async fn recovery_allows_transaction_submission_and_releases_signing_on_shutdown
     .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable);
     tv.assert_backup_rejected(0).await;
+    tv.seed_reference_header(&fixture.inputs).await;
     let tx = &fixture.transaction;
     tv.call_submit_proven_transaction(
         tx,
@@ -2137,5 +2175,113 @@ async fn recovery_allows_transaction_submission_and_releases_signing_on_shutdown
     stop.cancel();
     tasks.close();
     tasks.wait().await;
+    tv.server
+        .db
+        .upsert_block_header_with_protocol_config(
+            tv.chain_tip.clone(),
+            Some(tv.protocol_config.clone()),
+        )
+        .await
+        .unwrap();
     tv.call_sign_block(&child).await.unwrap();
+}
+
+#[tokio::test]
+async fn submit_rejects_unknown_reference_block_before_unsealing() {
+    let tv = TestValidator::new().await;
+    let mut tx: proto::transaction::ProvenTransaction = (&dummy_proven_tx(1)).into();
+    tx.reference_block_num = Some(BlockNumber::from(1).into());
+    let tx = tx.decode_and_build_unchecked().unwrap();
+    let error = tv
+        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("Unknown reference block"));
+    tv.assert_transaction_absent(tx.id(), 0).await;
+}
+
+#[tokio::test]
+async fn submit_rejects_reference_block_commitment_mismatch_before_unsealing() {
+    let tv = TestValidator::new().await;
+    let tx = dummy_proven_tx(1);
+    let error = tv
+        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("Reference block commitment mismatch"));
+    tv.assert_transaction_absent(tx.id(), 0).await;
+}
+
+#[rstest::rstest]
+#[case(2)]
+#[case(3)]
+#[tokio::test]
+async fn submit_rejects_expiration_at_or_before_confirmed_tip(#[case] tip: u32) {
+    let mut tv = TestValidator::new().await;
+    let tx = dummy_proven_tx_at(1, tv.chain_tip.commitment());
+    assert_eq!(tx.expiration_block_num(), BlockNumber::from(2));
+    // Signing a child confirms its parent.
+    for _ in 0..=tip {
+        tv.apply_empty_block().await;
+    }
+    let error = tv
+        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("expired"));
+    tv.assert_transaction_absent(tx.id(), 0).await;
+}
+
+#[tokio::test]
+async fn pending_expiration_does_not_reject_a_transaction_and_retry_survives_expiration() {
+    let fixture = proven_transaction_fixture().await;
+    let tv = TestValidator::new().await;
+    tv.seed_reference_header(&fixture.inputs).await;
+    let tx = &fixture.transaction;
+    let expiration = tx.expiration_block_num();
+    // The pending child has reached expiration, but the confirmed tip is still the reference block.
+    tv.server
+        .db
+        .upsert_block_header_with_protocol_config(
+            BlockHeader::mock(expiration.as_u32(), None, None, &[]),
+            Some(test_protocol_config()),
+        )
+        .await
+        .unwrap();
+    let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
+    tv.call_submit_proven_transaction(tx, sealed.clone()).await.unwrap();
+    let record = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
+
+    // Further children advance the confirmed tip past expiration.
+    tv.server
+        .db
+        .upsert_block_header_with_protocol_config(
+            BlockHeader::mock(expiration.child().as_u32(), None, None, &[]),
+            Some(test_protocol_config()),
+        )
+        .await
+        .unwrap();
+    tv.server
+        .db
+        .upsert_block_header_with_protocol_config(
+            BlockHeader::mock(expiration.child().child().as_u32(), None, None, &[]),
+            Some(test_protocol_config()),
+        )
+        .await
+        .unwrap();
+    let chain = tv
+        .server
+        .db
+        .read("test chain state", |db| db.select_chain_state())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(chain.tip.block_num() > expiration);
+    tv.call_submit_proven_transaction(tx, sealed).await.unwrap();
+    assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), record);
+    assert_eq!(tv.validated_transaction_count().await, 1);
+    assert_eq!(tv.call_status().await.validated_transactions_count, 1);
 }

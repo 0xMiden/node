@@ -6,7 +6,7 @@ mod tests;
 pub use data_store::TransactionInputsDataStore;
 use miden_node_tracing::spawn::{spawn_blocking_in_current_span, spawn_blocking_in_span};
 use miden_node_tracing::{Instrument, info_span, instrument};
-use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
+use miden_protocol::block::BlockNumber;
 use miden_protocol::errors::TransactionVerifierError;
 use miden_protocol::transaction::{
     ProvenTransaction,
@@ -16,6 +16,7 @@ use miden_protocol::transaction::{
     TransactionInputs,
     TransactionVerifier,
 };
+use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx::auth::UnreachableAuth;
 use miden_tx::{TransactionExecutor, TransactionExecutorError};
 
@@ -24,6 +25,15 @@ use miden_tx::{TransactionExecutor, TransactionExecutorError};
 
 #[derive(thiserror::Error, Debug)]
 pub enum TransactionValidationError {
+    #[error("reference block number mismatch: proven {proven}, inputs {inputs}")]
+    ReferenceBlockNumberMismatch { proven: BlockNumber, inputs: BlockNumber },
+    #[error("reference block commitment mismatch: proven {proven}, inputs {inputs}")]
+    ReferenceBlockCommitmentMismatch { proven: Word, inputs: Word },
+    #[error("expiration block mismatch: proven {proven}, executed {executed}")]
+    ExpirationBlockMismatch {
+        proven: BlockNumber,
+        executed: BlockNumber,
+    },
     #[error("failed to re-executed the transaction")]
     ExecutionError(#[from] TransactionExecutorError),
     #[error("re-executed transaction did not match the provided proven transaction")]
@@ -38,10 +48,11 @@ pub enum TransactionValidationError {
 // TRANSACTION VALIDATION
 // ================================================================================================
 
-/// Validates a transaction by verifying its proof, executing it and comparing its header with the
-/// provided proven transaction.
+/// Validates a transaction without chain state by verifying its proof and binding its re-execution
+/// and inputs to every public commitment, including the reference block and expiration.
 ///
-/// Returns the effects of the re-executed transaction. The effects hold the account state
+/// Callers must authenticate the proven transaction's reference block and expiration against chain
+/// state. Returns the effects of the re-executed transaction. The effects hold the account state
 /// commitments, the account patch, the input and output notes, the reference block and the
 /// expiration block.
 #[instrument]
@@ -49,6 +60,19 @@ pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
     tx_inputs: TransactionInputs,
 ) -> Result<TransactionEffects, TransactionValidationError> {
+    if tx_inputs.block_header().block_num() != proven_tx.ref_block_num() {
+        return Err(TransactionValidationError::ReferenceBlockNumberMismatch {
+            proven: proven_tx.ref_block_num(),
+            inputs: tx_inputs.block_header().block_num(),
+        });
+    }
+    if tx_inputs.block_header().commitment() != proven_tx.ref_block_commitment() {
+        return Err(TransactionValidationError::ReferenceBlockCommitmentMismatch {
+            proven: proven_tx.ref_block_commitment(),
+            inputs: tx_inputs.block_header().commitment(),
+        });
+    }
+
     // Verify the proof on a blocking thread. The verifier also checks deferred witnesses. Batch
     // proving settles the remaining precompile obligation.
     let proven_tx_clone = proven_tx.clone();
@@ -87,8 +111,12 @@ pub async fn validate_transaction(
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
 
     // Validate that the executed transaction matches the submitted transaction.
-    //
-    // FIXME: Also compare the reference block and expiration. TransactionHeader omits both.
+    if executed_tx.expiration_block_num() != proven_tx.expiration_block_num() {
+        return Err(TransactionValidationError::ExpirationBlockMismatch {
+            proven: proven_tx.expiration_block_num(),
+            executed: executed_tx.expiration_block_num(),
+        });
+    }
     let executed_tx_header: TransactionHeader = (&executed_tx).into();
     let proven_tx_header: TransactionHeader = (&proven_tx).into();
     if executed_tx_header == proven_tx_header {

@@ -33,7 +33,16 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         let tx_id = tx.id();
         miden_span_record!(transaction.id = tx_id);
 
-        let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
+        // Checked ahead of the unseal purely to turn what would otherwise be an indistinguishable
+        // authentication failure into an actionable one. The key identifier is public metadata, so
+        // there is nothing to leak by comparing it. Deliberately does not echo this validator's own
+        // key id: the RPC relays this status verbatim to the submitting client.
+        if sealed.key_id != self.encryption_key_info.key_id {
+            return Err(Status::failed_precondition(
+                "Transaction inputs were sealed against an unknown encryption key: re-fetch the \
+                 key with GetTransactionEncryptionKey and seal the inputs again",
+            ));
+        }
 
         // Short-circuit transactions that have already been validated.
         let already_validated = self
@@ -44,6 +53,9 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         if already_validated {
             return Ok(());
         }
+
+        self.authenticate_transaction_chain_state(&tx).await?;
+        let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
 
         // Bound concurrent validations; see `tx_validation_semaphore`. Acquired after the
         // already-validated short-circuit so duplicate submissions never wait.
@@ -100,10 +112,9 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .ok_or_else(|| Status::invalid_argument("missing submission"))?;
         let submission = request
             // SAFETY: New transaction IDs pass proof verification and re-execution before storage.
-            // Previously validated IDs use the handler's duplicate-submission shortcut.
-            //
-            // FIXME: Authenticate the reference block against the validator's chain state.
-            // Re-execution currently uses the headers supplied in the sealed inputs.
+            // Previously validated IDs use the handler's duplicate-submission shortcut. The handler
+            // authenticates the reference block and expiration against chain state;
+            // `validate_transaction` binds the inputs to those values.
             .decode_and_build_unchecked()
             .map_err(miden_node_proto::errors::ConversionError::into_status)?;
         let tx = submission.transaction;
@@ -128,23 +139,40 @@ pub struct Input {
 }
 
 impl ValidatorService {
+    /// Authenticates the reference block and expiration against one chain-state snapshot.
+    async fn authenticate_transaction_chain_state(
+        &self,
+        tx: &ProvenTransaction,
+    ) -> tonic::Result<()> {
+        let ref_block_num = tx.ref_block_num();
+        let (header, chain) = self
+            .db
+            .read("authenticate_transaction_chain_state", move |db| {
+                Ok::<_, miden_node_db::DatabaseError>((
+                    db.select_block_header(ref_block_num)?,
+                    db.select_chain_state()?,
+                ))
+            })
+            .await
+            .or_internal("Failed to load transaction chain state")?;
+        let header = header.ok_or_else(|| Status::invalid_argument("Unknown reference block"))?;
+        if header.commitment() != tx.ref_block_commitment() {
+            return Err(Status::invalid_argument("Reference block commitment mismatch"));
+        }
+        let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
+        // A pending child can be replaced, so only the confirmed tip determines expiration.
+        if tx.expiration_block_num() <= chain.tip.block_num() {
+            return Err(Status::invalid_argument("Transaction has expired"));
+        }
+        Ok(())
+    }
+
     /// Unseals transaction inputs submitted for `tx_id`.
     async fn unseal_transaction_inputs(
         &self,
         sealed: &grpc::submission::SealedTransactionInputs,
         tx_id: TransactionId,
     ) -> tonic::Result<TransactionInputs> {
-        // Checked ahead of the unseal purely to turn what would otherwise be an indistinguishable
-        // authentication failure into an actionable one. The key identifier is public metadata, so
-        // there is nothing to leak by comparing it. Deliberately does not echo this validator's own
-        // key id: the RPC relays this status verbatim to the submitting client.
-        if sealed.key_id != self.encryption_key_info.key_id {
-            return Err(Status::failed_precondition(
-                "Transaction inputs were sealed against an unknown encryption key: re-fetch the \
-                 key with GetTransactionEncryptionKey and seal the inputs again",
-            ));
-        }
-
         let associated_data = transaction_inputs_associated_data(
             self.encryption_key_info.scheme.as_u32(),
             &self.encryption_key_info.key_id,
@@ -167,12 +195,11 @@ impl ValidatorService {
 
         grpc::transaction::TransactionInputs::decode(plaintext.as_slice())
             .map_err(|err| Status::invalid_argument(format!("Invalid transaction inputs: {err}")))?
-            // SAFETY: This checks input consistency and note inclusion against the supplied headers.
-            // New transaction IDs pass proof verification and re-execution before storage.
-            // Previously validated IDs use the handler's duplicate-submission shortcut.
-            //
-            // FIXME: Authenticate the supplied headers against the validator's chain state.
-            // Neither unsealing nor re-execution establishes that chain membership.
+            // SAFETY: This checks input consistency and note inclusion against the supplied
+            // headers. New transaction IDs pass proof verification and re-execution before storage.
+            // Previously validated IDs use the handler's duplicate-submission shortcut. The handler
+            // authenticates the reference block and expiration against chain state;
+            // `validate_transaction` binds the inputs to those values.
             .decode_and_build_unchecked()
             .or_invalid_argument("Invalid transaction inputs")
     }

@@ -305,3 +305,99 @@ async fn replay_rejects_missing_foreign_account() {
         .unwrap();
     assert!(replay(incomplete).await.is_err());
 }
+
+async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs) {
+    static FIXTURE: tokio::sync::OnceCell<(ProvenTransaction, TransactionInputs)> =
+        tokio::sync::OnceCell::const_new();
+    FIXTURE
+        .get_or_init(|| async {
+            let mut builder = MockChainBuilder::new();
+            let account = builder.add_existing_wallet(Auth::IncrNonce).unwrap();
+            let chain = builder.build().unwrap();
+            let executed = Box::pin(
+                chain
+                    .build_transaction(account.id())
+                    .tx_script(expiration_script(5))
+                    .build()
+                    .unwrap()
+                    .execute(),
+            )
+            .await
+            .unwrap();
+            let inputs = executed.tx_inputs().clone();
+            let proven = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
+            (proven, inputs)
+        })
+        .await
+}
+
+fn expiration_script(delta: u16) -> miden_protocol::transaction::TransactionScript {
+    miden_standards::code_builder::CodeBuilder::default()
+        .compile_tx_script(format!(
+            "use miden::protocol::tx
+             @transaction_script
+             pub proc main
+                 push.{delta}
+                 exec.tx::update_expiration_block_delta
+             end"
+        ))
+        .unwrap()
+}
+
+fn with_reference(
+    tx: &ProvenTransaction,
+    number: BlockNumber,
+    commitment: Word,
+) -> ProvenTransaction {
+    ProvenTransaction::new(
+        tx.account_update().clone(),
+        tx.input_notes().iter().cloned(),
+        tx.output_notes().iter().cloned(),
+        number,
+        commitment,
+        tx.expiration_block_num(),
+        tx.proof().clone(),
+        tx.log_details().clone(),
+        tx.code_patch().clone(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn validation_rejects_reference_block_number_mismatch() {
+    let (tx, inputs) = expiration_fixture().await;
+    let number = tx.ref_block_num().child();
+    let tx = with_reference(tx, number, tx.ref_block_commitment());
+    let error = validate_transaction(tx, inputs.clone()).await.unwrap_err();
+    assert!(matches!(error, TransactionValidationError::ReferenceBlockNumberMismatch {
+        proven, inputs: actual,
+    } if proven == number && actual == inputs.block_header().block_num()));
+}
+
+#[tokio::test]
+async fn validation_rejects_reference_block_commitment_mismatch() {
+    let (tx, inputs) = expiration_fixture().await;
+    let commitment = Word::empty();
+    assert_ne!(commitment, tx.ref_block_commitment());
+    let tx = with_reference(tx, tx.ref_block_num(), commitment);
+    let error = validate_transaction(tx, inputs.clone()).await.unwrap_err();
+    assert!(matches!(error, TransactionValidationError::ReferenceBlockCommitmentMismatch {
+        proven, inputs: actual,
+    } if proven == commitment && actual == inputs.block_header().commitment()));
+}
+
+#[tokio::test]
+async fn validation_rejects_replayed_expiration_mismatch() {
+    let (tx, inputs) = expiration_fixture().await;
+    validate_transaction(tx.clone(), inputs.clone()).await.unwrap();
+    let mut inputs = inputs.clone();
+    inputs.set_tx_args(inputs.tx_args().clone().with_tx_script(expiration_script(6)));
+    let executed = replay(inputs.clone()).await.unwrap();
+    assert_eq!(TransactionHeader::from(&executed), TransactionHeader::from(tx));
+    assert_ne!(executed.expiration_block_num(), tx.expiration_block_num());
+
+    let error = validate_transaction(tx.clone(), inputs).await.unwrap_err();
+    assert!(matches!(error, TransactionValidationError::ExpirationBlockMismatch {
+        proven, executed: actual,
+    } if proven == tx.expiration_block_num() && actual == executed.expiration_block_num()));
+}
