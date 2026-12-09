@@ -179,8 +179,7 @@ message SyncAccountStorageMapsResponse {
     }
 }
 
-// Pin the target to SyncChainMmr. An absent target is invalid; absent lower bound bootstraps.
-// Preserve tag-list limits; duplicates do not cause repeated notes.
+// Requests notes matching the supplied tags within the sync range.
 message SyncNotesRequest {
     SyncRange range = 1;
     repeated fixed32 note_tags = 2;
