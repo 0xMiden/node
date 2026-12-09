@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use miden_node_proto::domain::block::SyncRange;
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_proto::generated as proto;
 use miden_node_store::read::Page;
 use miden_node_store::{NoteSyncCursor, NoteSyncError, State};
 use miden_node_tracing::{instrument, miden_span_record};
@@ -11,11 +11,10 @@ use proto::miden::node::v2::sync_notes_response::Item;
 use proto::miden::node::v2::{NoteBlockStart, SyncNotesResponse};
 use tonic::Status;
 
-use super::error_codes::{SyncNotesV2ErrorCode as ErrorCode, internal_error};
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
 use super::sync_notes::note_sync_record_to_proto;
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, check, database_error_to_status};
+use super::{RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncNotes for RpcService {
@@ -24,15 +23,9 @@ impl proto::server::miden_node_v2_node_service::SyncNotes for RpcService {
     type ItemStream = SyncResponseStream<Self::Item>;
 
     fn decode(request: proto::miden::node::v2::SyncNotesRequest) -> tonic::Result<Self::Input> {
-        check::<QueryParamNoteTagLimit>(request.note_tags.len())?;
-        let request = request
-            .decode_fields()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let range = request
-            .range
-            .verify()
-            .map_err(|err| ErrorCode::InvalidRange.invalid_argument(err))?;
-        let mut tags = request.note_tags.into_inner();
+        v2_error::check::<QueryParamNoteTagLimit>("note_tags", request.note_tags.len())?;
+        let range = v2_error::sync_range(request.range)?;
+        let mut tags = request.note_tags;
         tags.sort_unstable();
         tags.dedup();
         Ok((range, tags))
@@ -139,15 +132,11 @@ impl PageSource for NotePageSource {
 /// Notes are never pruned, so a missing block header or MMR opening for a block at or below the
 /// target is a fault in the node and not something the client can correct.
 fn note_stream_error_to_status(err: NoteSyncError) -> Status {
-    let message = err.to_string();
     match err {
-        NoteSyncError::RangeBeyondTip(_)
-        | NoteSyncError::DatabaseError(miden_node_store::DatabaseError::RangeBeyondTip(_)) => {
-            ErrorCode::FutureTarget.invalid_argument(message)
-        },
-        NoteSyncError::TargetOverflow => ErrorCode::InvalidRange.invalid_argument(message),
-        NoteSyncError::DatabaseError(err) => database_error_to_status(&err),
-        _ => internal_error(message),
+        NoteSyncError::RangeBeyondTip(err) => v2_error::future_target(&err),
+        NoteSyncError::TargetOverflow => v2_error::invalid_request("range.to_block_inclusive"),
+        NoteSyncError::DatabaseError(err) => v2_error::database(&err),
+        _ => v2_error::log_internal(&err),
     }
 }
 
@@ -167,7 +156,7 @@ mod tests {
         ));
 
         assert_eq!(status.code(), tonic::Code::Internal);
-        assert_eq!(status.details(), &[0]);
+        crate::tests::error_info(&status, "INTERNAL_ERROR");
     }
 
     #[test]
@@ -176,6 +165,6 @@ mod tests {
             note_stream_error_to_status(NoteSyncError::MmrError(MmrError::PositionNotFound(1)));
 
         assert_eq!(status.code(), tonic::Code::Internal);
-        assert_eq!(status.details(), &[0]);
+        crate::tests::error_info(&status, "INTERNAL_ERROR");
     }
 }

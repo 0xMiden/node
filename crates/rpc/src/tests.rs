@@ -754,6 +754,21 @@ async fn rpc_server_checks_transaction_fee_notes(
         crate::SyncAccountConfig::default(),
     );
 
+    let v2_error = v2::node_service_server::NodeService::submit_proven_tx(
+        &service,
+        Request::new(v2::SubmitProvenTxRequest { submission: Some(request.clone()) }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(v2_error.code(), tonic::Code::InvalidArgument);
+    let reason = match expected_details {
+        [4] => "MISSING_FEE",
+        [6] => "INVALID_FEE_ASSET",
+        [] => "INVALID_PROOF",
+        _ => unreachable!(),
+    };
+    error_info(&v2_error, reason);
+
     let status = service
         .submit_proven_tx(Request::new(proto::miden::node::v1::SubmitProvenTxRequest {
             submission: Some(request),
@@ -3113,7 +3128,8 @@ async fn sync_endpoints_reject_block_to_beyond_chain_tip() {
         })
         .await
         .expect_err("v2 SyncAccountVault should reject block_to beyond chain tip");
-    assert_beyond_tip(&status, "v2 SyncAccountVault");
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    assert_eq!(error_info(&status, "FUTURE_TARGET").metadata["targetBlock"], "1");
 
     let status = rpc_client
         .sync_transactions(proto::miden::node::v1::SyncTransactionsRequest {
@@ -3322,7 +3338,8 @@ async fn v2_sync_account_vault_validates_requests_and_completes_empty_stream() {
         })
         .await
         .expect_err("v2 SyncAccountVault should reject private accounts");
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    error_info(&status, "ACCOUNT_NOT_PUBLIC");
 
     let mut stream = rpc_client
         .sync_account_vault(v2::SyncAccountVaultRequest {
@@ -3476,7 +3493,10 @@ async fn v2_sync_account_vault_accepts_bootstrap_and_empty_delta_ranges() {
 async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets() {
     let (mut client, _, _store, _guard) = start_rpc_v2().await;
     let account_id = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
-    for (from, target, expected_detail) in [(1, 0, 2), (1, 1, 3)] {
+    for (from, target, code, reason) in [
+        (1, 0, tonic::Code::InvalidArgument, "INVALID_RANGE"),
+        (1, 1, tonic::Code::OutOfRange, "FUTURE_TARGET"),
+    ] {
         let request = v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
             range: Some(v2::SyncRange {
@@ -3485,8 +3505,8 @@ async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets()
             }),
         };
         let error = client.sync_account_vault(request).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(error.details(), &[expected_detail]);
+        assert_eq!(error.code(), code);
+        error_info(&error, reason);
     }
 }
 
@@ -3678,15 +3698,16 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
         AccountType::Private,
         AssetCallbackFlag::Disabled,
     );
-    for (account_id, range, detail) in [
-        (public, None, 1),
+    for (account_id, range, code, reason) in [
+        (public, None, tonic::Code::InvalidArgument, "INVALID_REQUEST"),
         (
             public,
             Some(v2::SyncRange {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 0,
             }),
-            2,
+            tonic::Code::InvalidArgument,
+            "INVALID_RANGE",
         ),
         (
             public,
@@ -3694,7 +3715,8 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 1,
             }),
-            3,
+            tonic::Code::OutOfRange,
+            "FUTURE_TARGET",
         ),
         (
             private,
@@ -3702,7 +3724,8 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
                 from_block_exclusive: None,
                 to_block_inclusive: 0,
             }),
-            6,
+            tonic::Code::FailedPrecondition,
+            "ACCOUNT_NOT_PUBLIC",
         ),
     ] {
         let status = client
@@ -3712,8 +3735,8 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
             })
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -4043,29 +4066,31 @@ async fn note_stream_validates_raw_tag_limit_and_range() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::OutOfRange);
-    for (range, detail) in [
-        (None, 1),
+    for (range, code, reason) in [
+        (None, tonic::Code::InvalidArgument, "INVALID_REQUEST"),
         (
             Some(v2::SyncRange {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 0,
             }),
-            2,
+            tonic::Code::InvalidArgument,
+            "INVALID_RANGE",
         ),
         (
             Some(v2::SyncRange {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 1,
             }),
-            3,
+            tonic::Code::OutOfRange,
+            "FUTURE_TARGET",
         ),
     ] {
         let status = client
             .sync_notes(v2::SyncNotesRequest { range, note_tags: vec![] })
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -4144,7 +4169,10 @@ async fn transaction_lookup_stream_validates_raw_ids_and_target_presence() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::OutOfRange);
-    for (target, detail) in [(None, 2), (Some(1), 3)] {
+    for (target, code, reason) in [
+        (None, tonic::Code::InvalidArgument, "MISSING_TARGET"),
+        (Some(1), tonic::Code::OutOfRange, "FUTURE_TARGET"),
+    ] {
         let status = client
             .get_transactions_by_id(v2::GetTransactionsByIdRequest {
                 target_block_num: target,
@@ -4152,8 +4180,8 @@ async fn transaction_lookup_stream_validates_raw_ids_and_target_presence() {
             })
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -4168,7 +4196,7 @@ async fn transaction_lookup_stream_reports_a_late_invalid_record_as_error() {
         NoteMetadata,
         PartialNoteMetadata,
     };
-    let (mut client, _, store, _guard) = start_rpc_v2().await;
+    let (mut client, address, store, _guard) = start_rpc_v2().await;
     let account = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
     let metadata = NoteMetadata::new(
         PartialNoteMetadata::new(account, NoteType::Public),
@@ -4210,19 +4238,22 @@ async fn transaction_lookup_stream_reports_a_late_invalid_record_as_error() {
         vec![valid.clone(), invalid.clone()],
     )
     .await;
-    let mut stream = client
-        .get_transactions_by_id(v2::GetTransactionsByIdRequest {
-            target_block_num: Some(0),
-            transaction_ids: vec![valid.id().into(), invalid.id().into()],
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let request = v2::GetTransactionsByIdRequest {
+        target_block_num: Some(0),
+        transaction_ids: vec![valid.id().into(), invalid.id().into()],
+    };
+    let mut stream = client.get_transactions_by_id(request.clone()).await.unwrap().into_inner();
     let first = stream.message().await.unwrap().unwrap().transaction.unwrap();
     assert_eq!(first.header.unwrap().transaction_id, Some(valid.id().into()));
     let error = stream.message().await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(error.details(), &[0]);
+    error_info(&error, "INTERNAL_ERROR");
+    let (messages, status) =
+        grpc_web_error(address, "miden.node.v2.NodeService/GetTransactionsById", request, None)
+            .await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(status.code(), tonic::Code::Internal);
+    error_info(&status, "INTERNAL_ERROR");
 }
 
 /// Builds full transaction records whose combined block exceeds the transport message limit.
@@ -4372,8 +4403,8 @@ async fn transaction_history_stream_validates_lists_and_empty_delta_targets() {
         })
         .await
         .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert_eq!(status.details(), &[3]);
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    error_info(&status, "FUTURE_TARGET");
     let mut stream = client
         .sync_transactions(v2::SyncTransactionsRequest {
             range: Some(v2::SyncRange {
@@ -4435,8 +4466,12 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
             .into_inner();
         assert!(stream.message().await.unwrap().is_none());
     }
-    for (bad, code) in [
-        (v2::SyncNullifiersRequest { range: None, ..request.clone() }, 1),
+    for (bad, code, reason) in [
+        (
+            v2::SyncNullifiersRequest { range: None, ..request.clone() },
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
         (
             v2::SyncNullifiersRequest {
                 range: Some(v2::SyncRange {
@@ -4445,10 +4480,19 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
                 }),
                 ..request.clone()
             },
-            2,
+            tonic::Code::InvalidArgument,
+            "INVALID_RANGE",
         ),
-        (v2::SyncNullifiersRequest { prefix_len: 15, ..request.clone() }, 6),
-        (v2::SyncNullifiersRequest { prefixes: vec![65536], ..request.clone() }, 1),
+        (
+            v2::SyncNullifiersRequest { prefix_len: 15, ..request.clone() },
+            tonic::Code::InvalidArgument,
+            "INVALID_PREFIX_LENGTH",
+        ),
+        (
+            v2::SyncNullifiersRequest { prefixes: vec![65536], ..request.clone() },
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
         (
             v2::SyncNullifiersRequest {
                 range: Some(v2::SyncRange {
@@ -4457,12 +4501,13 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
                 }),
                 ..request.clone()
             },
-            3,
+            tonic::Code::OutOfRange,
+            "FUTURE_TARGET",
         ),
     ] {
         let status = client.sync_nullifiers(bad).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[code]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
     let status = client
         .sync_nullifiers(v2::SyncNullifiersRequest {
@@ -4639,19 +4684,16 @@ async fn v2_chain_target() {
         .unwrap()
         .into_inner();
     assert_eq!(equal.mmr_delta.unwrap().update_data, []);
-    for (start, target, level, code) in [
-        (1, 0, Committed, tonic::Code::InvalidArgument),
-        (0, 3, Proven, tonic::Code::OutOfRange),
-        (0, 4, Committed, tonic::Code::OutOfRange),
+    for (start, target, level, code, reason, tip) in [
+        (1, 0, Committed, tonic::Code::InvalidArgument, "INVALID_RANGE", None),
+        (0, 3, Proven, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("2")),
+        (0, 4, Committed, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("3")),
     ] {
-        assert_eq!(
-            client
-                .sync_chain_mmr(request(start, Some(target), level))
-                .await
-                .unwrap_err()
-                .code(),
-            code
-        );
+        let status = client.sync_chain_mmr(request(start, Some(target), level)).await.unwrap_err();
+        assert_eq!(status.code(), code);
+        let info = error_info(&status, reason);
+        assert_eq!(info.metadata["targetBlock"], target.to_string());
+        assert_eq!(info.metadata.get("chainTip").map(String::as_str), tip);
     }
 }
 
@@ -4706,4 +4748,267 @@ async fn commit_signed_chain(
             .unwrap();
     }
     signatures
+}
+
+pub(crate) fn error_info(status: &tonic::Status, reason: &str) -> tonic_types::pb::ErrorInfo {
+    use miden_node_proto::prost::Message;
+    let rich = tonic_types::pb::Status::decode(status.details()).expect("rich RPC status");
+    assert_eq!(rich.code, status.code() as i32);
+    assert_eq!(rich.message, status.message());
+    let mut details = rich
+        .details
+        .iter()
+        .filter(|detail| detail.type_url == "type.googleapis.com/google.rpc.ErrorInfo");
+    let detail = details.next().expect("RPC ErrorInfo");
+    assert!(details.next().is_none(), "multiple ErrorInfo details");
+    let info = tonic_types::pb::ErrorInfo::decode(detail.value.as_slice()).unwrap();
+    assert_eq!(info.domain, "miden.node.v2.NodeService");
+    assert_eq!(info.reason, reason);
+    info
+}
+
+#[tokio::test]
+async fn v2_malformed_note_id_has_field_violation_and_v1_keeps_detail_byte() {
+    use miden_node_proto::prost::Message;
+
+    let (mut legacy, _, _, _legacy_guard) = start_rpc().await;
+    let (mut current, _, _, _current_guard) = start_rpc_v2().await;
+    let note_ids = vec![proto::note::NoteId::default()];
+    let legacy_error = legacy
+        .get_notes_by_id(proto::miden::node::v1::GetNotesByIdRequest { note_ids: note_ids.clone() })
+        .await
+        .unwrap_err();
+    assert_eq!(legacy_error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(legacy_error.details(), &[1]);
+
+    let error = current.get_notes_by_id(v2::GetNotesByIdRequest { note_ids }).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error_info(&error, "INVALID_REQUEST").metadata["field"], "note_ids");
+    let status = tonic_types::pb::Status::decode(error.details()).unwrap();
+    let violation = status
+        .details
+        .iter()
+        .find(|detail| detail.type_url == "type.googleapis.com/google.rpc.BadRequest")
+        .unwrap();
+    let bad_request = tonic_types::pb::BadRequest::decode(violation.value.as_slice()).unwrap();
+    assert_eq!(bad_request.field_violations[0].field, "note_ids");
+}
+
+async fn grpc_web_error(
+    address: std::net::SocketAddr,
+    route: &str,
+    message: impl miden_node_proto::prost::Message,
+    accept: Option<&str>,
+) -> (Vec<Vec<u8>>, tonic::Status) {
+    use http::{HeaderMap, HeaderName, HeaderValue};
+    let message = message.encode_to_vec();
+    let mut frame = vec![0];
+    frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&message);
+    let mut request = miden_node_utils::http::Client::new()
+        .post(format!("http://{address}/{route}"))
+        .header(CONTENT_TYPE.as_str(), "application/grpc-web+proto");
+    if let Some(accept) = accept {
+        request = request.header(ACCEPT.as_str(), accept);
+    }
+    let response = request.body(frame).send().await.unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), "application/grpc-web+proto");
+    let initial = tonic::Status::from_header_map(response.headers());
+    let body = response.bytes().await.unwrap();
+    let mut remaining = body.as_ref();
+    let mut messages = Vec::new();
+    while !remaining.is_empty() {
+        let size = u32::from_be_bytes(remaining[1..5].try_into().unwrap()) as usize;
+        let (payload, rest) = remaining[5..].split_at(size);
+        match remaining[0] {
+            0 => messages.push(payload.to_vec()),
+            0x80 => {
+                let mut trailers = HeaderMap::new();
+                for line in std::str::from_utf8(payload).unwrap().lines() {
+                    let (key, value) = line.split_once(':').unwrap();
+                    trailers.insert(
+                        HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                        HeaderValue::from_str(value.trim()).unwrap(),
+                    );
+                }
+                assert_eq!(rest, [] as [u8; 0]);
+                return (messages, tonic::Status::from_header_map(&trailers).unwrap());
+            },
+            other => panic!("unexpected gRPC-Web frame type {other}"),
+        }
+        remaining = rest;
+    }
+    (messages, initial.expect("trailers-only gRPC-Web response"))
+}
+
+#[tokio::test]
+async fn v2_admission_errors_are_rich_over_grpc_and_grpc_web() {
+    let (mut client, address, store, _guard) = start_rpc_v2().await;
+    let (mut legacy, _, _, _legacy_guard) = start_rpc().await;
+    let legacy_error = legacy
+        .submit_proven_tx(proto::miden::node::v1::SubmitProvenTxRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(legacy_error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        legacy_error.message(),
+        "server does not support any of the specified application/vnd.miden content types"
+    );
+    assert_eq!(legacy_error.details(), [] as [u8; 0]);
+
+    let request = v2::SubmitProvenTxRequest::default();
+    let native = client.submit_proven_tx(request.clone()).await.unwrap_err();
+    assert_eq!(native.code(), tonic::Code::InvalidArgument);
+    error_info(&native, "GENESIS_REQUIRED");
+    let (messages, web) =
+        grpc_web_error(address, "miden.node.v2.NodeService/SubmitProvenTx", request, None).await;
+    assert_eq!(messages, Vec::<Vec<u8>>::new());
+    assert_eq!(web.code(), native.code());
+    error_info(&web, "GENESIS_REQUIRED");
+
+    let mut request = Request::new(v2::SubmitProvenTxRequest::default());
+    request.metadata_mut().insert("accept", "text/plain".parse().unwrap());
+    let native = client.submit_proven_tx(request).await.unwrap_err();
+    assert_eq!(native.code(), tonic::Code::InvalidArgument);
+    error_info(&native, "UNSUPPORTED_ACCEPT_MEDIA_TYPE");
+    let (_, web) = grpc_web_error(
+        address,
+        "miden.node.v2.NodeService/SubmitProvenTx",
+        v2::SubmitProvenTxRequest::default(),
+        Some("text/plain"),
+    )
+    .await;
+    error_info(&web, "UNSUPPORTED_ACCEPT_MEDIA_TYPE");
+    let mut request = Request::new(v2::SubmitProvenTxRequest {
+        submission: Some(proto::submission::ProvenTransactionSubmission::default()),
+    });
+    let accept = format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
+    request.metadata_mut().insert("accept", accept.parse().unwrap());
+    let missing_inputs = client.submit_proven_tx(request).await.unwrap_err();
+    assert_eq!(missing_inputs.code(), tonic::Code::InvalidArgument);
+    error_info(&missing_inputs, "INVALID_SEALED_INPUTS");
+}
+
+async fn start_rejecting_grpc_stub(
+    route: &'static str,
+    failures: Vec<tonic::Status>,
+) -> (std::net::SocketAddr, task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = task::spawn(async move {
+        let (io, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(io).await.unwrap();
+        let mut failures = failures.into_iter();
+        while let Some(request) = connection.accept().await {
+            let (request, mut respond) = request.unwrap();
+            assert_eq!(request.uri().path(), route);
+            let mut response = http::Response::new(());
+            response.headers_mut().insert(CONTENT_TYPE, "application/grpc".parse().unwrap());
+            failures.next().unwrap().add_header(response.headers_mut()).unwrap();
+            respond.send_response(response, true).unwrap();
+        }
+    });
+    (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store =
+        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let (address, upstream) = start_rejecting_grpc_stub(
+        "/miden.node.v1.NodeService/SubmitProvenTxBatch",
+        vec![
+            tonic::Status::with_details(Code::InvalidArgument, "capacity detail", vec![3].into()),
+            tonic::Status::failed_precondition("private key diagnostic"),
+            tonic::Status::invalid_argument("sealed input failed to authenticate"),
+            tonic::Status::invalid_argument("sealed input framing was rejected"),
+        ],
+    )
+    .await;
+    let full_node = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(connect_rpc(address).await, None),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let submit = |submission| {
+        v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &full_node,
+            Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(submission) }),
+        )
+    };
+    let mut invalid = fixture.request.clone();
+    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
+        Some(miden_protocol::testing::dummy_execution_proof().into());
+    let failure = submit(invalid).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_PROOF");
+
+    let mut opaque_message = None;
+    for (code, reason) in [
+        (Code::ResourceExhausted, "MEMPOOL_CAPACITY_EXCEEDED"),
+        (Code::FailedPrecondition, "TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE"),
+        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
+        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
+    ] {
+        let failure = submit(fixture.request.clone()).await.unwrap_err();
+        assert_eq!(failure.code(), code);
+        error_info(&failure, reason);
+        if reason == "UPSTREAM_REQUEST_REJECTED" {
+            let expected = opaque_message.get_or_insert_with(|| failure.message().to_owned());
+            assert_eq!(failure.message(), expected.as_str());
+        }
+    }
+    upstream.abort();
+
+    let (address, validator) = start_rejecting_grpc_stub(
+        "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
+        vec![
+            tonic::Status::failed_precondition("private key diagnostic"),
+            tonic::Status::invalid_argument("sealed input failed to authenticate"),
+            tonic::Status::invalid_argument("sealed input framing was rejected"),
+        ],
+    )
+    .await;
+    let sequencer = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::sequencer(
+            BlockProducerApi::new(
+                Arc::clone(&store.state),
+                store.state.committed_tip(),
+                BlockProducerApiConfig::default(),
+                CancellationToken::new(),
+            ),
+            ValidatorClients::new(vec![connect_rpc(address).await]).unwrap(),
+            AccountAdmission::disabled(store.bootstrap_allowlist()),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    for (code, reason) in [
+        (Code::FailedPrecondition, "TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE"),
+        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
+        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
+    ] {
+        let failure = v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &sequencer,
+            Request::new(v2::SubmitProvenTxBatchRequest {
+                submission: Some(fixture.request.clone()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code(), code);
+        error_info(&failure, reason);
+        if reason == "UPSTREAM_REQUEST_REJECTED" {
+            assert_eq!(failure.message(), opaque_message.as_deref().unwrap());
+        }
+    }
+    validator.abort();
 }

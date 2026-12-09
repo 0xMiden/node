@@ -253,7 +253,7 @@ impl RpcService {
             block.number = block,
         ),
     )]
-    async fn get_block_header(&self, block: BlockNumber) -> Result<BlockHeader, Status> {
+    async fn get_block_header(&self, block: BlockNumber) -> Result<BlockHeader, HeaderReadError> {
         if let Some(header) = self.block_header_cache.get(&block) {
             return Ok(header);
         }
@@ -262,8 +262,8 @@ impl RpcService {
             .state
             .read(move |view| view.select_block_header(block))
             .await
-            .map_err(|err| database_error_to_status(&err))?
-            .ok_or_else(|| Status::invalid_argument(format!("unknown block {block}")))?;
+            .map_err(|err| HeaderReadError::Database(Arc::new(err)))?
+            .ok_or(HeaderReadError::Unknown(block))?;
 
         self.block_header_cache.put(block, header.clone());
 
@@ -275,14 +275,24 @@ impl RpcService {
         &self,
         block: BlockNumber,
         commitment: Word,
+        version: v2_error::Version,
     ) -> Result<BlockHeader, Status> {
-        let header = self.get_block_header(block).await?;
+        let header = self.get_block_header(block).await.map_err(|err| err.into_status(version))?;
         let onchain = header.commitment();
 
         if onchain != commitment {
-            return Err(Status::invalid_argument(format!(
-                "reference block's commitment {commitment} at block {block} does not match the chain's commitment of {onchain}",
-            )));
+            return Err(match version {
+                v2_error::Version::V1 => Status::invalid_argument(format!(
+                    "reference block's commitment {commitment} at block {block} does not match the chain's commitment of {onchain}",
+                )),
+                v2_error::Version::V2 => v2_error::status(
+                    tonic::Code::InvalidArgument,
+                    "REFERENCE_COMMITMENT_MISMATCH",
+                    "Use the reference block commitment for this chain.",
+                    [("referenceBlock", block.to_string())],
+                    None,
+                ),
+            });
         }
 
         Ok(header)
@@ -293,6 +303,7 @@ impl RpcService {
     async fn reject_if_any_network_accounts(
         &self,
         candidate_ids: impl IntoIterator<Item = AccountId>,
+        version: v2_error::Version,
     ) -> Result<(), Status> {
         let account_ids: Vec<AccountId> = candidate_ids.into_iter().collect();
         if account_ids.is_empty() {
@@ -303,12 +314,18 @@ impl RpcService {
             .state
             .read(move |view| view.filter_network_accounts(&account_ids))
             .await
-            .map_err(|err| database_error_to_status(&err))?;
+            .map_err(|err| version.database(&err))?;
 
         if !network_accounts.is_empty() {
-            return Err(Status::invalid_argument(
-                "Network transactions may not be submitted by users yet",
-            ));
+            let message = "Network transactions may not be submitted by users yet";
+            return Err(match version {
+                v2_error::Version::V1 => Status::invalid_argument(message),
+                v2_error::Version::V2 => v2_error::simple(
+                    tonic::Code::PermissionDenied,
+                    "SUBMISSION_NOT_AUTHORIZED",
+                    message,
+                ),
+            });
         }
 
         Ok(())
@@ -334,6 +351,30 @@ pub(crate) struct SequencerInternalService {
 
 // HELPERS
 // ================================================================================================
+
+#[derive(Clone, Debug)]
+enum HeaderReadError {
+    Database(Arc<DatabaseError>),
+    Unknown(BlockNumber),
+}
+
+impl HeaderReadError {
+    fn into_status(self, version: v2_error::Version) -> Status {
+        match (self, version) {
+            (Self::Database(err), _) => version.database(&err),
+            (Self::Unknown(block), v2_error::Version::V1) => {
+                Status::invalid_argument(format!("unknown block {block}"))
+            },
+            (Self::Unknown(block), v2_error::Version::V2) => v2_error::status(
+                tonic::Code::NotFound,
+                "REFERENCE_BLOCK_NOT_FOUND",
+                "Specify a reference block available on this node.",
+                [("referenceBlock", block.to_string())],
+                None,
+            ),
+        }
+    }
+}
 
 /// An error from reading a block header together with its inclusion proof.
 #[derive(Debug, thiserror::Error)]
@@ -376,12 +417,13 @@ fn invalid_block_range_to_status(err: InvalidBlockRange) -> Status {
 async fn load_protocol_config(
     state: &State,
     header: &BlockHeader,
+    version: v2_error::Version,
 ) -> tonic::Result<ProtocolConfig> {
     let commitment = header.protocol_config_commitment();
     state
         .read(move |view| require_protocol_config(&view, commitment))
         .await
-        .map_err(|err| database_error_to_status(&err))
+        .map_err(|err| version.database(&err))
 }
 
 /// Returns the stored configuration with `commitment`.

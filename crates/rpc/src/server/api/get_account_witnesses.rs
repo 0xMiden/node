@@ -12,31 +12,60 @@ use miden_protocol::crypto::merkle::smt::PartialSmt;
 use proto::miden::node::v2;
 use tonic::Status;
 
-use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
-use super::get_account_infos::{account_id, account_read_error_to_status, required_height};
-use super::{RpcService, check};
+use super::get_account_infos::{account_id, required_height};
+use super::{RpcService, v2_error};
 
-/// Maps failures of a historical witness read to its status and account-read detail code.
+/// Maps failures of a historical account witness read to the public v2 status.
 pub(super) fn account_witness_error_to_status(err: GetAccountError) -> Status {
-    let message = err.to_string();
+    use tonic::Code;
     match err {
-        GetAccountError::DatabaseError(err) => account_read_error_to_status(&err),
-        GetAccountError::DeserializationFailed(err) => {
-            ErrorCode::DeserializationFailed.invalid_argument(err)
+        GetAccountError::DatabaseError(err) => v2_error::database(&err),
+        GetAccountError::DeserializationFailed(_) => v2_error::invalid_request("account_ids"),
+        GetAccountError::AccountNotFound(account, block) => v2_error::status(
+            Code::NotFound,
+            "ACCOUNT_NOT_FOUND",
+            "The public account was not found at the requested height.",
+            [("accountId", account.to_string()), ("targetBlock", block.to_string())],
+            None,
+        ),
+        GetAccountError::StorageSlotNotFound { account_id, ref slot_name, block_num }
+        | GetAccountError::StorageSlotNotMap { account_id, ref slot_name, block_num } => {
+            let (code, reason, message) =
+                if matches!(err, GetAccountError::StorageSlotNotFound { .. }) {
+                    (
+                        Code::NotFound,
+                        "STORAGE_SLOT_NOT_FOUND",
+                        "The requested storage slot was not found.",
+                    )
+                } else {
+                    (Code::InvalidArgument, "STORAGE_SLOT_NOT_MAP", "Specify a storage map slot.")
+                };
+            v2_error::status(
+                code,
+                reason,
+                message,
+                [
+                    ("accountId", account_id.to_string()),
+                    ("slotName", slot_name.to_string()),
+                    ("targetBlock", block_num.to_string()),
+                ],
+                None,
+            )
         },
-        GetAccountError::AccountNotFound(..) => {
-            ErrorCode::AccountNotFound.invalid_argument(message)
-        },
-        GetAccountError::UnknownBlock(_) => ErrorCode::FutureTarget.invalid_argument(message),
-        GetAccountError::BlockPruned(_) => ErrorCode::HistoryUnavailable.invalid_argument(message),
-        GetAccountError::StorageSlotNotFound { .. } => {
-            ErrorCode::StorageSlotNotFound.invalid_argument(message)
-        },
-        GetAccountError::StorageSlotNotMap { .. } => {
-            ErrorCode::StorageSlotNotMap.invalid_argument(message)
-        },
+        other => v2_error::log_internal(&other),
     }
+}
+
+fn check_witness_target(view: &ReadView<'_>, target: BlockNumber) -> Result<(), DatabaseError> {
+    view.snapshot().check_range_within_tip(&(target..=target))?;
+    let oldest_retained = view.account_tree().oldest_retained_block();
+    if target < oldest_retained {
+        return Err(
+            miden_node_store::RangeBelowRetention { block_to: target, oldest_retained }.into()
+        );
+    }
+    Ok(())
 }
 
 #[tonic::async_trait]
@@ -46,15 +75,14 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
 
     fn decode(request: v2::GetAccountWitnessesRequest) -> tonic::Result<Self::Input> {
         let target = required_height(request.block_num)?;
-        check::<QueryParamAccountIdLimit>(request.account_ids.len())?;
+        v2_error::check::<QueryParamAccountIdLimit>("account_ids", request.account_ids.len())?;
         let ids = request
             .account_ids
             .into_iter()
-            .map(|raw| account_id(Some(raw)))
+            .map(|raw| account_id(Some(raw), "account_ids"))
             .collect::<Result<Vec<_>, _>>()?;
         if ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
-            return Err(ErrorCode::DeserializationFailed
-                .invalid_argument("expected one or more distinct account IDs"));
+            return Err(v2_error::invalid_request("account_ids"));
         }
         Ok((target, ids))
     }
@@ -79,16 +107,18 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
         let proof = self
             .state
             .read(move |view| {
-                if target > view.block_num() {
-                    return Err(GetAccountError::UnknownBlock(target));
-                }
+                check_witness_target(&view, target)?;
                 let proofs = ids
                     .into_iter()
                     .map(|id| {
                         view.account_tree()
                             .open_at(id, target)
                             .map(AccountWitness::into_proof)
-                            .ok_or(GetAccountError::BlockPruned(target))
+                            .ok_or_else(|| {
+                                DatabaseError::DataCorrupted(
+                                    "the account tree is missing a retained witness".into(),
+                                )
+                            })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 PartialSmt::from_proofs(proofs)
@@ -109,12 +139,10 @@ pub(super) fn witness_headers(
     account: AccountId,
     target: BlockNumber,
 ) -> Result<AccountStorageHeader, GetAccountError> {
-    if target > view.block_num() {
-        return Err(GetAccountError::UnknownBlock(target));
-    }
-    view.account_tree()
-        .root_at(target)
-        .ok_or(GetAccountError::BlockPruned(target))?;
+    check_witness_target(view, target)?;
+    view.account_tree().root_at(target).ok_or_else(|| {
+        DatabaseError::DataCorrupted("the account tree is missing a retained root".into())
+    })?;
     let (_, storage) = view
         .select_account_headers(account, target)?
         .ok_or(GetAccountError::AccountNotFound(account, target))?;
@@ -132,18 +160,16 @@ mod tests {
         AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap()
     }
 
-    /// Clients tell witness failures apart by the detail code, not the message.
+    /// Distinguishes missing accounts and slots from slots with the wrong type.
     #[rstest::rstest]
-    #[case::future_height(GetAccountError::UnknownBlock(2.into()), 3)]
-    #[case::pruned_history(GetAccountError::BlockPruned(1.into()), 4)]
-    #[case::missing_account(GetAccountError::AccountNotFound(account(), 1.into()), 7)]
+    #[case::missing_account(GetAccountError::AccountNotFound(account(), 1.into()), tonic::Code::NotFound, "ACCOUNT_NOT_FOUND")]
     #[case::unknown_slot(
         GetAccountError::StorageSlotNotFound {
             account_id: account(),
             slot_name: StorageSlotName::mock(0),
             block_num: 1.into(),
         },
-        8
+        tonic::Code::NotFound, "STORAGE_SLOT_NOT_FOUND"
     )]
     #[case::value_slot(
         GetAccountError::StorageSlotNotMap {
@@ -151,12 +177,16 @@ mod tests {
             slot_name: StorageSlotName::mock(0),
             block_num: 1.into(),
         },
-        9
+        tonic::Code::InvalidArgument, "STORAGE_SLOT_NOT_MAP"
     )]
-    fn witness_failures_carry_account_read_codes(#[case] err: GetAccountError, #[case] detail: u8) {
+    fn witness_failures_carry_reasons(
+        #[case] err: GetAccountError,
+        #[case] code: tonic::Code,
+        #[case] reason: &str,
+    ) {
         let status = account_witness_error_to_status(err);
 
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), [detail]);
+        assert_eq!(status.code(), code);
+        crate::tests::error_info(&status, reason);
     }
 }

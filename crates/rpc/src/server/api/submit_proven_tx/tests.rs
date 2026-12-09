@@ -46,13 +46,20 @@ async fn submission_checks_expiration_at_the_committed_tip(
     let mut fixture = Fixture::new().await;
     fixture.commit_block(&[]).await;
 
-    let result = ensure_not_expired(&fixture.state, expiration.into());
+    let result = ensure_not_expired(&fixture.state, expiration.into(), Version::V1);
     if expect_expired {
         let error = result.unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument);
         assert_eq!(error.details(), &[1]);
+
+        let error = ensure_not_expired(&fixture.state, expiration.into(), Version::V2).unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        let detail = crate::tests::error_info(&error, "TRANSACTION_EXPIRED");
+        assert_eq!(detail.metadata["expirationBlock"], expiration.to_string());
+        assert_eq!(detail.metadata["expirationLimit"], "1");
     } else {
         result.unwrap();
+        ensure_not_expired(&fixture.state, expiration.into(), Version::V2).unwrap();
     }
 }
 
@@ -62,12 +69,16 @@ async fn forwarding_checks_expiration_at_the_committed_tip() {
     fixture.commit_block(&[]).await;
 
     let expired = fixture.transaction(fixture.account.id(), &[], 1);
-    let error = check_nullifiers_and_expiration(&fixture.state, expired).await.unwrap_err();
+    let error = check_nullifiers_and_expiration(&fixture.state, expired, Version::V1)
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert_eq!(error.details(), &[1]);
 
     let live = fixture.transaction(fixture.account.id(), &[], 2);
-    check_nullifiers_and_expiration(&fixture.state, live).await.unwrap();
+    check_nullifiers_and_expiration(&fixture.state, live, Version::V1)
+        .await
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -75,10 +86,14 @@ async fn forwarding_rejects_committed_nullifiers_with_the_submission_error_code(
     let mut fixture = Fixture::new().await;
     let nullifier = Nullifier::from_raw(Word::from([1_u32, 2, 3, 4]));
     let tx = fixture.transaction(fixture.account.id(), &[nullifier], 2);
-    check_nullifiers_and_expiration(&fixture.state, tx.clone()).await.unwrap();
+    check_nullifiers_and_expiration(&fixture.state, tx.clone(), Version::V1)
+        .await
+        .unwrap();
 
     fixture.commit_block(&[nullifier]).await;
-    let error = check_nullifiers_and_expiration(&fixture.state, tx).await.unwrap_err();
+    let error = check_nullifiers_and_expiration(&fixture.state, tx, Version::V1)
+        .await
+        .unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert_eq!(error.details(), &[8]);
     assert!(error.message().contains("nullifiers already exist"));
@@ -96,7 +111,9 @@ async fn forwarding_rejects_new_accounts_with_an_existing_prefix() {
     let nullifier = Nullifier::from_raw(Word::from([1_u32, 2, 3, 4]));
     for nullifiers in [vec![], vec![nullifier]] {
         let tx = fixture.transaction(colliding_id, &nullifiers, 2);
-        let error = check_nullifiers_and_expiration(&fixture.state, tx).await.unwrap_err();
+        let error = check_nullifiers_and_expiration(&fixture.state, tx, Version::V1)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument);
         assert_eq!(error.details(), &[8]);
         assert!(error.message().contains("already exists"), "{}", error.message());
@@ -105,7 +122,7 @@ async fn forwarding_rejects_new_accounts_with_an_existing_prefix() {
     id[0] ^= 1;
     let unique_id = AccountId::try_from(id).unwrap();
     let tx = fixture.transaction(unique_id, &[nullifier], 2);
-    check_nullifiers_and_expiration(&fixture.state, tx).await.unwrap();
+    check_nullifiers_and_expiration(&fixture.state, tx, Version::V1).await.unwrap();
 }
 
 /// A store with one private wallet and support for committing its first block.
@@ -267,7 +284,7 @@ async fn decorator_stripping_preserves_logs_and_code_patch() {
             patch.clone(),
         )
         .unwrap();
-        let forwarded = strip_transaction_decorators(&tx).unwrap();
+        let forwarded = strip_transaction_decorators(&tx, Version::V1).unwrap();
         assert_eq!(forwarded.id(), tx.id());
         assert_eq!(forwarded.log_details(), tx.log_details());
         assert_eq!(forwarded.code_patch(), tx.code_patch());

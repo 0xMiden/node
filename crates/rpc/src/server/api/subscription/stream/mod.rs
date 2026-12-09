@@ -13,6 +13,7 @@ use tonic::Status;
 
 use super::super::RpcService;
 use super::super::stream_settings::{SEND_TIMEOUT, STREAM_BUFFER_SIZE};
+use super::super::v2_error::{self, Version};
 
 #[cfg(test)]
 mod tests;
@@ -50,20 +51,28 @@ pub struct StreamItem {
 
 impl SubscriptionStream {
     /// Creates a stream of committed blocks starting at `from`.
-    pub(super) fn blocks(rpc: &RpcService, from: BlockNumber) -> tonic::Result<SubscriptionStream> {
+    pub(super) fn blocks(
+        rpc: &RpcService,
+        from: BlockNumber,
+        version: Version,
+    ) -> tonic::Result<SubscriptionStream> {
         let store = Arc::clone(&rpc.state);
 
-        Self::create(from, rpc.state.subscribe_committed_tip(), move |block| {
+        Self::create(from, rpc.state.subscribe_committed_tip(), version, move |block| {
             let store = Arc::clone(&store);
             async move { store.load_block(block).await }
         })
     }
 
     /// Creates a stream of proven block proofs starting at `from`.
-    pub(super) fn proofs(rpc: &RpcService, from: BlockNumber) -> tonic::Result<SubscriptionStream> {
+    pub(super) fn proofs(
+        rpc: &RpcService,
+        from: BlockNumber,
+        version: Version,
+    ) -> tonic::Result<SubscriptionStream> {
         let store = Arc::clone(&rpc.state);
 
-        Self::create(from, rpc.state.subscribe_proven_tip(), move |block| {
+        Self::create(from, rpc.state.subscribe_proven_tip(), version, move |block| {
             let store = Arc::clone(&store);
             async move { store.load_proof(block).await }
         })
@@ -73,13 +82,14 @@ impl SubscriptionStream {
     fn create<GetData, Fut>(
         from: BlockNumber,
         chain_tip: watch::Receiver<BlockNumber>,
+        version: Version,
         get_data: GetData,
     ) -> tonic::Result<SubscriptionStream>
     where
         GetData: Fn(BlockNumber) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<Vec<u8>>, DatabaseError>> + Send + 'static,
     {
-        Self::validate_start(from, &chain_tip)?;
+        Self::validate_start(from, &chain_tip, version)?;
 
         // Keep one channel slot reserved for the terminal status. This prevents a full data buffer
         // from causing the terminal status to be dropped as well.
@@ -90,6 +100,7 @@ impl SubscriptionStream {
             .expect("a newly created subscription channel must have capacity");
         let producer = SubscriptionProducer {
             next: from,
+            version,
             chain_tip,
             tx,
             terminal_permit,
@@ -105,12 +116,27 @@ impl SubscriptionStream {
     fn validate_start(
         from: BlockNumber,
         chain_tip: &watch::Receiver<BlockNumber>,
+        version: Version,
     ) -> tonic::Result<()> {
         let tip = *chain_tip.borrow();
-        if from.as_u32() > tip.as_u32().saturating_add(MAX_FUTURE_GAP_IN_SUBSCRIPTIONS) {
-            return Err(Status::out_of_range(
-                "subscription starting block is too far ahead of chain tip",
-            ));
+        let max_start = tip.as_u32().saturating_add(MAX_FUTURE_GAP_IN_SUBSCRIPTIONS);
+        if from.as_u32() > max_start {
+            return Err(match version {
+                Version::V1 => Status::out_of_range(
+                    "subscription starting block is too far ahead of chain tip",
+                ),
+                Version::V2 => v2_error::status(
+                    tonic::Code::OutOfRange,
+                    "SUBSCRIPTION_START_TOO_FAR_AHEAD",
+                    "Choose a subscription start closer to the chain tip.",
+                    [
+                        ("startBlock", from.to_string()),
+                        ("chainTip", tip.to_string()),
+                        ("maxStartBlock", max_start.to_string()),
+                    ],
+                    None,
+                ),
+            });
         }
 
         Ok(())
@@ -122,6 +148,7 @@ impl SubscriptionStream {
 
 /// Background task state that produces subscription events for one client.
 struct SubscriptionProducer<GetData> {
+    version: Version,
     next: BlockNumber,
     chain_tip: watch::Receiver<BlockNumber>,
     tx: mpsc::Sender<tonic::Result<StreamItem>>,
@@ -144,7 +171,7 @@ where
     async fn run(mut self) {
         let err = self.produce_until_error().await;
 
-        self.terminal_permit.send(Err(err.into_status()));
+        self.terminal_permit.send(Err(err.into_status(self.version)));
     }
 
     /// Produces stream items until a terminal stream error occurs.
@@ -236,7 +263,31 @@ enum StreamError {
 
 impl StreamError {
     /// Converts a terminal stream error into the gRPC status sent to the client.
-    fn into_status(self) -> tonic::Status {
+    fn into_status(self, version: Version) -> tonic::Status {
+        if let Version::V2 = version {
+            use tonic::Code;
+            let (code, reason, message) = match self {
+                Self::ServerShutdown => (
+                    Code::Unavailable,
+                    "SERVER_SHUTTING_DOWN",
+                    "The server is shutting down. Reconnect to resume the subscription.",
+                ),
+                Self::ConnectionClosed => {
+                    (Code::Aborted, "STREAM_ABORTED", "The client closed the stream.")
+                },
+                Self::SlowSubscriber => (
+                    Code::ResourceExhausted,
+                    "SUBSCRIBER_TOO_SLOW",
+                    "The subscriber fell behind. Reconnect from the first missing block.",
+                ),
+                Self::Internal => (
+                    Code::Internal,
+                    "INTERNAL_ERROR",
+                    "The node could not continue the subscription.",
+                ),
+            };
+            return v2_error::simple(code, reason, message);
+        }
         match self {
             StreamError::ServerShutdown => tonic::Status::unavailable("server is shutting down"),
             StreamError::ConnectionClosed => tonic::Status::aborted("client closed the stream"),

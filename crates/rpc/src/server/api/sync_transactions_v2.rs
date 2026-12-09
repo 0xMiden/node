@@ -1,21 +1,20 @@
 use std::sync::Arc;
 
 use miden_node_proto::domain::block::SyncRange;
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_proto::generated as proto;
 use miden_node_store::read::Page;
-use miden_node_store::{DatabaseError, State, TransactionCursor, TransactionRecord};
+use miden_node_store::{State, TransactionCursor, TransactionRecord};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountIdLimit;
 use miden_protocol::account::AccountId;
 
-use super::error_codes::SyncTransactionsV2ErrorCode as ErrorCode;
 use super::stream_settings::{
     SEND_TIMEOUT,
     TRANSACTION_DB_PAGE_BYTES,
     TRANSACTION_STREAM_BUFFER_SIZE,
 };
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, check, database_error_to_status};
+use super::{RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncTransactions for RpcService {
@@ -26,21 +25,16 @@ impl proto::server::miden_node_v2_node_service::SyncTransactions for RpcService 
     fn decode(
         request: proto::miden::node::v2::SyncTransactionsRequest,
     ) -> tonic::Result<Self::Input> {
-        check::<QueryParamAccountIdLimit>(request.account_ids.len())?;
-        let request = request
-            .decode_fields()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let target = request
-            .range
-            .verify()
-            .map_err(|err| ErrorCode::InvalidRange.invalid_argument(err))?;
+        v2_error::check::<QueryParamAccountIdLimit>("account_ids", request.account_ids.len())?;
+        let range = v2_error::sync_range(request.range)?;
         let mut ids = request
             .account_ids
-            .verify()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+            .into_iter()
+            .map(|account| super::get_account_infos::account_id(Some(account), "account_ids"))
+            .collect::<Result<Vec<_>, _>>()?;
         ids.sort_unstable();
         ids.dedup();
-        Ok((target, ids))
+        Ok((range, ids))
     }
 
     fn encode(item: Self::Item) -> tonic::Result<proto::miden::node::v2::SyncTransactionsResponse> {
@@ -103,9 +97,6 @@ impl PageSource for TransactionHistoryPageSource {
                 )
             })
             .await
-            .map_err(|err| match err {
-                DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-                _ => database_error_to_status(&err),
-            })
+            .map_err(|err| v2_error::database(&err))
     }
 }
