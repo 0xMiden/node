@@ -147,11 +147,11 @@ The following methods belong to `miden.node.v2.NodeService`. On v2, look up each
 Each API version advertises its own methods. `SyncNullifiers` treats prefix values above 65535 as malformed input. For
 the maximum number of prefixes per request, see `GetLimits.endpoints["SyncNullifiers"].parameters["nullifier_prefix"]`.
 
-| Method                                       | Codes with `INVALID_ARGUMENT`                                                                              |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `SyncNullifiers`                             | `1` malformed input, `2` invalid or missing range, `3` future target, `6` prefix length other than 16      |
-| `SyncAccountVault`, `SyncAccountStorageMaps` | `1` malformed input, `2` invalid range, `3` future target, `4` unavailable history, `6` non-public account |
-| `SyncNotes`                                  | `1` malformed input, `2` invalid range, `3` future target                                                  |
+| Method                                       | Codes with `INVALID_ARGUMENT`                                                                                |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `SyncNullifiers`                             | `1` malformed input or missing range, `2` invalid bounds, `3` future target, `6` prefix length other than 16 |
+| `SyncAccountVault`, `SyncAccountStorageMaps` | `1` malformed input, `2` invalid range, `3` future target, `4` unavailable history, `6` non-public account   |
+| `SyncNotes`                                  | `1` malformed input, `2` invalid range, `3` future target                                                    |
 
 Limits on account IDs, note tags, and nullifier prefixes remain 1000 per request. Limits apply to the raw lists before
 decoding and deduplication and return `OUT_OF_RANGE`. Streaming does not relax per-message receive limits.

@@ -21,7 +21,7 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
     fn decode(
         request: proto::miden::node::v2::SyncNullifiersRequest,
     ) -> tonic::Result<Self::Input> {
-        check::<QueryParamNullifierPrefixLimit>(request.nullifiers.len())?;
+        check::<QueryParamNullifierPrefixLimit>(request.prefixes.len())?;
         let request = request
             .decode_fields()
             .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
@@ -33,8 +33,8 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
             return Err(ErrorCode::InvalidPrefixLength
                 .invalid_argument("only 16-bit prefixes are supported"));
         }
-        let mut ids = request
-            .nullifiers
+        let mut prefixes = request
+            .prefixes
             .into_inner()
             .into_iter()
             .map(|prefix| {
@@ -44,9 +44,9 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
                 })
             })
             .collect::<tonic::Result<Vec<_>>>()?;
-        ids.sort_unstable();
-        ids.dedup();
-        Ok((target, ids))
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        Ok((target, prefixes))
     }
 
     fn encode(item: Self::Item) -> tonic::Result<proto::miden::node::v2::SyncNullifiersResponse> {
@@ -59,21 +59,21 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
     #[instrument(name = "sync_nullifiers_v2", err)]
     async fn handle(
         &self,
-        (target, ids): Self::Input,
+        (target, prefixes): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::ItemStream> {
         miden_span_record!(
             block_range.from = target.from_exclusive,
             block_range.to = target.target,
-            nullifier.prefix.count = ids.len(),
-            nullifier.prefixes = super::trace_sample(&ids) #[nonstandard],
+            nullifier.prefix.count = prefixes.len(),
+            nullifier.prefixes = super::trace_sample(&prefixes) #[nonstandard],
         );
 
         let source = NullifierPageSource {
             state: Arc::clone(&self.state),
             block_range: target,
-            prefixes: ids,
+            prefixes,
         };
         SyncStream::new(source, STREAM_BUFFER_SIZE, SEND_TIMEOUT).start().await
     }

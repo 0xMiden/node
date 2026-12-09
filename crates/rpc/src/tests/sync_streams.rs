@@ -14,7 +14,7 @@ fn request() -> Request<v2::SyncNullifiersRequest> {
             to_block_inclusive: 0,
         }),
         prefix_len: 16,
-        nullifiers: vec![1],
+        prefixes: vec![1],
     })
 }
 

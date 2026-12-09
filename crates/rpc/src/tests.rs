@@ -4078,7 +4078,7 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
             to_block_inclusive: 0,
         }),
         prefix_len: 16,
-        nullifiers: vec![1, 1],
+        prefixes: vec![1, 1],
     };
     let mut stream = client.sync_nullifiers(request.clone()).await.unwrap().into_inner();
     let mut found = HashSet::new();
@@ -4090,21 +4090,26 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
     assert_eq!(found, expected);
     for prefixes in [vec![], vec![2]] {
         let mut stream = client
-            .sync_nullifiers(v2::SyncNullifiersRequest { nullifiers: prefixes, ..request.clone() })
+            .sync_nullifiers(v2::SyncNullifiersRequest { prefixes, ..request.clone() })
             .await
             .unwrap()
             .into_inner();
         assert!(stream.message().await.unwrap().is_none());
     }
     for (bad, code) in [
-        (v2::SyncNullifiersRequest { prefix_len: 15, ..request.clone() }, 6),
+        (v2::SyncNullifiersRequest { range: None, ..request.clone() }, 1),
         (
             v2::SyncNullifiersRequest {
-                nullifiers: vec![65536],
+                range: Some(v2::SyncRange {
+                    from_block_exclusive: Some(1),
+                    to_block_inclusive: 0,
+                }),
                 ..request.clone()
             },
-            1,
+            2,
         ),
+        (v2::SyncNullifiersRequest { prefix_len: 15, ..request.clone() }, 6),
+        (v2::SyncNullifiersRequest { prefixes: vec![65536], ..request.clone() }, 1),
         (
             v2::SyncNullifiersRequest {
                 range: Some(v2::SyncRange {
@@ -4123,7 +4128,7 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
     let status = client
         .sync_nullifiers(v2::SyncNullifiersRequest {
             range: None,
-            nullifiers: vec![65536; 1001],
+            prefixes: vec![65536; 1001],
             ..request
         })
         .await
