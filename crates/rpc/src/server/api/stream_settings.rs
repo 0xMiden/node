@@ -22,4 +22,4 @@ pub(super) const TRANSACTION_DB_PAGE_BYTES: NonZeroUsize =
     NonZeroUsize::new(MAX_RESPONSE_PAYLOAD_BYTES).unwrap();
 
 /// Full transaction records queued before backpressure pauses the producer.
-pub(super) const TRANSACTION_STREAM_BUFFER_SIZE: usize = 1;
+pub(super) const TRANSACTION_STREAM_BUFFER_SIZE: NonZeroUsize = NonZeroUsize::MIN;
