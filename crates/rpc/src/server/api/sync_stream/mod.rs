@@ -23,8 +23,10 @@ pub(super) trait PageSource: Sized + Send + Sync + 'static {
         cursor: Option<Self::Cursor>,
     ) -> impl Future<Output = tonic::Result<Page<Self::Item, Self::Cursor>>> + Send;
 
-    /// An empty first page with no cursor completes the scan. A continuation cursor promises
-    /// another item.
+    /// Yields nonempty pages. An empty first page with no continuation means the query found no items.
+    ///
+    /// The store reads ahead and returns a cursor for the first row it leaves for the next page.
+    /// If that page is empty, reporting success would hide the missing row.
     fn into_pages(self) -> impl TryStream<Ok = SyncPage<Self::Item>, Error = Status> + Send {
         stream::try_unfold(Some((self, None)), |scan| async move {
             let Some((source, cursor)) = scan else {
@@ -72,7 +74,8 @@ impl<T: PageSource> SyncStream<T> {
         }
     }
 
-    /// Reads the first page before opening the response, then sends later pages with backpressure.
+    /// Reads the first page before opening the response so an initial query error fails the RPC.
+    /// Later errors reach the client through the stream.
     ///
     /// Each page load must release its database view before yielding. A reserved channel slot lets
     /// the producer report a terminal error even when the data buffer is full.

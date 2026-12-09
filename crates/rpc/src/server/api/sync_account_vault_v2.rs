@@ -97,7 +97,8 @@ impl PageSource for VaultPageSource {
         self.state
             .read(move |view| {
                 let Some(blocks) = range.database_range() else {
-                    // An empty delta still requires a committed target with retained history.
+                    // Equal bounds skip the page query. Returning an empty result for a future or
+                    // pruned target would tell the client it was already in sync.
                     view.snapshot().check_range_within_tip(&(range.target..=range.target))?;
                     view.check_account_history_target(range.target)?;
                     return Ok(Page { items: Vec::new(), next: None });
