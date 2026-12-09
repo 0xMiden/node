@@ -57,41 +57,68 @@ pub struct TransactionBatchSubmission {
     pub sealed_transaction_inputs: Vec<proto::submission::SealedTransactionInputs>,
 }
 
+/// Distinguishes malformed batch submissions from failures verifying their proof-bearing proposal.
+#[derive(Debug)]
+pub enum BatchSubmissionError {
+    InvalidRequest(ConversionError),
+    InvalidProof(ConversionError),
+}
+
+impl TransactionBatchSubmission {
+    /// Verifies the decoded proposal and batch and checks that every transaction has sealed inputs.
+    ///
+    /// The caller verifies the batch execution proof and authenticates the reference chain.
+    pub fn verify_decoded(
+        decoded: proto::submission::DecodedTransactionBatch,
+    ) -> Result<Self, BatchSubmissionError> {
+        use BatchSubmissionError::{InvalidProof, InvalidRequest};
+
+        let batch_reference_num = decoded.batch.reference_block_num.block_num;
+        let proposed_reference_num =
+            decoded.proposed_batch.reference_block_header.block_num.block_num;
+        if batch_reference_num != proposed_reference_num {
+            return Err(InvalidRequest(ConversionError::message(
+                "batch reference block number does not match proposal",
+            )));
+        }
+
+        let proposed_batch = decoded
+            .proposed_batch
+            .verify_with(MIN_PROOF_SECURITY_LEVEL)
+            .context("proposed_batch")
+            .map_err(InvalidProof)?;
+        let batch = decoded
+            .batch
+            .verify_with(&proposed_batch)
+            .context("batch")
+            .map_err(InvalidProof)?;
+
+        if decoded.sealed_transaction_inputs.as_slice().len() != proposed_batch.transactions().len()
+        {
+            return Err(InvalidRequest(ConversionError::message(format!(
+                "sealed transaction input count {} does not match proposal transaction count {}",
+                decoded.sealed_transaction_inputs.as_slice().len(),
+                proposed_batch.transactions().len()
+            ))));
+        }
+
+        Ok(Self {
+            batch,
+            proposed_batch,
+            sealed_transaction_inputs: decoded.sealed_transaction_inputs.map(Into::into),
+        })
+    }
+}
+
 impl Verify for proto::submission::DecodedTransactionBatch {
     type Verified = TransactionBatchSubmission;
     type Error = ConversionError;
 
-    /// Verify transaction proofs at the minimum security level, proposal agreement, and the sealed
-    /// input count. The caller must verify the batch execution proof and authenticate the reference
-    /// chain. Receiving services must check nullifiers, expiration, and dependencies against their
-    /// state. Validators must decrypt and re-execute the sealed inputs.
     fn verify(self) -> Result<Self::Verified, Self::Error> {
-        let batch_reference_num = self.batch.reference_block_num.block_num;
-        let proposed_reference_num = self.proposed_batch.reference_block_header.block_num.block_num;
-        if batch_reference_num != proposed_reference_num {
-            return Err(ConversionError::message(
-                "batch reference block number does not match proposal",
-            ));
-        }
-
-        let proposed_batch = self
-            .proposed_batch
-            .verify_with(MIN_PROOF_SECURITY_LEVEL)
-            .context("proposed_batch")?;
-        let batch = self.batch.verify_with(&proposed_batch).context("batch")?;
-
-        if self.sealed_transaction_inputs.as_slice().len() != proposed_batch.transactions().len() {
-            return Err(ConversionError::message(format!(
-                "sealed transaction input count {} does not match proposal transaction count {}",
-                self.sealed_transaction_inputs.as_slice().len(),
-                proposed_batch.transactions().len()
-            )));
-        }
-
-        Ok(TransactionBatchSubmission {
-            batch,
-            proposed_batch,
-            sealed_transaction_inputs: self.sealed_transaction_inputs.map(Into::into),
+        TransactionBatchSubmission::verify_decoded(self).map_err(|err| match err {
+            BatchSubmissionError::InvalidRequest(err) | BatchSubmissionError::InvalidProof(err) => {
+                err
+            },
         })
     }
 }

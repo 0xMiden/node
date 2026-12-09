@@ -11,6 +11,7 @@ use tonic::Status;
 
 use crate::FundingClient;
 use crate::server::api::log_internal_error;
+use crate::server::api::v2_error::{self, Version};
 
 /// Account creation policy shared by the public and internal sequencer APIs.
 #[derive(Clone)]
@@ -81,6 +82,14 @@ impl AccountAdmission {
         fields(account.id = update.account_id()),
     )]
     pub(crate) async fn check(&self, update: &TxAccountUpdate) -> tonic::Result<()> {
+        self.check_for_version(update, Version::V1).await
+    }
+
+    pub(super) async fn check_for_version(
+        &self,
+        update: &TxAccountUpdate,
+        version: Version,
+    ) -> tonic::Result<()> {
         if self.disabled || !update.initial_state_commitment().is_empty() {
             return Ok(());
         }
@@ -88,9 +97,9 @@ impl AccountAdmission {
         // New public accounts include their full state. Use the store's network-account
         // classification rule before the account exists on chain.
         if let AccountUpdateDetails::Public(patch) = update.details() {
-            let account = patch
-                .try_to_new_account()
-                .map_err(|error| Status::invalid_argument(error.to_string()))?;
+            let account = patch.try_to_new_account().map_err(|error| {
+                version.invalid("submission", || Status::invalid_argument(error.to_string()))
+            })?;
             if NetworkAccount::new(account).is_ok() {
                 return Ok(());
             }
@@ -100,11 +109,20 @@ impl AccountAdmission {
         let allowed = self
             .is_account_allowed(account_id)
             .await
-            .map_err(|err| log_internal_error(&err))?;
+            .map_err(|err| version.internal(&err, || log_internal_error(&err)))?;
         if !allowed {
-            return Err(Status::permission_denied(format!(
-                "account {account_id} is not registered"
-            )));
+            return Err(match version {
+                Version::V1 => {
+                    Status::permission_denied(format!("account {account_id} is not registered"))
+                },
+                Version::V2 => v2_error::status(
+                    tonic::Code::PermissionDenied,
+                    "SUBMISSION_NOT_AUTHORIZED",
+                    "This account is not authorized to submit transactions.",
+                    [],
+                    None,
+                ),
+            });
         }
 
         Ok(())

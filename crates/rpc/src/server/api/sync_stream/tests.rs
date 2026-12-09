@@ -76,7 +76,9 @@ async fn stalled_reader_receives_terminal_error_even_when_buffer_is_full() {
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     assert_eq!(stream.next().await.unwrap().unwrap(), 1);
-    assert_eq!(stream.next().await.unwrap().unwrap_err().code(), Code::DeadlineExceeded);
+    let status = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::DeadlineExceeded);
+    crate::tests::error_info(&status, "STREAM_SEND_TIMEOUT");
     assert!(stream.next().await.is_none());
 }
 

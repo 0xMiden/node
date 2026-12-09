@@ -29,14 +29,12 @@ pub(super) fn encode(
             .iter()
             .any(|proof| proof.inclusion_path.depth() > BLOCK_NOTE_TREE_DEPTH)
     {
-        return Err(super::error_codes::internal_error(
-            "stored transaction exceeds protocol record limits",
-        ));
+        return Err(super::v2_error::internal("stored transaction exceeds protocol record limits"));
     }
     let transaction_index = record.transaction_index;
     let record = super::sync_transactions::transaction_record_to_proto(record);
     if record.encoded_len().saturating_add(6) > MAX_RESPONSE_PAYLOAD_BYTES {
-        return Err(super::error_codes::internal_error(
+        return Err(super::v2_error::internal(
             "stored transaction exceeds the stream message limit",
         ));
     }
