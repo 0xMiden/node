@@ -200,8 +200,9 @@ account commitments. Commit the account state and global synchronization height 
 synchronization work also completes.
 
 Use `SyncTransactions` to discover account activity, including transactions that leave the account commitment unchanged.
-Note proofs must be verified against their authenticated target headers. Previously verified immutable note bodies can
-be cached, but negative lookups or omitted account IDs at an old target do not establish absence at a newer one.
+Verify each output note's inclusion proof against the note root in the authenticated header of the block that included
+the transaction (`TransactionRecord.block_num`). Previously verified immutable note bodies can be cached, but negative
+lookups or omitted account IDs at an old target do not establish absence at a newer one.
 
 Malformed records, decreasing order, an incompatible chain, or a failed final commitment check invalidate the staging
 attempt. Correct invalid requests before retrying, and investigate internal failures rather than automatically moving
