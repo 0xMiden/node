@@ -1,9 +1,8 @@
 //! Returns note sync records for a set of note ids.
 
-use std::collections::BTreeMap;
-
 use miden_node_db::sqlite::InList;
 use miden_node_utils::limiter::{QueryParamLimiter, QueryParamNoteCommitmentLimit};
+use miden_protocol::block::BlockNumber;
 use miden_protocol::note::NoteId;
 
 use super::ReadTransaction;
@@ -14,29 +13,24 @@ use crate::errors::DatabaseError;
 const SQL: &str = include_str!("select_note_sync_records.sql");
 
 impl ReadTransaction<'_> {
-    /// Select note sync records matching the given note IDs.
+    /// Returns the requested output notes committed in this block.
     ///
     /// # Parameters
-    /// * `note_ids`: Slice of note IDs to query
-    ///     - Limit: 0 <= count <= 1000
+    ///
+    /// - `block` is the transaction's inclusion block.
+    /// - `note_ids` contains the output note IDs to look up, up to 1000 per call.
     ///
     /// # Returns
     ///
-    /// - Empty map if no matching `note`.
-    /// - Otherwise, note sync records keyed by [`NoteId`].
+    /// A vector of matching [`NoteSyncRecord`]s. Erased outputs have no record in the block.
+    /// The vector is empty if none of the requested IDs match.
     pub(crate) fn select_note_sync_records(
         &self,
+        block: BlockNumber,
         note_ids: &[NoteId],
-    ) -> Result<BTreeMap<NoteId, NoteSyncRecord>, DatabaseError> {
+    ) -> Result<Vec<NoteSyncRecord>, DatabaseError> {
         QueryParamNoteCommitmentLimit::check(note_ids.len())?;
-
         let note_ids = InList::from_values(note_ids);
-
-        Ok(self
-            .inner
-            .query(SQL, &[&note_ids], note_sync_record_from_row)?
-            .into_iter()
-            .map(|note| (note.note_id, note))
-            .collect())
+        Ok(self.inner.query(SQL, &[&block, &note_ids], note_sync_record_from_row)?)
     }
 }

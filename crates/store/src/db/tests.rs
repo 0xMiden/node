@@ -437,6 +437,13 @@ fn empty_genesis_block() -> crate::genesis::GenesisBlock {
 }
 
 fn mock_block(block_num: BlockNumber) -> (BlockHeader, BlockSignatures) {
+    mock_block_with_note_root(block_num, num_to_word(7))
+}
+
+fn mock_block_with_note_root(
+    block_num: BlockNumber,
+    note_root: Word,
+) -> (BlockHeader, BlockSignatures) {
     let block_header = BlockHeader::new(
         num_to_word(2),
         block_num,
@@ -444,7 +451,7 @@ fn mock_block(block_num: BlockNumber) -> (BlockHeader, BlockSignatures) {
         num_to_word(5),
         num_to_word(6),
         CodeTree::<Smt>::default().root(),
-        num_to_word(7),
+        note_root,
         num_to_word(8),
         ValidatorConfig::new(vec![SigningKey::new().public_key()], 1).unwrap(),
         test_fee_params(),
@@ -4571,41 +4578,88 @@ fn select_transactions_records_rejects_a_corrupted_transaction_id() {
 
 #[test]
 #[miden_node_test_macro::enable_logging]
-fn db_roundtrip_transactions_filters_missing_output_note_sync_records() {
+fn transaction_records_only_prove_outputs_committed_in_the_transaction_block() {
     let db = &TestDb::new();
-    let block_num = BlockNumber::from(1);
-    create_block(db, block_num);
-
     let bob = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
-    upsert_accounts(
-        db,
-        &[mock_block_account_update(bob, 0)],
-        block_num,
-        &PrecomputedPublicAccountStates::new(),
-        &BTreeSet::from([bob]),
+    let first = BlockNumber::ONE;
+    let second = first.child();
+    create_block(db, first);
+    upsert_mock_account(db, bob, 0, first).unwrap();
+
+    // The erased output remains in the first transaction header. Only its later occurrence has a
+    // leaf in a block note tree.
+    let erased = mock_block_transaction(bob, 1);
+    let note = erased.output_notes()[0];
+    let committed = TransactionHeader::new(
+        bob,
+        erased.final_state_commitment(),
+        num_to_word(3),
+        InputNotes::default(),
+        vec![note],
+        erased.logs_commitment(),
+        erased.code_patch_commitment(),
     )
     .unwrap();
-
-    let tx = mock_block_transaction(bob, 1);
-    let ordered = OrderedTransactionHeaders::new_unchecked(vec![tx.clone()]);
-
-    // Notes erased within the same block are not inserted into the `notes` table, so transaction
-    // sync should classify them as erased instead of failing the whole request.
-    insert_transactions(db, block_num, &ordered).unwrap();
-
-    let retrieved =
-        select_transactions_records(db, &[bob], BlockNumber::GENESIS..=block_num).unwrap();
-    let record = retrieved.1.first().expect("entry should exist");
-
-    let expected = TransactionRecord {
-        block_num,
-        transaction_index: 0,
-        header: tx.clone(),
-        output_note_proofs: vec![],
-        consumed_note_refs: vec![],
+    let note_index = BlockNoteIndex::new(0, 0).unwrap();
+    let tree = BlockNoteTree::with_entries([(note_index, &note)]).unwrap();
+    let (header, signatures) = mock_block_with_note_root(second, tree.root());
+    insert_block_header(db, &header, &signatures).unwrap();
+    let record = NoteRecord {
+        block_num: second,
+        note_index,
+        note_id: note.id().as_word(),
+        details_commitment: note.details_commitment().as_word(),
+        metadata: *note.metadata(),
+        details: None,
+        attachments: NoteAttachments::default(),
+        inclusion_path: tree.open(note_index),
     };
+    insert_notes(db, &[(record, None)]).unwrap();
+    for (block, tx) in [(first, &erased), (second, &committed)] {
+        insert_transactions(db, block, &OrderedTransactionHeaders::new_unchecked(vec![tx.clone()]))
+            .unwrap();
+    }
 
-    assert_eq!(*record, expected);
+    let page_through = |target| {
+        db.read(move |tx| {
+            queries::transaction_records_page(
+                tx,
+                vec![bob],
+                first..=target,
+                None,
+                NonZeroUsize::MAX,
+            )
+        })
+        .unwrap()
+        .items
+    };
+    let records = page_through(first);
+    assert_eq!(select_transactions_records(db, &[bob], first..=first).unwrap().1, records);
+    let [early] = records.as_slice() else {
+        panic!("expected only the first transaction")
+    };
+    assert_eq!(early.header, erased);
+    assert!(early.output_note_proofs.is_empty());
+
+    let records = page_through(second);
+    let [earlier, later] = records.as_slice() else {
+        panic!("expected both transactions")
+    };
+    assert_eq!(earlier, early);
+    assert_eq!(later.header, committed);
+    let [proof] = later.output_note_proofs.as_slice() else {
+        panic!("expected one output proof")
+    };
+    assert_eq!(proof.block_num, second);
+    assert_eq!(proof.note_id, note.id());
+    proof
+        .inclusion_path
+        .verify(
+            u64::from(proof.note_index.leaf_index_value()),
+            proof.note_id.as_word(),
+            &header.note_root(),
+        )
+        .unwrap();
 }
 
 /// A public note whose nullifier matches an authenticated (headerless) input of a transaction is
@@ -4657,6 +4711,18 @@ fn select_transactions_records_resolves_consumed_public_note_refs() {
     let record = retrieved.1.first().expect("entry should exist");
 
     assert_eq!(record.consumed_note_refs, vec![(nullifier, note_id)]);
+    let history = db
+        .read(move |tx_db| {
+            queries::transaction_records_page(
+                tx_db,
+                vec![bob],
+                BlockNumber::GENESIS..=block_num,
+                None,
+                NonZeroUsize::MIN,
+            )
+        })
+        .unwrap();
+    assert_eq!(history.items, retrieved.1);
 }
 
 /// Per-output-note contribution to a transaction's recorded `size_in_bytes`, mirroring
@@ -5196,6 +5262,68 @@ fn note_stream_pages_continue_inside_blocks_and_preserve_tag_selection() {
     assert_eq!(before_second_block.items.len(), 4);
 }
 
+/// Lookup must exclude unrequested and post-target transactions while preserving full record
+#[test]
+fn transaction_history_stream_continues_within_blocks_with_oversized_estimates() {
+    let db = &TestDb::new();
+    let account = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    let mut headers: Vec<_> = (1..=4).map(|n| mock_block_transaction(account, n)).collect();
+    // Execution order in block 1 is the reverse of transaction-ID order.
+    headers[..3].sort_by_key(|header| std::cmp::Reverse(header.id()));
+    for height in 1..=2 {
+        create_block(db, height.into());
+        upsert_mock_account(db, account, u64::from(height), height.into()).unwrap();
+    }
+    insert_transactions(
+        db,
+        1.into(),
+        &OrderedTransactionHeaders::new_unchecked(headers[..3].to_vec()),
+    )
+    .unwrap();
+    insert_transactions(
+        db,
+        2.into(),
+        &OrderedTransactionHeaders::new_unchecked(vec![headers[3].clone()]),
+    )
+    .unwrap();
+    db.write(|tx| -> Result<usize> {
+        Ok(tx.execute("UPDATE transactions SET size_in_bytes = 10000000", &[])?)
+    })
+    .unwrap();
+    let mut cursor: Option<queries::TransactionCursor> = None;
+    let mut actual = vec![];
+    loop {
+        let start = cursor;
+        let page = db
+            .read(move |tx| {
+                queries::transaction_records_page(
+                    tx,
+                    vec![account, account],
+                    0.into()..=1.into(),
+                    cursor,
+                    NonZeroUsize::MIN,
+                )
+            })
+            .unwrap();
+        if let Some(start) = start {
+            assert_eq!(
+                (page.items[0].block_num, page.items[0].transaction_index),
+                (start.block, start.index)
+            );
+        }
+        actual.extend(page.items.into_iter().map(|r| {
+            assert_eq!(r.block_num, 1.into());
+            (r.transaction_index, r.header)
+        }));
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    let expected: Vec<_> = (0..).zip(headers[..3].iter().cloned()).collect();
+    assert_eq!(actual, expected);
+}
+
 /// Prefix discovery must preserve same-block page boundaries and exclude post-target insertions.
 #[test]
 fn nullifier_updates_page_preserves_partial_blocks_and_target() {
@@ -5280,6 +5408,61 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
         assert_eq!(page.items, [] as [NullifierInfo; 0]);
         assert!(page.next.is_none());
     }
+}
+
+/// Transaction streams batch small records within a byte budget and keep progressing when an
+#[test]
+fn transaction_history_byte_pages_preserve_order_across_blocks() {
+    let db = &TestDb::new();
+    let account = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    let other = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
+    let mut headers: Vec<_> = (1..=6)
+        .map(|number| mock_block_transaction(if number % 2 == 0 { account } else { other }, number))
+        .collect();
+    headers.sort_by_key(|header| header.id().as_bytes());
+    for (height, entries) in [(1_u32, &headers[3..]), (2, &headers[..3])] {
+        create_block(db, height.into());
+        upsert_mock_account(db, account, u64::from(height), height.into()).unwrap();
+        upsert_mock_account(db, other, u64::from(height), height.into()).unwrap();
+        insert_transactions(
+            db,
+            height.into(),
+            &OrderedTransactionHeaders::new_unchecked(entries.to_vec()),
+        )
+        .unwrap();
+    }
+    db.write(|tx| -> Result<usize> {
+        Ok(tx.execute("UPDATE transactions SET size_in_bytes = 100", &[])?)
+    })
+    .unwrap();
+    let mut cursor = None;
+    let mut actual = Vec::new();
+    loop {
+        let page = db
+            .read(move |tx| {
+                queries::transaction_records_page(
+                    tx,
+                    vec![account, other, account],
+                    0.into()..=2.into(),
+                    cursor,
+                    NonZeroUsize::new(250).unwrap(),
+                )
+            })
+            .unwrap();
+        assert_eq!(page.items.len(), 2);
+        actual.extend(page.items.into_iter().map(|record| (record.block_num, record.header)));
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+        assert!(actual.len() < headers.len(), "the final page must terminate");
+    }
+    let expected: Vec<_> = headers[3..]
+        .iter()
+        .map(|header| (BlockNumber::from(1), header.clone()))
+        .chain(headers[..3].iter().map(|header| (BlockNumber::from(2), header.clone())))
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 /// Vault pages include the first key at the range start and split a block without omissions.
