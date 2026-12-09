@@ -3703,7 +3703,19 @@ fn note_stream_fixture(
     height: u32,
     count: u32,
 ) -> Vec<miden_protocol::note::Note> {
-    use miden_protocol::note::{Note, PartialNoteMetadata};
+    use miden_protocol::note::{
+        Note,
+        NoteAttachment,
+        NoteAttachmentScheme,
+        NoteAttachments,
+        PartialNoteMetadata,
+    };
+    let word = Word::from([1_u32, 2, 3, 4]);
+    let attachments = NoteAttachments::new(vec![
+        NoteAttachment::with_word(NoteAttachmentScheme::new(42).unwrap(), word),
+        NoteAttachment::with_words(NoteAttachmentScheme::new(100).unwrap(), vec![word; 2]).unwrap(),
+    ])
+    .unwrap();
     (0..count)
         .map(|index| {
             let base = Note::mock_noop(Word::from([height, index, 0, 0]));
@@ -3716,10 +3728,46 @@ fn note_stream_fixture(
                 base.assets().clone(),
                 PartialNoteMetadata::new(sender, kind).with_tag(42.into()),
                 base.recipient().clone(),
-                base.attachments().clone(),
+                attachments.clone(),
             )
         })
         .collect()
+}
+
+/// Reconstructs the note ID from the fields delivered to a sync client.
+fn note_id_from_sync_record(record: &v2::NoteSyncRecord) -> miden_protocol::note::NoteId {
+    use miden_protocol::Hasher;
+    use miden_protocol::note::{NoteAttachments, NoteDetailsCommitment, NoteId};
+    use v2::note_sync_attachment::Payload;
+
+    let metadata = record.metadata.as_ref().unwrap();
+    let mut schemes = Vec::new();
+    let mut commitments = Vec::new();
+    for attachment in &metadata.attachments {
+        schemes.push(attachment.scheme);
+        let commitment = match attachment.payload.as_ref().unwrap() {
+            Payload::Value(value) => {
+                Hasher::hash_elements(Word::try_from(value).unwrap().as_elements())
+            },
+            Payload::Commitment(word) => Word::try_from(word).unwrap(),
+        };
+        commitments.extend_from_slice(commitment.as_elements());
+    }
+    schemes.resize(NoteAttachments::MAX_COUNT, 0);
+    let metadata = proto::note::NoteMetadata {
+        version: metadata.version,
+        sender: metadata.sender,
+        note_type: metadata.note_type,
+        tag: metadata.tag,
+        attachment_schemes: schemes,
+        attachments_commitment: Some(Hasher::hash_elements(&commitments).into()),
+    }
+    .decode_fields()
+    .unwrap()
+    .verify()
+    .unwrap();
+    let details = Word::try_from(record.details_commitment.as_ref().unwrap()).unwrap();
+    NoteId::new(NoteDetailsCommitment::from_raw(details), &metadata)
 }
 
 /// Note frames must preserve every match and authenticate against the selected target after later
@@ -3803,17 +3851,19 @@ async fn note_stream_emits_one_block_frame_across_pages_and_pins_mmr_proofs() {
                 current_header = Some(header);
             },
             Item::Note(note) => {
+                let reconstructed = note_id_from_sync_record(&note);
                 let (id, proof) =
                     note.inclusion_proof.unwrap().decode_fields().unwrap().verify().unwrap();
                 let header = current_header.as_ref().unwrap();
                 assert_eq!(header.block_num(), proof.location().block_num());
                 let expected_note = &expected[actual.len()];
+                assert_eq!(reconstructed, id);
                 assert_eq!(id, expected_note.id());
                 proof
                     .note_path()
                     .verify(
                         u64::from(proof.location().block_note_tree_index()),
-                        expected_note.id().as_word(),
+                        reconstructed.as_word(),
                         &header.note_root(),
                     )
                     .unwrap();

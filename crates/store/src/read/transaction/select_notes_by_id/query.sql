@@ -7,7 +7,7 @@
 -- of how many are requested; see `miden_node_db::sqlite::InList`.
 SELECT notes.committed_at, notes.batch_index, notes.note_index, notes.note_id, notes.note_type,
        notes.sender, notes.tag, notes.attachment, notes.assets, notes.storage, notes.serial_num,
-       notes.inclusion_path, note_scripts.script
+       notes.inclusion_path, note_scripts.script, notes.details_commitment
 FROM notes
 LEFT JOIN note_scripts ON notes.script_root = note_scripts.script_root
 WHERE notes.note_id IN (SELECT value FROM rarray(?1))

@@ -221,6 +221,7 @@ mod tests {
             block_num: BlockNumber::from(3),
             note_index: BlockNoteIndex::new(0, 1).unwrap(),
             note_id: NoteId::from_raw(Word::from([13, 14, 15, 16u32])),
+            details_commitment: Word::empty(),
             metadata,
             attachments: attachments.clone(),
             inclusion_path: SparseMerklePath::default(),
@@ -317,6 +318,7 @@ mod tests {
             block_num: BlockNumber::from(1),
             note_index: BlockNoteIndex::new(0, 0).unwrap(),
             note_id: NoteId::from_raw(Word::from([1, 1, 1, 1u32])),
+            details_commitment: Word::empty(),
             metadata: NoteMetadata::new(
                 PartialNoteMetadata::new(sender, NoteType::Public),
                 &attachments,
@@ -367,6 +369,7 @@ mod tests {
             )
             .unwrap(),
             note_id: NoteId::from_raw(word),
+            details_commitment: Word::empty(),
             metadata: NoteMetadata::new(
                 PartialNoteMetadata::new(sender, NoteType::Public)
                     .with_tag(NoteTag::from(u32::MAX)),
@@ -454,7 +457,10 @@ mod tests {
         };
         let note_frame = proto::miden::node::v2::SyncNotesResponse {
             item: Some(proto::miden::node::v2::sync_notes_response::Item::Note(
-                block.notes.into_iter().next().unwrap().into(),
+                proto::miden::node::v2::NoteSyncRecord::from_v1(
+                    block.notes.into_iter().next().unwrap(),
+                    word,
+                ),
             )),
         };
         assert!(block_frame.encoded_len() < 4 * 1024 * 1024);

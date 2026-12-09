@@ -115,8 +115,13 @@ impl PageSource for NotePageSource {
                         });
                         last_block = Some(block);
                     }
+                    let details_commitment = note.details_commitment;
+                    let record = note_sync_record_to_proto(note);
                     frames.push(SyncNotesResponse {
-                        item: Some(Item::Note(note_sync_record_to_proto(note).into())),
+                        item: Some(Item::Note(proto::miden::node::v2::NoteSyncRecord::from_v1(
+                            record,
+                            details_commitment,
+                        ))),
                     });
                 }
                 Ok::<_, NoteSyncError>(Page {

@@ -27,7 +27,7 @@ use miden_protocol::note::{
 use crate::db::{NoteRecord, NoteSyncRecord};
 
 /// Maps a row that selects `committed_at, batch_index, note_index, note_id, note_type, sender, tag,
-/// attachment, inclusion_path` to a [`NoteSyncRecord`].
+/// attachment, inclusion_path, details_commitment` to a [`NoteSyncRecord`].
 pub(crate) fn note_sync_record_from_row(row: &Row<'_>) -> Result<NoteSyncRecord, DatabaseError> {
     let (metadata, attachments) = note_metadata_from_row(row, 4)?;
 
@@ -35,6 +35,7 @@ pub(crate) fn note_sync_record_from_row(row: &Row<'_>) -> Result<NoteSyncRecord,
         block_num: row.get::<BlockNumber>(0)?,
         note_index: block_note_index_from_row(row, 1)?,
         note_id: NoteId::from_raw(row.get::<Word>(3)?),
+        details_commitment: row.get(9)?,
         metadata,
         attachments,
         inclusion_path: row.get::<SparseMerklePath>(8)?,
@@ -42,7 +43,7 @@ pub(crate) fn note_sync_record_from_row(row: &Row<'_>) -> Result<NoteSyncRecord,
 }
 
 /// Maps a row that selects `committed_at, batch_index, note_index, note_id, note_type, sender, tag,
-/// attachment, assets, storage, serial_num, inclusion_path, script` to a [`NoteRecord`].
+/// attachment, assets, storage, serial_num, inclusion_path, script, details_commitment` to a [`NoteRecord`].
 ///
 /// The `script` column comes from a left join on `note_scripts`, so it can be NULL. The detail
 /// columns can also be NULL. A note has details only if all of them are present.
@@ -54,6 +55,7 @@ pub(crate) fn note_record_from_row(row: &Row<'_>) -> Result<NoteRecord, Database
         block_num: row.get::<BlockNumber>(0)?,
         note_index: block_note_index_from_row(row, 1)?,
         note_id: row.get::<Word>(3)?,
+        details_commitment: row.get(13)?,
         metadata,
         details,
         attachments,

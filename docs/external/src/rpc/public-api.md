@@ -125,9 +125,10 @@ Vault, storage-map, and nullifier stream items report the block of their last up
 block number, not a timestamp or the authenticated target.
 
 `SyncNotes` sends a block frame exactly once before that block's notes. Reject notes before a block frame,
-repeated/backward block frames, and note proofs for another block. Verify each note path against its block's note root
-and each block path against the MMR with `N + 1` leaves, including the authenticated target header. Fetch public note
-bodies and missing attachment content with `GetNotesById`. Reject malformed or incomplete records.
+repeated/backward block frames, and note proofs for another block. Recompute each note ID from its details commitment
+and metadata and check it against the ID in the inclusion proof. Verify the note path against its block's note root and
+each block path against the MMR with `N + 1` leaves, including the authenticated target header. Fetch public note bodies
+and missing attachment content with `GetNotesById`. Reject malformed or incomplete records.
 
 All synchronization streams are finite. Only an OK end-of-stream completes a result, including an empty result. Stage
 all responses and their negative lookup outcomes. Commit one local update only after every required stream and proof

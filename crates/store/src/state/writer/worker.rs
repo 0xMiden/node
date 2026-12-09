@@ -610,6 +610,7 @@ impl WriteWorker {
                     block_num,
                     note_index,
                     note_id: note.id().as_word(),
+                    details_commitment: note.details_commitment().as_word(),
                     metadata: *note.metadata(),
                     details,
                     attachments,

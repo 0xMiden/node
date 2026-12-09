@@ -22,6 +22,7 @@ fn returns_only_requested_existing_notes_without_duplicates() {
                 block_num: number.into(),
                 note_index: BlockNoteIndex::new(0, 0).unwrap(),
                 note_id: note.id().as_word(),
+                details_commitment: note.details_commitment().as_word(),
                 metadata: *note.metadata(),
                 details: None,
                 attachments: note.attachments().clone(),
