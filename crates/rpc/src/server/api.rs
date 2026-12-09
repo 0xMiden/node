@@ -165,6 +165,7 @@ mod sync_stream;
 mod sync_transactions;
 mod sync_transactions_v2;
 mod transaction_stream;
+pub(super) mod v2_error;
 
 // ================================================================================================
 
