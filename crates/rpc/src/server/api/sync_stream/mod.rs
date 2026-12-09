@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use futures::stream::BoxStream;
@@ -58,12 +59,12 @@ pub type SyncResponseStream<T> = ReceiverStream<tonic::Result<T>>;
 /// Streams items from a paginated synchronization source.
 pub(super) struct SyncStream<T: PageSource> {
     pages: BoxStream<'static, tonic::Result<SyncPage<T::Item>>>,
-    buffer_capacity: usize,
+    buffer_capacity: NonZeroUsize,
     send_timeout: Duration,
 }
 
 impl<T: PageSource> SyncStream<T> {
-    pub(super) fn new(source: T, buffer_capacity: usize, send_timeout: Duration) -> Self {
+    pub(super) fn new(source: T, buffer_capacity: NonZeroUsize, send_timeout: Duration) -> Self {
         Self {
             pages: source.into_pages().into_stream().boxed(),
             buffer_capacity,
@@ -78,9 +79,9 @@ impl<T: PageSource> SyncStream<T> {
     pub(super) async fn start(self) -> tonic::Result<SyncResponseStream<T::Item>> {
         let Self { mut pages, buffer_capacity, send_timeout } = self;
         let capacity = buffer_capacity
+            .get()
             .checked_add(1)
-            .filter(|_| buffer_capacity > 0)
-            .ok_or_else(|| Status::internal("invalid synchronization stream buffer capacity"))?;
+            .expect("synchronization stream capacity has room for a terminal status");
 
         let first = pages.try_next().await?;
         let (tx, rx) = mpsc::channel(capacity);

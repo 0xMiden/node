@@ -83,7 +83,7 @@ impl SubscriptionStream {
 
         // Keep one channel slot reserved for the terminal status. This prevents a full data buffer
         // from causing the terminal status to be dropped as well.
-        let (tx, rx) = mpsc::channel(STREAM_BUFFER_SIZE + 1);
+        let (tx, rx) = mpsc::channel(STREAM_BUFFER_SIZE.get() + 1);
         let terminal_permit = tx
             .clone()
             .try_reserve_owned()

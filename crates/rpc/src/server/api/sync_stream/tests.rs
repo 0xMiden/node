@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -27,7 +28,7 @@ impl<const N: usize> PageSource for TestPages<N> {
 }
 
 fn pages<const N: usize>(values: [tonic::Result<Vec<u32>>; N]) -> SyncStream<TestPages<N>> {
-    SyncStream::new(TestPages(values), 1, Duration::from_secs(1))
+    SyncStream::new(TestPages(values), NonZeroUsize::MIN, Duration::from_secs(1))
 }
 
 /// An empty result must complete successfully with no records.
@@ -106,7 +107,10 @@ impl PageSource for BlockingPages {
 async fn disconnect_prevents_next_page() {
     let (loads, mut observed) = mpsc::unbounded_channel();
     let source = BlockingPages { first: vec![1, 2, 3], loads };
-    let stream = SyncStream::new(source, 1, Duration::from_secs(1)).start().await.unwrap();
+    let stream = SyncStream::new(source, NonZeroUsize::MIN, Duration::from_secs(1))
+        .start()
+        .await
+        .unwrap();
     tokio::task::yield_now().await;
     drop(stream);
     assert_eq!(observed.recv().await, None);
@@ -133,7 +137,10 @@ async fn empty_continuation_page_is_a_terminal_error() {
 async fn disconnect_cancels_pending_page() {
     let (loads, mut observed) = mpsc::unbounded_channel();
     let source = BlockingPages { first: vec![1], loads };
-    let mut stream = SyncStream::new(source, 1, Duration::from_secs(1)).start().await.unwrap();
+    let mut stream = SyncStream::new(source, NonZeroUsize::MIN, Duration::from_secs(1))
+        .start()
+        .await
+        .unwrap();
     assert_eq!(stream.next().await.unwrap().unwrap(), 1);
     assert_eq!(observed.recv().await, Some(()));
     drop(stream);
