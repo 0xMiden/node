@@ -83,10 +83,10 @@ service NodeService {
     // target before saving the vault.
     rpc SyncAccountVault(SyncAccountVaultRequest) returns (stream SyncAccountVaultResponse) {}
 
-    // Streams the final target value for each changed public account storage-map key.
+    // Streams changes to a public account's storage maps.
     //
     // Use this endpoint to update local storage maps after an authenticated account state change.
-    // Repeated changes to a key produce one absolute target value. A zero word marks deletion.
+    // Entry updates carry the absolute target value. A zero word deletes the key.
     // Responses have nondecreasing last_updated_at, including across internal pages. Keep the
     // authenticated target fixed per request; interrupted scans may resume at the incomplete block
     // with the same or a newer authenticated target. Publish only after OK completion and final
@@ -145,15 +145,28 @@ message SyncAccountStorageMapsRequest {
     account.AccountId account_id = 2;
 }
 
-// One absolute target map value, ordered by nondecreasing last_updated_at. Zero marks deletion.
+// A storage-map change, ordered by nondecreasing last_updated_at.
 //
-// The first item from a later block completes the preceding block's scan; only OK termination
-// completes the final block and empty suffix. v1 GetAccount at the target conveys removed slots.
+// The first item from a later block completes the preceding block's scan. Only OK termination
+// completes the final block and empty suffix.
 message SyncAccountStorageMapsResponse {
+    message EntryUpdate {
+        primitives.Word key = 1;
+        // The value at the target. Zero deletes this key.
+        primitives.Word value = 2;
+    }
+
+    message MapRemoved {}
+
     string slot_name = 1;
-    primitives.Word key = 2;
-    primitives.Word value = 3;
-    fixed32 last_updated_at = 4;
+    fixed32 last_updated_at = 2;
+
+    oneof change {
+        EntryUpdate entry_update = 3;
+        // Discard all cached entries for this slot. If the slot is recreated, this precedes
+        // its new entries, including entries updated in the same block.
+        MapRemoved map_removed = 4;
+    }
 }
 
 message StatusRequest {}

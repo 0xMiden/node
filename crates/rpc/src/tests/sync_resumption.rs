@@ -47,6 +47,12 @@ impl<K: Ord, V> BlockStage<K, V> {
     }
 
     fn push(&mut self, block: u32, key: K, value: Option<V>) -> Result<(), &'static str> {
+        self.begin_block(block)?;
+        self.pending.insert(key, value);
+        Ok(())
+    }
+
+    fn begin_block(&mut self, block: u32) -> Result<(), &'static str> {
         if block > self.target
             || self.from_exclusive.is_some_and(|from| block <= from)
             || self.pending_block.is_some_and(|last| block < last)
@@ -58,7 +64,6 @@ impl<K: Ord, V> BlockStage<K, V> {
             self.from_exclusive = block.checked_sub(1);
             self.pending_block = Some(block);
         }
-        self.pending.insert(key, value);
         Ok(())
     }
 
@@ -110,15 +115,75 @@ fn stage_asset(stage: &mut VaultStage, item: v2::SyncAccountVaultResponse) {
 }
 
 fn stage_map(stage: &mut MapStage, item: v2::SyncAccountStorageMapsResponse) {
-    let key: Word = item.key.unwrap().decode_fields().unwrap();
-    let value: Word = item.value.unwrap().decode_fields().unwrap();
-    stage
-        .push(
-            item.last_updated_at,
-            (item.slot_name.parse().unwrap(), StorageMapKey::new(key)),
-            (value != Word::empty()).then_some(value),
-        )
-        .unwrap();
+    use v2::sync_account_storage_maps_response::Change;
+
+    let slot: StorageSlotName = item.slot_name.parse().unwrap();
+    match item.change.unwrap() {
+        Change::EntryUpdate(entry) => {
+            let key: Word = entry.key.unwrap().decode_fields().unwrap();
+            let value: Word = entry.value.unwrap().decode_fields().unwrap();
+            stage
+                .push(
+                    item.last_updated_at,
+                    (slot, StorageMapKey::new(key)),
+                    (value != Word::empty()).then_some(value),
+                )
+                .unwrap();
+        },
+        Change::MapRemoved(_) => {
+            stage.begin_block(item.last_updated_at).unwrap();
+            stage.pending.retain(|(name, _), _| *name != slot);
+            stage.pending.extend(
+                stage
+                    .staged
+                    .keys()
+                    .filter(|(name, _)| *name == slot)
+                    .cloned()
+                    .map(|key| (key, None)),
+            );
+        },
+    }
+}
+
+/// A recreated map starts empty even when its first entry arrives in the removal block.
+#[test]
+fn same_block_map_recreation_discards_only_the_removed_slots_entries() {
+    use miden_node_proto::prost::Message;
+    use v2::sync_account_storage_maps_response::{Change, EntryUpdate, MapRemoved};
+
+    let slot = StorageSlotName::mock(1);
+    let other = StorageSlotName::mock(2);
+    let old = StorageMapKey::new(Word::from([1_u32; 4]));
+    let new = StorageMapKey::new(Word::from([2_u32; 4]));
+    let value = Word::from([3_u32; 4]);
+    let baseline = BTreeMap::from([((slot.clone(), old), value), ((other.clone(), old), value)]);
+    let mut stage = MapStage::new(baseline.clone(), Some(0), 1);
+    let response = |change| v2::SyncAccountStorageMapsResponse {
+        slot_name: slot.to_string(),
+        last_updated_at: 1,
+        change: Some(change),
+    };
+    let bytes = response(Change::MapRemoved(MapRemoved {})).encode_to_vec();
+    stage_map(
+        &mut stage,
+        v2::SyncAccountStorageMapsResponse::decode(bytes.as_slice()).unwrap(),
+    );
+    stage.interrupt();
+    assert_eq!(stage.staged, baseline);
+
+    stage_map(
+        &mut stage,
+        v2::SyncAccountStorageMapsResponse::decode(bytes.as_slice()).unwrap(),
+    );
+    stage_map(
+        &mut stage,
+        response(Change::EntryUpdate(EntryUpdate {
+            key: Some(new.as_word().into()),
+            value: Some(value.into()),
+        })),
+    );
+    stage.finish();
+    assert_eq!(stage.staged, BTreeMap::from([((slot, new), value), ((other, old), value)]));
 }
 
 fn service(store: &TestStore) -> RpcService {

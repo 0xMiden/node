@@ -6,6 +6,7 @@ use miden_node_store::read::Page;
 use miden_node_store::{DatabaseError, State, StorageMapCursor, StorageMapValue};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::account::AccountId;
+use proto::miden::node::v2::sync_account_storage_maps_response::{Change, EntryUpdate};
 
 use super::error_codes::SyncAccountStorageMapsV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
@@ -43,8 +44,10 @@ impl proto::server::miden_node_v2_node_service::SyncAccountStorageMaps for RpcSe
     ) -> tonic::Result<proto::miden::node::v2::SyncAccountStorageMapsResponse> {
         Ok(proto::miden::node::v2::SyncAccountStorageMapsResponse {
             slot_name: item.slot_name.to_string(),
-            key: Some(item.key.as_word().into()),
-            value: Some(item.value.into()),
+            change: Some(Change::EntryUpdate(EntryUpdate {
+                key: Some(item.key.as_word().into()),
+                value: Some(item.value.into()),
+            })),
             last_updated_at: item.block_num.as_u32(),
         })
     }

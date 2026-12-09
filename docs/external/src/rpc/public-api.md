@@ -179,6 +179,11 @@ When a previously downloaded key changes after `N`, its replacement or deletion 
 included in the resumed scan toward `M`. An unchanged completed prefix needs no retransmission. Keep that prefix in
 staging until final verification; it is not independently authenticated by the checkpoint.
 
+For storage maps, a zero-valued `entry_update` deletes one key. A `map_removed` clears every entry for the named slot.
+Apply these changes in stream order so a recreated slot starts empty. The current store emits only entry updates. If a
+slot is removed and recreated within the range, its previous keys may survive in staging. Discard staging if the
+reconstructed root differs from the authenticated root.
+
 Before publishing the synchronization update, bring each required stream to the same authenticated target. A vault or
 map scan already completed at `N` can catch up with `(N, M]`. Refresh account details at the final target. Use these
 details to reconcile storage-slot changes, including removed slots, and verify the reconstructed vault, storage and

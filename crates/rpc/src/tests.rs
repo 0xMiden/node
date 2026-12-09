@@ -3622,8 +3622,13 @@ async fn storage_map_stream_returns_every_key_and_handles_empty_ranges() {
         while let Some(item) = stream.message().await.unwrap() {
             assert_eq!(item.last_updated_at, 0);
             assert_eq!(item.slot_name, values[0].0.to_string());
-            let key: Word = item.key.unwrap().decode_fields().unwrap();
-            let value: Word = item.value.unwrap().decode_fields().unwrap();
+            let Some(v2::sync_account_storage_maps_response::Change::EntryUpdate(entry)) =
+                item.change
+            else {
+                panic!("expected an entry update");
+            };
+            let key: Word = entry.key.unwrap().decode_fields().unwrap();
+            let value: Word = entry.value.unwrap().decode_fields().unwrap();
             assert!(actual.insert(key, value).is_none());
         }
         assert_eq!(actual.len(), expected_count);
