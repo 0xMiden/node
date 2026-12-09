@@ -134,6 +134,7 @@ mod is_invitation_code_valid;
 mod register_account;
 mod shared_v2;
 mod status;
+mod stream_settings;
 mod submit_auth_tx;
 mod submit_auth_tx_batch;
 mod submit_proven_tx;
@@ -141,9 +142,11 @@ mod submit_proven_tx_batch;
 mod subscription;
 mod sync_account_storage_maps;
 mod sync_account_vault;
+mod sync_account_vault_v2;
 mod sync_chain_mmr;
 mod sync_notes;
 mod sync_nullifiers;
+mod sync_stream;
 mod sync_transactions;
 
 // ================================================================================================
@@ -337,6 +340,7 @@ fn database_error_to_status(err: &DatabaseError) -> Status {
         DatabaseError::RangeBelowRetention(_) | DatabaseError::InvalidBlockRange { .. } => {
             SyncErrorCode::InvalidBlockRange.invalid_argument(message)
         },
+        DatabaseError::RangeBeyondTip(_) => Status::invalid_argument(message),
         _ => log_internal_error(err),
     }
 }
@@ -385,6 +389,7 @@ fn check<Q: QueryParamLimiter>(n: usize) -> Result<(), Status> {
 #[cfg(test)]
 mod tests {
     use miden_node_proto::generated::server::miden_node_v1_node_service::GetLimits;
+    use miden_protocol::block::BlockNumber;
 
     use super::*;
 
