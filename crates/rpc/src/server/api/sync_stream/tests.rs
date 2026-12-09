@@ -132,6 +132,15 @@ async fn empty_continuation_page_is_a_terminal_error() {
     assert!(stream.next().await.is_none());
 }
 
+/// A cursor promises another item even when the following page has no further cursor.
+#[tokio::test]
+async fn empty_final_page_after_cursor_is_a_terminal_error() {
+    let mut stream = pages([Ok(vec![1]), Ok(vec![])]).start().await.unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap(), 1);
+    assert_eq!(stream.next().await.unwrap().unwrap_err().code(), Code::Internal);
+    assert!(stream.next().await.is_none());
+}
+
 /// Dropping a response must cancel an in-progress page load.
 #[tokio::test]
 async fn disconnect_cancels_pending_page() {
