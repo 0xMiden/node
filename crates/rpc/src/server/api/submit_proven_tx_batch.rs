@@ -13,6 +13,7 @@ use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_tx_batch::BatchVerifier;
 use tonic::{Request, Status};
 
+use super::submit_proven_tx::ensure_not_expired;
 use super::{RpcBackend, RpcService, submit_batch_to_validators};
 
 #[tonic::async_trait]
@@ -94,6 +95,8 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
 
         // Verify batch transaction proofs.
         verify_batch_proof(&submission.batch, &submission.proposed_batch).await?;
+
+        ensure_not_expired(&self.state, submission.batch.batch_expiration_block_num())?;
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {

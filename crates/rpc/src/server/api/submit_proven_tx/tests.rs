@@ -34,6 +34,28 @@ use tonic::Code;
 
 use super::*;
 
+#[rstest::rstest]
+#[case(0, true)]
+#[case(1, true)]
+#[case(2, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn submission_checks_expiration_at_the_committed_tip(
+    #[case] expiration: u32,
+    #[case] expect_expired: bool,
+) {
+    let mut fixture = Fixture::new().await;
+    fixture.commit_block(&[]).await;
+
+    let result = ensure_not_expired(&fixture.state, expiration.into());
+    if expect_expired {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.details(), &[1]);
+    } else {
+        result.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn forwarding_checks_expiration_at_the_committed_tip() {
     let mut fixture = Fixture::new().await;
