@@ -1408,21 +1408,6 @@ async fn status_reports_backup_while_streaming() {
     );
 }
 
-#[tokio::test]
-async fn transaction_submission_succeeds_during_backup() {
-    let fixture = deferred_transaction_fixture().await;
-    let tv = TestValidator::new().await;
-    let stream = tv.call_block_subscription(0).await;
-
-    let tx = &fixture.transaction;
-    tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
-        .await
-        .unwrap();
-    assert!(tv.transaction_exists(tx.id()).await);
-    assert_eq!(tv.call_status().await.status, "BACKUP");
-    drop(stream);
-}
-
 /// Only one backup subscription can run at a time: opening a second while the first is live is
 /// rejected.
 #[tokio::test]
@@ -1717,176 +1702,6 @@ async fn correctly_sealed_inputs_reach_the_deserialization_stage() {
     tv.assert_transaction_absent(tx.id(), 0).await;
 }
 
-/// A failed proof must not store the authenticated transaction inputs.
-#[tokio::test]
-async fn failed_proof_verification_does_not_store_inputs() {
-    let tv = TestValidator::new().await;
-    let tx = dummy_proven_tx(11);
-    let fixture = proven_transaction_fixture().await;
-    let sealed = tv.seal(tx.id(), &fixture.inputs.to_bytes());
-
-    let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("proof verification"), "got: {}", status.message());
-    tv.assert_transaction_absent(tx.id(), 0).await;
-}
-
-/// An invalid deferred proof must not store the authenticated transaction inputs.
-#[tokio::test]
-async fn invalid_deferred_proof_does_not_store_inputs() {
-    let tv = TestValidator::new().await;
-    let fixture = proven_transaction_fixture().await;
-    let transaction = replace_transaction_proof(
-        &fixture.transaction,
-        miden_protocol::testing::dummy_deferred_execution_proof(),
-    );
-    let sealed = tv.seal(transaction.id(), &fixture.inputs.to_bytes());
-
-    let status = tv.call_submit_proven_transaction(&transaction, sealed).await.unwrap_err();
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("proof verification"));
-    tv.assert_transaction_absent(transaction.id(), 0).await;
-}
-
-#[tokio::test]
-async fn valid_deferred_proof_stores_a_record() {
-    let tv = TestValidator::new().await;
-    let fixture = deferred_transaction_fixture().await;
-    let tx = &fixture.transaction;
-    tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
-        .await
-        .unwrap();
-    assert!(tv.transaction_exists(tx.id()).await);
-    assert!(tv.server.db.load_private_record(tx.id()).await.unwrap().is_some());
-    assert_eq!(tv.validated_transaction_count().await, 1);
-}
-
-/// The stored record must hold the effects of the submitted transaction, so that operators who
-/// combine enough decryption shares can see what the transaction did.
-#[tokio::test]
-async fn stored_record_holds_the_transaction_effects() {
-    let tv = TestValidator::new().await;
-    let fixture = deferred_transaction_fixture().await;
-    let tx = &fixture.transaction;
-    tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
-        .await
-        .unwrap();
-
-    let record = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
-    assert_eq!(record.context().format_version(), PrivateRecordFormatVersion::V1);
-
-    let record: StoredPrivateRecord =
-        miden_node_persistence::decode(&miden_node_persistence::encode(&record)).unwrap();
-    let effects = open_transaction_effects(&record);
-
-    assert_eq!(effects.transaction_id(), tx.id());
-    assert_eq!(
-        effects.initial_state_commitment(),
-        tx.account_update().initial_state_commitment()
-    );
-    assert_eq!(effects.final_state_commitment(), tx.account_update().final_state_commitment());
-    assert_eq!(effects.output_notes().commitment(), tx.output_notes().commitment());
-    // The transaction header omits both of these, so re-execution alone does not establish them.
-    assert_eq!(effects.ref_block_number(), tx.ref_block_num());
-    assert_eq!(effects.expiration_block_num(), tx.expiration_block_num());
-}
-
-#[tokio::test]
-async fn missing_deferred_witness_does_not_store_inputs() {
-    let tv = TestValidator::new().await;
-    let fixture = deferred_transaction_fixture().await;
-    let tx = replace_transaction_proof(
-        &fixture.transaction,
-        proof_with_missing_deferred_witness(&fixture.transaction),
-    );
-    let status = tv
-        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
-        .await
-        .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("proof verification"), "got: {status}");
-    tv.assert_transaction_absent(tx.id(), 0).await;
-}
-
-/// A transaction that cannot be re-executed must not create a sealed record.
-#[tokio::test]
-async fn failed_reexecution_does_not_store_inputs() {
-    let tv = TestValidator::new().await;
-    let fixture = proven_transaction_fixture().await;
-    let tx = &fixture.transaction;
-    let sealed = tv.seal(tx.id(), &fixture.execution_failure_inputs.to_bytes());
-
-    let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("re-executed"), "got: {}", status.message());
-    tv.assert_transaction_absent(tx.id(), 0).await;
-}
-
-/// A successful re-execution with a different header must not create a sealed record.
-#[tokio::test]
-async fn header_mismatch_does_not_store_inputs() {
-    let tv = TestValidator::new().await;
-    let fixture = proven_transaction_fixture().await;
-    let tx = &fixture.transaction;
-    let sealed = tv.seal(tx.id(), &fixture.mismatch_inputs.to_bytes());
-
-    let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("did not match"), "got: {}", status.message());
-    tv.assert_transaction_absent(tx.id(), 0).await;
-}
-
-/// A valid submission stores one marker and one protected record.
-#[tokio::test]
-async fn valid_submission_stores_one_protected_record() {
-    let tv = TestValidator::new().await;
-    let fixture = proven_transaction_fixture().await;
-    let tx = &fixture.transaction;
-    let first = tv.seal(tx.id(), &fixture.inputs.to_bytes());
-    let second = tv.seal(tx.id(), &fixture.inputs.to_bytes());
-    assert_ne!(first.ciphertext, second.ciphertext);
-
-    tv.call_submit_proven_transaction(tx, first.clone()).await.unwrap();
-    let transaction_id = tx.id();
-    let first_record = tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
-    tv.call_submit_proven_transaction(tx, second).await.unwrap();
-
-    assert!(tv.transaction_exists(tx.id()).await);
-    let stored_record = tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
-    assert_eq!(stored_record, first_record);
-    assert_eq!(tv.validated_transaction_count().await, 1);
-    assert_eq!(tv.call_status().await.validated_transactions_count, 1);
-}
-
-/// `ValidatorClient::submit_batch` forwards items through this handler one at a time. A failed item
-/// must not create its own record when another item in that sequence succeeds.
-#[tokio::test]
-async fn failed_batch_item_does_not_store_inputs() {
-    let tv = TestValidator::new().await;
-    let fixture = proven_transaction_fixture().await;
-    let valid_tx = &fixture.transaction;
-    let rejected_tx = dummy_proven_tx(12);
-
-    tv.call_submit_proven_transaction(valid_tx, tv.seal(valid_tx.id(), &fixture.inputs.to_bytes()))
-        .await
-        .unwrap();
-    let status = tv
-        .call_submit_proven_transaction(
-            &rejected_tx,
-            tv.seal(rejected_tx.id(), &fixture.inputs.to_bytes()),
-        )
-        .await
-        .unwrap_err();
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    tv.assert_transaction_absent(rejected_tx.id(), 1).await;
-    assert!(tv.transaction_exists(valid_tx.id()).await);
-}
-
 #[tokio::test]
 async fn single_signature_backup_reopens_and_streams_with_multiple_validators() {
     use tokio_stream::StreamExt;
@@ -2118,49 +1933,251 @@ async fn changing_validator_keys_is_rejected_even_with_a_registered_quorum() {
     assert!(error.message().contains("changing the validator key set is unsupported"));
 }
 
-#[tokio::test]
-async fn recovery_allows_transaction_submission_and_releases_signing_on_shutdown() {
-    let fixture = deferred_transaction_fixture().await;
-    let tv = &mut TestValidator::new().await;
-    let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let stop = miden_node_utils::shutdown::CancellationToken::new();
-    let tasks = tokio_util::task::TaskTracker::new();
-    tv.server
-        .configure_recovery(
-            format!("http://{}", stalled.local_addr().unwrap()).parse().unwrap(),
-            miden_node_utils::clap::GrpcOptions::default(),
-            stop.clone(),
-            tasks.clone(),
-        )
-        .unwrap();
+mod proven_fixture_tests {
+    use super::*;
 
-    let child = tv.propose_empty_block();
-    let (parent, _) = child.clone().into_header_and_body().unwrap();
-    let mut chain = tv.chain.clone();
-    chain.add_block(&tv.chain_tip, false);
-    let future = empty_block_at(&parent, &chain, u32::MAX);
-    let error = tv.call_sign_block(&future).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(tv.call_status().await.status, "OK");
-    let skipped = empty_block(&parent, &chain);
-    assert_eq!(tv.call_sign_block(&skipped).await.unwrap_err().code(), tonic::Code::Unavailable);
-    assert_eq!(tv.call_status().await.status, "RECOVERING");
-    // An active session rejects even an undecodable proposal before spending time on its proofs.
-    let error = miden_validator_v1_validator_service::SignBlock::full(
-        &tv.server,
-        tonic::Request::new(proto::miden::validator::v1::SignBlockRequest::default()),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Unavailable);
-    tv.assert_backup_rejected(0).await;
-    let tx = &fixture.transaction;
-    tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+    /// A failed proof must not store the authenticated transaction inputs.
+    #[tokio::test]
+    async fn failed_proof_verification_does_not_store_inputs() {
+        let tv = TestValidator::new().await;
+        let tx = dummy_proven_tx(11);
+        let fixture = proven_transaction_fixture().await;
+        let sealed = tv.seal(tx.id(), &fixture.inputs.to_bytes());
+
+        let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("proof verification"), "got: {}", status.message());
+        tv.assert_transaction_absent(tx.id(), 0).await;
+    }
+
+    /// An invalid deferred proof must not store the authenticated transaction inputs.
+    #[tokio::test]
+    async fn invalid_deferred_proof_does_not_store_inputs() {
+        let tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        let transaction = replace_transaction_proof(
+            &fixture.transaction,
+            miden_protocol::testing::dummy_deferred_execution_proof(),
+        );
+        let sealed = tv.seal(transaction.id(), &fixture.inputs.to_bytes());
+
+        let status = tv.call_submit_proven_transaction(&transaction, sealed).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("proof verification"));
+        tv.assert_transaction_absent(transaction.id(), 0).await;
+    }
+
+    /// A transaction that cannot be re-executed must not create a sealed record.
+    #[tokio::test]
+    async fn failed_reexecution_does_not_store_inputs() {
+        let tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        let tx = &fixture.transaction;
+        let sealed = tv.seal(tx.id(), &fixture.execution_failure_inputs.to_bytes());
+
+        let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("re-executed"), "got: {}", status.message());
+        tv.assert_transaction_absent(tx.id(), 0).await;
+    }
+
+    /// A successful re-execution with a different header must not create a sealed record.
+    #[tokio::test]
+    async fn header_mismatch_does_not_store_inputs() {
+        let tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        let tx = &fixture.transaction;
+        let sealed = tv.seal(tx.id(), &fixture.mismatch_inputs.to_bytes());
+
+        let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("did not match"), "got: {}", status.message());
+        tv.assert_transaction_absent(tx.id(), 0).await;
+    }
+
+    /// A valid submission stores one marker and one protected record.
+    #[tokio::test]
+    async fn valid_submission_stores_one_protected_record() {
+        let tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        let tx = &fixture.transaction;
+        let first = tv.seal(tx.id(), &fixture.inputs.to_bytes());
+        let second = tv.seal(tx.id(), &fixture.inputs.to_bytes());
+        assert_ne!(first.ciphertext, second.ciphertext);
+
+        tv.call_submit_proven_transaction(tx, first.clone()).await.unwrap();
+        let transaction_id = tx.id();
+        let first_record = tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
+        tv.call_submit_proven_transaction(tx, second).await.unwrap();
+
+        assert!(tv.transaction_exists(tx.id()).await);
+        let stored_record =
+            tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
+        assert_eq!(stored_record, first_record);
+        assert_eq!(tv.validated_transaction_count().await, 1);
+        assert_eq!(tv.call_status().await.validated_transactions_count, 1);
+    }
+
+    /// `ValidatorClient::submit_batch` forwards items through this handler one at a time. A failed
+    /// item must not create its own record when another item in that sequence succeeds.
+    #[tokio::test]
+    async fn failed_batch_item_does_not_store_inputs() {
+        let tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        let valid_tx = &fixture.transaction;
+        let rejected_tx = dummy_proven_tx(12);
+
+        tv.call_submit_proven_transaction(
+            valid_tx,
+            tv.seal(valid_tx.id(), &fixture.inputs.to_bytes()),
+        )
         .await
         .unwrap();
-    assert!(tv.transaction_exists(tx.id()).await);
-    stop.cancel();
-    tasks.close();
-    tasks.wait().await;
-    tv.call_sign_block(&child).await.unwrap();
+        let status = tv
+            .call_submit_proven_transaction(
+                &rejected_tx,
+                tv.seal(rejected_tx.id(), &fixture.inputs.to_bytes()),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        tv.assert_transaction_absent(rejected_tx.id(), 1).await;
+        assert!(tv.transaction_exists(valid_tx.id()).await);
+    }
+}
+
+mod deferred_fixture_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn transaction_submission_succeeds_during_backup() {
+        let fixture = deferred_transaction_fixture().await;
+        let tv = TestValidator::new().await;
+        let stream = tv.call_block_subscription(0).await;
+
+        let tx = &fixture.transaction;
+        tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+            .await
+            .unwrap();
+        assert!(tv.transaction_exists(tx.id()).await);
+        assert_eq!(tv.call_status().await.status, "BACKUP");
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn valid_deferred_proof_stores_a_record() {
+        let tv = TestValidator::new().await;
+        let fixture = deferred_transaction_fixture().await;
+        let tx = &fixture.transaction;
+        tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+            .await
+            .unwrap();
+        assert!(tv.transaction_exists(tx.id()).await);
+        assert!(tv.server.db.load_private_record(tx.id()).await.unwrap().is_some());
+        assert_eq!(tv.validated_transaction_count().await, 1);
+    }
+
+    /// The stored record must hold the effects of the submitted transaction, so that operators who
+    /// combine enough decryption shares can see what the transaction did.
+    #[tokio::test]
+    async fn stored_record_holds_the_transaction_effects() {
+        let tv = TestValidator::new().await;
+        let fixture = deferred_transaction_fixture().await;
+        let tx = &fixture.transaction;
+        tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+            .await
+            .unwrap();
+
+        let record = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
+        assert_eq!(record.context().format_version(), PrivateRecordFormatVersion::V1);
+
+        let record: StoredPrivateRecord =
+            miden_node_persistence::decode(&miden_node_persistence::encode(&record)).unwrap();
+        let effects = open_transaction_effects(&record);
+
+        assert_eq!(effects.transaction_id(), tx.id());
+        assert_eq!(
+            effects.initial_state_commitment(),
+            tx.account_update().initial_state_commitment()
+        );
+        assert_eq!(effects.final_state_commitment(), tx.account_update().final_state_commitment());
+        assert_eq!(effects.output_notes().commitment(), tx.output_notes().commitment());
+        // The transaction header omits both of these, so re-execution alone does not establish
+        // them.
+        assert_eq!(effects.ref_block_number(), tx.ref_block_num());
+        assert_eq!(effects.expiration_block_num(), tx.expiration_block_num());
+    }
+
+    #[tokio::test]
+    async fn missing_deferred_witness_does_not_store_inputs() {
+        let tv = TestValidator::new().await;
+        let fixture = deferred_transaction_fixture().await;
+        let tx = replace_transaction_proof(
+            &fixture.transaction,
+            proof_with_missing_deferred_witness(&fixture.transaction),
+        );
+        let status = tv
+            .call_submit_proven_transaction(&tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("proof verification"), "got: {status}");
+        tv.assert_transaction_absent(tx.id(), 0).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_allows_transaction_submission_and_releases_signing_on_shutdown() {
+        let fixture = deferred_transaction_fixture().await;
+        let tv = &mut TestValidator::new().await;
+        let stalled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop = miden_node_utils::shutdown::CancellationToken::new();
+        let tasks = tokio_util::task::TaskTracker::new();
+        tv.server
+            .configure_recovery(
+                format!("http://{}", stalled.local_addr().unwrap()).parse().unwrap(),
+                miden_node_utils::clap::GrpcOptions::default(),
+                stop.clone(),
+                tasks.clone(),
+            )
+            .unwrap();
+
+        let child = tv.propose_empty_block();
+        let (parent, _) = child.clone().into_header_and_body().unwrap();
+        let mut chain = tv.chain.clone();
+        chain.add_block(&tv.chain_tip, false);
+        let future = empty_block_at(&parent, &chain, u32::MAX);
+        let error = tv.call_sign_block(&future).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(tv.call_status().await.status, "OK");
+        let skipped = empty_block(&parent, &chain);
+        assert_eq!(
+            tv.call_sign_block(&skipped).await.unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(tv.call_status().await.status, "RECOVERING");
+        // An active session rejects even an undecodable proposal before spending time on its
+        // proofs.
+        let error = miden_validator_v1_validator_service::SignBlock::full(
+            &tv.server,
+            tonic::Request::new(proto::miden::validator::v1::SignBlockRequest::default()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        tv.assert_backup_rejected(0).await;
+        let tx = &fixture.transaction;
+        tv.call_submit_proven_transaction(tx, tv.seal(tx.id(), &fixture.inputs.to_bytes()))
+            .await
+            .unwrap();
+        assert!(tv.transaction_exists(tx.id()).await);
+        stop.cancel();
+        tasks.close();
+        tasks.wait().await;
+        tv.call_sign_block(&child).await.unwrap();
+    }
 }
