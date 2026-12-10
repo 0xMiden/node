@@ -447,7 +447,7 @@ struct ProvenTransactionFixture {
 
 fn read_fixture<T: miden_node_persistence::ProtobufValue>(dir: &std::path::Path, name: &str) -> T {
     let path = dir.join(name);
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    let bytes = fs_err::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
     miden_node_persistence::decode(&bytes)
         .unwrap_or_else(|e| panic!("decoding {}: {e}", path.display()))
 }
@@ -457,7 +457,7 @@ fn write_fixture<T: miden_node_persistence::ProtobufValue>(
     name: &str,
     value: &T,
 ) {
-    std::fs::write(dir.join(name), miden_node_persistence::encode(value)).unwrap();
+    fs_err::write(dir.join(name), miden_node_persistence::encode(value)).unwrap();
     let _: T = read_fixture(dir, name);
 }
 
@@ -560,7 +560,7 @@ async fn generate_nextest_fixture() {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    fs_err::create_dir_all(&dir).unwrap();
     match std::env::var("MIDEN_FIXTURE_KIND").unwrap().as_str() {
         "proven" => {
             let fixture = proven_transaction_fixture().await;
