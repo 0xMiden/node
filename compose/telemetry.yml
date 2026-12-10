@@ -1,7 +1,7 @@
 services:
   tempo:
     profiles: [telemetry]
-    image: grafana/tempo:2.10.4
+    image: grafana/tempo:2.10.10
     configs:
       - source: tempo
         target: /etc/tempo.yaml
