@@ -21,10 +21,7 @@ use miden_node_proto::{
 };
 use miden_node_store::GenesisState;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
-use miden_node_utils::testing::{
-    deferred_transaction_fixture,
-    proof_with_missing_deferred_witness,
-};
+use miden_node_utils::testing::{DeferredTransactionFixture, proof_with_missing_deferred_witness};
 use miden_protocol::Word;
 use miden_protocol::account::AccountUpdateDetails;
 use miden_protocol::account::auth::AuthScheme;
@@ -448,12 +445,55 @@ struct ProvenTransactionFixture {
     mismatch_inputs: TransactionInputs,
 }
 
+fn read_fixture<T: miden_node_persistence::ProtobufValue>(dir: &std::path::Path, name: &str) -> T {
+    let path = dir.join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+    miden_node_persistence::decode(&bytes)
+        .unwrap_or_else(|e| panic!("decoding {}: {e}", path.display()))
+}
+
+fn write_fixture<T: miden_node_persistence::ProtobufValue>(
+    dir: &std::path::Path,
+    name: &str,
+    value: &T,
+) {
+    std::fs::write(dir.join(name), miden_node_persistence::encode(value)).unwrap();
+    let _: T = read_fixture(dir, name);
+}
+
+async fn deferred_transaction_fixture() -> &'static DeferredTransactionFixture {
+    static FIXTURE: OnceCell<DeferredTransactionFixture> = OnceCell::const_new();
+    if let Some(dir) = std::env::var_os("MIDEN_VALIDATOR_DEFERRED_FIXTURE") {
+        FIXTURE
+            .get_or_init(|| async {
+                let dir = std::path::Path::new(&dir);
+                DeferredTransactionFixture {
+                    genesis: read_fixture(dir, "genesis"),
+                    transaction: read_fixture(dir, "transaction"),
+                    inputs: read_fixture(dir, "inputs"),
+                }
+            })
+            .await
+    } else {
+        miden_node_utils::testing::deferred_transaction_fixture().await
+    }
+}
+
 /// Builds one real proof and two alternate, well-formed input sets.
 async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
     static FIXTURE: OnceCell<ProvenTransactionFixture> = OnceCell::const_new();
 
     FIXTURE
         .get_or_init(|| async {
+            if let Some(dir) = std::env::var_os("MIDEN_VALIDATOR_PROVEN_FIXTURE") {
+                let dir = std::path::Path::new(&dir);
+                return ProvenTransactionFixture {
+                    transaction: read_fixture(dir, "transaction"),
+                    inputs: read_fixture(dir, "inputs"),
+                    execution_failure_inputs: read_fixture(dir, "execution_failure_inputs"),
+                    mismatch_inputs: read_fixture(dir, "mismatch_inputs"),
+                };
+            }
             let mut chain_builder = MockChainBuilder::new();
             let auth = Auth::BasicAuth {
                 auth_scheme: AuthScheme::Falcon512Poseidon2,
@@ -510,6 +550,33 @@ async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
             }
         })
         .await
+}
+
+/// Builds fixtures for a nextest run before its individual test processes start.
+#[tokio::test]
+#[ignore = "fixture generator for nextest setup"]
+async fn generate_nextest_fixture() {
+    let Some(dir) = std::env::var_os("MIDEN_FIXTURE_OUTPUT") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    match std::env::var("MIDEN_FIXTURE_KIND").unwrap().as_str() {
+        "proven" => {
+            let fixture = proven_transaction_fixture().await;
+            write_fixture(&dir, "transaction", &fixture.transaction);
+            write_fixture(&dir, "inputs", &fixture.inputs);
+            write_fixture(&dir, "execution_failure_inputs", &fixture.execution_failure_inputs);
+            write_fixture(&dir, "mismatch_inputs", &fixture.mismatch_inputs);
+        },
+        "deferred" => {
+            let fixture = deferred_transaction_fixture().await;
+            write_fixture(&dir, "genesis", &fixture.genesis);
+            write_fixture(&dir, "transaction", &fixture.transaction);
+            write_fixture(&dir, "inputs", &fixture.inputs);
+        },
+        kind => panic!("unknown fixture kind: {kind}"),
+    }
 }
 
 /// Combines a threshold of operator decryption shares and decodes the record.

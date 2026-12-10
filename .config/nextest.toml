@@ -1,3 +1,19 @@
+experimental = ["setup-scripts"]
+
+[scripts.setup.validator-proven-fixture]
+command = ['sh', 'bin/validator/tests/setup-fixture.sh', 'proven']
+
+[scripts.setup.validator-deferred-fixture]
+command = ['sh', 'bin/validator/tests/setup-fixture.sh', 'deferred']
+
+[[profile.default.scripts]]
+filter = 'package(=miden-validator) & test(/(failed_proof_verification_does_not_store_inputs|invalid_deferred_proof_does_not_store_inputs|failed_reexecution_does_not_store_inputs|header_mismatch_does_not_store_inputs|valid_submission_stores_one_protected_record|failed_batch_item_does_not_store_inputs)$/)'
+setup = 'validator-proven-fixture'
+
+[[profile.default.scripts]]
+filter = 'package(=miden-validator) & test(/(transaction_submission_succeeds_during_backup|valid_deferred_proof_stores_a_record|stored_record_holds_the_transaction_effects|missing_deferred_witness_does_not_store_inputs|recovery_allows_transaction_submission_and_releases_signing_on_shutdown)$/)'
+setup = 'validator-deferred-fixture'
+
 [[profile.default.overrides]]
 filter           = 'package(miden-validator) & test(/(failed_(batch_item|proof_verification|reexecution)|header_mismatch)_does_not_store_inputs|valid_submission_stores_first_sealed_inputs/)'
 threads-required = "num-test-threads"
