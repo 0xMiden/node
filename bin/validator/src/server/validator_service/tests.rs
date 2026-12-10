@@ -2196,7 +2196,7 @@ async fn submit_rejects_unknown_reference_block_before_unsealing() {
         .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
         .await
         .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.code(), tonic::Code::Unavailable);
     assert!(error.message().contains("Unknown reference block"));
     tv.assert_transaction_absent(tx.id(), 0).await;
 }

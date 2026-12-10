@@ -155,11 +155,17 @@ impl ValidatorService {
             })
             .await
             .or_internal("Failed to load transaction chain state")?;
-        let header = header.ok_or_else(|| Status::invalid_argument("Unknown reference block"))?;
+        let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
+        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        let Some(header) = header else {
+            if ref_block_num > latest.block_num() {
+                return Err(Status::unavailable("Unknown reference block"));
+            }
+            return Err(Status::invalid_argument("Unknown reference block"));
+        };
         if header.commitment() != tx.ref_block_commitment() {
             return Err(Status::invalid_argument("Reference block commitment mismatch"));
         }
-        let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
         // A pending child can be replaced, so only the confirmed tip determines expiration.
         if tx.expiration_block_num() <= chain.tip.block_num() {
             return Err(Status::invalid_argument("Transaction has expired"));
