@@ -1,7 +1,7 @@
 services:
   explorer-migration:
     profiles: [explorer]
-    image: gatewayfm/midenscan-db-migration:v0.8.5
+    image: gatewayfm/midenscan-db-migration:v0.8.7
     pull_policy: missing
     environment:
       POSTGRES_URL: postgres://midenscan:midenscan@explorer-database:5432/midenscan?sslmode=disable
