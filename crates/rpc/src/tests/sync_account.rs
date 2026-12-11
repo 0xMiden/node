@@ -108,7 +108,7 @@ async fn v2_account_infos() {
         (
             Some(0),
             vec![AccountQuery {
-                account_id: Some(Default::default()),
+                account_id: Some(proto::account::AccountId::default()),
                 known_commitment: None,
             }],
             1,
