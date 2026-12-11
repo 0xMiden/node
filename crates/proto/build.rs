@@ -11,7 +11,7 @@ use miden_node_proto_build::{
     remote_prover_api_descriptor,
     rpc_api_descriptor,
     rpc_v2_api_descriptor,
-    sequencer_api_descriptor,
+    sequencer_v2_api_descriptor,
     validator_api_descriptor,
 };
 use miette::{Context, IntoDiagnostic};
@@ -35,7 +35,7 @@ fn main() -> miette::Result<()> {
         remote_prover_api_descriptor(),
         validator_api_descriptor(),
         ntx_builder_api_descriptor(),
-        sequencer_api_descriptor(),
+        sequencer_v2_api_descriptor(),
     ];
 
     for file_descriptors in &descriptor_sets {
