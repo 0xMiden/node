@@ -5024,7 +5024,7 @@ async fn start_rejecting_grpc_stub(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
+async fn v2_full_node_preserves_forwarded_batch_errors() {
     use tonic_types::{ErrorDetail, ErrorInfo, StatusExt};
 
     let fixture = build_valid_batch_fixture(false).await;
@@ -5090,7 +5090,13 @@ async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
         assert_eq!(failure.details(), expected.details());
     }
     upstream.abort();
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_sequencer_classifies_validator_batch_rejections() {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store =
+        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
     let (address, validator) = start_rejecting_grpc_stub(
         "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
         vec![
