@@ -88,6 +88,7 @@ use miden_protocol::testing::account_id::{
 };
 use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
 use miden_protocol::transaction::{
+    InputNoteCommitment,
     InputNotes,
     OutputNote,
     ProvenTransaction,
@@ -1920,6 +1921,75 @@ async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
         .into_inner();
 
     assert_eq!(response.block_num, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
+    let fixture = build_valid_batch_fixture(true).await;
+    let store =
+        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let transaction = fixture.proposed_batch.transactions()[0].as_ref();
+    let current_commitment = transaction.account_update().final_state_commitment();
+    let guard = TestServerGuard(CancellationToken::new());
+    let block_producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        guard.0.clone(),
+    );
+
+    // Advance the pending account state without consuming the submitted transaction's input note.
+    let pending = ProvenTransaction::new(
+        transaction.account_update().clone(),
+        std::iter::empty::<InputNoteCommitment>(),
+        std::iter::empty::<OutputNote>(),
+        transaction.ref_block_num(),
+        transaction.ref_block_commitment(),
+        transaction.expiration_block_num(),
+        miden_protocol::testing::dummy_execution_proof(),
+        transaction.log_details().clone(),
+        transaction.code_patch().clone(),
+    )
+    .unwrap();
+    let inputs = get_tx_inputs(&store.state, &pending).await.unwrap();
+    let candidate = TransactionCandidate::new_unchecked(pending.into(), inputs).unwrap();
+    block_producer.submit_authenticated_tx(candidate).await.unwrap();
+
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rpc = Rpc {
+        listener,
+        state: Arc::clone(&store.state),
+        mode: RpcMode::sequencer(
+            block_producer,
+            ValidatorClients::new(validators).unwrap(),
+            AccountAdmission::enabled(store.bootstrap_allowlist()),
+        ),
+        ntx_builder: None,
+        transaction_encryption_key_refresh_interval: Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
+        grpc_options: GrpcOptions::test(),
+        network_tx_auth: None,
+        sync_account: crate::SyncAccountConfig::default(),
+    };
+    task::spawn(rpc.serve(guard.0.clone()));
+
+    let mut client = connect_rpc::<RpcV2Client>(address).await;
+    let mut request = Request::new(v2::SubmitProvenTxRequest {
+        submission: Some(proto::submission::ProvenTransactionSubmission {
+            transaction: Some(transaction.into()),
+            sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+        }),
+    });
+    let accept = format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
+    request.metadata_mut().insert(ACCEPT.as_str(), accept.parse().unwrap());
+
+    let status = client.submit_proven_tx(request).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted, "{status}");
+    let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
+    assert_eq!(info.metadata["accountId"], transaction.account_id().to_hex());
+    assert_eq!(info.metadata["currentCommitment"], current_commitment.to_hex());
 }
 
 #[tokio::test]
