@@ -97,17 +97,17 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
                 accounts
                     .into_iter()
                     .map(|(id, known)| {
-                        let result = match view.account_headers(id, target) {
-                            Ok((header, _)) if Some(header.to_commitment()) == known => {
-                                Info::Unchanged(())
-                            },
-                            Ok((account, storage)) => Info::Headers(v2::AccountHeaders {
-                                account_header: Some(account.into()),
-                                storage_header: Some(storage.into()),
-                            }),
-                            Err(DatabaseError::AccountNotFoundInDb(_)) => Info::NotFound(()),
-                            Err(err) => return Err(err),
-                        };
+                        let result =
+                            match view.select_account_header_with_storage_header(id, target)? {
+                                Some((header, _)) if Some(header.to_commitment()) == known => {
+                                    Info::Unchanged(())
+                                },
+                                Some((account, storage)) => Info::Headers(v2::AccountHeaders {
+                                    account_header: Some(account.into()),
+                                    storage_header: Some(storage.into()),
+                                }),
+                                None => Info::NotFound(()),
+                            };
                         Ok(AccountInfo {
                             account_id: Some(id.into()),
                             result: Some(result),
