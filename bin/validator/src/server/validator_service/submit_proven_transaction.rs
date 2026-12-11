@@ -9,7 +9,9 @@ use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionI
 use rand_core_06::OsRng;
 use tonic::Status;
 
+use super::index::CommitmentLookup;
 use super::{StatusResultExt, ValidatorService};
+use crate::db::ValidatedTransactionMetadata;
 use crate::tx_validation::validate_transaction;
 use crate::{PrivateRecordContext, PrivateRecordId};
 
@@ -55,6 +57,12 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         }
 
         self.authenticate_transaction_chain_state(&tx).await?;
+        let tx_metadata = ValidatedTransactionMetadata {
+            account_id: tx.account_id(),
+            ref_block_num: tx.ref_block_num(),
+            ref_block_commitment: tx.ref_block_commitment(),
+            expiration_block_num: tx.expiration_block_num(),
+        };
         let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
 
         // Bound concurrent validations; see `tx_validation_semaphore`. Acquired after the
@@ -93,13 +101,16 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
         .or_internal("Failed to protect transaction effects")?;
 
-        // Store the validated transaction and private record atomically.
+        // Store the validated transaction, metadata, and private record atomically.
         let count = self
             .db
-            .insert_validated_private_transaction(private_record)
+            .insert_validated_transaction(private_record, tx_metadata)
             .await
             .or_internal("Failed to insert transaction")?;
 
+        if count > 0 {
+            self.index.insert_tx_metadata(tx_id, tx_metadata);
+        }
         self.validated_transactions_count.fetch_add(count as u64, Ordering::Relaxed);
         Ok(())
     }
@@ -145,25 +156,26 @@ impl ValidatorService {
         tx: &ProvenTransaction,
     ) -> tonic::Result<()> {
         let ref_block_num = tx.ref_block_num();
-        let (header, chain) = self
-            .db
-            .read("authenticate_transaction_chain_state", move |db| {
-                Ok::<_, miden_node_db::DatabaseError>((
-                    db.select_block_header(ref_block_num)?,
-                    db.select_chain_state()?,
-                ))
-            })
-            .await
-            .or_internal("Failed to load transaction chain state")?;
-        let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
+        let chain = self.index.chain_state();
         let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
-        let Some(header) = header else {
-            if ref_block_num > latest.block_num() {
+        let commitment = match self.index.lookup_commitment(ref_block_num, latest.block_num()) {
+            CommitmentLookup::AboveMax => {
                 return Err(Status::unavailable("Unknown reference block"));
-            }
-            return Err(Status::invalid_argument("Unknown reference block"));
+            },
+            CommitmentLookup::Found(commitment) => commitment,
+            CommitmentLookup::ColdMiss => {
+                let header = self
+                    .db
+                    .load_block_header(ref_block_num)
+                    .await
+                    .or_internal("Failed to load transaction chain state")?;
+                let Some(header) = header else {
+                    return Err(Status::invalid_argument("Unknown reference block"));
+                };
+                header.commitment()
+            },
         };
-        if header.commitment() != tx.ref_block_commitment() {
+        if commitment != tx.ref_block_commitment() {
             return Err(Status::invalid_argument("Reference block commitment mismatch"));
         }
         // A pending child can be replaced, so only the confirmed tip determines expiration.

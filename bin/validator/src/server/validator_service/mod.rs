@@ -4,9 +4,11 @@ use std::sync::atomic::AtomicU64;
 use miden_node_db::DatabaseError;
 use miden_node_proto::domain::encryption::TransactionEncryptionKeyInfo;
 use miden_protocol::Word;
+use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::crypto::utils::Serializable;
+use miden_protocol::note::NoteId;
 use miden_protocol::transaction::TransactionId;
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, watch};
 
@@ -22,9 +24,11 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+mod batch_notes;
 mod block_subscription;
 mod block_validation;
 mod get_transaction_encryption_key;
+mod index;
 mod recovery;
 mod sign_block;
 mod status;
@@ -41,6 +45,27 @@ pub enum ValidatorError {
     BlockTimestampTooFarInFuture { timestamp: u32, latest_timestamp: u64 },
     #[error("block contains unvalidated transactions {0:?}")]
     UnvalidatedTransactions(Vec<TransactionId>),
+    #[error(
+        "transaction {transaction_id} expired at block {expiration_block_num}, before proposed block {proposed_block_num}"
+    )]
+    ExpiredTransaction {
+        transaction_id: TransactionId,
+        expiration_block_num: BlockNumber,
+        proposed_block_num: BlockNumber,
+    },
+    #[error("transaction {transaction_id} references unknown or replaced block {ref_block_num}")]
+    InvalidTransactionReferenceBlock {
+        transaction_id: TransactionId,
+        ref_block_num: BlockNumber,
+    },
+    #[error("transaction {transaction_id} account id mismatch: expected {expected}, got {actual}")]
+    TransactionAccountIdMismatch {
+        transaction_id: TransactionId,
+        expected: AccountId,
+        actual: AccountId,
+    },
+    #[error("batch promoted unauthenticated input note {note_id} that does not exist on chain")]
+    UnknownPromotedInputNote { note_id: NoteId },
     #[error("failed to sign block: {0}")]
     BlockSigningFailed(String),
     #[error("validator database read failed")]
@@ -130,6 +155,8 @@ pub(crate) struct ValidatorService {
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
+    /// In-memory incremental indexes updated after transaction and block commits.
+    index: Arc<index::ValidatorIndex>,
     /// Decrypter for transaction inputs sealed against the shared encryption key.
     decrypter: Arc<dyn TransactionInputDecrypter>,
     /// Commitment of the genesis block, loaded once at construction.
@@ -220,6 +247,12 @@ impl ValidatorService {
             .sign_commitment(encryption_key_info.attestation_commitment(genesis_commitment))
             .await
             .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
+        let index = Arc::new(
+            index::ValidatorIndex::load(&db)
+                .await
+                .map_err(ValidatorError::DatabaseError)?
+                .ok_or(ValidatorError::NoChainTip)?,
+        );
         Ok(Self {
             recovery: None,
             signer,
@@ -231,6 +264,7 @@ impl ValidatorService {
             encryption_key_attestation,
             signing_pause: watch::channel(None).0,
             db,
+            index,
             signing_lock,
             tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),
             validated_transactions_count: AtomicU64::new(initial_metrics.validated_transactions),

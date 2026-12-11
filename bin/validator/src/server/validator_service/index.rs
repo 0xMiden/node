@@ -1,0 +1,251 @@
+//! Incremental in-memory indexes updated after transaction and block commits.
+//!
+//! `SignBlock::handle` runs under `signing_lock`, so frequent lookups during block validation read
+//! from these indexes first and fall back to SQLite only on a cold miss.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::RwLock;
+
+use miden_node_db::DatabaseError;
+use miden_protocol::Word;
+use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::transaction::TransactionId;
+
+use crate::db::{ChainState, ValidatedTransactionMetadata, ValidatorDbReader};
+
+/// Number of recent confirmed block commitments kept in memory for O(1) reference-block lookups.
+const RECENT_BLOCK_WINDOW: u32 = 10_000;
+
+/// Target maximum number of validated transaction metadata entries kept in memory.
+const TX_METADATA_CACHE_CAPACITY: usize = 100_000;
+
+/// Result of looking up a block commitment against the in-memory chain window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitmentLookup {
+    /// The requested height is above the caller's allowed maximum height.
+    AboveMax,
+    /// The requested height is in memory with this commitment.
+    Found(Word),
+    /// The requested height predates the in-memory window and requires a SQLite fallback.
+    ColdMiss,
+}
+
+/// Process-local indexes supporting `validate_block` and `authenticate_transaction_chain_state`.
+pub(super) struct ValidatorIndex {
+    tx_metadata: RwLock<TxMetadataCache>,
+    chain: RwLock<ChainIndex>,
+}
+
+impl ValidatorIndex {
+    /// Seeds the chain index from one consistent database snapshot.
+    pub(super) async fn load(db: &ValidatorDbReader) -> Result<Option<Self>, DatabaseError> {
+        let Some(chain) = load_chain_index(db).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            tx_metadata: RwLock::new(TxMetadataCache::new(TX_METADATA_CACHE_CAPACITY)),
+            chain: RwLock::new(chain),
+        }))
+    }
+
+    /// Returns a snapshot of the confirmed tip and replaceable pending header.
+    pub(super) fn chain_state(&self) -> ChainState {
+        let chain = self.chain.read().expect("chain index lock poisoned");
+        ChainState {
+            tip: chain.tip.clone(),
+            pending: chain.pending.clone(),
+        }
+    }
+
+    /// Looks up the commitment of `block_num` subject to `block_num <= max_block_num`.
+    pub(super) fn lookup_commitment(
+        &self,
+        block_num: BlockNumber,
+        max_block_num: BlockNumber,
+    ) -> CommitmentLookup {
+        self.chain
+            .read()
+            .expect("chain index lock poisoned")
+            .lookup_commitment(block_num, max_block_num)
+    }
+
+    /// Inserts metadata for a newly committed validated transaction.
+    pub(super) fn insert_tx_metadata(
+        &self,
+        tx_id: TransactionId,
+        metadata: ValidatedTransactionMetadata,
+    ) {
+        let _aged_out = self
+            .tx_metadata
+            .write()
+            .expect("tx metadata cache lock poisoned")
+            .insert(tx_id, metadata);
+    }
+
+    /// Looks up cached metadata for `tx_id`.
+    pub(super) fn get_tx_metadata(
+        &self,
+        tx_id: &TransactionId,
+    ) -> Option<ValidatedTransactionMetadata> {
+        self.tx_metadata.read().expect("tx metadata cache lock poisoned").get(tx_id)
+    }
+
+    /// Advances the chain index after `upsert_signed_block` commits and evicts transactions from
+    /// any block that was just confirmed.
+    pub(super) fn record_signed_block(&self, header: BlockHeader, tx_ids: Vec<TransactionId>) {
+        let confirmed_tx_ids = self
+            .chain
+            .write()
+            .expect("chain index lock poisoned")
+            .record_signed_block(header, tx_ids);
+        if !confirmed_tx_ids.is_empty() {
+            let mut cache = self.tx_metadata.write().expect("tx metadata cache lock poisoned");
+            for tx_id in confirmed_tx_ids {
+                cache.remove(&tx_id);
+            }
+        }
+    }
+
+    /// Refreshes the chain index from SQLite after catch-up recovery completes.
+    pub(super) async fn refresh_chain(&self, db: &ValidatorDbReader) -> Result<(), DatabaseError> {
+        if let Some(fresh) = load_chain_index(db).await? {
+            *self.chain.write().expect("chain index lock poisoned") = fresh;
+        }
+        Ok(())
+    }
+}
+
+/// Loads `ChainState` and the recent confirmed commitment window from one read snapshot.
+async fn load_chain_index(db: &ValidatorDbReader) -> Result<Option<ChainIndex>, DatabaseError> {
+    db.read("load_chain_index", |tx| {
+        let Some(state) = tx.select_chain_state()? else {
+            return Ok(None);
+        };
+        let recent = tx.select_recent_block_headers(state.tip.block_num(), RECENT_BLOCK_WINDOW)?;
+        Ok(Some(ChainIndex::from_parts(state, recent)))
+    })
+    .await
+}
+
+struct ChainIndex {
+    tip: BlockHeader,
+    pending: Option<BlockHeader>,
+    pending_tx_ids: Vec<TransactionId>,
+    base_block_num: BlockNumber,
+    confirmed_commitments: VecDeque<Word>,
+}
+
+impl ChainIndex {
+    fn from_parts(state: ChainState, recent_confirmed: Vec<BlockHeader>) -> Self {
+        let base_block_num =
+            recent_confirmed.first().map_or(state.tip.block_num(), BlockHeader::block_num);
+        let confirmed_commitments =
+            recent_confirmed.into_iter().map(|header| header.commitment()).collect();
+        Self {
+            tip: state.tip,
+            pending: state.pending,
+            pending_tx_ids: Vec::new(),
+            base_block_num,
+            confirmed_commitments,
+        }
+    }
+
+    fn lookup_commitment(
+        &self,
+        block_num: BlockNumber,
+        max_block_num: BlockNumber,
+    ) -> CommitmentLookup {
+        if block_num > max_block_num {
+            return CommitmentLookup::AboveMax;
+        }
+        if let Some(pending) = &self.pending
+            && block_num == pending.block_num()
+        {
+            return CommitmentLookup::Found(pending.commitment());
+        }
+        if block_num < self.base_block_num || block_num > self.tip.block_num() {
+            return CommitmentLookup::ColdMiss;
+        }
+        let offset = (block_num.as_u32() - self.base_block_num.as_u32()) as usize;
+        match self.confirmed_commitments.get(offset) {
+            Some(commitment) => CommitmentLookup::Found(*commitment),
+            None => CommitmentLookup::ColdMiss,
+        }
+    }
+
+    fn record_signed_block(
+        &mut self,
+        header: BlockHeader,
+        tx_ids: Vec<TransactionId>,
+    ) -> Vec<TransactionId> {
+        let mut confirmed_tx_ids = Vec::new();
+        if let Some(pending) = &self.pending {
+            if header.block_num() == pending.block_num() {
+                // Pending block replacement: swap the overlay in O(1).
+                self.pending = Some(header);
+                self.pending_tx_ids = tx_ids;
+                return confirmed_tx_ids;
+            }
+            // Extending past the pending block confirms the previous pending block.
+            let confirmed = pending.clone();
+            let confirmed_commitment = confirmed.commitment();
+            self.tip = confirmed;
+            self.confirmed_commitments.push_back(confirmed_commitment);
+            if self.confirmed_commitments.len() > RECENT_BLOCK_WINDOW as usize {
+                self.confirmed_commitments.pop_front();
+                self.base_block_num = self.base_block_num.child();
+            }
+            confirmed_tx_ids = std::mem::take(&mut self.pending_tx_ids);
+        }
+        self.pending = Some(header);
+        self.pending_tx_ids = tx_ids;
+        confirmed_tx_ids
+    }
+}
+
+/// Bounded two-generation FIFO map for validated transaction metadata.
+///
+/// Aged-out generations are returned so callers can drop them outside the write lock.
+struct TxMetadataCache {
+    current: HashMap<TransactionId, ValidatedTransactionMetadata>,
+    previous: HashMap<TransactionId, ValidatedTransactionMetadata>,
+    generation_capacity: usize,
+}
+
+impl TxMetadataCache {
+    fn new(capacity: usize) -> Self {
+        let generation_capacity = (capacity / 2).max(1);
+        Self {
+            current: HashMap::with_capacity(generation_capacity.min(1024)),
+            previous: HashMap::new(),
+            generation_capacity,
+        }
+    }
+
+    fn insert(
+        &mut self,
+        tx_id: TransactionId,
+        metadata: ValidatedTransactionMetadata,
+    ) -> Option<HashMap<TransactionId, ValidatedTransactionMetadata>> {
+        let aged_out = if self.current.len() >= self.generation_capacity {
+            let full = std::mem::replace(
+                &mut self.current,
+                HashMap::with_capacity(self.generation_capacity.min(1024)),
+            );
+            Some(std::mem::replace(&mut self.previous, full))
+        } else {
+            None
+        };
+        self.current.insert(tx_id, metadata);
+        aged_out
+    }
+
+    fn get(&self, tx_id: &TransactionId) -> Option<ValidatedTransactionMetadata> {
+        self.current.get(tx_id).or_else(|| self.previous.get(tx_id)).copied()
+    }
+
+    fn remove(&mut self, tx_id: &TransactionId) {
+        self.current.remove(tx_id);
+        self.previous.remove(tx_id);
+    }
+}
