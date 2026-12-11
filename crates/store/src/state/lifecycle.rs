@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
-use miden_node_code_registry::{CheckpointWriter, CodeRegistry};
+use miden_node_code_registry::{CodeRegistry, spawn_checkpoint_task};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorReport, error, instrument, warn};
 use miden_node_utils::clap::StorageOptions;
@@ -100,15 +100,19 @@ impl LoadedState {
         self,
         shutdown: CancellationToken,
     ) -> (Arc<State>, BlockWriter, ProofWriter, WriterTask) {
-        let (checkpoint_writer, checkpoint_task) =
-            CheckpointWriter::spawn(self.state.data_directory.code_registry_checkpoint_path());
+        let snapshots = Arc::clone(&self.state.snapshots);
+        let checkpoint_shutdown = shutdown.child_token();
+        let stop_checkpoint = checkpoint_shutdown.clone().drop_guard();
+        let checkpoint_task = spawn_checkpoint_task(
+            self.state.data_directory.code_registry_checkpoint_path(),
+            move || Arc::clone(&snapshots.latest().code_registry),
+            checkpoint_shutdown.cancelled_owned(),
+        );
         let writer_task = tokio::spawn(async move {
-            self.writer.run(shutdown, &checkpoint_writer).await;
-            drop(checkpoint_writer);
-            if let Err(err) =
-                checkpoint_task.await.map_err(std::io::Error::from).and_then(|result| result)
-            {
-                warn!(&err, "code registry checkpoint writer failed");
+            self.writer.run(shutdown).await;
+            drop(stop_checkpoint);
+            if let Err(err) = checkpoint_task.await {
+                warn!(&err, "code registry checkpoint task failed");
             }
         });
         let state = Arc::new(self.state);

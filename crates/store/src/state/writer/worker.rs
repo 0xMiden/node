@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Once};
 
-use miden_node_code_registry::{CheckpointWriter, CodeRegistry};
+use miden_node_code_registry::CodeRegistry;
 use miden_node_tracing::{
     ErrorReport,
     Instrument,
@@ -52,7 +52,7 @@ use crate::state::{BlockCache, BlockNotification, RecentSnapshots};
 /// Single-task owner of the mutable trees. Processes [`WriteRequest`]s serially.
 ///
 /// The writer owns the account and nullifier trees directly and publishes a [`StateSnapshot`]
-/// after committing. It publishes code registry updates only after the block commits.
+/// after committing. Readers keep using the previous snapshot while the block commits.
 pub(in crate::state) struct WriteWorker {
     db: Arc<Db>,
     block_store: Arc<BlockStore>,
@@ -154,7 +154,7 @@ impl WriteWorker {
     /// Cancellation is only observed between requests: an in-flight block write always runs to
     /// completion, so shutdown never leaves the trees lagging the committed database state.
     /// Requests still queued when cancellation fires are dropped, failing their senders.
-    pub async fn run(mut self, shutdown: CancellationToken, checkpoint_writer: &CheckpointWriter) {
+    pub async fn run(mut self, shutdown: CancellationToken) {
         loop {
             let req = tokio::select! {
                 biased;
@@ -173,7 +173,7 @@ impl WriteWorker {
                 })
             });
             let result = self
-                .write_block(req.signed_block, req.protocol_config, checkpoint_writer)
+                .write_block(req.signed_block, req.protocol_config)
                 .instrument(req.span.clone())
                 .await;
             if result.is_ok()
@@ -217,7 +217,6 @@ impl WriteWorker {
         &mut self,
         signed_block: SignedBlock,
         protocol_config: Option<ProtocolConfig>,
-        checkpoint_writer: &CheckpointWriter,
     ) -> Result<(), ApplyBlockError> {
         let header = signed_block.header();
         let body = signed_block.body();
@@ -279,14 +278,12 @@ impl WriteWorker {
         } = prepared;
         let precomputed_public_states = account_forest_update.account_states.clone();
 
-        // TODO(#2999): Use signed_block.code_patch() when the protocol exposes it and the registry
-        // can grow without rebuilding the full forest.
+        // TODO(#2999): Use signed_block.code_patch() when the protocol exposes it.
         let code_patch = CodePatch::default();
         let validated_code_patch = self
             .code_registry
             .validate_patch(&code_patch, header.code_tree_root())
             .map_err(InvalidBlockError::InvalidCodePatch)?;
-        let code_root_changed = validated_code_patch.changes_root();
 
         // Save the block to the block store. In a case of a failed DB transaction, the in-memory
         // state will be unchanged, but the file might still be written. Such blocks should be
@@ -334,11 +331,6 @@ impl WriteWorker {
                 error.as_report()
             )
         });
-        if code_root_changed
-            && let Err(err) = checkpoint_writer.publish(self.code_registry.checkpoint())
-        {
-            warn!(&err, "failed to queue code registry checkpoint");
-        }
         let snapshot = self.apply_prepared_mutations(
             block_num,
             block_commitment,

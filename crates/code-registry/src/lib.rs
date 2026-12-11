@@ -11,7 +11,7 @@ mod checkpoint;
 mod history;
 mod registry;
 
-pub use checkpoint::{CheckpointWriter, RegistryCheckpoint};
+pub use checkpoint::{RegistryCheckpoint, spawn_checkpoint_task};
 pub use registry::{CodeRegistry, CodeRegistryError, ValidatedCodePatch};
 
 #[cfg(test)]
