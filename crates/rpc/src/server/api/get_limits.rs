@@ -5,6 +5,7 @@ use miden_node_proto::generated::miden::node::{v1, v2};
 use miden_node_tracing::{debug, instrument};
 use miden_node_utils::limiter::{
     QueryParamAccountIdLimit as AccountId,
+    QueryParamAccountInfoLimit as AccountInfo,
     QueryParamLimiter,
     QueryParamNoteIdLimit as NoteId,
     QueryParamNoteTagLimit as NoteTag,
@@ -53,7 +54,10 @@ impl RpcLimits {
         let v2 = v2::GetLimitsResponse {
             endpoints: shared
                 .into_iter()
-                .chain([("GetTransactionsById", HashMap::from([limit::<TransactionId>()]))])
+                .chain([
+                    ("GetAccountInfos", HashMap::from([limit::<AccountInfo>()])),
+                    ("GetTransactionsById", HashMap::from([limit::<TransactionId>()])),
+                ])
                 .map(|(name, parameters)| (name.into(), v2::EndpointLimits { parameters }))
                 .collect(),
         };
