@@ -273,7 +273,7 @@ pub trait GrpcClient {
 macro_rules! grpc_client {
     ($name:ident, $raw:ty, { $( $(#[$doc:meta])* fn $method:ident($request:ty) -> $response:ty; )* }) => {
         #[derive(Clone, Debug)]
-        pub struct $name($crate::clients::ClientConfig);
+        pub struct $name(pub(in crate::clients) $crate::clients::ClientConfig);
 
         impl $crate::clients::GrpcClient for $name {
             fn with_interceptor(channel: $crate::clients::RecoveringChannel, interceptor: $crate::clients::Interceptor) -> Self {
@@ -328,7 +328,22 @@ pub use services::miden_ntx_builder_v1_network_transaction_builder_service::Netw
 pub use services::miden_remote_prover_v1_prover_service::ProverServiceClient as RemoteProverClient;
 pub use services::miden_remote_prover_v1_proxy_status_service::ProxyStatusServiceClient as RemoteProverProxyStatusClient;
 pub use services::miden_sequencer_v1_sequencer_service::SequencerServiceClient as SequencerClient;
+pub use services::miden_sequencer_v2_sequencer_service::SequencerServiceClient as SequencerV2Client;
 pub use services::miden_validator_v1_validator_service::ValidatorServiceClient as ValidatorClient;
+
+impl RpcClient {
+    /// Returns a v2 client with the same connection, metadata, and request settings.
+    pub fn v2(&self) -> RpcV2Client {
+        RpcV2Client(self.0.clone())
+    }
+}
+
+impl SequencerClient {
+    /// Returns a v2 client with the same connection and request settings.
+    pub fn v2(&self) -> SequencerV2Client {
+        SequencerV2Client(self.0.clone())
+    }
+}
 
 // TYPE-SAFE CLIENT BUILDER
 // ================================================================================================

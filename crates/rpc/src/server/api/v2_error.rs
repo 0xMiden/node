@@ -1,11 +1,13 @@
 use std::error::Error;
 
+use miden_node_block_producer::{MempoolSubmissionError, StateConflict};
 use miden_node_proto::domain::block::{InvalidSyncRange, SyncRange};
 use miden_node_proto::generated::miden::node::v2::{self, ErrorReason};
 use miden_node_proto::{DecodeMessage, Verify};
 use miden_node_store::{DatabaseError, RangeBelowRetention, RangeBeyondTip};
 use miden_node_tracing::error;
 use miden_node_utils::limiter::QueryParamLimiter;
+use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use tonic::{Code, Status};
@@ -268,43 +270,11 @@ impl Version {
         }
     }
 
-    pub(super) fn mempool(self, err: miden_node_block_producer::MempoolSubmissionError) -> Status {
-        use miden_node_block_producer::MempoolSubmissionError as Rejection;
-        if let Self::V1 = self {
-            return err.into();
+    pub(super) fn mempool(self, err: MempoolSubmissionError) -> Status {
+        match self {
+            Self::V1 => err.into(),
+            Self::V2 => mempool_v2(&err),
         }
-        let (code, reason) = match err {
-            Rejection::Expired { expired_at, limit } => {
-                return status(
-                    Code::FailedPrecondition,
-                    ErrorReason::TransactionExpired,
-                    "The submission has expired. Build a new submission with a later expiration.",
-                    [
-                        ("expirationBlock", expired_at.to_string()),
-                        ("expirationLimit", limit.to_string()),
-                    ],
-                    None,
-                );
-            },
-            Rejection::StateConflict(_) => (Code::Aborted, ErrorReason::TransactionStateConflict),
-            Rejection::CapacityExceeded => {
-                (Code::ResourceExhausted, ErrorReason::MempoolCapacityExceeded)
-            },
-            Rejection::MissingFee { .. } => (Code::InvalidArgument, ErrorReason::MissingFee),
-            Rejection::ConsumesInflightFeeNotes { .. } => {
-                (Code::InvalidArgument, ErrorReason::InflightFeeNote)
-            },
-            Rejection::InvalidFeeAsset { .. } => {
-                (Code::InvalidArgument, ErrorReason::InvalidFeeAsset)
-            },
-            Rejection::BatchIdMismatch { .. } => (Code::InvalidArgument, ErrorReason::InvalidProof),
-            Rejection::AuthenticationFailed(_) => {
-                (Code::Aborted, ErrorReason::TransactionAuthenticationFailed)
-            },
-            Rejection::StoreStateReadFailed(err) => return database(&err),
-            other => return log_internal(&other),
-        };
-        submission_reason(code, reason)
     }
 
     pub(super) fn validator(self, err: Status) -> Status {
@@ -314,31 +284,55 @@ impl Version {
             (Self::V2, _) => upstream(&err),
         }
     }
+}
 
-    pub(super) fn submission_upstream(self, err: Status, accepts_sealed_inputs: bool) -> Status {
-        if let Self::V1 = self {
-            return err;
-        }
-        let (code, reason) = match (err.code(), err.details()) {
-            (Code::FailedPrecondition, []) if accepts_sealed_inputs => return stale_key(),
-            (Code::InvalidArgument, [1]) => {
-                (Code::FailedPrecondition, ErrorReason::TransactionExpired)
-            },
-            (Code::InvalidArgument, [2]) => (Code::Aborted, ErrorReason::TransactionStateConflict),
-            (Code::InvalidArgument, [3]) => {
-                (Code::ResourceExhausted, ErrorReason::MempoolCapacityExceeded)
-            },
-            (Code::InvalidArgument, [4]) => (Code::InvalidArgument, ErrorReason::MissingFee),
-            (Code::InvalidArgument, [5]) => (Code::InvalidArgument, ErrorReason::InflightFeeNote),
-            (Code::InvalidArgument, [6]) => (Code::InvalidArgument, ErrorReason::InvalidFeeAsset),
-            (Code::InvalidArgument, [7]) => (Code::InvalidArgument, ErrorReason::InvalidProof),
-            (Code::InvalidArgument, [8]) => {
-                (Code::Aborted, ErrorReason::TransactionAuthenticationFailed)
-            },
-            _ => return upstream(&err),
-        };
-        submission_reason(code, reason)
-    }
+fn mempool_v2(err: &MempoolSubmissionError) -> Status {
+    use MempoolSubmissionError as Rejection;
+    let (code, reason) = match err {
+        Rejection::Expired { expired_at, limit } => {
+            return status(
+                Code::FailedPrecondition,
+                ErrorReason::TransactionExpired,
+                "The submission has expired. Build a new submission with a later expiration.",
+                [
+                    ("expirationBlock", expired_at.to_string()),
+                    ("expirationLimit", limit.to_string()),
+                ],
+                None,
+            );
+        },
+        Rejection::StateConflict(StateConflict::AccountCommitmentMismatch {
+            account,
+            current,
+            ..
+        }) => return account_commitment_mismatch(*account, *current),
+        Rejection::StateConflict(_) => (Code::Aborted, ErrorReason::TransactionStateConflict),
+        Rejection::CapacityExceeded => {
+            (Code::ResourceExhausted, ErrorReason::MempoolCapacityExceeded)
+        },
+        Rejection::MissingFee { .. } => (Code::InvalidArgument, ErrorReason::MissingFee),
+        Rejection::ConsumesInflightFeeNotes { .. } => {
+            (Code::InvalidArgument, ErrorReason::InflightFeeNote)
+        },
+        Rejection::InvalidFeeAsset { .. } => (Code::InvalidArgument, ErrorReason::InvalidFeeAsset),
+        Rejection::BatchIdMismatch { .. } => (Code::InvalidArgument, ErrorReason::InvalidProof),
+        Rejection::AuthenticationFailed(_) => {
+            (Code::Aborted, ErrorReason::TransactionAuthenticationFailed)
+        },
+        Rejection::StoreStateReadFailed(err) => return database(err),
+        other => return log_internal(other),
+    };
+    submission_reason(code, reason)
+}
+
+fn account_commitment_mismatch(account: AccountId, current: Word) -> Status {
+    status(
+        Code::Aborted,
+        ErrorReason::AccountCommitmentMismatch,
+        "The initial account commitment differs from the sequencer's current commitment. Refresh account state before rebuilding the submission.",
+        [("accountId", account.to_hex()), ("currentCommitment", current.to_hex())],
+        None,
+    )
 }
 
 fn stale_key() -> Status {
@@ -351,15 +345,6 @@ fn stale_key() -> Status {
 
 fn submission_reason(code: Code, reason: ErrorReason) -> Status {
     let message = match reason {
-        ErrorReason::TransactionExpired => {
-            return status(
-                code,
-                reason,
-                "The submission has expired. Build a new submission with a later expiration.",
-                [("expirationBlock", String::new()), ("expirationLimit", String::new())],
-                None,
-            );
-        },
         ErrorReason::TransactionStateConflict | ErrorReason::TransactionAuthenticationFailed => {
             "The submission conflicts with current state. Refresh state before building a new submission."
         },
@@ -378,33 +363,6 @@ mod tests {
     use miden_node_proto::prost::Message;
     use tonic::Code;
     use tonic_types::{BadRequest, FieldViolation, pb};
-
-    #[rstest::rstest]
-    #[case::capacity(tonic::Status::with_details(Code::InvalidArgument, "backend diagnostic", vec![3].into()), Code::ResourceExhausted, "MEMPOOL_CAPACITY_EXCEEDED")]
-    #[case::opaque(
-        tonic::Status::invalid_argument("backend diagnostic"),
-        Code::InvalidArgument,
-        "UPSTREAM_REQUEST_REJECTED"
-    )]
-    #[case::wrong_outer_code(tonic::Status::with_details(Code::Internal, "backend diagnostic", vec![3].into()), Code::Internal, "INTERNAL_ERROR")]
-    #[case::stale_key(
-        tonic::Status::failed_precondition("backend diagnostic"),
-        Code::FailedPrecondition,
-        "TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE"
-    )]
-    fn downstream_submission_errors_expose_safe_recovery_information(
-        #[case] downstream: tonic::Status,
-        #[case] code: Code,
-        #[case] reason: &str,
-    ) {
-        let v1 = super::Version::V1.submission_upstream(downstream.clone(), true);
-        let v2 = super::Version::V2.submission_upstream(downstream.clone(), true);
-        assert_eq!(v1.message(), downstream.message());
-        assert_eq!(v1.details(), downstream.details());
-        assert_eq!(v2.code(), code);
-        assert!(!v2.message().contains("backend diagnostic"));
-        crate::tests::error_info(&v2, reason);
-    }
 
     #[test]
     fn v2_error_wire_format() {

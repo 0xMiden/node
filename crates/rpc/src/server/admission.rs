@@ -77,15 +77,13 @@ impl AccountAdmission {
         })
     }
 
-    /// Rejects the submission if it creates an unregistered, non-network account.
-    #[instrument(
-        name = "check",
-        fields(account.id = update.account_id()),
-    )]
+    #[cfg(test)]
     pub(crate) async fn check(&self, update: &TxAccountUpdate) -> tonic::Result<()> {
         self.check_for_version(update, Version::V1).await
     }
 
+    /// Rejects the submission if it creates an unregistered, non-network account.
+    #[instrument(name = "check", fields(account.id = update.account_id()))]
     pub(super) async fn check_for_version(
         &self,
         update: &TxAccountUpdate,

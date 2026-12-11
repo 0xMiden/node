@@ -15,6 +15,7 @@ use miden_node_proto::server::{
     miden_node_v1_node_service,
     miden_node_v2_node_service,
     miden_sequencer_v1_sequencer_service,
+    miden_sequencer_v2_sequencer_service,
 };
 use miden_node_proto_build::{rpc_api_descriptor, rpc_v2_api_descriptor};
 use miden_node_store::state::{BlockWriter, ProofWriter, State};
@@ -439,9 +440,8 @@ fn log_node_synchronizing(mode: &str, endpoint: impl Display, readiness_threshol
 
 /// The internal Sequencer server.
 ///
-/// Serves the private `miden.sequencer.v1.SequencerService` gRPC service, which accepts already-authenticated
-/// transactions from full nodes and submits them directly to the mempool *without*
-/// re-verification.
+/// Serves both versions of the private sequencer gRPC API. It accepts transactions already
+/// authenticated by full nodes and submits them directly to the mempool without re-verification.
 ///
 /// This must only ever be exposed on a private, network-isolated listener: callers can inject
 /// transactions that the sequencer will not independently verify.
@@ -483,7 +483,13 @@ impl SequencerInternal {
             .layer(grpc_trace_layer())
             .timeout(self.grpc_options.request_timeout.into())
             .add_service(
-                miden_sequencer_v1_sequencer_service::service(service).max_decoding_message_size(
+                miden_sequencer_v1_sequencer_service::service(service.clone())
+                    .max_decoding_message_size(
+                        self.grpc_options.message_size.max_decoding_message_size.get(),
+                    ),
+            )
+            .add_service(
+                miden_sequencer_v2_sequencer_service::service(service).max_decoding_message_size(
                     self.grpc_options.message_size.max_decoding_message_size.get(),
                 ),
             )

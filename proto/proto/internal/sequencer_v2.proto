@@ -1,0 +1,29 @@
+// Internal sequencer submissions with rich gRPC errors.
+syntax = "proto3";
+package miden.sequencer.v2;
+
+import "internal/sequencer.proto";
+
+service SequencerService {
+    // Submits an authenticated transaction directly to the mempool.
+    rpc SubmitAuthenticatedTx(SubmitAuthenticatedTxRequest) returns (SubmitAuthenticatedTxResponse) {}
+
+    // Submits an authenticated batch directly to the mempool.
+    rpc SubmitAuthenticatedTxBatch(SubmitAuthenticatedTxBatchRequest) returns (SubmitAuthenticatedTxBatchResponse) {}
+}
+
+message SubmitAuthenticatedTxRequest {
+    miden.sequencer.v1.AuthenticatedTransaction transaction = 1;
+}
+
+message SubmitAuthenticatedTxResponse {
+    fixed32 block_num = 1;
+}
+
+message SubmitAuthenticatedTxBatchRequest {
+    miden.sequencer.v1.AuthenticatedTransactionBatch batch = 1;
+}
+
+message SubmitAuthenticatedTxBatchResponse {
+    fixed32 block_num = 1;
+}

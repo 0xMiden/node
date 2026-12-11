@@ -166,21 +166,35 @@ impl RpcService {
             },
             RpcBackend::FullNode { source_rpc, pre_auth: None } => {
                 let mut forwarded_request =
-                    Request::new(proto::miden::node::v1::SubmitProvenTxBatchRequest {
-                        submission: Some((&submission).into()),
-                    });
+                    Request::new(proto::submission::TransactionBatch::from(&submission));
                 if let Some(accept) = original_accept_header {
                     forwarded_request.metadata_mut().insert(http::header::ACCEPT.as_str(), accept);
+                }
+                if let Version::V2 = version {
+                    return source_rpc
+                        .v2()
+                        .submit_proven_tx_batch(forwarded_request.map(|submission| {
+                            proto::miden::node::v2::SubmitProvenTxBatchRequest {
+                                submission: Some(submission),
+                            }
+                        }))
+                        .await
+                        .map(|response| proto::blockchain::BlockNumber {
+                            block_num: response.into_inner().block_num,
+                        });
                 }
                 source_rpc
                     .as_ref()
                     .clone()
-                    .submit_proven_tx_batch(forwarded_request)
+                    .submit_proven_tx_batch(forwarded_request.map(|submission| {
+                        proto::miden::node::v1::SubmitProvenTxBatchRequest {
+                            submission: Some(submission),
+                        }
+                    }))
                     .await
                     .map(|response| proto::blockchain::BlockNumber {
                         block_num: response.into_inner().block_num,
                     })
-                    .map_err(|err| version.submission_upstream(err, true))
             },
         }
     }
@@ -220,17 +234,29 @@ impl RpcService {
             auth_inputs,
             batch_proof: Some((&proven_batch).into()),
         };
-        sequencer
-            .submit_authenticated_tx_batch(
-                proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
-                    batch: Some(authenticated_batch),
-                },
-            )
-            .await
-            .map(|response| proto::blockchain::BlockNumber {
-                block_num: response.into_inner().block_num,
-            })
-            .map_err(|err| version.submission_upstream(err, false))
+        let batch = Some(authenticated_batch);
+        let block_num = match version {
+            Version::V1 => {
+                sequencer
+                    .submit_authenticated_tx_batch(
+                        proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch },
+                    )
+                    .await?
+                    .into_inner()
+                    .block_num
+            },
+            Version::V2 => {
+                sequencer
+                    .v2()
+                    .submit_authenticated_tx_batch(
+                        proto::miden::sequencer::v2::SubmitAuthenticatedTxBatchRequest { batch },
+                    )
+                    .await?
+                    .into_inner()
+                    .block_num
+            },
+        };
+        Ok(proto::blockchain::BlockNumber { block_num })
     }
 }
 
