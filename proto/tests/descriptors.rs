@@ -12,6 +12,8 @@ fn methods_have_dedicated_request_and_response_messages() {
         #[cfg(feature = "internal")]
         miden_node_proto_build::sequencer_api_descriptor(),
         #[cfg(feature = "internal")]
+        miden_node_proto_build::sequencer_v2_api_descriptor(),
+        #[cfg(feature = "internal")]
         miden_node_proto_build::validator_api_descriptor(),
     ];
     let mut services = BTreeSet::new();
@@ -88,6 +90,8 @@ fn descriptors_embed_their_dependencies() {
         miden_node_proto_build::ntx_builder_api_descriptor(),
         #[cfg(feature = "internal")]
         miden_node_proto_build::sequencer_api_descriptor(),
+        #[cfg(feature = "internal")]
+        miden_node_proto_build::sequencer_v2_api_descriptor(),
         #[cfg(feature = "internal")]
         miden_node_proto_build::validator_api_descriptor(),
     ];

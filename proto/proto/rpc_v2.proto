@@ -87,6 +87,9 @@ enum ErrorReason {
     BACKEND_UNAVAILABLE = 38;
     INTERNAL_ERROR = 39;
     UPSTREAM_REQUEST_REJECTED = 40;
+
+    // Metadata keys: accountId, currentCommitment. The commitment may include pending transactions.
+    ACCOUNT_COMMITMENT_MISMATCH = 41;
 }
 
 service NodeService {

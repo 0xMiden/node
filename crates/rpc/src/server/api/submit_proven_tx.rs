@@ -194,6 +194,19 @@ impl RpcService {
                 if let Some(accept) = original_accept_header {
                     forwarded_request.metadata_mut().insert(http::header::ACCEPT.as_str(), accept);
                 }
+                if let Version::V2 = version {
+                    return source_rpc
+                        .v2()
+                        .submit_proven_tx(forwarded_request.map(|payload| {
+                            proto::miden::node::v2::SubmitProvenTxRequest {
+                                submission: Some(payload),
+                            }
+                        }))
+                        .await
+                        .map(|response| proto::blockchain::BlockNumber {
+                            block_num: response.into_inner().block_num,
+                        });
+                }
                 source_rpc
                     .as_ref()
                     .clone()
@@ -204,7 +217,6 @@ impl RpcService {
                     .map(|response| proto::blockchain::BlockNumber {
                         block_num: response.into_inner().block_num,
                     })
-                    .map_err(|err| version.submission_upstream(err, true))
             },
         }
     }
@@ -217,7 +229,7 @@ impl RpcService {
     async fn submit_authenticated_to_sequencer(
         &self,
         validators: &[ValidatorClient],
-        sequencer: SequencerClient,
+        mut sequencer: SequencerClient,
         request: proto::submission::ProvenTransactionSubmission,
         rebuilt_tx: ProvenTransaction,
         version: Version,
@@ -235,19 +247,29 @@ impl RpcService {
             .await
             .map_err(|err| version.validator(err))?;
 
-        // Submit to sequencer.
-        let mut sequencer = sequencer;
-        sequencer
-            .submit_authenticated_tx(proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
-                transaction: Some(proto::miden::sequencer::v1::AuthenticatedTransaction::from(
-                    authenticated_tx,
-                )),
-            })
-            .await
-            .map(|response| proto::blockchain::BlockNumber {
-                block_num: response.into_inner().block_num,
-            })
-            .map_err(|err| version.submission_upstream(err, false))
+        let transaction = Some(authenticated_tx.into());
+        let block_num = match version {
+            Version::V1 => {
+                sequencer
+                    .submit_authenticated_tx(
+                        proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction },
+                    )
+                    .await?
+                    .into_inner()
+                    .block_num
+            },
+            Version::V2 => {
+                sequencer
+                    .v2()
+                    .submit_authenticated_tx(
+                        proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest { transaction },
+                    )
+                    .await?
+                    .into_inner()
+                    .block_num
+            },
+        };
+        Ok(proto::blockchain::BlockNumber { block_num })
     }
 }
 
