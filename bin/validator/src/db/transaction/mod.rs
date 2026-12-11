@@ -24,12 +24,14 @@ impl<'tx> ReadTransaction<'tx> {
         Self { inner }
     }
 
-    /// Loads the header stored at the given height from this snapshot.
-    pub(crate) fn select_block_header(
+    /// Loads up to `limit` most recent block headers at or below `max_block_num`, ordered ascending
+    /// by block number.
+    pub(crate) fn select_recent_block_headers(
         &self,
-        block_num: BlockNumber,
-    ) -> Result<Option<BlockHeader>, DatabaseError> {
-        super::queries::load_block_header(self.inner, block_num)
+        max_block_num: BlockNumber,
+        limit: u32,
+    ) -> Result<Vec<BlockHeader>, DatabaseError> {
+        super::queries::load_recent_block_headers(self.inner, max_block_num, limit)
     }
 }
 
