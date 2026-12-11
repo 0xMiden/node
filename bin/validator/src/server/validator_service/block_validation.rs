@@ -1,9 +1,12 @@
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use miden_node_tracing::{ErrorReport, instrument, miden_span_record};
-use miden_protocol::block::{BlockBody, BlockHeader};
+use miden_protocol::block::{BlockBody, BlockHeader, BlockNumber};
 use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
 
+use super::batch_notes::PromotedInputNote;
+use super::index::CommitmentLookup;
 use super::{ValidatorError, ValidatorService};
 
 /// Maximum time a proposal may lead the validator's clock to allow for operator clock skew.
@@ -24,38 +27,20 @@ pub(super) fn validate_timestamp(timestamp: u32) -> Result<(), ValidatorError> {
 }
 
 impl ValidatorService {
-    /// Verifies the transaction IDs and parent against local state, and checks that the parent
-    /// authorizes the signing key. Returns whether accepting this block confirms a validator quorum
-    /// change in its parent.
+    /// Verifies the parent, signing key, transaction metadata, and any batch-promoted input notes
+    /// against local state. Returns whether accepting this block confirms a validator quorum change
+    /// in its parent.
     #[instrument(err)]
     pub(super) async fn validate_block(
         &self,
         proposed_header: &BlockHeader,
         proposed_body: &BlockBody,
+        promoted_notes: &[PromotedInputNote],
         chain: &crate::db::ChainState,
     ) -> Result<bool, ValidatorError> {
         let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
-        miden_span_record!(tip.number = chain.tip.block_num());
-
-        // Search for any proposed transactions that have not previously been validated.
-        let proposed_tx_ids = proposed_body
-            .transactions()
-            .iter()
-            .flat_map(OrderedTransactionHeaders::as_slice)
-            .map(TransactionHeader::id)
-            .collect::<Vec<_>>();
-        let unvalidated_txs = self
-            .db
-            .find_unvalidated_transactions(proposed_tx_ids)
-            .await
-            .map_err(ValidatorError::DatabaseError)?;
-
-        // All proposed transactions must have been validated.
-        if !unvalidated_txs.is_empty() {
-            return Err(ValidatorError::UnvalidatedTransactions(unvalidated_txs));
-        }
-
         miden_span_record!(
+            tip.number = chain.tip.block_num(),
             block.number = proposed_header.block_num(),
             block.commitment = proposed_header.commitment()
         );
@@ -115,7 +100,171 @@ impl ValidatorService {
             return Err(ValidatorError::ValidatorKeyNotInSet { actual: signing_key });
         }
 
+        self.validate_block_transactions(proposed_header, proposed_body, prev.block_num())
+            .await?;
+        self.validate_promoted_input_notes(promoted_notes, prev.block_num()).await?;
+
         Ok(confirms_quorum_change)
+    }
+
+    /// Resolves each transaction header against the in-memory metadata index, falling back to
+    /// SQLite in one query on a cold miss.
+    async fn resolve_transaction_metadata<'a>(
+        &self,
+        tx_headers: &[&'a TransactionHeader],
+    ) -> Result<
+        Vec<(&'a TransactionHeader, Option<crate::db::ValidatedTransactionMetadata>)>,
+        ValidatorError,
+    > {
+        let mut resolved = Vec::with_capacity(tx_headers.len());
+        let mut cold_tx_ids = Vec::new();
+        for tx_header in tx_headers {
+            let tx_id = tx_header.id();
+            if let Some(meta) = self.index.get_tx_metadata(&tx_id) {
+                resolved.push((*tx_header, Some(meta)));
+            } else {
+                cold_tx_ids.push(tx_id);
+                resolved.push((*tx_header, None));
+            }
+        }
+
+        if !cold_tx_ids.is_empty() {
+            let db_rows = self
+                .db
+                .load_validated_transactions(cold_tx_ids)
+                .await
+                .map_err(ValidatorError::DatabaseError)?;
+            let mut unvalidated = Vec::new();
+            for (tx_header, slot) in &mut resolved {
+                if slot.is_some() {
+                    continue;
+                }
+                match db_rows.get(&tx_header.id()) {
+                    Some(meta) => *slot = *meta,
+                    None => unvalidated.push(tx_header.id()),
+                }
+            }
+            if !unvalidated.is_empty() {
+                return Err(ValidatorError::UnvalidatedTransactions(unvalidated));
+            }
+        }
+
+        Ok(resolved)
+    }
+
+    /// Checks every proposed transaction against the in-memory metadata index, falling back to
+    /// SQLite only on a cold miss.
+    async fn validate_block_transactions(
+        &self,
+        proposed_header: &BlockHeader,
+        proposed_body: &BlockBody,
+        max_ref_block_num: BlockNumber,
+    ) -> Result<(), ValidatorError> {
+        let tx_headers: Vec<&TransactionHeader> = proposed_body
+            .transactions()
+            .iter()
+            .flat_map(OrderedTransactionHeaders::as_slice)
+            .collect();
+        if tx_headers.is_empty() {
+            return Ok(());
+        }
+
+        let resolved = self.resolve_transaction_metadata(&tx_headers).await?;
+
+        // Validate expiration, account binding, and reference block for every transaction with
+        // populated metadata. Rows inserted before migration 010 carry `None` and pass.
+        let mut cold_ref_blocks = BTreeSet::new();
+        let mut pending_cold_checks = Vec::new();
+        for (tx_header, meta) in resolved {
+            let Some(meta) = meta else {
+                continue;
+            };
+            let tx_id = tx_header.id();
+            if tx_header.account_id() != meta.account_id {
+                return Err(ValidatorError::TransactionAccountIdMismatch {
+                    transaction_id: tx_id,
+                    expected: meta.account_id,
+                    actual: tx_header.account_id(),
+                });
+            }
+            if meta.expiration_block_num < proposed_header.block_num() {
+                return Err(ValidatorError::ExpiredTransaction {
+                    transaction_id: tx_id,
+                    expiration_block_num: meta.expiration_block_num,
+                    proposed_block_num: proposed_header.block_num(),
+                });
+            }
+            match self.index.lookup_commitment(meta.ref_block_num, max_ref_block_num) {
+                CommitmentLookup::AboveMax => {
+                    return Err(ValidatorError::InvalidTransactionReferenceBlock {
+                        transaction_id: tx_id,
+                        ref_block_num: meta.ref_block_num,
+                    });
+                },
+                CommitmentLookup::Found(commitment) => {
+                    if commitment != meta.ref_block_commitment {
+                        return Err(ValidatorError::InvalidTransactionReferenceBlock {
+                            transaction_id: tx_id,
+                            ref_block_num: meta.ref_block_num,
+                        });
+                    }
+                },
+                CommitmentLookup::ColdMiss => {
+                    cold_ref_blocks.insert(meta.ref_block_num);
+                    pending_cold_checks.push((
+                        tx_id,
+                        meta.ref_block_num,
+                        meta.ref_block_commitment,
+                    ));
+                },
+            }
+        }
+
+        if !cold_ref_blocks.is_empty() {
+            let commitments = self
+                .db
+                .load_block_commitments(cold_ref_blocks.into_iter().collect())
+                .await
+                .map_err(ValidatorError::DatabaseError)?;
+            for (tx_id, ref_block_num, expected_commitment) in pending_cold_checks {
+                if commitments.get(&ref_block_num) != Some(&expected_commitment) {
+                    return Err(ValidatorError::InvalidTransactionReferenceBlock {
+                        transaction_id: tx_id,
+                        ref_block_num,
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Verifies that every unauthenticated transaction input note promoted to authenticated in a
+    /// batch actually exists in `block_notes` at or before both the batch reference block and
+    /// `max_block_num`.
+    async fn validate_promoted_input_notes(
+        &self,
+        promoted_notes: &[PromotedInputNote],
+        max_block_num: BlockNumber,
+    ) -> Result<(), ValidatorError> {
+        if promoted_notes.is_empty() {
+            return Ok(());
+        }
+        let note_ids = promoted_notes.iter().map(|note| note.note_id).collect();
+        let creation_blocks = self
+            .db
+            .load_note_creation_blocks(note_ids, max_block_num)
+            .await
+            .map_err(ValidatorError::DatabaseError)?;
+        for promoted in promoted_notes {
+            let Some(&created_at) = creation_blocks.get(&promoted.note_id) else {
+                return Err(ValidatorError::UnknownPromotedInputNote { note_id: promoted.note_id });
+            };
+            if created_at > promoted.batch_ref_block_num || created_at > max_block_num {
+                return Err(ValidatorError::UnknownPromotedInputNote { note_id: promoted.note_id });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -124,6 +273,10 @@ impl ValidatorError {
         let message = self.as_report_context("Failed to validate block");
         match self {
             Self::UnvalidatedTransactions(_)
+            | Self::ExpiredTransaction { .. }
+            | Self::InvalidTransactionReferenceBlock { .. }
+            | Self::TransactionAccountIdMismatch { .. }
+            | Self::UnknownPromotedInputNote { .. }
             | Self::BlockTimestampTooFarInFuture { .. }
             | Self::BlockNumberMismatch { .. }
             | Self::UnregisteredValidatorQuorum

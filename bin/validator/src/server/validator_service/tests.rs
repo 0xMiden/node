@@ -1,3 +1,4 @@
+mod block_checks;
 mod proving_inputs;
 mod recovery;
 use std::collections::BTreeMap;
@@ -163,6 +164,7 @@ impl TestValidator {
             )
             .await
             .unwrap();
+        self.server.index.refresh_chain(&self.server.db).await.unwrap();
     }
 
     /// Calls `submit_proven_transaction` on the validator server.
@@ -1025,7 +1027,7 @@ async fn unknown_transactions_rejected() {
         .await
         .unwrap()
         .unwrap();
-    let result = tv.server.validate_block(&header, &body, &chain).await;
+    let result = tv.server.validate_block(&header, &body, &[], &chain).await;
     assert!(result.is_err(), "block with unknown transactions should be rejected");
     match result.unwrap_err() {
         ValidatorError::UnvalidatedTransactions(ids) => {
@@ -1232,7 +1234,7 @@ async fn validate_block_number_mismatch() {
         .await
         .unwrap()
         .unwrap();
-    let result = tv.server.validate_block(&header, &body, &chain).await;
+    let result = tv.server.validate_block(&header, &body, &[], &chain).await;
     assert!(result.is_err());
     assert!(
         matches!(result.unwrap_err(), ValidatorError::BlockNumberMismatch { .. }),
@@ -1365,6 +1367,7 @@ async fn protocol_config_transition_is_streamed_and_used_for_next_signature() {
         .replace_legacy_signed_block(transitioned_block.clone(), next_config.clone(), Vec::new())
         .await
         .unwrap();
+    tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
     tv.chain_tip = transitioned_header;
 
     let mut stream = tv.call_block_subscription(1).await;
@@ -1864,6 +1867,7 @@ async fn restored_validator_config_is_confirmed_by_a_child_and_survives_restart(
     tv.chain_tip = header;
     drop(tv.server.db);
     tv.server.db = crate::db::load(tv.temp_dir.path().join("validator.sqlite3")).await.unwrap();
+    tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
 
     let (chain, pending) = tv
         .server
@@ -1934,6 +1938,7 @@ async fn replacing_a_transition_block_can_restore_the_previous_validator_config(
         )
         .await
         .unwrap();
+    tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
     tv.call_sign_block(&original).await.unwrap();
 
     let (chain, pending) = tv
@@ -2173,6 +2178,7 @@ mod proven_fixture_tests {
             )
             .await
             .unwrap();
+        tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
         let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
         tv.call_submit_proven_transaction(tx, sealed.clone()).await.unwrap();
         let record = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
@@ -2194,6 +2200,7 @@ mod proven_fixture_tests {
             )
             .await
             .unwrap();
+        tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
         let chain = tv
             .server
             .db
@@ -2364,6 +2371,7 @@ mod deferred_fixture_tests {
             )
             .await
             .unwrap();
+        tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
         tv.call_sign_block(&child).await.unwrap();
     }
 }

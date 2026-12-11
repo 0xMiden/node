@@ -1,5 +1,6 @@
 //! Catch-up from the configured full node's committed block stream.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -18,6 +19,7 @@ use tokio_stream::{Stream, StreamExt};
 use tokio_util::task::TaskTracker;
 use url::Url;
 
+use super::index::ValidatorIndex;
 use super::{SigningPauseGuard, ValidatorService};
 use crate::db::ValidatorDbWriter;
 
@@ -67,6 +69,7 @@ impl Recovery {
     pub(super) fn start(
         &self,
         db: ValidatorDbWriter,
+        index: Arc<ValidatorIndex>,
         parent: BlockHeader,
         guard: SigningPauseGuard,
     ) {
@@ -75,8 +78,11 @@ impl Recovery {
         let timeout = self.timeout;
         self.tasks.spawn(async move {
             let _guard = guard;
-            if let Err(error) = catch_up(client, db, parent, stop, timeout).await {
+            if let Err(error) = catch_up(client, db.clone(), parent, stop, timeout).await {
                 warn!(error, "Validator catch-up interrupted");
+            }
+            if let Err(error) = index.refresh_chain(&db).await {
+                warn!(error, "Failed to refresh validator chain index after catch-up");
             }
         });
     }
