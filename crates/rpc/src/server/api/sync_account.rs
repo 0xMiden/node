@@ -4,6 +4,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use miden_node_proto::domain::account::{AccountSyncState, AccountSyncUpdate, SyncAccountResponse};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::read::ReadTransaction;
 use miden_node_store::{AccountSize, DatabaseError};
 use miden_node_tracing::{instrument, miden_span_record};
@@ -88,7 +89,7 @@ impl SyncAccountError {
             Self::Database(err) => v2_error::database(&err),
             Self::AccountTooLarge { size, limit } => v2_error::status(
                 Code::ResourceExhausted,
-                "ACCOUNT_TOO_LARGE",
+                ErrorReason::AccountTooLarge,
                 "The account exceeds the entry limit. Use the streaming account synchronization endpoints.",
                 [("entryCount", size.total().to_string()), ("limit", limit.to_string())],
                 None,

@@ -7,6 +7,7 @@ use miden_node_block_producer::BlockProducerApi;
 use miden_node_proto::clients::NtxBuilderClient;
 use miden_node_proto::domain::block::InvalidBlockRange;
 use miden_node_proto::generated::miden::node::v1::MempoolStats as ProtoMempoolStats;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_proto::generated::{self as proto};
 use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadTransaction;
@@ -287,7 +288,7 @@ impl RpcService {
                 )),
                 v2_error::Version::V2 => v2_error::status(
                     tonic::Code::InvalidArgument,
-                    "REFERENCE_COMMITMENT_MISMATCH",
+                    ErrorReason::ReferenceCommitmentMismatch,
                     "Use the reference block commitment for this chain.",
                     [("referenceBlock", block.to_string())],
                     None,
@@ -322,7 +323,7 @@ impl RpcService {
                 v2_error::Version::V1 => Status::invalid_argument(message),
                 v2_error::Version::V2 => v2_error::simple(
                     tonic::Code::PermissionDenied,
-                    "SUBMISSION_NOT_AUTHORIZED",
+                    ErrorReason::SubmissionNotAuthorized,
                     message,
                 ),
             });
@@ -367,7 +368,7 @@ impl HeaderReadError {
             },
             (Self::Unknown(block), v2_error::Version::V2) => v2_error::status(
                 tonic::Code::NotFound,
-                "REFERENCE_BLOCK_NOT_FOUND",
+                ErrorReason::ReferenceBlockNotFound,
                 "Specify a reference block available on this node.",
                 [("referenceBlock", block.to_string())],
                 None,

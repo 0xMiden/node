@@ -1,6 +1,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::read::Page;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendTimeoutError;
@@ -98,7 +99,7 @@ impl<T: PageSource> SyncStream<T> {
                     Err(SendTimeoutError::Timeout(_)) => {
                         return Err(v2_error::simple(
                             Code::DeadlineExceeded,
-                            "STREAM_SEND_TIMEOUT",
+                            ErrorReason::StreamSendTimeout,
                             "The client stopped consuming updates. Resume synchronization when ready.",
                         ));
                     },

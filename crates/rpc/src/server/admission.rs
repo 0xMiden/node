@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use miden_node_proto::domain::account::InvitationCodeValidity;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::DatabaseError;
 use miden_node_store::allowlist::{AccountAllowlist, InvitationCode, InvitationStatus};
 use miden_node_tracing::instrument;
@@ -117,7 +118,7 @@ impl AccountAdmission {
                 },
                 Version::V2 => v2_error::status(
                     tonic::Code::PermissionDenied,
-                    "SUBMISSION_NOT_AUTHORIZED",
+                    ErrorReason::SubmissionNotAuthorized,
                     "This account is not authorized to submit transactions.",
                     [],
                     None,

@@ -5,6 +5,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::header::{ACCEPT, ToStrError};
 use mediatype::{Name, ReadParams};
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::ErrorReport;
 use miden_protocol::{Word, WordError};
 use tower::{Layer, Service};
@@ -72,20 +73,24 @@ impl AcceptHeaderError {
         let (code, reason, message) = match self {
             Self::GenesisRequired => (
                 Code::InvalidArgument,
-                "GENESIS_REQUIRED",
+                ErrorReason::GenesisRequired,
                 "Include the network's genesis commitment in the Accept header.",
             ),
             Self::GenesisMismatch => (
                 Code::FailedPrecondition,
-                "GENESIS_MISMATCH",
+                ErrorReason::GenesisMismatch,
                 "Use the genesis commitment for the network served by this node.",
             ),
             Self::NoSupportedMediaRange => (
                 Code::InvalidArgument,
-                "UNSUPPORTED_ACCEPT_MEDIA_TYPE",
+                ErrorReason::UnsupportedAcceptMediaType,
                 "Specify a supported Miden media type in the Accept header.",
             ),
-            _ => (Code::InvalidArgument, "INVALID_ACCEPT_HEADER", "Provide a valid Accept header."),
+            _ => (
+                Code::InvalidArgument,
+                ErrorReason::InvalidAcceptHeader,
+                "Provide a valid Accept header.",
+            ),
         };
         v2_error::status(code, reason, message, [], None)
     }

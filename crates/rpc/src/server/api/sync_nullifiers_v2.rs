@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::read::Page;
 use miden_node_store::{NullifierCursor, NullifierInfo, State};
 use miden_node_tracing::{instrument, miden_span_record};
@@ -25,7 +26,7 @@ impl proto::server::miden_node_v2_node_service::SyncNullifiers for RpcService {
         if request.prefix_len != 16 {
             return Err(v2_error::status(
                 tonic::Code::InvalidArgument,
-                "INVALID_PREFIX_LENGTH",
+                ErrorReason::InvalidPrefixLength,
                 "Specify 16-bit nullifier prefixes.",
                 [
                     ("prefixLength", request.prefix_len.to_string()),

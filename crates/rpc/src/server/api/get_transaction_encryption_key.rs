@@ -1,6 +1,7 @@
 use futures::stream::{FuturesUnordered, StreamExt};
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_proto::{VerifyWith, generated as proto};
 use miden_node_tracing::{debug, instrument};
 use tonic::metadata::AsciiMetadataValue;
@@ -45,7 +46,7 @@ impl KeyLookupError {
             },
             (Version::V2, _) => v2_error::simple(
                 code,
-                "BACKEND_UNAVAILABLE",
+                ErrorReason::BackendUnavailable,
                 "The node could not obtain a trusted encryption key. Retry after a delay.",
             ),
         }

@@ -1,4 +1,5 @@
 use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::{debug, instrument, miden_span_record};
 use miden_protocol::Word;
 use tonic::Request;
@@ -98,7 +99,7 @@ impl RpcService {
                     .map_err(|err| match (version, err.code()) {
                         (Version::V2, tonic::Code::NotFound) => v2_error::simple(
                             tonic::Code::NotFound,
-                            "NETWORK_NOTE_NOT_FOUND",
+                            ErrorReason::NetworkNoteNotFound,
                             "The node is not tracking this network note.",
                         ),
                         _ => version.upstream(err),
@@ -122,7 +123,7 @@ impl RpcService {
                 .map_err(|err| match (version, err.code()) {
                     (Version::V2, tonic::Code::NotFound) => v2_error::simple(
                         tonic::Code::NotFound,
-                        "NETWORK_NOTE_NOT_FOUND",
+                        ErrorReason::NetworkNoteNotFound,
                         "The node is not tracking this network note.",
                     ),
                     _ => version.upstream(err),

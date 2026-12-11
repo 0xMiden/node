@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadView;
 use miden_node_tracing::{instrument, miden_span_record};
@@ -24,7 +25,7 @@ pub(super) fn account_witness_error_to_status(err: GetAccountError) -> Status {
         GetAccountError::DeserializationFailed(_) => v2_error::invalid_request("account_ids"),
         GetAccountError::AccountNotFound(account, block) => v2_error::status(
             Code::NotFound,
-            "ACCOUNT_NOT_FOUND",
+            ErrorReason::AccountNotFound,
             "The public account was not found at the requested height.",
             [("accountId", account.to_string()), ("targetBlock", block.to_string())],
             None,
@@ -35,11 +36,15 @@ pub(super) fn account_witness_error_to_status(err: GetAccountError) -> Status {
                 if matches!(err, GetAccountError::StorageSlotNotFound { .. }) {
                     (
                         Code::NotFound,
-                        "STORAGE_SLOT_NOT_FOUND",
+                        ErrorReason::StorageSlotNotFound,
                         "The requested storage slot was not found.",
                     )
                 } else {
-                    (Code::InvalidArgument, "STORAGE_SLOT_NOT_MAP", "Specify a storage map slot.")
+                    (
+                        Code::InvalidArgument,
+                        ErrorReason::StorageSlotNotMap,
+                        "Specify a storage map slot.",
+                    )
                 };
             v2_error::status(
                 code,
