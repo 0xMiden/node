@@ -28,8 +28,33 @@ message AccountCode {
 }
 
 // Stores a MAST forest with its node hashes for trusted restoration.
-// Used by AccountCode, persisted code patches, and the code registry's checkpoint file.
+// Used by AccountCode, persisted code patches, and code registry checkpoints.
 message MastForest { bytes encoded = 1; }
+
+// Stores the registry forest and the Merkle changes needed for historical witnesses.
+message CodeRegistryCheckpoint {
+  MastForest forest = 1;
+  CodeRegistryHistory history = 2;
+}
+
+message CodeRegistryHistory {
+  // Ordered from the oldest superseded root to the newest.
+  repeated CodeTreeChange changes = 1;
+}
+
+message CodeTreeChange {
+  primitives.Word root = 1;
+  uint32 last_block = 2;
+  repeated primitives.SmtLeaf leaves = 3;
+  repeated CodeTreeNodeHash hashes = 4;
+}
+
+message CodeTreeNodeHash {
+  uint32 depth = 1;
+  uint64 position = 2;
+  // Omitted when the previous hash is the standard empty subtree hash at this depth.
+  optional primitives.Word hash = 3;
+}
 
 // Stores a block's signatures in the store database's block_headers.signature column.
 message BlockSignatures { repeated blockchain.ValidatorSignature signatures = 1; }

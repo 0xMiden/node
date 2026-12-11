@@ -24,8 +24,9 @@ miden-node-tracing     = { workspace = true }
 miden-protocol         = { workspace = true }
 tempfile               = { workspace = true }
 thiserror              = { workspace = true }
-tokio                  = { features = ["rt", "sync"], workspace = true }
+tokio                  = { features = ["macros", "rt", "time"], workspace = true }
 
 [dev-dependencies]
 miden-protocol = { features = ["testing"], workspace = true }
-tokio          = { features = ["macros"], workspace = true }
+rstest         = { workspace = true }
+tokio          = { features = ["sync", "test-util"], workspace = true }

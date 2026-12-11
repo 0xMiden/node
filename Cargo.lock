@@ -4809,6 +4809,7 @@ dependencies = [
  "miden-node-persistence",
  "miden-node-tracing",
  "miden-protocol",
+ "rstest",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
