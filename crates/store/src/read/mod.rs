@@ -7,7 +7,7 @@ use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{BlockNumber, Blockchain};
 use miden_protocol::crypto::merkle::smt::LargeSmt;
 
-use crate::AccountTreeWithHistory;
+use crate::{AccountTreeWithHistory, DatabaseError};
 
 pub(crate) mod acquire;
 mod snapshot;
@@ -38,6 +38,12 @@ impl<'a> ReadView<'a> {
     /// Returns the block the view reads at.
     pub fn block_num(&self) -> BlockNumber {
         self.snapshot.block_num
+    }
+
+    /// Validates a target against the committed tip and account history retained in this view.
+    pub fn check_retained_account_target(&self, target: BlockNumber) -> Result<(), DatabaseError> {
+        self.snapshot.check_range_within_tip(&(target..=target))?;
+        self.tx.check_account_history_target(target)
     }
 
     /// Returns the blockchain up to and including the view's block.
