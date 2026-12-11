@@ -12,6 +12,10 @@
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{DbValue, DbValueRef, FromSqlValue, ToSqlValue};
 
+mod account_size;
+pub use account_size::AccountSize;
+pub(crate) use account_size::{select_account_size, update_account_size};
+
 // SHARED COLUMN TYPES
 // =================================================================================================
 
@@ -181,3 +185,6 @@ pub(crate) use select_transactions_records_page::transaction_records_page;
 mod select_nullifier_updates_page;
 pub use select_nullifier_updates_page::NullifierCursor;
 pub(crate) use select_nullifier_updates_page::nullifier_updates_page;
+
+mod load_full_account_at;
+pub(crate) use load_full_account_at::load_full_account_at;
