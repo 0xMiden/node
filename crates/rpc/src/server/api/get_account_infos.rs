@@ -95,8 +95,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
         let accounts = self
             .state
             .read(move |view| {
-                view.snapshot().check_range_within_tip(&(target..=target))?;
-                view.check_account_history_target(target)?;
+                view.check_retained_account_target(target)?;
                 accounts
                     .into_iter()
                     .map(|(id, known)| {

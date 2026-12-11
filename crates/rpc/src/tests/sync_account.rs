@@ -107,6 +107,7 @@ async fn v2_account_infos() {
         (Some(0), vec![existing.clone(), existing.clone()], 1),
         (Some(0), vec![existing, private], 6),
         (Some(2), vec![absent], 3),
+        (Some(2), vec![], 3),
     ] {
         let status = call(height, accounts).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
