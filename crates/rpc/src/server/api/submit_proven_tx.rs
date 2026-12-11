@@ -123,6 +123,8 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTx for RpcService {
             Status::internal(format!("transaction proof verification task failed: {err}"))
         })??;
 
+        ensure_not_expired(&self.state, rebuilt_tx.expiration_block_num())?;
+
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
                 submit_tx_to_validators(
@@ -210,6 +212,25 @@ impl RpcService {
 
 // HELPERS
 // ================================================================================================
+
+/// Rejects a transaction or batch that has already expired at the store's committed tip.
+///
+/// Running this before forwarding to validators preserves the documented `Expired` RPC error code
+/// instead of letting a validator reject the submission with a generic `InvalidArgument`.
+pub(super) fn ensure_not_expired(
+    state: &State,
+    expiration_block_num: miden_protocol::block::BlockNumber,
+) -> tonic::Result<()> {
+    let chain_tip = state.committed_tip();
+    if expiration_block_num <= chain_tip {
+        return Err(MempoolSubmissionError::Expired {
+            expired_at: expiration_block_num,
+            limit: chain_tip,
+        }
+        .into());
+    }
+    Ok(())
+}
 
 /// Checks committed transaction inputs and expiration against one store snapshot.
 async fn check_nullifiers_and_expiration(

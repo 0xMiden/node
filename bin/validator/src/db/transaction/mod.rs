@@ -3,7 +3,9 @@
 use std::num::NonZeroU32;
 use std::ops::Deref;
 
+use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{ReadTx, WriteTx};
+use miden_protocol::block::{BlockHeader, BlockNumber};
 
 mod import_block;
 mod pending_validator_quorum;
@@ -20,6 +22,14 @@ pub(crate) struct ReadTransaction<'tx> {
 impl<'tx> ReadTransaction<'tx> {
     pub(super) fn new(inner: &'tx ReadTx<'tx>) -> Self {
         Self { inner }
+    }
+
+    /// Loads the header stored at the given height from this snapshot.
+    pub(crate) fn select_block_header(
+        &self,
+        block_num: BlockNumber,
+    ) -> Result<Option<BlockHeader>, DatabaseError> {
+        super::queries::load_block_header(self.inner, block_num)
     }
 }
 
