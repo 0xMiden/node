@@ -104,6 +104,15 @@ async fn v2_account_infos() {
     let private = query(AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap(), None);
     for (height, accounts, detail) in [
         (None, vec![existing.clone()], 2),
+        (Some(0), vec![AccountQuery::default()], 1),
+        (
+            Some(0),
+            vec![AccountQuery {
+                account_id: Some(Default::default()),
+                known_commitment: None,
+            }],
+            1,
+        ),
         (Some(0), vec![existing.clone(), existing.clone()], 1),
         (Some(0), vec![existing, private], 6),
         (Some(2), vec![absent], 3),

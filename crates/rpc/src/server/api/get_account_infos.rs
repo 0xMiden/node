@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_proto::{DecodeMessage, DecodeMessageExt, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountInfoLimit;
@@ -22,9 +22,7 @@ pub(super) fn required_height(height: Option<u32>) -> tonic::Result<BlockNumber>
 
 pub(super) fn account_id(raw: Option<proto::account::AccountId>) -> tonic::Result<AccountId> {
     raw.ok_or_else(|| ErrorCode::DeserializationFailed.invalid_argument("account_id is required"))?
-        .decode_fields()
-        .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?
-        .verify()
+        .decode_and_verify()
         .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
 }
 
