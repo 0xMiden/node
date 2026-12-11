@@ -7,16 +7,23 @@ use miden_node_proto::{DecodeExecution, DecodeMessage, generated as grpc};
 use miden_node_tracing::{Instrument, info_span, instrument};
 use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
+use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
+use super::batch_notes::{PromotedInputNote, validate_batch_note_aggregation};
 use super::{SigningPause, StatusResultExt, ValidatorError, ValidatorService};
+
+pub struct DecodedSignBlock {
+    signing_inputs: BlockSigningInputs,
+    promoted_notes: Vec<PromotedInputNote>,
+}
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SignBlock for ValidatorService {
     const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
-    type Input = BlockSigningInputs;
+    type Input = DecodedSignBlock;
     type Output = (Signature, Word, PublicKey);
 
     fn check_admission(&self) -> tonic::Result<()> {
@@ -42,7 +49,10 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         for batch in inputs.proving_inputs.tx_batches.as_slice() {
             verifier.verify(batch).or_invalid_argument("invalid batch proof")?;
         }
-        Ok(inputs)
+        let promoted_notes =
+            validate_batch_note_aggregation(inputs.proving_inputs.tx_batches.as_slice())
+                .or_invalid_argument("invalid batch note aggregation")?;
+        Ok(DecodedSignBlock { signing_inputs: inputs, promoted_notes })
     }
 
     #[instrument(err)]
@@ -59,10 +69,14 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
 
     async fn handle(
         &self,
-        BlockSigningInputs {
-            proving_inputs,
-            body,
-            protocol_config: supplied_config,
+        DecodedSignBlock {
+            signing_inputs:
+                BlockSigningInputs {
+                    proving_inputs,
+                    body,
+                    protocol_config: supplied_config,
+                },
+            promoted_notes,
         }: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
@@ -81,12 +95,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let header = &proving_inputs.block_header;
         super::block_validation::validate_timestamp(header.timestamp())
             .map_err(ValidatorError::into_validation_status)?;
-        let chain = self
-            .db
-            .read("chain_state", |tx| tx.select_chain_state())
-            .await
-            .or_internal("failed to load validator chain state")?
-            .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;
+        let chain = self.index.chain_state();
         let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
         let proposed_parent = header.block_num().parent();
         if proposed_parent.is_some_and(|height| height > latest.block_num())
@@ -98,11 +107,11 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                 "block number mismatch or unknown previous block commitment; configure --recovery.url for validator catch-up"
             ))?;
             let guard = self.pause_signing(SigningPause::Recovery, signing_guard);
-            recovery.start(self.db.clone(), chain.tip, guard);
+            recovery.start(self.db.clone(), Arc::clone(&self.index), chain.tip, guard);
             return Err(tonic::Status::unavailable("validator is recovering"));
         }
         let confirms_validator_quorum = self
-            .validate_block(header, &body, &chain)
+            .validate_block(header, &body, &promoted_notes, &chain)
             .await
             .map_err(ValidatorError::into_validation_status)?;
 
@@ -132,6 +141,13 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                 signature.clone(),
             )])
             .expect("a single signature is within the signature set bounds");
+        let header_for_index = header.clone();
+        let tx_ids_for_index: Vec<_> = body
+            .transactions()
+            .iter()
+            .flat_map(OrderedTransactionHeaders::as_slice)
+            .map(TransactionHeader::id)
+            .collect();
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
         let _guard_until_commit = self
@@ -148,6 +164,8 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             .instrument(info_span!("upsert_signed_block"))
             .await
             .or_internal("Failed to persist signed block")?;
+
+        self.index.record_signed_block(header_for_index, tx_ids_for_index);
 
         Ok((signature, block_commitment, self.signer.public_key()))
     }

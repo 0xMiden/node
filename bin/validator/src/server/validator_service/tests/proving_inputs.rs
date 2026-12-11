@@ -151,6 +151,7 @@ async fn backup_retains_requests_across_two_configuration_activations() {
             )
             .await
             .unwrap();
+        tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
         tv.chain_tip = header;
         tv.protocol_config = active.clone();
         tv.apply_empty_block().await;

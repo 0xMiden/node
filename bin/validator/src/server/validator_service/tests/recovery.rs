@@ -184,6 +184,7 @@ async fn signing_a_confirming_child_requires_a_fresh_registration_for_the_next_t
     )
     .await
     .unwrap();
+    tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
     tv.chain.add_block(&tv.chain_tip, false);
     tv.chain_tip = header;
 

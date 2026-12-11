@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -8,7 +9,9 @@ use miden_node_db::sqlite::{DbReader, DbWriter};
 use miden_node_proto::BlockProofRequest;
 use miden_node_tracing::{info, instrument};
 use miden_protocol::Word;
+use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::note::NoteId;
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::TransactionId;
 
@@ -58,9 +61,20 @@ pub(crate) enum BlockSource<'a> {
 ///
 /// Genesis is confirmed at bootstrap. Persisting a signed or recovered child confirms its parent and
 /// makes the child pending.
+#[derive(Clone, Debug)]
 pub(crate) struct ChainState {
     pub tip: BlockHeader,
     pub pending: Option<BlockHeader>,
+}
+
+/// Metadata persisted alongside a validated transaction so block validation can recheck it against
+/// the validator's current chain view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedTransactionMetadata {
+    pub account_id: AccountId,
+    pub ref_block_num: BlockNumber,
+    pub ref_block_commitment: Word,
+    pub expiration_block_num: BlockNumber,
 }
 
 impl ValidatorDbReader {
@@ -102,6 +116,7 @@ impl ValidatorDbReader {
     /// Returns the subset of `tx_ids` that this validator has not validated yet.
     ///
     /// An empty result means all supplied transaction ids have been validated in the past.
+    #[cfg(test)]
     pub(crate) async fn find_unvalidated_transactions(
         &self,
         tx_ids: Vec<TransactionId>,
@@ -109,6 +124,44 @@ impl ValidatorDbReader {
         self.reader
             .read("find_unvalidated_transactions", move |tx| {
                 queries::find_unvalidated_transactions(tx, &tx_ids)
+            })
+            .await
+    }
+
+    /// Loads validation metadata for every transaction id in `tx_ids` that exists in
+    /// `validated_transactions`.
+    pub(crate) async fn load_validated_transactions(
+        &self,
+        tx_ids: Vec<TransactionId>,
+    ) -> Result<HashMap<TransactionId, Option<ValidatedTransactionMetadata>>, DatabaseError> {
+        self.reader
+            .read("load_validated_transactions", move |tx| {
+                queries::load_validated_transactions(tx, &tx_ids)
+            })
+            .await
+    }
+
+    /// Loads header commitments for the requested block heights.
+    pub(crate) async fn load_block_commitments(
+        &self,
+        block_nums: Vec<BlockNumber>,
+    ) -> Result<HashMap<BlockNumber, Word>, DatabaseError> {
+        self.reader
+            .read("load_block_commitments", move |tx| {
+                queries::load_block_commitments(tx, &block_nums)
+            })
+            .await
+    }
+
+    /// Loads the earliest creation block height at or before `max_block_num` for each note id.
+    pub(crate) async fn load_note_creation_blocks(
+        &self,
+        note_ids: Vec<NoteId>,
+        max_block_num: BlockNumber,
+    ) -> Result<HashMap<NoteId, BlockNumber>, DatabaseError> {
+        self.reader
+            .read("load_note_creation_blocks", move |tx| {
+                queries::load_note_creation_blocks(tx, &note_ids, max_block_num)
             })
             .await
     }
@@ -297,8 +350,8 @@ impl ValidatorDbWriter {
             .await
     }
 
-    /// Inserts a validated transaction and its encrypted private record, returning the number of
-    /// inserted rows. The count is zero if the transaction was already recorded.
+    /// Inserts a validated transaction and its encrypted private record without block-validation
+    /// metadata.
     #[instrument()]
     pub async fn insert_validated_private_transaction(
         &self,
@@ -306,7 +359,22 @@ impl ValidatorDbWriter {
     ) -> Result<usize, DatabaseError> {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
-                queries::insert_validated_private_transaction(tx, &record)
+                queries::insert_validated_private_transaction(tx, &record, None)
+            })
+            .await
+    }
+
+    /// Inserts a validated transaction, its encrypted private record, and its block-validation
+    /// metadata, returning the number of inserted rows.
+    #[instrument()]
+    pub(crate) async fn insert_validated_transaction(
+        &self,
+        record: StoredPrivateRecord,
+        metadata: ValidatedTransactionMetadata,
+    ) -> Result<usize, DatabaseError> {
+        self.writer
+            .write("insert_validated_transaction", move |tx| {
+                queries::insert_validated_private_transaction(tx, &record, Some(metadata))
             })
             .await
     }
@@ -387,6 +455,11 @@ fn persist_block(
         BlockSource::Recovered => None,
     };
     queries::insert_block(tx, block, inputs)?;
+    queries::insert_block_notes(
+        tx,
+        height,
+        block.body().output_notes().map(|(_, note)| note.id()),
+    )?;
     queries::link_block_transactions(tx, height, transactions)
 }
 
