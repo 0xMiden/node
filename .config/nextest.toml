@@ -1,3 +1,19 @@
+experimental = ["setup-scripts"]
+
+[scripts.setup.validator-proven-fixture]
+command = ['sh', 'bin/validator/tests/setup-fixture.sh', 'proven']
+
+[scripts.setup.validator-deferred-fixture]
+command = ['sh', 'bin/validator/tests/setup-fixture.sh', 'deferred']
+
+[[profile.default.scripts]]
+filter = 'package(=miden-validator) & test(server::validator_service::tests::proven_fixture_tests::)'
+setup = 'validator-proven-fixture'
+
+[[profile.default.scripts]]
+filter = 'package(=miden-validator) & test(server::validator_service::tests::deferred_fixture_tests::)'
+setup = 'validator-deferred-fixture'
+
 [[profile.default.overrides]]
 filter           = 'package(miden-validator) & test(/(failed_(batch_item|proof_verification|reexecution)|header_mismatch)_does_not_store_inputs|valid_submission_stores_first_sealed_inputs/)'
 threads-required = "num-test-threads"
