@@ -3,7 +3,8 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use miden_node_proto::domain::account::{AccountSyncState, AccountSyncUpdate, SyncAccountResponse};
 use miden_node_proto::domain::block::SyncRange;
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::read::ReadTransaction;
 use miden_node_store::{AccountSize, DatabaseError};
 use miden_node_tracing::{instrument, miden_span_record};
@@ -12,8 +13,7 @@ use miden_protocol::account::{AccountHeader, AccountId, AccountStorageHeader};
 use miden_protocol::block::BlockNumber;
 use tonic::{Code, Status};
 
-use super::error_codes::SyncAccountErrorCode as ErrorCode;
-use super::{RpcService, database_error_to_status};
+use super::{RpcService, v2_error};
 
 type Input = (AccountId, SyncRange);
 
@@ -23,22 +23,13 @@ impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
     type Output = SyncAccountResponse;
 
     fn decode(request: proto::miden::node::v2::SyncAccountRequest) -> tonic::Result<Input> {
-        let request = request
-            .decode_fields()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let account = request
-            .account_id
-            .verify()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let range = request
-            .range
-            .verify()
-            .map_err(|err| ErrorCode::InvalidRange.invalid_argument(err))?;
+        let account = super::get_account_infos::account_id(request.account_id, "account_id")?;
+        let range = v2_error::sync_range(request.range)?;
         Ok((account, range))
     }
 
     fn encode(output: Self::Output) -> tonic::Result<proto::miden::node::v2::SyncAccountResponse> {
-        output.try_into().map_err(|err| super::error_codes::log_internal_error(&err))
+        output.try_into().map_err(|err| v2_error::log_internal(&err))
     }
 
     #[instrument(name = "sync_account", err)]
@@ -95,11 +86,13 @@ impl From<DatabaseError> for SyncAccountError {
 impl SyncAccountError {
     fn into_status(self) -> Status {
         match self {
-            Self::Database(err) => database_error_to_sync_status(err),
-            Self::AccountTooLarge { size, limit } => Status::with_details(
+            Self::Database(err) => v2_error::database(&err),
+            Self::AccountTooLarge { size, limit } => v2_error::status(
                 Code::ResourceExhausted,
-                format!("account has {size:?}, exceeding the configured total of {limit} entries"),
-                vec![ErrorCode::AccountTooLarge as u8].into(),
+                ErrorReason::AccountTooLarge,
+                "The account exceeds the entry limit. Use the streaming account synchronization endpoints.",
+                [("entryCount", size.total().to_string()), ("limit", limit.to_string())],
+                None,
             ),
         }
     }
@@ -233,20 +226,4 @@ fn read_account_delta(
         })
         .collect();
     Ok(Some(delta))
-}
-
-fn database_error_to_sync_status(err: DatabaseError) -> Status {
-    match err {
-        DatabaseError::AccountNotFoundInDb(_) => Status::with_details(
-            Code::NotFound,
-            err.to_string(),
-            vec![ErrorCode::AccountNotFound as u8].into(),
-        ),
-        DatabaseError::AccountNotPublic(_) => ErrorCode::AccountNotPublic.invalid_argument(err),
-        DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-        DatabaseError::RangeBelowRetention(_) => {
-            ErrorCode::HistoryUnavailable.invalid_argument(err)
-        },
-        _ => database_error_to_status(&err),
-    }
 }

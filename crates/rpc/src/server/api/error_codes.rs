@@ -37,16 +37,6 @@ error_codes!(GetAccountErrorCode {
 
 error_codes!(GetTransactionLogsErrorCode { DeserializationFailed = 1, TransactionNotFound = 2 });
 
-error_codes!(SyncAccountErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    HistoryUnavailable = 4,
-    AccountTooLarge = 5,
-    AccountNotPublic = 6,
-    AccountNotFound = 7,
-});
-
 error_codes!(GetNotesByIdErrorCode { DeserializationFailed = 1 });
 error_codes!(GetNoteScriptByRootErrorCode { DeserializationFailed = 1 });
 
@@ -94,59 +84,3 @@ pub(crate) fn log_internal_error<E: std::error::Error + 'static>(err: &E) -> Sta
     error!(err, "Internal error");
     internal_error(err.to_string())
 }
-
-// Finite synchronization streams number their codes independently of the unary methods.
-
-error_codes!(SyncAccountVaultV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    HistoryUnavailable = 4,
-    AccountNotPublic = 6,
-});
-
-error_codes!(SyncAccountStorageMapsV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    HistoryUnavailable = 4,
-    AccountNotPublic = 6,
-});
-
-error_codes!(SyncNotesV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-});
-
-error_codes!(GetTransactionsByIdErrorCode {
-    DeserializationFailed = 1,
-    MissingTarget = 2,
-    FutureTarget = 3,
-});
-
-error_codes!(SyncTransactionsV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-});
-
-// Historical account reads share one numbering, aligned with the finite synchronization streams.
-
-error_codes!(AccountReadErrorCode {
-    DeserializationFailed = 1,
-    MissingTarget = 2,
-    FutureTarget = 3,
-    HistoryUnavailable = 4,
-    AccountNotPublic = 6,
-    AccountNotFound = 7,
-    StorageSlotNotFound = 8,
-    StorageSlotNotMap = 9,
-});
-
-error_codes!(SyncNullifiersV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    InvalidPrefixLength = 6,
-});

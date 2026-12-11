@@ -4921,6 +4921,7 @@ dependencies = [
  "tonic",
  "tonic-health",
  "tonic-reflection",
+ "tonic-types",
  "tonic-web",
  "tower",
  "url",

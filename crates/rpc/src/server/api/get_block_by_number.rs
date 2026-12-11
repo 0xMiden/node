@@ -4,7 +4,8 @@ use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::vm::ExecutionProof;
 
 use super::error_codes::internal_error;
-use super::{RpcService, database_error_to_status, log_internal_error};
+use super::v2_error::{self, Version};
+use super::{RpcService, log_internal_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetBlockByNumber for RpcService {
@@ -36,6 +37,17 @@ impl proto::server::miden_node_v1_node_service::GetBlockByNumber for RpcService 
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
+        self.handle_get_block_by_number(request, _metadata, Version::V1).await
+    }
+}
+
+impl RpcService {
+    pub(super) async fn handle_get_block_by_number(
+        &self,
+        request: proto::miden::node::v1::GetBlockByNumberRequest,
+        _metadata: &tonic::metadata::MetadataMap,
+        version: Version,
+    ) -> tonic::Result<proto::miden::node::v1::GetBlockByNumberResponse> {
         debug!(
             "Getting block by number",
             block.number = request.block_num,
@@ -47,12 +59,19 @@ impl proto::server::miden_node_v1_node_service::GetBlockByNumber for RpcService 
             .state
             .load_block(block_num)
             .await
-            .map_err(|err| database_error_to_status(&err))?
+            .map_err(|err| version.database(&err))?
             .map(|bytes| {
                 miden_node_persistence::decode::<SignedBlock>(&bytes).map(Into::into).map_err(
                     |err| {
                         error!(err, "Failed to decode stored block", block.number = block_num);
-                        internal_error(format!("Failed to decode stored block {block_num}."))
+                        match version {
+                            Version::V1 => internal_error(format!(
+                                "Failed to decode stored block {block_num}."
+                            )),
+                            Version::V2 => {
+                                v2_error::internal("The node could not decode the requested block.")
+                            },
+                        }
                     },
                 )
             })
@@ -61,11 +80,14 @@ impl proto::server::miden_node_v1_node_service::GetBlockByNumber for RpcService 
             self.state
                 .load_proof(block_num)
                 .await
-                .map_err(|err| database_error_to_status(&err))?
+                .map_err(|err| version.database(&err))?
                 .map(|bytes| {
-                    ExecutionProof::read_from_bytes(&bytes)
-                        .map(Into::into)
-                        .map_err(|err| log_internal_error(&err))
+                    ExecutionProof::read_from_bytes(&bytes).map(Into::into).map_err(|err| {
+                        match version {
+                            Version::V1 => log_internal_error(&err),
+                            Version::V2 => v2_error::log_internal(&err),
+                        }
+                    })
                 })
                 .transpose()?
         } else {

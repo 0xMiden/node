@@ -39,7 +39,7 @@ impl TestSubscription {
         let fetch_count = Arc::clone(&self.fetch_count);
         let fail_at = self.fail_at;
 
-        SubscriptionStream::create(from, chain_tip, move |block| {
+        SubscriptionStream::create(from, chain_tip, Version::V1, move |block| {
             fetch_count.fetch_add(1, Ordering::Relaxed);
             let result = if Some(block) == fail_at {
                 Ok(None)

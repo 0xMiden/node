@@ -253,8 +253,8 @@ async fn vault_sync_resumption_replays_interrupted_rpc_block() {
     .await
     .err()
     .expect("expired target must fail");
-    assert_eq!(old.code(), tonic::Code::InvalidArgument);
-    assert_eq!(old.details(), &[4]);
+    assert_eq!(old.code(), tonic::Code::OutOfRange);
+    error_info(&old, "HISTORY_UNAVAILABLE");
     stage.retarget(54).unwrap();
     let mut stream = V2Api::sync_account_vault(
         &rpc,
@@ -337,8 +337,8 @@ async fn storage_map_sync_resumption_replays_interrupted_rpc_block() {
     .await
     .err()
     .expect("expired target must fail");
-    assert_eq!(old.code(), tonic::Code::InvalidArgument);
-    assert_eq!(old.details(), &[4]);
+    assert_eq!(old.code(), tonic::Code::OutOfRange);
+    error_info(&old, "HISTORY_UNAVAILABLE");
     stage.retarget(54).unwrap();
     let mut stream = V2Api::sync_account_storage_maps(
         &rpc,
@@ -370,8 +370,7 @@ async fn storage_map_sync_resumption_replays_interrupted_rpc_block() {
 #[test]
 fn sync_resumption_error_does_not_complete_target() {
     let mut stage = BlockStage::new(BTreeMap::from([(0, 10)]), Some(0), 100);
-    let status =
-        tonic::Status::with_details(tonic::Code::InvalidArgument, "target expired", vec![4].into());
+    let status = tonic::Status::out_of_range("target expired");
     let responses = [Ok((40, 1, Some(11))), Ok((43, 2, Some(12))), Err(status)];
     let mut failed = false;
     for item in responses {

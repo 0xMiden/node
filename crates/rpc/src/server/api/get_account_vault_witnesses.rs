@@ -7,11 +7,10 @@ use miden_protocol::asset::AssetId;
 use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2;
 
-use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
 use super::get_account_infos::{account_id, required_height};
 use super::get_account_witnesses::account_witness_error_to_status;
-use super::{RpcService, check};
+use super::{RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for RpcService {
@@ -20,19 +19,16 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
 
     fn decode(request: v2::GetAccountVaultWitnessesRequest) -> tonic::Result<Self::Input> {
         let target = required_height(request.block_num)?;
-        let account = account_id(request.account_id)?;
+        let account = account_id(request.account_id, "account_id")?;
         if !account.is_public() {
-            return Err(ErrorCode::AccountNotPublic
-                .invalid_argument(format!("account {account} is not public")));
+            return Err(v2_error::account_not_public(account));
         }
-        check::<QueryParamVaultAssetLimit>(request.asset_ids.len())?;
+        v2_error::check::<QueryParamVaultAssetLimit>("asset_ids", request.asset_ids.len())?;
         let entries = request
             .asset_ids
             .into_iter()
             .map(|asset| {
-                asset
-                    .decode_and_verify()
-                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
+                asset.decode_and_verify().map_err(|_| v2_error::invalid_request("asset_ids"))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -68,7 +64,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
             .await
             .map_err(account_witness_error_to_status)?;
         let AccountVaultDetails::Partial { vault, .. } = details else {
-            return Err(super::error_codes::internal_error("missing requested vault proof"));
+            return Err(v2_error::internal("missing requested vault proof"));
         };
         Ok(v2::GetAccountVaultWitnessesResponse {
             block_num: target.as_u32(),

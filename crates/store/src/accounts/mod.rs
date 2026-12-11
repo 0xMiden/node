@@ -165,6 +165,11 @@ impl<S: SmtStorageReader> AccountTreeWithHistory<S> {
         self.block_number
     }
 
+    /// Returns the oldest block for which the tree retains a root and witnesses.
+    pub fn oldest_retained_block(&self) -> BlockNumber {
+        self.overlays.first_key_value().map_or(self.block_number, |(&block, _)| block)
+    }
+
     /// Returns the root hash of the latest state.
     pub fn root_latest(&self) -> Word {
         self.latest.root()

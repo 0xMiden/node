@@ -2,20 +2,19 @@ use std::sync::Arc;
 
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::read::Page;
-use miden_node_store::{DatabaseError, State, TransactionRecord};
+use miden_node_store::{State, TransactionRecord};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamTransactionIdLimit;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::TransactionId;
 
-use super::error_codes::GetTransactionsByIdErrorCode as ErrorCode;
 use super::stream_settings::{
     SEND_TIMEOUT,
     TRANSACTION_DB_PAGE_BYTES,
     TRANSACTION_STREAM_BUFFER_SIZE,
 };
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, check, database_error_to_status};
+use super::{RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetTransactionsById for RpcService {
@@ -26,17 +25,21 @@ impl proto::server::miden_node_v2_node_service::GetTransactionsById for RpcServi
     fn decode(
         request: proto::miden::node::v2::GetTransactionsByIdRequest,
     ) -> tonic::Result<Self::Input> {
-        check::<QueryParamTransactionIdLimit>(request.transaction_ids.len())?;
+        v2_error::check::<QueryParamTransactionIdLimit>(
+            "transaction_ids",
+            request.transaction_ids.len(),
+        )?;
         let request = request
             .decode_fields()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let target = request.target_block_num.map(BlockNumber::from).ok_or_else(|| {
-            ErrorCode::MissingTarget.invalid_argument("transaction target is required")
-        })?;
+            .map_err(|_| v2_error::invalid_request("transaction_ids"))?;
+        let target = request
+            .target_block_num
+            .map(BlockNumber::from)
+            .ok_or_else(v2_error::missing_target)?;
         let mut ids = request
             .transaction_ids
             .verify()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+            .map_err(|_| v2_error::invalid_request("transaction_ids"))?;
         ids.sort_unstable();
         ids.dedup();
         Ok((target, ids))
@@ -96,9 +99,6 @@ impl PageSource for TransactionLookupPageSource {
                 view.transactions_by_id_page(query_ids, target, cursor, TRANSACTION_DB_PAGE_BYTES)
             })
             .await
-            .map_err(|err| match err {
-                DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-                _ => database_error_to_status(&err),
-            })
+            .map_err(|err| v2_error::database(&err))
     }
 }

@@ -1,17 +1,16 @@
 use std::sync::Arc;
 
 use miden_node_proto::domain::block::SyncRange;
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_proto::generated as proto;
 use miden_node_store::read::Page;
-use miden_node_store::{AccountVaultCursor, AccountVaultValue, DatabaseError, State};
+use miden_node_store::{AccountVaultCursor, AccountVaultValue, State};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 
-use super::error_codes::SyncAccountVaultV2ErrorCode as ErrorCode;
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, database_error_to_status};
+use super::{RpcService, v2_error};
 
 type RequestInput = (AccountId, SyncRange);
 
@@ -24,19 +23,9 @@ impl proto::server::miden_node_v2_node_service::SyncAccountVault for RpcService 
     fn decode(
         request: proto::miden::node::v2::SyncAccountVaultRequest,
     ) -> tonic::Result<Self::Input> {
-        let request = request
-            .decode_fields()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let account_id = request
-            .account_id
-            .verify()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-        let block_range = request
-            .range
-            .verify()
-            .map_err(|err| ErrorCode::InvalidRange.invalid_argument(err))?;
-
-        Ok((account_id, block_range))
+        let account_id = super::get_account_infos::account_id(request.account_id, "account_id")?;
+        let range = v2_error::sync_range(request.range)?;
+        Ok((account_id, range))
     }
 
     fn encode(item: Self::Item) -> tonic::Result<proto::miden::node::v2::SyncAccountVaultResponse> {
@@ -64,8 +53,7 @@ impl proto::server::miden_node_v2_node_service::SyncAccountVault for RpcService 
         tracing::debug!("Streaming account vault updates");
 
         if !account_id.is_public() {
-            return Err(ErrorCode::AccountNotPublic
-                .invalid_argument(format!("account {account_id} is not public")));
+            return Err(v2_error::account_not_public(account_id));
         }
 
         let source = VaultPageSource {
@@ -107,12 +95,6 @@ impl PageSource for VaultPageSource {
                 view.account_vault_updates_page(account, blocks, cursor.as_ref(), DB_PAGE_SIZE)
             })
             .await
-            .map_err(|err| match err {
-                DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-                DatabaseError::RangeBelowRetention(_) => {
-                    ErrorCode::HistoryUnavailable.invalid_argument(err)
-                },
-                _ => database_error_to_status(&err),
-            })
+            .map_err(|err| v2_error::database(&err))
     }
 }

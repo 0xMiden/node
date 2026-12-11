@@ -256,8 +256,8 @@ lookups or omitted account IDs at an old target do not establish absence at a ne
 
 Malformed records, decreasing order, an incompatible chain, or a failed final commitment check invalidate the staging
 attempt. Correct invalid requests before retrying, and investigate internal failures rather than automatically moving
-the checkpoint. Identify unavailable history by `INVALID_ARGUMENT` with detail code `4` for these endpoints, not by
-matching error text; see [stream errors](./errors-and-limits.md#finite-synchronization-stream-errors).
+the checkpoint. Identify unavailable history by the v2 error reason `HISTORY_UNAVAILABLE` with `OUT_OF_RANGE`. See the
+[v2 error details](./errors-and-limits.md#v2-error-details) for decoding and metadata.
 
 Resumption makes progress between blocks, not within a block. A block whose values cannot be downloaded within the
 usable account-history window may be replayed repeatedly. The window is currently 50 blocks, approximately 100–150
