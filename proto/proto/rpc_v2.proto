@@ -12,6 +12,83 @@ import "protocol_config.proto";
 import "types/submission.proto";
 import "transaction.proto";
 
+// Defines the supported google.rpc.ErrorInfo.reason strings for miden.node.v2.NodeService.
+// The enum name is sent as the reason string. Enum numbers do not appear in error responses.
+enum ErrorReason {
+    // Reserved for the default enum value and never emitted as an error reason.
+    ERROR_REASON_UNSPECIFIED = 0;
+
+    // Metadata keys: field.
+    INVALID_REQUEST = 1;
+    MISSING_TARGET = 2;
+
+    // Metadata keys: fromBlock, targetBlock.
+    INVALID_RANGE = 3;
+
+    // Metadata keys: prefixLength, expectedPrefixLength.
+    INVALID_PREFIX_LENGTH = 4;
+
+    // Metadata keys: field, limit, actualCount.
+    REQUEST_LIMIT_EXCEEDED = 5;
+    RESPONSE_LIMIT_EXCEEDED = 6;
+
+    // Metadata keys: targetBlock, chainTip.
+    FUTURE_TARGET = 7;
+
+    // Metadata keys: targetBlock, oldestRetainedBlock.
+    HISTORY_UNAVAILABLE = 8;
+
+    // Metadata keys: accountId.
+    ACCOUNT_NOT_PUBLIC = 9;
+
+    // Metadata keys: accountId, targetBlock.
+    ACCOUNT_NOT_FOUND = 10;
+    ACCOUNTS_NOT_FOUND = 11;
+
+    // Metadata keys: accountId, slotName, targetBlock.
+    STORAGE_SLOT_NOT_FOUND = 12;
+
+    // Metadata keys: accountId, slotName, targetBlock.
+    STORAGE_SLOT_NOT_MAP = 13;
+
+    // Metadata keys: entryCount, limit.
+    ACCOUNT_TOO_LARGE = 14;
+    NETWORK_NOTE_NOT_FOUND = 15;
+    GENESIS_REQUIRED = 16;
+    GENESIS_MISMATCH = 17;
+    INVALID_ACCEPT_HEADER = 18;
+    UNSUPPORTED_ACCEPT_MEDIA_TYPE = 19;
+    SUBMISSION_NOT_AUTHORIZED = 20;
+
+    // Metadata keys: referenceBlock.
+    REFERENCE_BLOCK_NOT_FOUND = 21;
+
+    // Metadata keys: referenceBlock.
+    REFERENCE_COMMITMENT_MISMATCH = 22;
+    TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE = 23;
+
+    // Metadata keys: expirationBlock, expirationLimit.
+    TRANSACTION_EXPIRED = 24;
+    TRANSACTION_STATE_CONFLICT = 25;
+    TRANSACTION_AUTHENTICATION_FAILED = 26;
+    MEMPOOL_CAPACITY_EXCEEDED = 27;
+    MISSING_FEE = 28;
+    INVALID_FEE_ASSET = 29;
+    INFLIGHT_FEE_NOTE = 30;
+    INVALID_SEALED_INPUTS = 31;
+    INVALID_PROOF = 32;
+
+    // Metadata keys: startBlock, chainTip, maxStartBlock.
+    SUBSCRIPTION_START_TOO_FAR_AHEAD = 33;
+    SUBSCRIBER_TOO_SLOW = 34;
+    STREAM_SEND_TIMEOUT = 35;
+    SERVER_SHUTTING_DOWN = 36;
+    STREAM_ABORTED = 37;
+    BACKEND_UNAVAILABLE = 38;
+    INTERNAL_ERROR = 39;
+    UPSTREAM_REQUEST_REJECTED = 40;
+}
+
 service NodeService {
     rpc GetAccountVaultWitnesses(GetAccountVaultWitnessesRequest) returns (GetAccountVaultWitnessesResponse) {}
     rpc GetAccountStorageWitnesses(GetAccountStorageWitnessesRequest) returns (GetAccountStorageWitnessesResponse) {}

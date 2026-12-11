@@ -16,6 +16,9 @@ status. Unpack the `google.rpc.ErrorInfo` in `details` and branch on `(domain, r
 `miden.node.v2.NodeService`. Use the metadata map for request-specific values. Numeric values in the map are decimal
 strings. A `google.rpc.BadRequest` detail can identify an invalid field.
 
+The v2 schema defines an `ErrorReason` enum for generated clients. Match the reason using the enum value's protobuf
+name.
+
 Use the gRPC code and message when your transport or client library supplies a plain status, or when you receive an
 unrecognized domain or reason. Infrastructure errors, including connection failures and deadlines, can arrive without an
 `ErrorInfo`. Clients can display the message for diagnosis and should use structured values for program logic.

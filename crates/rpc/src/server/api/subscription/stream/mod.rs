@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::DatabaseError;
 use miden_node_tracing::error;
 use miden_protocol::block::BlockNumber;
@@ -127,7 +128,7 @@ impl SubscriptionStream {
                 ),
                 Version::V2 => v2_error::status(
                     tonic::Code::OutOfRange,
-                    "SUBSCRIPTION_START_TOO_FAR_AHEAD",
+                    ErrorReason::SubscriptionStartTooFarAhead,
                     "Choose a subscription start closer to the chain tip.",
                     [
                         ("startBlock", from.to_string()),
@@ -269,20 +270,20 @@ impl StreamError {
             let (code, reason, message) = match self {
                 Self::ServerShutdown => (
                     Code::Unavailable,
-                    "SERVER_SHUTTING_DOWN",
+                    ErrorReason::ServerShuttingDown,
                     "The server is shutting down. Reconnect to resume the subscription.",
                 ),
                 Self::ConnectionClosed => {
-                    (Code::Aborted, "STREAM_ABORTED", "The client closed the stream.")
+                    (Code::Aborted, ErrorReason::StreamAborted, "The client closed the stream.")
                 },
                 Self::SlowSubscriber => (
                     Code::ResourceExhausted,
-                    "SUBSCRIBER_TOO_SLOW",
+                    ErrorReason::SubscriberTooSlow,
                     "The subscriber fell behind. Reconnect from the first missing block.",
                 ),
                 Self::Internal => (
                     Code::Internal,
-                    "INTERNAL_ERROR",
+                    ErrorReason::InternalError,
                     "The node could not continue the subscription.",
                 ),
             };
