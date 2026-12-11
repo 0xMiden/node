@@ -21,11 +21,16 @@ pub use count_validated_transactions::count_validated_transactions;
 mod delete_block;
 pub use delete_block::delete_block;
 
+#[cfg(test)]
 mod find_unvalidated_transactions;
+#[cfg(test)]
 pub use find_unvalidated_transactions::find_unvalidated_transactions;
 
 mod insert_block;
 pub use insert_block::insert_block;
+
+mod insert_block_notes;
+pub use insert_block_notes::insert_block_notes;
 
 mod insert_validated_private_transaction;
 pub use insert_validated_private_transaction::insert_validated_private_transaction;
@@ -41,8 +46,14 @@ pub use list_validated_transactions::{
     list_validated_transactions,
 };
 
+mod load_block_commitments;
+pub use load_block_commitments::load_block_commitments;
+
 mod load_block_header;
 pub use load_block_header::load_block_header;
+
+mod load_note_creation_blocks;
+pub use load_note_creation_blocks::load_note_creation_blocks;
 
 mod load_private_record;
 pub use load_private_record::load_private_record;
@@ -52,6 +63,12 @@ pub use load_private_records_by_key_epoch::load_private_records_by_key_epoch;
 
 mod load_private_records_by_setup_context;
 pub use load_private_records_by_setup_context::load_private_records_by_setup_context;
+
+mod load_recent_block_headers;
+pub use load_recent_block_headers::load_recent_block_headers;
+
+mod load_validated_transactions;
+pub use load_validated_transactions::load_validated_transactions;
 
 mod transaction_exists;
 pub use transaction_exists::transaction_exists;

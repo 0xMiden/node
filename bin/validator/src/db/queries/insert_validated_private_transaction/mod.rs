@@ -1,12 +1,14 @@
 //! Records a transaction that this validator has re-executed and validated, together with its
-//! encrypted private record.
+//! encrypted private record and optional block-validation metadata.
 
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::WriteTx;
 
 use crate::StoredPrivateRecord;
+use crate::db::ValidatedTransactionMetadata;
 
-const SQL: &str = include_str!("insert_validated_private_transaction.sql");
+const SQL_WITHOUT_METADATA: &str = include_str!("insert_validated_private_transaction.sql");
+const SQL_WITH_METADATA: &str = include_str!("insert_validated_transaction_with_metadata.sql");
 
 /// Inserts a validated transaction and its encrypted private record.
 ///
@@ -14,6 +16,7 @@ const SQL: &str = include_str!("insert_validated_private_transaction.sql");
 pub fn insert_validated_private_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
+    metadata: Option<ValidatedTransactionMetadata>,
 ) -> Result<usize, DatabaseError> {
     let context = record.context();
     let transaction_id = context.transaction_id();
@@ -26,18 +29,38 @@ pub fn insert_validated_private_transaction(
     let encrypted_record = record.encrypted_record().to_vec();
     let encrypted_record_key = record.encrypted_record_key().to_vec();
 
-    tx.execute(
-        SQL,
-        &[
-            &transaction_id,
-            &validator_id,
-            &chain_id,
-            &key_epoch,
-            &setup_context_id,
-            &format_version,
-            &nonce,
-            &encrypted_record,
-            &encrypted_record_key,
-        ],
-    )
+    match metadata {
+        Some(meta) => tx.execute(
+            SQL_WITH_METADATA,
+            &[
+                &transaction_id,
+                &validator_id,
+                &chain_id,
+                &key_epoch,
+                &setup_context_id,
+                &format_version,
+                &nonce,
+                &encrypted_record,
+                &encrypted_record_key,
+                &meta.account_id,
+                &meta.ref_block_num,
+                &meta.ref_block_commitment,
+                &meta.expiration_block_num,
+            ],
+        ),
+        None => tx.execute(
+            SQL_WITHOUT_METADATA,
+            &[
+                &transaction_id,
+                &validator_id,
+                &chain_id,
+                &key_epoch,
+                &setup_context_id,
+                &format_version,
+                &nonce,
+                &encrypted_record,
+                &encrypted_record_key,
+            ],
+        ),
+    }
 }
