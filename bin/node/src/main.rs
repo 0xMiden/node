@@ -45,6 +45,7 @@ fn parse_cli() -> Cli {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    miden_node_utils::install_tls_provider()?;
     let cli = parse_cli();
 
     // Configure tracing with optional OpenTelemetry exporting support.
