@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use miden_node_code_registry::CodeRegistry;
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{BlockNumber, Blockchain};
 use miden_protocol::crypto::merkle::smt::LargeSmt;
@@ -171,6 +172,7 @@ pub(crate) struct StateSnapshot {
     pub(crate) blockchain: Blockchain,
     pub(crate) account_tree: AccountTreeWithHistory<TreeStorageReader>,
     pub(crate) forest: AccountStateForest<AccountStateForestBackendReader>,
+    pub(crate) code_registry: Arc<CodeRegistry>,
 }
 
 impl StateSnapshot {
@@ -181,6 +183,7 @@ impl StateSnapshot {
         account_tree: AccountTreeWithHistory<TreeStorageReader>,
         forest: AccountStateForest<AccountStateForestBackendReader>,
         validator_quorum: u16,
+        code_registry: Arc<CodeRegistry>,
     ) -> Self {
         Self {
             validator_quorum,
@@ -188,6 +191,7 @@ impl StateSnapshot {
             blockchain,
             account_tree,
             forest,
+            code_registry,
         }
     }
 

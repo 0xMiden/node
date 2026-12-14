@@ -73,6 +73,7 @@ fn applying_a_patch_preserves_the_previous_registry_snapshot() {
     let previous = Arc::clone(&registry);
     let (procedure, patch) = procedure("push.1 drop");
     let tree = CodeTree::with_entries([procedure]).unwrap();
+    let validated = registry.validate_patch(&patch, tree.root()).unwrap();
 
     let witness = previous
         .witnesses_at(BlockNumber::GENESIS, old_root, &[procedure])
@@ -81,7 +82,7 @@ fn applying_a_patch_preserves_the_previous_registry_snapshot() {
         .unwrap();
     witness.proof().verify_unset(&procedure.as_word(), &old_root.as_word()).unwrap();
 
-    registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
+    validated.apply(BlockNumber::ONE).unwrap();
     assert!(previous.resolve(&procedure).is_none());
     assert!(matches!(
         previous.witnesses_at(BlockNumber::GENESIS, tree.root(), &[procedure]),
@@ -122,7 +123,14 @@ fn failed_update_preserves_registered_code() {
             .find_procedure_root(dependency.as_word())
             .is_some()
     );
-    registry.apply_patch(2_u32.into(), &second, combined_root).unwrap();
+    assert_eq!(registry.validate_patch(&second, combined_root).unwrap().root(), combined_root);
+    assert_eq!(registry.root(), first_root);
+    assert!(registry.resolve(&caller).is_none());
+    registry
+        .validate_patch(&second, combined_root)
+        .unwrap()
+        .apply(2_u32.into())
+        .unwrap();
     assert_eq!(registry.root(), combined_root);
     assert!(registry.resolve(&caller).is_some());
 }
@@ -192,8 +200,8 @@ fn zero_retention_serves_only_the_current_root() {
     );
 }
 
-#[tokio::test]
-async fn checkpoint_restores_a_forest_with_repeated_procedure_digests() {
+#[test]
+fn checkpoint_restores_a_forest_with_repeated_procedure_digests() {
     let mut builder = DenseMastForestBuilder::new();
     for error_code in [Felt::ONE, Felt::from_u32(2)] {
         let root = builder
@@ -208,24 +216,23 @@ async fn checkpoint_restores_a_forest_with_repeated_procedure_digests() {
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("code-registry.checkpoint");
-    let (writer, task) = crate::CheckpointWriter::spawn(path.clone());
-    writer
-        .publish(crate::RegistryCheckpoint { forest: Arc::clone(&forest) })
-        .unwrap();
-    drop(writer);
-    task.await.unwrap().unwrap();
+    crate::RegistryCheckpoint {
+        forest: Arc::clone(&forest),
+        history: Arc::new(crate::history::History::new(0)),
+    }
+    .save(&path)
+    .unwrap();
 
-    let restored = CodeRegistry::from_checkpoint(&path, 0).unwrap().unwrap();
+    let restored = CodeRegistry::from_checkpoint(&path, 0).unwrap();
     assert_eq!(restored.root(), CodeTree::with_entries([procedure]).unwrap().root());
     assert_eq!(restored.resolve(&procedure).unwrap(), forest);
 }
 
-#[tokio::test]
-async fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root() {
+#[test]
+fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root() {
     let dir = tempfile::tempdir().unwrap();
     let checkpoint_file = dir.path().join("code-registry.checkpoint");
     let mut registry = Arc::new(CodeRegistry::default());
-    let (writer, task) = crate::CheckpointWriter::spawn(checkpoint_file.clone());
     let (first, patch) = procedure("push.1 drop");
     let (second, addition) = procedure(&format!("call.{first}"));
     let (third, later) = procedure("push.3 drop");
@@ -234,77 +241,109 @@ async fn checkpoint_restores_executable_code_and_resumes_from_the_committed_root
     let tip = CodeTree::with_entries([first, second, third]).unwrap().root();
 
     registry.apply_patch(BlockNumber::ONE, &patch, first_root).unwrap();
-    let older = registry.checkpoint();
     registry.apply_patch(2_u32.into(), &addition, saved.root()).unwrap();
-    let latest = registry.checkpoint();
-    assert!(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap().is_none());
+    registry.checkpoint().save(&checkpoint_file).unwrap();
 
-    writer.publish(older).unwrap();
-    tokio::task::yield_now().await;
-    writer.publish(latest).unwrap();
-    drop(writer);
-    task.await.unwrap().unwrap();
-
-    let mut restored =
-        Arc::new(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap().unwrap());
+    let mut restored = Arc::new(CodeRegistry::from_checkpoint(&checkpoint_file, 50).unwrap());
     assert_eq!(restored.root(), saved.root());
     assert_eq!(restored.resolve(&second), registry.resolve(&second));
     assert_eq!(
         restored.witnesses_at(2_u32.into(), saved.root(), &[first]).unwrap(),
         [saved.open(&first)]
     );
-    assert!(matches!(
-        restored.witnesses_at(2_u32.into(), first_root, &[first]),
-        Err(CodeRegistryError::UnknownRoot(_))
-    ));
-    let (writer, task) = crate::CheckpointWriter::spawn(checkpoint_file.clone());
+    let first_tree = CodeTree::with_entries([first]).unwrap();
+    assert_eq!(
+        restored.witnesses_at(2_u32.into(), first_root, &[first, second]).unwrap(),
+        [first_tree.open(&first), first_tree.open(&second)]
+    );
     restored.apply_patch(3_u32.into(), &later, tip).unwrap();
     assert_eq!(
         restored.witnesses_at(3_u32.into(), saved.root(), &[third]).unwrap(),
         [saved.open(&third)]
     );
-    writer.publish(restored.checkpoint()).unwrap();
-    drop(writer);
-    task.await.unwrap().unwrap();
-    assert_eq!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).unwrap().unwrap().root(), tip);
+    assert_eq!(
+        restored.witnesses_at(3_u32.into(), first_root, &[third, second]).unwrap(),
+        [first_tree.open(&third), first_tree.open(&second)]
+    );
+    restored.checkpoint().save(&checkpoint_file).unwrap();
+    assert_eq!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).unwrap().root(), tip);
 }
 
-#[tokio::test]
-async fn checkpoint_writer_waits_for_publication() {
+#[tokio::test(start_paused = true)]
+async fn checkpoint_task_stops_without_flushing_pending_changes() {
+    use tokio::sync::{oneshot, watch};
+
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("code-registry.checkpoint");
-    let (writer, task) = crate::CheckpointWriter::spawn(file.clone());
-    drop(writer);
-    task.await.unwrap().unwrap();
-    assert!(CodeRegistry::from_checkpoint(&file, 0).unwrap().is_none());
-}
-
-#[tokio::test]
-async fn checkpoint_io_errors_reach_the_caller() {
-    let dir = tempfile::tempdir().unwrap();
-    let checkpoint_file = dir.path().join("code-registry.checkpoint");
-    fs_err::write(&checkpoint_file, b"truncated").unwrap();
-    assert!(CodeRegistry::from_checkpoint(&checkpoint_file, 0).is_err());
-
     let mut registry = Arc::new(CodeRegistry::default());
-    let (writer, task) = crate::CheckpointWriter::spawn(dir.path().join("missing/registry"));
+    let initial_root = registry.root();
+    registry.checkpoint().save(&file).unwrap();
+    let (update, latest) = watch::channel(Arc::clone(&registry));
+    let (stop, shutdown) = oneshot::channel();
+    let task = crate::spawn_checkpoint_task(
+        file.clone(),
+        move || Arc::clone(&latest.borrow()),
+        async move { shutdown.await.unwrap() },
+    );
     let (procedure, patch) = procedure("push.1 drop");
     let tip = CodeTree::with_entries([procedure]).unwrap().root();
     registry.apply_patch(BlockNumber::ONE, &patch, tip).unwrap();
-    let checkpoint = registry.checkpoint();
-    writer.publish(checkpoint.clone()).unwrap();
-    assert_eq!(task.await.unwrap().unwrap_err().kind(), std::io::ErrorKind::NotFound);
-    assert_eq!(writer.publish(checkpoint).unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    update.send_replace(registry);
+    stop.send(()).unwrap();
+    task.await.unwrap();
+    assert_eq!(CodeRegistry::from_checkpoint(&file, 0).unwrap().root(), initial_root);
 }
 
-#[tokio::test]
-async fn checkpoint_rejects_a_corrupt_checksum() {
+#[tokio::test(start_paused = true)]
+async fn checkpoint_task_retries_failed_saves_and_skips_unchanged_roots() {
+    use tokio::sync::{mpsc, oneshot, watch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("destination");
+    let file = destination.join("code-registry.checkpoint");
+    let mut registry = Arc::new(CodeRegistry::default());
+    let (update, latest) = watch::channel(Arc::clone(&registry));
+    let (report_root, mut samples) = mpsc::unbounded_channel();
+    let (stop, shutdown) = oneshot::channel();
+    let task = crate::spawn_checkpoint_task(
+        file.clone(),
+        move || {
+            let registry = Arc::clone(&latest.borrow());
+            report_root.send(registry.root()).unwrap();
+            registry
+        },
+        async move { shutdown.await.unwrap() },
+    );
+    assert_eq!(samples.recv().await.unwrap(), registry.root());
+    assert_eq!(samples.recv().await.unwrap(), registry.root());
+    assert!(!file.exists());
+
+    let (procedure, patch) = procedure("push.1 drop");
+    let tip = CodeTree::with_entries([procedure]).unwrap().root();
+    registry.apply_patch(BlockNumber::ONE, &patch, tip).unwrap();
+    update.send_replace(registry);
+    // A later sample means the previous attempt finished. The directory is still missing.
+    assert_eq!(samples.recv().await.unwrap(), tip);
+    assert_eq!(samples.recv().await.unwrap(), tip);
+    assert!(!file.exists());
+    fs_err::create_dir(&destination).unwrap();
+    assert_eq!(samples.recv().await.unwrap(), tip);
+    assert_eq!(samples.recv().await.unwrap(), tip);
+    assert_eq!(CodeRegistry::from_checkpoint(&file, 0).unwrap().root(), tip);
+
+    fs_err::remove_file(&file).unwrap();
+    assert_eq!(samples.recv().await.unwrap(), tip);
+    assert_eq!(samples.recv().await.unwrap(), tip);
+    assert!(!file.exists());
+    stop.send(()).unwrap();
+    task.await.unwrap();
+}
+
+#[test]
+fn checkpoint_rejects_a_corrupt_checksum() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("code-registry.checkpoint");
-    let (writer, task) = crate::CheckpointWriter::spawn(path.clone());
-    writer.publish(CodeRegistry::default().checkpoint()).unwrap();
-    drop(writer);
-    task.await.unwrap().unwrap();
+    CodeRegistry::default().checkpoint().save(&path).unwrap();
 
     let mut bytes = fs_err::read(&path).unwrap();
     *bytes.last_mut().unwrap() ^= 1;

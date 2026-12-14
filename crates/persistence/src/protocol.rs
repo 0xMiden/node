@@ -4,6 +4,7 @@ use miden_objects::proto;
 use miden_protobuf::{DecodeMessage, DecodeMessageExt};
 use miden_protocol::MastForest;
 use miden_protocol::account::{AccountCode, AccountProcedureRoot};
+use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 
 use crate::{PersistenceError, ProtobufValue, generated};
@@ -142,5 +143,18 @@ impl ProtobufValue for AccountCode {
             .map(|root| root.decode_fields().map(AccountProcedureRoot::from_raw))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(AccountCode::from_parts(mast, roots)?)
+    }
+}
+
+impl ProtobufValue for CodePatch {
+    type Message = generated::MastForest;
+
+    fn to_proto(&self) -> Self::Message {
+        generated::MastForest { encoded: self.mast().to_bytes() }
+    }
+
+    fn from_proto(message: Self::Message) -> Result<Self, PersistenceError> {
+        let mast = MastForest::read_from_bytes(&message.encoded)?;
+        Ok(CodePatch::new(Arc::new(mast))?)
     }
 }

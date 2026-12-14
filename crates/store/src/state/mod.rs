@@ -14,11 +14,14 @@ mod snapshots;
 mod tip;
 mod writer;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use lifecycle::LoadedState;
+use miden_node_code_registry::CodeRegistryError;
+use miden_protocol::MastForest;
 use miden_protocol::block::BlockNumber;
+use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
+use miden_protocol::code::ProcedureRoot;
 pub use replica::{BlockCache, BlockNotification, ProofCache, ProofNotification};
 pub(crate) use snapshot::StateSnapshot;
 pub(crate) use snapshots::RecentSnapshots;
@@ -26,6 +29,7 @@ use tokio::sync::watch;
 pub use writer::{BlockWriter, ProofWriter, WriterTask};
 
 use crate::blocks::BlockStore;
+use crate::data_directory::DataDirectory;
 use crate::db::Db;
 use crate::proven_tip::ProvenTipWriter;
 
@@ -41,7 +45,7 @@ use crate::proven_tip::ProvenTipWriter;
 /// exposes chain-tip queries, subscriptions, and block-store access.
 pub struct State {
     /// Root directory containing the store's on-disk data.
-    data_directory: PathBuf,
+    data_directory: DataDirectory,
 
     /// The database which stores block headers, nullifiers, notes, and the latest states of
     /// accounts.
@@ -73,6 +77,23 @@ pub struct State {
 }
 
 impl State {
+    /// Returns presence or absence proofs for the requested procedures at a committed root.
+    pub fn code_witnesses(
+        &self,
+        root: CodeTreeRoot,
+        procedures: &[ProcedureRoot],
+    ) -> Result<Vec<CodeWitness>, CodeRegistryError> {
+        let snapshot = self.snapshots.latest();
+        snapshot
+            .code_registry
+            .witnesses_at(snapshot.latest_block_num(), root, procedures)
+    }
+
+    /// Resolves a registered procedure for execution.
+    pub fn resolve_code(&self, procedure: &ProcedureRoot) -> Option<Arc<MastForest>> {
+        self.snapshots.latest().code_registry.resolve(procedure)
+    }
+
     /// Runs caller-owned read logic against matching database and tree snapshots.
     ///
     /// The closure runs on a blocking worker and releases its read resources before this method
