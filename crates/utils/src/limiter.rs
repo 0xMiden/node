@@ -88,6 +88,13 @@ impl QueryParamLimiter for QueryParamNoteIdLimit {
     const LIMIT: usize = 100;
 }
 
+/// Bounds the number of procedure inclusion or exclusion proofs per `GetCodeWitnesses` request.
+pub struct QueryParamProcedureRootLimit;
+impl QueryParamLimiter for QueryParamProcedureRootLimit {
+    const PARAM_NAME: &str = "procedure_root";
+    const LIMIT: usize = 512;
+}
+
 /// Used for internal queries retrieving note inclusion proofs by commitment.
 ///
 /// Capped at 1000 commitments to keep internal proof lookups bounded and responses under the 4 MB

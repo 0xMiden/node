@@ -23,6 +23,7 @@ use crate::batch_builder::{BatchBuilder, BatchProver};
 use crate::block_builder::BlockBuilder;
 use crate::block_prover::BlockProver;
 use crate::domain::batch::BatchParameters;
+use crate::domain::transaction::ensure_transaction_code_patch_size;
 use crate::errors::{MempoolSubmissionError, StateConflict};
 use crate::mempool::{BatchBudget, BlockBudget, Mempool, MempoolConfig, SharedMempool};
 use crate::store::get_tx_inputs;
@@ -378,6 +379,7 @@ impl BlockProducerApi {
         &self,
         tx: TransactionCandidate,
     ) -> Result<BlockNumber, MempoolSubmissionError> {
+        ensure_transaction_code_patch_size(tx.raw_proven_transaction())?;
         let shared_mempool = self.mempool.lock().await;
         // We need the let binding here to avoid E0597 `shared_mempool` does not live long enough
         let result = shared_mempool
@@ -431,6 +433,7 @@ impl BlockProducerApi {
         };
         let mut txs = Vec::with_capacity(batch.transactions().len());
         for (tx, inputs) in batch.transactions().iter().zip(inputs) {
+            ensure_transaction_code_patch_size(tx)?;
             // SAFETY: We assume that the rpc component has verified the transaction proofs, as well
             // as the batch integrity itself.
             let tx = TransactionCandidate::new_unchecked(Arc::clone(tx), inputs)

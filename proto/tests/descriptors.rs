@@ -163,6 +163,7 @@ fn node_service_versions_expose_their_sync_contracts() {
                 ("GetNetworkNoteStatus", false),
                 ("GetBlockByNumber", false),
                 ("GetBlockHeaderByNumber", false),
+                ("GetCodeWitnesses", false),
                 ("GetNotesById", false),
                 ("GetNoteScriptByRoot", false),
                 ("GetTransactionEncryptionKey", false),
@@ -188,7 +189,7 @@ fn node_service_versions_expose_their_sync_contracts() {
     }
     for (name, streaming) in &v2 {
         match name.as_str() {
-            "GetTransactionsById" => {
+            "GetCodeWitnesses" | "GetTransactionsById" => {
                 assert!(!v1.iter().any(|(v, _)| v == name));
             },
             name if name.starts_with("Sync") => assert!(v1.contains(&(name.to_owned(), false))),
