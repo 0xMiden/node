@@ -4,10 +4,10 @@
 use std::time::Duration;
 
 use miden_node_proto::clients::ValidatorClient;
-use miden_node_tracing::instrument;
+use miden_node_tracing::Span;
 use url::Url;
 
-use crate::service::{Service, build_tls_client};
+use crate::service::{Service, build_tls_client, check_span, endpoint};
 use crate::status::{ServiceDetails, ServiceStatus, ValidatorStatusDetails};
 
 pub struct ValidatorService {
@@ -50,7 +50,10 @@ impl Service for ValidatorService {
         )
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         match self
             .client

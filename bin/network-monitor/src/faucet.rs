@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use hex;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{debug, info, instrument, trace, warn};
+use miden_node_tracing::{Span, debug, info, instrument, trace, warn};
 use miden_node_utils::http::Client;
 use miden_protocol::note::NoteId;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -18,7 +18,7 @@ use url::Url;
 use crate::deploy::wallet::create_wallet_account;
 use crate::funding::FaucetClient;
 use crate::http_client::{decode_json, read_body};
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{ServiceDetails, ServiceStatus};
 
 // CONSTANTS
@@ -140,6 +140,10 @@ impl Service for FaucetService {
                 faucet_metadata: None,
             }),
         )
+    }
+
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(self.faucet.url()))
     }
 
     async fn check(&mut self) -> ServiceStatus {
