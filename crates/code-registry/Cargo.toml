@@ -16,9 +16,16 @@ workspace = true
 doctest = false
 
 [dependencies]
-miden-core     = { workspace = true }
-miden-protocol = { workspace = true }
-thiserror      = { workspace = true }
+crc32c                 = { workspace = true }
+fs-err                 = { workspace = true }
+miden-core             = { workspace = true }
+miden-node-persistence = { workspace = true }
+miden-node-tracing     = { workspace = true }
+miden-protocol         = { workspace = true }
+tempfile               = { workspace = true }
+thiserror              = { workspace = true }
+tokio                  = { features = ["rt", "sync"], workspace = true }
 
 [dev-dependencies]
 miden-protocol = { features = ["testing"], workspace = true }
+tokio          = { features = ["macros"], workspace = true }

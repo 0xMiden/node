@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use miden_core::mast::MastForestError;
@@ -7,6 +10,7 @@ use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot, CodeWi
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::errors::CodeTreeError;
 
+use crate::RegistryCheckpoint;
 use crate::history::History;
 
 /// A snapshot of the executable forest, code tree, and witness history.
@@ -39,9 +43,34 @@ impl CodeRegistry {
         }
     }
 
+    /// Reads a trusted local forest and rebuilds its code tree. Returns `None` for a missing file.
+    ///
+    /// The caller can use [`Self::root`] to find where to resume replay in its committed blocks.
+    pub fn from_checkpoint(path: &Path, history_depth: u32) -> io::Result<Option<Self>> {
+        let Some(forest) = RegistryCheckpoint::read_forest(path)? else {
+            return Ok(None);
+        };
+        // Distinct forest roots can share a digest when assertion error codes differ.
+        // FIXME: Remove this deduplication once the pinned VM includes the fix for
+        // https://github.com/0xMiden/miden-vm/issues/4271.
+        let roots: BTreeSet<_> = forest.procedure_digests().map(ProcedureRoot::from_raw).collect();
+        let tree = CodeTree::with_entries(roots)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Ok(Some(Self {
+            tree,
+            forest: Arc::new(forest),
+            history: History::new(history_depth),
+        }))
+    }
+
     /// Returns the commitment to the registered procedure roots.
     pub fn root(&self) -> CodeTreeRoot {
         self.tree.root()
+    }
+
+    /// Returns a checkpoint that shares the current executable forest.
+    pub fn checkpoint(&self) -> RegistryCheckpoint {
+        RegistryCheckpoint { forest: Arc::clone(&self.forest) }
     }
 
     /// Returns the shared executable forest for a registered procedure.
