@@ -28,6 +28,9 @@ pub use account_last_tx::account_last_tx;
 mod available_notes;
 pub use available_notes::{AvailableNotes, available_notes};
 
+mod block_code_patches;
+pub(crate) use block_code_patches::insert_block_code_patch;
+
 mod discard_notes;
 pub use discard_notes::discard_notes;
 

@@ -288,6 +288,7 @@ end";
             mock_block_header(0_u32.into()),
             mmr,
             miden_protocol::protocol_config::ProtocolConfig::mock(),
+            Arc::default(),
         )
     }
 

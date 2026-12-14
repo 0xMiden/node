@@ -271,7 +271,7 @@ impl NetworkTransactionContext {
     }
 
     /// Creates the execution context shared by the account load and the execution of one attempt.
-    fn ntx_context(&self) -> execute::NtxContext {
+    pub(crate) fn ntx_context(&self) -> execute::NtxContext {
         execute::NtxContext::new(
             self.clients.prover.clone(),
             self.clients.rpc.clone(),
