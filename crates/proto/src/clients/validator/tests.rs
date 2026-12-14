@@ -55,7 +55,11 @@ async fn validator_retries_stop_at_the_overall_deadline() {
 
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        client.submit_transaction(&transaction(), &SealedTransactionInputs::default()),
+        client.submit_transaction(
+            &transaction(),
+            &SealedTransactionInputs::default(),
+            Duration::from_millis(500),
+        ),
     )
     .await
     .unwrap()
@@ -133,7 +137,10 @@ async fn signature_retries_stop_at_each_validator_deadline() {
     let responses = tokio::time::timeout(
         Duration::from_secs(2),
         futures::future::join_all(clients.iter().map(async |client| {
-            (client.endpoint(), client.request_block_signature(&request).await)
+            (
+                client.endpoint(),
+                client.request_block_signature(&request, Duration::from_millis(500)).await,
+            )
         })),
     )
     .await

@@ -159,6 +159,70 @@ reason    = "Internal refactor only."
 }
 
 #[test]
+fn preserves_html_comment_literals_in_changelog_entries() {
+    let body = valid_body(
+        r#"[[entry]]
+scope       = "docs"
+impact      = "fixed"
+description = "Documented `<!-- example -->` and the lone `<!--` opener."
+"#,
+    );
+
+    let pr::ChangelogDocument::Entries(entries) =
+        pr::changelog_document_from_pr_body(&body).unwrap()
+    else {
+        panic!("expected changelog entries");
+    };
+
+    assert_eq!(
+        entries[0].description,
+        "Documented `<!-- example -->` and the lone `<!--` opener."
+    );
+}
+
+#[test]
+fn finds_the_changelog_after_an_indented_code_example() {
+    let body = r#"## Summary
+
+    ~~~
+    ## Changelog
+
+## Changelog
+
+```toml
+changelog = "none"
+reason = "Internal refactor only."
+```
+"#;
+
+    verify_pr_body(body).unwrap();
+}
+
+#[test]
+fn accepts_tilde_fences_and_preserves_indented_fence_markers() {
+    let body = r#"## Changelog
+
+~~~toml
+[[entry]]
+scope       = "docs"
+impact      = "fixed"
+description = '''
+    ~~~
+<!-- example -->
+'''
+~~~
+"#;
+
+    let pr::ChangelogDocument::Entries(entries) =
+        pr::changelog_document_from_pr_body(body).unwrap()
+    else {
+        panic!("expected changelog entries");
+    };
+
+    assert_eq!(entries[0].description, "    ~~~\n<!-- example -->\n");
+}
+
+#[test]
 fn ignores_toml_examples_in_html_comments() {
     let body = r#"## Summary
 
@@ -179,7 +243,10 @@ description = "Fixed the operator migration instructions."
 ```
 "#;
 
-    verify_pr_body(body).unwrap();
+    assert!(matches!(
+        pr::changelog_document_from_pr_body(body).unwrap(),
+        pr::ChangelogDocument::Entries(_)
+    ));
 }
 
 #[test]
@@ -229,6 +296,20 @@ fn rejects_missing_toml_block() {
     let err = verify_pr_body("## Changelog\n\nNo block.\n").unwrap_err();
 
     assert!(err.to_string().contains("missing fenced `toml` block"));
+}
+
+#[test]
+fn rejects_an_unterminated_changelog_fence() {
+    let body = r#"## Changelog
+
+```toml
+changelog = "none"
+reason = "Internal refactor only."
+"#;
+
+    let err = verify_pr_body(body).unwrap_err();
+
+    assert!(err.to_string().contains("unterminated fenced `toml` block"));
 }
 
 #[test]

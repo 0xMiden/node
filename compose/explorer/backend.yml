@@ -1,7 +1,7 @@
 services:
   explorer-backend:
     profiles: [explorer]
-    image: gatewayfm/midenscan-backend:v0.8.5
+    image: gatewayfm/midenscan-backend:v0.8.7
     pull_policy: missing
     environment:
       DB_CONN: postgres://midenscan:midenscan@explorer-database:5432/midenscan?sslmode=disable

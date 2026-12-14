@@ -1,3 +1,4 @@
+exclude = [".config/nextest.toml"]
 
 [formatting]
 align_entries         = true

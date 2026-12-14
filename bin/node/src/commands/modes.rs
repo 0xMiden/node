@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use miden_node_block_producer::{DEFAULT_VALIDATOR_TIMEOUT, Sequencer};
+use miden_node_block_producer::Sequencer;
 use miden_node_proto::clients::{
     Builder,
     NtxBuilderClient,
@@ -26,7 +26,6 @@ use miden_node_rpc::{
 use miden_node_store::allowlist::AccountAllowlist;
 use miden_node_store::{BlockWriter, DataDirectory, ProofWriter, State, WriterTask};
 use miden_node_tracing::{info, warn};
-use miden_node_utils::clap::HumanDuration;
 use miden_node_utils::formatting::format_endpoint;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::tasks::Tasks;
@@ -38,6 +37,7 @@ use super::fee_collector::FeeCollectorAccountOptions;
 use super::rpc::SyncOptions;
 use super::runtime::{RuntimeConfig, RuntimeOptions};
 use super::store::StoreOptions;
+use super::validator::{ValidatorSubmissionTimeoutOptions, ValidatorTimeoutOptions};
 use crate::admin::AdminServer;
 
 // RUNTIME MODES
@@ -83,7 +83,7 @@ impl SequencerCommand {
         let runtime = self.runtime.runtime_config(&self.store);
         let max_decoding_message_size =
             runtime.grpc_options.message_size.max_decoding_message_size.get();
-        self.block_producer.validate()?;
+        self.validate()?;
         let fee_collector_account = self.fee_collector.read(&runtime.data_directory)?;
         let network_tx_auth = self.runtime.rpc.network_tx_auth()?;
         let (validator_clients, validator_monitors) = self
@@ -106,7 +106,7 @@ impl SequencerCommand {
             block_writer,
             proof_writer,
             validator_urls: self.external_services.validator_urls.clone(),
-            validator_timeout: self.external_services.validator_timeout.into(),
+            validator_timeouts: self.external_services.validator_timeouts.timeouts(),
             max_decoding_message_size,
             block_prover_url: self.block_producer.block_prover.url,
             batch_prover_url: self.block_producer.batch_prover.url,
@@ -207,6 +207,12 @@ impl SequencerCommand {
         AccountAllowlist::load(allowlist_path).context("failed to load account allowlist database")
     }
 
+    /// Checks the block production options and the validator deadlines.
+    fn validate(&self) -> anyhow::Result<()> {
+        self.block_producer.validate()?;
+        self.external_services.validator_timeouts.validate()
+    }
+
     fn log_starting(&self) {
         info!(
             "Starting node",
@@ -251,17 +257,8 @@ pub struct SequencerExternalServiceOptions {
     )]
     pub validator_urls: Vec<Url>,
 
-    /// Total timeout for a validator operation, including retries.
-    ///
-    /// Individual attempts are limited to 500 ms. Block signing waits for every validator to
-    /// respond or reach the overall deadline.
-    #[arg(
-        long = "validator.timeout",
-        env = "MIDEN_NODE_VALIDATOR_TIMEOUT",
-        default_value_t = DEFAULT_VALIDATOR_TIMEOUT.into(),
-        value_name = "DURATION"
-    )]
-    pub validator_timeout: HumanDuration,
+    #[command(flatten)]
+    pub validator_timeouts: ValidatorTimeoutOptions,
 
     /// The network transaction builder service gRPC URL.
     #[arg(long = "ntx-builder.url", env = "MIDEN_NODE_NTX_BUILDER_URL", value_name = "URL")]
@@ -299,6 +296,7 @@ impl SequencerExternalServiceOptions {
         &self,
         max_decoding_message_size: usize,
     ) -> anyhow::Result<(ValidatorClients, Vec<Builder<WantsConnection>>)> {
+        let timeouts = self.validator_timeouts.timeouts();
         let builders = self
             .validator_urls
             .iter()
@@ -306,7 +304,7 @@ impl SequencerExternalServiceOptions {
                 Ok(Builder::new(url.clone())
                     .max_decoding_message_size(max_decoding_message_size)
                     .with_tls()?
-                    .with_timeout(self.validator_timeout.into())
+                    .with_timeout(timeouts.total)
                     .without_metadata_version()
                     .without_metadata_genesis()
                     .with_otel_context_injection())
@@ -314,7 +312,7 @@ impl SequencerExternalServiceOptions {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let clients =
             builders.iter().cloned().map(Builder::connect_lazy::<ValidatorClient>).collect();
-        let clients = ValidatorClients::new(clients)?;
+        let clients = ValidatorClients::new(clients, timeouts.transaction_request)?;
         Ok((clients, builders))
     }
 
@@ -360,6 +358,9 @@ pub struct FullNodeCommand {
         requires = "sequencer_url"
     )]
     pub validator_urls: Vec<Url>,
+
+    #[command(flatten)]
+    pub validator_timeouts: ValidatorSubmissionTimeoutOptions,
 
     /// The sequencer's internal service gRPC URL.
     #[arg(
@@ -442,6 +443,7 @@ impl FullNodeCommand {
                 sequencer_monitor: None,
             });
         };
+        self.validator_timeouts.validate()?;
         let sequencer_builder = Builder::new(sequencer_url.clone())
             .max_decoding_message_size(max_decoding_message_size)
             .with_tls()
@@ -459,7 +461,7 @@ impl FullNodeCommand {
                     .max_decoding_message_size(max_decoding_message_size)
                     .with_tls()
                     .expect("TLS is enabled")
-                    .with_timeout(Duration::from_secs(5))
+                    .with_timeout(self.validator_timeouts.timeout.into())
                     .without_metadata_version()
                     .without_metadata_genesis()
                     .with_otel_context_injection()
@@ -470,7 +472,11 @@ impl FullNodeCommand {
             .cloned()
             .map(Builder::connect_lazy::<ValidatorClient>)
             .collect();
-        let pre_auth = PreAuthSubmission::new(validators, sequencer)?;
+        let pre_auth = PreAuthSubmission::new(
+            validators,
+            self.validator_timeouts.transaction_request_timeout.into(),
+            sequencer,
+        )?;
         Ok(PreAuthComponents {
             submission: Some(pre_auth),
             validator_monitors: validator_builders,

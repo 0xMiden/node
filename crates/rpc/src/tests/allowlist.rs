@@ -167,7 +167,7 @@ async fn registration_requests_funding_once_after_commit(#[case] disabled: bool)
                 BlockProducerApiConfig::default(),
                 guard.0.clone(),
             ),
-            ValidatorClients::new(vec![dummy_client::<ValidatorClient>()]).unwrap(),
+            validator_clients(vec![dummy_client::<ValidatorClient>()]),
             account_admission.with_funding_client(Some(funding)),
         ),
         None,
@@ -366,7 +366,7 @@ async fn is_account_allowed_respects_enforcement() {
             Arc::clone(&store.state),
             RpcBackend::sequencer(
                 block_producer.clone(),
-                ValidatorClients::new(vec![dummy_client::<ValidatorClient>()]).unwrap(),
+                validator_clients(vec![dummy_client::<ValidatorClient>()]),
                 admission,
             ),
             None,
@@ -462,7 +462,7 @@ async fn submission_endpoints_reject_unregistered_creation_without_partial_batch
         Arc::clone(&store.state),
         RpcBackend::sequencer(
             block_producer.clone(),
-            ValidatorClients::new(vec![dummy_client::<ValidatorClient>()]).unwrap(),
+            validator_clients(vec![dummy_client::<ValidatorClient>()]),
             admission.clone(),
         ),
         None,
@@ -600,7 +600,7 @@ async fn is_invitation_code_valid_respects_enforcement() {
             Arc::clone(&store.state),
             RpcBackend::sequencer(
                 block_producer.clone(),
-                ValidatorClients::new(vec![dummy_client::<ValidatorClient>()]).unwrap(),
+                validator_clients(vec![dummy_client::<ValidatorClient>()]),
                 admission,
             ),
             None,

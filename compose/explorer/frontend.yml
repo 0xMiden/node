@@ -1,7 +1,7 @@
 services:
   explorer-frontend:
     profiles: [explorer]
-    image: gatewayfm/midenscan-frontend:v0.8.3
+    image: gatewayfm/midenscan-frontend:v0.8.21
     pull_policy: missing
     environment:
       GRAPHQL_URL: http://explorer.localhost/graphql
