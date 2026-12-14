@@ -8,6 +8,7 @@ mod rpc;
 mod runtime;
 pub(crate) mod section;
 mod store;
+mod validator;
 
 #[cfg(test)]
 mod tests;

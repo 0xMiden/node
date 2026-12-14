@@ -1,7 +1,7 @@
 services:
   explorer-indexer:
     profiles: [explorer]
-    image: gatewayfm/midenscan-indexer:v0.16.0
+    image: gatewayfm/midenscan-indexer:v0.19.0
     pull_policy: missing
     environment:
       POSTGRES_URL: postgres://midenscan:midenscan@explorer-database:5432/midenscan?sslmode=disable

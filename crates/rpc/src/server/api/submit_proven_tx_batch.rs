@@ -3,7 +3,7 @@ use miden_node_block_producer::{
     MAX_TRANSACTION_CODE_PATCH_BYTES,
     ensure_transaction_code_patch_size,
 };
-use miden_node_proto::clients::{SequencerClient, ValidatorClient};
+use miden_node_proto::clients::SequencerClient;
 use miden_node_proto::{
     DecodeExecution,
     DecodeMessageExt,
@@ -19,6 +19,7 @@ use tonic::{Request, Status};
 
 use super::submit_proven_tx::ensure_not_expired;
 use super::{RpcBackend, RpcService, submit_batch_to_validators};
+use crate::server::ValidatorClients;
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcService {
@@ -124,7 +125,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
                 submit_batch_to_validators(
-                    validators.as_slice(),
+                    validators,
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
                     self.state.validator_quorum(),
@@ -140,7 +141,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
                 // Pre-authenticated transactions: validate and authenticate locally, then submit
                 // the authenticated batch to the sequencer's pre-authenticated API.
                 self.submit_authenticated_batch_to_sequencer(
-                    pre_auth.validators().as_slice(),
+                    pre_auth.validators(),
                     pre_auth.sequencer().clone(),
                     submission.batch,
                     submission.proposed_batch,
@@ -174,7 +175,7 @@ impl RpcService {
     /// pre-authenticated API.
     async fn submit_authenticated_batch_to_sequencer(
         &self,
-        validators: &[ValidatorClient],
+        validators: &ValidatorClients,
         mut sequencer: SequencerClient,
         proven_batch: ProvenBatch,
         proposed_batch: ProposedBatch,

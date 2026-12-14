@@ -117,10 +117,10 @@ committed in a single transaction. If migration fails, keep the service stopped,
 
 The service serves a JSON over HTTP API on `--listen`.
 
-| Endpoint              | Purpose                                                                                                                                                                     |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /status`         | Returns the service version, the funding account's ID, its balance, the block the service is synchronized to, the configured maximum amount, and the verification base fee. |
-| `POST /request-funds` | Creates and persists a public pay-to-ID note for an account, returns it, and queues it for the next funding transaction.                                                    |
+| Endpoint              | Purpose                                                                                                                                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /status`         | Returns the service version, the funding account's ID, its balance, the block the service is synchronized to, the configured maximum amount, the verification base fee, the backlog of undelivered requests, and the latest delivery. |
+| `POST /request-funds` | Creates and persists a public pay-to-ID note for an account, returns it, and queues it for the next funding transaction.                                                                                                              |
 
 A funding request names the target account and the amount in base units:
 
@@ -158,11 +158,25 @@ and are subject to `--http.timeout`.
 
 ## Health and errors
 
-The service has no health endpoint. `GET /status` answers while the service still synchronizes, so it reports that the
-process runs and does not track whether the node is reachable. A request that cannot be served fails on its own.
+The service has no health endpoint. `GET /status` answers while the service still synchronizes, so a successful answer
+shows that the process runs and can read its database, not that the node is reachable. A request that cannot be served
+fails on its own.
 
 The reported balance, block, and fee are loaded before HTTP starts and updated whenever the worker completes a wallet
 sync. They remain unchanged while the worker proves a transaction, waits for confirmation, or retries a failed sync.
+
+`GET /status` also reports the requests waiting for delivery and the latest delivery:
+
+```json
+{
+  "backlog": { "requests": 3, "in_flight": 2, "amount": 3000000, "oldest_wait_secs": 42 },
+  "last_delivery": { "committed_in_block": 1234, "age_secs": 15 }
+}
+```
+
+`oldest_wait_secs` is how long the oldest undelivered request has waited, or `null` when nothing is waiting. If it keeps
+growing, funding transactions are not committing. The [network monitor](./monitoring.md) marks its funding service card
+unhealthy when this wait passes its limit.
 
 A failed request answers with a JSON body that holds the reason:
 
@@ -188,7 +202,8 @@ operator action, which is what the status code reports.
 
 ## Keep the account funded
 
-`GET /status` reports the funding account's balance, which is the value to alert on.
+`GET /status` reports the funding account's balance, which is the value to alert on. A backlog that stops shrinking
+while the balance is low means the account needs a refill.
 
 To refill the account, send it a **public** pay-to-ID note that holds the native asset. The service scans for those
 notes and consumes them on its own, so no operator action is needed beyond sending the note. The worker syncs at

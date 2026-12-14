@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use comrak::nodes::NodeValue;
+use comrak::{Arena, Node, Options};
 use serde::Deserialize;
 
 use super::{Impact, Scope};
@@ -9,11 +11,50 @@ pub(super) fn verify_pr_body(source: &str) -> Result<()> {
 }
 
 pub(super) fn changelog_document_from_pr_body(source: &str) -> Result<ChangelogDocument> {
-    let source = strip_html_comments(source);
-    let section = changelog_section(&source)?;
-    let toml_source = changelog_toml_block(&section)?;
+    let arena = Arena::new();
+    let markdown = comrak::parse_document(&arena, source, &Options::default());
+    let mut in_changelog = false;
 
-    parse_document(&toml_source)
+    for node in markdown.children() {
+        match &node.data().value {
+            NodeValue::Heading(heading) if heading.level <= 2 => {
+                if heading.level == 2 && is_changelog_heading(node) {
+                    in_changelog = true;
+                } else if in_changelog {
+                    break;
+                }
+            },
+            NodeValue::CodeBlock(block)
+                if in_changelog
+                    && block.fenced
+                    && block
+                        .info
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|language| language.eq_ignore_ascii_case("toml")) =>
+            {
+                ensure!(block.closed, "unterminated fenced `toml` block in `## Changelog` section");
+                return parse_document(&block.literal);
+            },
+            _ => (),
+        }
+    }
+
+    ensure!(in_changelog, "missing `## Changelog` section");
+    bail!("missing fenced `toml` block in `## Changelog` section");
+}
+
+fn is_changelog_heading(node: Node<'_>) -> bool {
+    let mut title = String::new();
+    for inline in node.descendants() {
+        match &inline.data().value {
+            NodeValue::Text(text) => title.push_str(text),
+            NodeValue::Code(code) => title.push_str(&code.literal),
+            NodeValue::SoftBreak | NodeValue::LineBreak => title.push(' '),
+            _ => (),
+        }
+    }
+    title.trim().eq_ignore_ascii_case("changelog")
 }
 
 #[derive(Debug)]
@@ -47,132 +88,6 @@ struct NoChangelogDocument {
 #[serde(rename_all = "kebab-case")]
 enum NoChangelog {
     None,
-}
-
-fn strip_html_comments(source: &str) -> String {
-    let mut stripped = String::with_capacity(source.len());
-    let mut remaining = source;
-
-    loop {
-        let Some(start) = remaining.find("<!--") else {
-            stripped.push_str(remaining);
-            break;
-        };
-
-        stripped.push_str(&remaining[..start]);
-        let comment = &remaining[start + "<!--".len()..];
-
-        let Some(end) = comment.find("-->") else {
-            preserve_newlines(&mut stripped, comment);
-            break;
-        };
-
-        preserve_newlines(&mut stripped, &comment[..end]);
-        remaining = &comment[end + "-->".len()..];
-    }
-
-    stripped
-}
-
-fn preserve_newlines(output: &mut String, source: &str) {
-    for byte in source.bytes() {
-        if byte == b'\n' {
-            output.push('\n');
-        }
-    }
-}
-
-fn changelog_section(source: &str) -> Result<String> {
-    let mut found = false;
-    let mut in_fence = false;
-    let mut section = String::new();
-
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-
-        if !in_fence && let Some((level, title)) = markdown_heading(line) {
-            if level == 2 && title.eq_ignore_ascii_case("changelog") {
-                found = true;
-                continue;
-            }
-
-            if found && level <= 2 {
-                break;
-            }
-        }
-
-        if found {
-            section.push_str(line);
-            section.push('\n');
-        }
-
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-        }
-    }
-
-    ensure!(found, "missing `## Changelog` section");
-    Ok(section)
-}
-
-fn markdown_heading(line: &str) -> Option<(usize, &str)> {
-    let line = line.trim_start();
-    let level = line.bytes().take_while(|byte| *byte == b'#').count();
-
-    if level == 0 {
-        return None;
-    }
-
-    let rest = &line[level..];
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-
-    let title = rest.trim().trim_end_matches('#').trim();
-    Some((level, title))
-}
-
-fn changelog_toml_block(section: &str) -> Result<String> {
-    let mut current_block = String::new();
-    let mut in_fence = false;
-    let mut capture_toml = false;
-
-    for line in section.lines() {
-        let trimmed = line.trim_start();
-
-        if in_fence {
-            if trimmed.starts_with("```") {
-                if capture_toml {
-                    return Ok(current_block);
-                }
-
-                in_fence = false;
-                capture_toml = false;
-                continue;
-            }
-
-            if capture_toml {
-                current_block.push_str(line);
-                current_block.push('\n');
-            }
-
-            continue;
-        }
-
-        let Some(info) = trimmed.strip_prefix("```") else {
-            continue;
-        };
-
-        in_fence = true;
-        let language = info.split_whitespace().next().unwrap_or_default();
-        capture_toml = language.eq_ignore_ascii_case("toml");
-    }
-
-    if capture_toml {
-        bail!("unterminated fenced `toml` block in `## Changelog` section");
-    }
-
-    bail!("missing fenced `toml` block in `## Changelog` section");
 }
 
 fn parse_document(source: &str) -> Result<ChangelogDocument> {

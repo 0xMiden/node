@@ -1,6 +1,6 @@
 services:
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.157.0
+    image: otel/opentelemetry-collector-contrib:0.166.0
     configs:
       - source: otel-collector
         target: /etc/otelcol-contrib/config.yaml

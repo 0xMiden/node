@@ -97,6 +97,7 @@ async fn signing_a_transition_requires_the_parent_quorum() {
             block_inputs: inputs.inputs,
         },
         crate::DEFAULT_SIGNATURE_COLLECTION_WINDOW,
+        crate::DEFAULT_VALIDATOR_BLOCK_REQUEST_TIMEOUT,
     )
     .await
     .err()

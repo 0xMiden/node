@@ -75,6 +75,28 @@ pub struct StoredRequest {
     pub delivery: Option<Delivery>,
 }
 
+/// The requests the service has accepted but not yet delivered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backlog {
+    /// The number of undelivered requests, including those in the transaction awaiting
+    /// confirmation.
+    pub requests: u64,
+    /// The number of undelivered requests in the transaction awaiting confirmation.
+    pub in_flight: u64,
+    /// The total amount of the undelivered requests, in base units.
+    pub amount: u64,
+    /// Local time when the service accepted the oldest undelivered request.
+    pub oldest_accepted_at: Option<SystemTime>,
+}
+
+/// The backlog and the latest delivery, read from one database snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryProgress {
+    pub backlog: Backlog,
+    /// The most recent delivery, or `None` if no request has been delivered.
+    pub last_delivery: Option<Delivery>,
+}
+
 /// Describes a funding transaction and its contents.
 ///
 /// We retain this record until we confirm that the transaction committed, expired, or was rejected.
@@ -209,6 +231,22 @@ impl FundingDatabase {
         Ok(self
             .reader
             .read("read funding request", move |tx| queries::select_request(tx, note_id, identity))
+            .await?)
+    }
+
+    /// Returns the undelivered requests and the latest delivery.
+    ///
+    /// Both are read in one transaction, so a delivery recorded concurrently cannot leave a request
+    /// counted in the backlog and also reported as delivered.
+    pub async fn delivery_progress(&self) -> anyhow::Result<DeliveryProgress> {
+        Ok(self
+            .reader
+            .read("read funding delivery progress", |tx| {
+                Ok::<_, DatabaseError>(DeliveryProgress {
+                    backlog: queries::select_backlog(tx)?,
+                    last_delivery: queries::select_last_delivery(tx)?,
+                })
+            })
             .await?)
     }
 

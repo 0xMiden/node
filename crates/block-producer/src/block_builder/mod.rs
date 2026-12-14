@@ -45,6 +45,9 @@ pub struct BlockBuilder {
     /// Time from the start of signing to collect signatures beyond quorum.
     signature_collection_window: Duration,
 
+    /// Deadline for one block-signing request to a validator.
+    signature_request_timeout: Duration,
+
     /// Read-only store state, used to fetch block inputs.
     pub state: Arc<State>,
 
@@ -68,11 +71,13 @@ impl BlockBuilder {
         validators: Vec<ValidatorClient>,
         block_interval: Duration,
         signature_collection_window: Duration,
+        signature_request_timeout: Duration,
     ) -> Self {
         let validator_config = ValidatorConfigState::new(Arc::clone(&state));
         Self {
             block_interval,
             signature_collection_window,
+            signature_request_timeout,
             state,
             block_writer,
             validators,
@@ -141,6 +146,7 @@ impl BlockBuilder {
                 selected,
                 pending,
                 self.signature_collection_window,
+                self.signature_request_timeout,
             )
             .await?;
             self.commit_block(mempool, block, validator_config_guard).await
@@ -161,6 +167,7 @@ impl BlockBuilder {
         selected: SelectedBlock,
         pending_quorum: Option<PendingValidatorQuorum>,
         signature_collection_window: Duration,
+        signature_request_timeout: Duration,
     ) -> Result<BlockCommit, BuildBlockError> {
         use futures::TryFutureExt;
 
@@ -196,6 +203,7 @@ impl BlockBuilder {
                     validators,
                     proposed_block,
                     signature_collection_window,
+                    signature_request_timeout,
                 )
             })
             .await
@@ -331,6 +339,7 @@ impl BlockBuilder {
         validators: &[ValidatorClient],
         proposal: ProposedBlockAndInputs,
         signature_collection_window: Duration,
+        signature_request_timeout: Duration,
     ) -> Result<BlockCommit, BuildBlockError> {
         let ProposedBlockAndInputs { proposed_block, block_inputs } = proposal;
 
@@ -365,7 +374,8 @@ impl BlockBuilder {
             .iter()
             .zip(&mut responded)
             .map(|(validator, responded)| {
-                request_signature(validator, &request, config).inspect(|_| *responded = true)
+                request_signature(validator, &request, config, signature_request_timeout)
+                    .inspect(|_| *responded = true)
             })
             .collect();
         let signatures = collect_signatures(responses, config, signature_collection_window).await;
@@ -458,10 +468,11 @@ async fn request_signature(
     validator: &ValidatorClient,
     request: &SignBlockRequest,
     config: &ValidatorConfig,
+    request_timeout: Duration,
 ) -> Option<(usize, Signature)> {
     let commitment = request.block_header.commitment();
     let response = validator
-        .request_block_signature(request)
+        .request_block_signature(request, request_timeout)
         .await
         .map_err(anyhow::Error::from)
         .and_then(|response| {

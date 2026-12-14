@@ -168,6 +168,72 @@ async fn delivered_requests_are_retained_for_auditing_and_retries_preserve_histo
 }
 
 #[tokio::test]
+async fn delivery_progress_tracks_undelivered_requests_and_the_latest_delivery() {
+    let (_dir, database) = database().await;
+    assert_eq!(
+        database.delivery_progress().await.unwrap(),
+        DeliveryProgress {
+            backlog: Backlog::default(),
+            last_delivery: None
+        }
+    );
+
+    let first = store_request(&database, 1).await;
+    let second = store_request(&database, 2).await;
+    let third = store_request(&database, 3).await;
+    database
+        .start_attempt(TransactionAttempt {
+            transaction_id: transaction(1),
+            reference_block: 10.into(),
+            expiration_block: 20.into(),
+            deposit_nullifiers: vec![],
+            note_ids: vec![first.note.id(), second.note.id()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        database.delivery_progress().await.unwrap(),
+        DeliveryProgress {
+            backlog: Backlog {
+                requests: 3,
+                in_flight: 2,
+                amount: 3_000,
+                oldest_accepted_at: Some(first.accepted_at),
+            },
+            last_delivery: None,
+        }
+    );
+
+    database
+        .record_delivery(vec![first.note.id(), second.note.id()], transaction(1), 12.into())
+        .await
+        .unwrap();
+    assert_eq!(
+        database.delivery_progress().await.unwrap(),
+        DeliveryProgress {
+            backlog: Backlog {
+                requests: 1,
+                in_flight: 0,
+                amount: 1_000,
+                oldest_accepted_at: Some(third.accepted_at),
+            },
+            last_delivery: database.request(second.note.id()).await.unwrap().unwrap().delivery,
+        }
+    );
+
+    database
+        .record_delivery(vec![third.note.id()], transaction(2), 15.into())
+        .await
+        .unwrap();
+    let progress = database.delivery_progress().await.unwrap();
+    assert_eq!(progress.backlog, Backlog::default());
+    assert_eq!(
+        progress.last_delivery,
+        database.request(third.note.id()).await.unwrap().unwrap().delivery
+    );
+}
+
+#[tokio::test]
 async fn stored_microsecond_timestamps_reopen_as_absolute_times() {
     let (dir, database) = database().await;
     let cases = [

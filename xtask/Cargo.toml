@@ -12,6 +12,7 @@ resolver = "2"
 [dependencies]
 anyhow           = "1.0"
 clap             = { features = ["derive"], version = "4.5" }
+comrak           = { default-features = false, version = "1.2" }
 fs-err           = "3"
 semver           = "1.0"
 serde            = { features = ["derive"], version = "1" }

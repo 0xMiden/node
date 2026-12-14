@@ -20,7 +20,8 @@ serialized note, in hexadecimal. A requester which loses the answer can still fi
 note tag of the target account.
 
 `GET /status` reports the funding account, the asset ID, symbol, decimals and name of the native asset, the balance, the
-block that balance was read at, and the verification base fee of that block.
+block that balance was read at, and the verification base fee of that block. It also reports the backlog of accepted
+requests that are not delivered yet, how long the oldest of them has waited, and the latest delivery.
 
 The service does not authenticate requests. An operator must restrict access to its HTTP API at the infrastructure
 level.

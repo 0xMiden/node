@@ -613,7 +613,12 @@ mod tests {
 
     #[test]
     fn renders_funding_status_and_unavailable_state() {
-        use crate::funding_service::{FundingStatusResponse, NativeAsset};
+        use crate::funding_service::{
+            FundingBacklog,
+            FundingStatusResponse,
+            LastDelivery,
+            NativeAsset,
+        };
         use crate::status::FundingStatusDetails;
 
         let details = FundingStatusDetails {
@@ -631,10 +636,22 @@ mod tests {
                 chain_tip: 42,
                 max_amount: 1000,
                 verification_base_fee: 7,
+                backlog: Some(FundingBacklog {
+                    requests: 3,
+                    in_flight: 2,
+                    amount: 2_500_000,
+                    oldest_wait_secs: Some(133),
+                }),
+                last_delivery: Some(LastDelivery { committed_in_block: 40, age_secs: 15 }),
             }),
         };
         let html = render(vec![healthy("Funding Service", ServiceDetails::FundingStatus(details))]);
         for expected in [
+            "Delivery Backlog:",
+            "3 (2 in flight)",
+            "2.5 MIDEN",
+            "2m 13s",
+            "block 40, 15s ago",
             "Funding Service",
             "https://funding.example",
             "1.2.3",
@@ -661,6 +678,7 @@ mod tests {
         assert!(html.contains("https://funding.example"));
         assert!(html.contains("unreachable"));
         assert!(!html.contains("Balance:"));
+        assert!(!html.contains("Delivery Backlog:"));
     }
 
     #[test]
@@ -775,10 +793,9 @@ mod tests {
             faucet_id: &str,
             origin: AgglayerTokenOrigin,
             supply: Option<(&str, u8, u64)>,
-            miden_agglayer_balance: Option<u128>,
+            l1_balance: Option<u128>,
         ) -> AgglayerTokenDetails {
             AgglayerTokenDetails {
-                miden_agglayer_balance,
                 faucet_id: faucet_id.to_string(),
                 origin,
                 origin_token_address: "0x0000000000000000000000000000000000000000".to_string(),
@@ -787,14 +804,17 @@ mod tests {
                     decimals,
                     amount,
                 }),
+                l1_balance,
             }
         }
 
         let details = AgglayerTokensDetails {
-            origin_network_names: [(7, "Example Rollup".to_owned())].into(),
-            agglayer_network_id: Some(86),
             bridge_account_id: "0xbridge".to_string(),
+            agglayer_network_id: Some(86),
+            l1_bridge_address: "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582".to_string(),
             block_num: Some(42),
+            l1_chain_id: Some(11_155_111),
+            origin_network_names: [(7, "Example Rollup".to_owned())].into(),
             tokens: vec![
                 token(
                     "0xethfaucet",
@@ -806,7 +826,7 @@ mod tests {
                     "0xpolfaucet",
                     AgglayerTokenOrigin::Network(3),
                     Some(("POL", 8, 700_000_000)),
-                    Some(750_000_000),
+                    None,
                 ),
                 token(
                     "0xusdcfaucet",
@@ -819,13 +839,13 @@ mod tests {
                     "0xotherfaucet",
                     AgglayerTokenOrigin::Network(7),
                     Some(("OTHER", 0, 5)),
-                    Some(5),
+                    None,
                 ),
             ],
         };
         let html = render(vec![ServiceStatus::unhealthy(
             "Agglayer Tokens",
-            "failed to load the native faucet",
+            "the USDC supply exceeds the L1 bridge balance",
             ServiceDetails::AgglayerTokens(details),
         )]);
         // Amounts carry a line break opportunity after their decimal point.
@@ -833,22 +853,20 @@ mod tests {
 
         for expected in [
             "0xbridge".to_string(),
+            "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582".to_string(),
+            "11155111".to_string(),
             helpers::metric_row("Agglayer network ID:", "86").into_string(),
             helpers::metric_row("Registered:", "5").into_string(),
-            helpers::metric_row("Miden-native:", "1").into_string(),
-            helpers::metric_row("From other networks:", "4").into_string(),
-            "Agglayer balance for Miden".to_string(),
+            r#"Supply within L1 bridge balance:</span><span class="metric-value unhealthy">1 of 2</span>"#
+                .to_string(),
             r#"<span class="metric-value unhealthy">1</span>"#.to_string(),
             "View 5 tokens".to_string(),
             "0xethfaucet".to_string(),
             "1.5".to_string(),
             "2.12345678".to_string(),
-            "2.75".to_string(),
-            "7.5".to_string(),
-            "Network ID: 3".to_string(),
-            "Origin: Example Rollup".to_string(),
-            "Origin: Ethereum (L1)".to_string(),
-            "Origin: Miden".to_string(),
+            r#"<td class="unhealthy">2.75</td>"#.to_string(),
+            "From network\u{a0}3".to_string(),
+            "From Example Rollup".to_string(),
             "N/A".to_string(),
             "0xnativefaucet".to_string(),
         ] {
@@ -858,7 +876,6 @@ mod tests {
         let row = |name: &str| html.find(&format!(r#"class="token-name">{name}"#)).unwrap();
         assert!(row("USDC") < row("ETH"));
         assert!(row("Unknown") < row("ETH"));
-        assert!(row("USDC") < row("POL"));
         assert!(row("Unknown") < row("POL"));
     }
 
