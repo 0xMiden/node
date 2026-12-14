@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::Context;
 use chain_state::ChainState;
 use clients::{RemoteTransactionProver, RpcClient};
+use miden_node_code_registry::CodeRegistry;
 use miden_node_store::genesis::GenesisBlock;
 use miden_node_tracing::{ErrorReport, warn};
 use miden_node_utils::lru_cache::LruCache;
@@ -43,6 +44,7 @@ mod builder;
 mod candidate;
 mod chain_state;
 mod clients;
+mod code_registry;
 mod committed_block;
 pub(crate) mod db;
 mod execute;
@@ -528,11 +530,21 @@ impl NtxBuilderConfig {
         let block_stream: BlockStream =
             Box::pin(sync::reconnecting_blocks(rpc.clone(), block_from));
 
-        let chain = ChainState::new(header, mmr, protocol_config);
+        let checkpoint_path = code_registry::checkpoint_path(&self.database_filepath);
+        let code_registry = CodeRegistry::restore(&checkpoint_path, &db.reader(), &header)
+            .await
+            .context("failed to restore the code registry")?;
+        let chain = ChainState::new(header, mmr, protocol_config, code_registry);
+        let follower = sync::BlockFollower::new(
+            block_stream,
+            chain,
+            self.max_block_count,
+            self.note_retention,
+        );
 
         let scheduler = self.build_scheduler(rpc, db.reader())?;
 
-        Ok(NetworkTransactionBuilder::new(self, db, block_stream, chain, scheduler))
+        Ok(NetworkTransactionBuilder::new(self, db, follower, scheduler))
     }
 
     /// Builds the [`Scheduler`] that owns the network transaction builds.

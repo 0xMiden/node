@@ -9,6 +9,7 @@ use miden_node_utils::limiter::{
     QueryParamNoteIdLimit as NoteId,
     QueryParamNoteTagLimit as NoteTag,
     QueryParamNullifierPrefixLimit as NullifierPrefix,
+    QueryParamProcedureRootLimit as ProcedureRoot,
     QueryParamStorageMapKeyTotalLimit as StorageMapKeyTotal,
     QueryParamStorageMapSlotLimit as StorageMapSlot,
     QueryParamTransactionIdLimit as TransactionId,
@@ -53,7 +54,10 @@ impl RpcLimits {
         let v2 = v2::GetLimitsResponse {
             endpoints: shared
                 .into_iter()
-                .chain([("GetTransactionsById", HashMap::from([limit::<TransactionId>()]))])
+                .chain([
+                    ("GetTransactionsById", HashMap::from([limit::<TransactionId>()])),
+                    ("GetCodeWitnesses", HashMap::from([limit::<ProcedureRoot>()])),
+                ])
                 .map(|(name, parameters)| (name.into(), v2::EndpointLimits { parameters }))
                 .collect(),
         };

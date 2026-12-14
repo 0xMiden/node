@@ -394,6 +394,7 @@ impl FromSqlValue for TransactionId {
 
 impl_protobuf_codec!(
     miden_protocol::block::BlockHeader,
+    miden_protocol::block::code_tree::CodePatch,
     miden_protocol::block::SignedBlock,
     miden_protocol::block::BlockSignatures,
     miden_protocol::account::Account,

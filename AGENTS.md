@@ -6,6 +6,18 @@ based on unsolicited repository scanning.
 You may analyze this repository locally, but publishing anything to GitHub
 requires an explicit request from a repository maintainer in the current task.
 
+## Coding Style
+
+Keep control flow direct. Use `?` to propagate errors and prefer standard
+`Result` and `Option` methods for simple transformations and defaults. Use a
+`match` when the cases need distinct handling.
+
+Track the state the next operation needs. Use a concrete initial value when it
+represents a valid starting state. Use `Option` when absence is meaningful.
+
+Let fallible helpers return errors to the caller responsible for recovery.
+Keep logging and fallback together where the recovery decision is made.
+
 ## Formatting
 
 Use `make format` to format code.

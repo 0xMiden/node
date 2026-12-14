@@ -1,0 +1,32 @@
+[package]
+authors.workspace      = true
+description            = "In-memory registry of public Miden procedures"
+edition.workspace      = true
+homepage.workspace     = true
+license.workspace      = true
+name                   = "miden-node-code-registry"
+repository.workspace   = true
+rust-version.workspace = true
+version.workspace      = true
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+crc32c                 = { workspace = true }
+fs-err                 = { workspace = true }
+miden-core             = { workspace = true }
+miden-node-persistence = { workspace = true }
+miden-node-tracing     = { workspace = true }
+miden-protocol         = { workspace = true }
+tempfile               = { workspace = true }
+thiserror              = { workspace = true }
+tokio                  = { features = ["macros", "rt", "time"], workspace = true }
+
+[dev-dependencies]
+miden-protocol = { features = ["testing"], workspace = true }
+rstest         = { workspace = true }
+tokio          = { features = ["sync", "test-util"], workspace = true }

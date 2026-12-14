@@ -117,6 +117,8 @@ impl TransactionCandidate {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::test_utils::{
         mock_network_account_id,
@@ -145,6 +147,7 @@ mod tests {
             crate::test_utils::mock_block_header(0_u32.into()),
             miden_protocol::crypto::merkle::mmr::PartialMmr::default(),
             miden_protocol::protocol_config::ProtocolConfig::mock(),
+            Arc::default(),
         );
         let candidate = TransactionCandidate {
             notes: sponsored_notes.to_vec(),

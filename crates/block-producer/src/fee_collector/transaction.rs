@@ -294,10 +294,14 @@ impl DataStore for FeeCollectorDataStore<'_> {
 
     fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { Err(DataStoreError::other("code witnesses are unavailable in this data store")) }
+        async move {
+            self.state.code_witnesses(code_tree_root, &procedure_roots).map_err(|err| {
+                DataStoreError::other_with_source("failed to get code witnesses", err)
+            })
+        }
     }
 
     /// This store has no code designated for publication in the code registry.
@@ -318,7 +322,11 @@ impl DataStore for FeeCollectorDataStore<'_> {
 
 impl MastForestStore for FeeCollectorDataStore<'_> {
     fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        self.mast_store.get(procedure_hash).or_else(|| {
+            self.state
+                .resolve_code(&ProcedureRoot::from_raw(*procedure_hash))
+                .map(LoadedMastForest::new)
+        })
     }
 }
 
@@ -559,7 +567,7 @@ mod tests {
 
     async fn bootstrap(chain: &MockChain, path: &Path) -> anyhow::Result<()> {
         let genesis = chain.latest_block();
-        State::bootstrap(
+        State::bootstrap_mock_genesis(
             GenesisBlock::new(
                 SignedBlock::new(
                     genesis.header().clone(),
