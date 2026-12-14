@@ -425,8 +425,8 @@ message GetCodeWitnessesRequest {
 }
 
 message GetCodeWitnessesResponse {
-    // One opening per requested procedure root, in request order.
-    repeated primitives.SmtOpening openings = 1;
+    // Partial code tree at the requested root, with openings for the requested procedure roots.
+    primitives.PartialSmt partial_smt = 1;
 }
 
 message GetNotesByIdRequest {

@@ -4613,11 +4613,19 @@ async fn code_witnesses_prove_absence_at_the_requested_root() {
         procedure_roots: keys.map(Into::into).into(),
     };
     let response = client.get_code_witnesses(request.clone()).await.unwrap().into_inner();
-    assert_eq!(response.openings.len(), keys.len());
-    for (opening, key) in response.openings.into_iter().zip(keys) {
-        let proof = opening.decode_fields().unwrap().verify().unwrap();
-        proof.verify_unset(&key, &root.as_word()).unwrap();
+    let tree = response.partial_smt.unwrap().decode_fields().unwrap().verify().unwrap();
+    assert_eq!(tree.root(), root.as_word());
+    for key in keys {
+        tree.open(&key).unwrap().verify_unset(&key, &root.as_word()).unwrap();
     }
+
+    let empty = v2::GetCodeWitnessesRequest {
+        procedure_roots: vec![],
+        ..request.clone()
+    };
+    let response = client.get_code_witnesses(empty).await.unwrap().into_inner();
+    let tree = response.partial_smt.unwrap().decode_fields().unwrap().verify().unwrap();
+    assert_eq!(tree.root(), root.as_word());
 
     let unknown = v2::GetCodeWitnessesRequest {
         code_tree_root: Some(Word::from([42u32; 4]).into()),
