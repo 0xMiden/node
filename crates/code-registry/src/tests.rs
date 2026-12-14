@@ -303,13 +303,13 @@ async fn checkpoint_task_retries_failed_saves_and_skips_unchanged_roots() {
     let file = destination.join("code-registry.checkpoint");
     let mut registry = Arc::new(CodeRegistry::default());
     let (update, latest) = watch::channel(Arc::clone(&registry));
-    let (sampled, mut samples) = mpsc::unbounded_channel();
+    let (report_root, mut samples) = mpsc::unbounded_channel();
     let (stop, shutdown) = oneshot::channel();
     let task = crate::spawn_checkpoint_task(
         file.clone(),
         move || {
             let registry = Arc::clone(&latest.borrow());
-            sampled.send(registry.root()).unwrap();
+            report_root.send(registry.root()).unwrap();
             registry
         },
         async move { shutdown.await.unwrap() },
