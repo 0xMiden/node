@@ -6,7 +6,7 @@
 mod cards;
 mod helpers;
 
-use helpers::format_timestamp;
+use helpers::{format_timestamp, relative_time};
 use maud::{DOCTYPE, Markup, html};
 
 use crate::frontend::ServerState;
@@ -67,8 +67,12 @@ pub fn page(state: &ServerState) -> Markup {
 
 /// Card grid + last-updated line. Returned from `/fragments/status` for htmx to swap into
 /// `#status-container`.
+///
+/// The validators share one card, which spans the full width of the grid. It comes after every
+/// other card so that it never leaves a partly filled row above it.
 pub fn status_fragment(snapshot: &NetworkStatus) -> Markup {
     let rpc_chain_tip = find_rpc_chain_tip(&snapshot.services);
+    let now = snapshot.last_updated;
     let validators: Vec<_> = snapshot
         .services
         .iter()
@@ -80,19 +84,14 @@ pub fn status_fragment(snapshot: &NetworkStatus) -> Markup {
             }
         })
         .collect();
-    let first_validator = snapshot
-        .services
-        .iter()
-        .position(|service| matches!(service.details, ServiceDetails::ValidatorStatus(_)));
     html! {
-        @for (index, service) in snapshot.services.iter().enumerate() {
-            @if matches!(service.details, ServiceDetails::ValidatorStatus(_)) {
-                @if Some(index) == first_validator {
-                    (cards::render_validators(&validators))
-                }
-            } @else {
-                (service_card(service, rpc_chain_tip))
+        @for service in &snapshot.services {
+            @if !matches!(service.details, ServiceDetails::ValidatorStatus(_)) {
+                (service_card(service, rpc_chain_tip, now))
             }
+        }
+        @if !validators.is_empty() {
+            (cards::render_validators(&validators, now))
         }
         div class="refresh-button-container" {
             button class="button"
@@ -129,8 +128,8 @@ pub fn snapshot(state: &ServerState) -> NetworkStatus {
 // ================================================================================================
 
 /// Wraps any service in the uniform card chrome (header with status badge, body via
-/// [`render_details`], timestamp footer).
-fn service_card(service: &ServiceStatus, rpc_chain_tip: Option<u32>) -> Markup {
+/// [`render_details`], timestamp footer). Timestamps read relative to `now`.
+fn service_card(service: &ServiceStatus, rpc_chain_tip: Option<u32>, now: u64) -> Markup {
     let healthy = matches!(service.status, Status::Healthy);
     let card_class = if healthy {
         "service-card healthy"
@@ -152,13 +151,13 @@ fn service_card(service: &ServiceStatus, rpc_chain_tip: Option<u32>) -> Markup {
                 }
             }
             div class="service-content" {
-                (render_details(service, rpc_chain_tip))
+                (render_details(service, rpc_chain_tip, now))
                 @if let Some(err) = &service.error {
                     div class="error-message" { (err) }
                 }
             }
             div class="service-timestamp" {
-                "Last checked: " (format_timestamp(service.last_checked))
+                "Last checked: " (relative_time(service.last_checked, now))
             }
         }
     }
@@ -167,7 +166,7 @@ fn service_card(service: &ServiceStatus, rpc_chain_tip: Option<u32>) -> Markup {
 /// Dispatches to the per-service renderer in [`cards`] based on the [`ServiceDetails`] variant.
 /// Cards may emit `data-grpc-url` / `data-grpc-path` attributes that `probes.js` reads to issue
 /// browser-side gRPC-Web probes.
-fn render_details(service: &ServiceStatus, rpc_chain_tip: Option<u32>) -> Markup {
+fn render_details(service: &ServiceStatus, rpc_chain_tip: Option<u32>, now: u64) -> Markup {
     let healthy = matches!(service.status, Status::Healthy);
     match &service.details {
         ServiceDetails::RpcStatus(d) => cards::render_rpc_status(d),
@@ -175,13 +174,13 @@ fn render_details(service: &ServiceStatus, rpc_chain_tip: Option<u32>) -> Markup
         ServiceDetails::FaucetTest(d) => cards::render_faucet_test(d, healthy),
         ServiceDetails::FundingStatus(d) => cards::render_funding_service(d, healthy),
         ServiceDetails::NtxIncrement(d) => cards::render_ntx_increment(d, healthy),
-        ServiceDetails::NtxTracking(d) => cards::render_ntx_tracking(d, healthy),
-        ServiceDetails::ExplorerStatus(d) => cards::render_explorer(d, rpc_chain_tip, healthy),
+        ServiceDetails::NtxTracking(d) => cards::render_ntx_tracking(d, healthy, now),
+        ServiceDetails::ExplorerStatus(d) => cards::render_explorer(d, rpc_chain_tip, healthy, now),
         ServiceDetails::NoteTransportStatus(d) => cards::render_note_transport(d, healthy),
         // Validators share a card rendered by `status_fragment`.
         ServiceDetails::ValidatorStatus(_) => html! {},
-        ServiceDetails::AgglayerStatus(d) => cards::render_agglayer(d),
-        ServiceDetails::UsdcxBridge(d) => cards::render_usdcx_bridge(d),
+        ServiceDetails::AgglayerStatus(d) => cards::render_agglayer(d, now),
+        ServiceDetails::UsdcxBridge(d) => cards::render_usdcx_bridge(d, now),
         ServiceDetails::AgglayerTokens(d) => cards::render_agglayer_tokens(d),
         ServiceDetails::Error => html! {},
     }
@@ -596,6 +595,29 @@ mod tests {
     }
 
     #[test]
+    fn validators_card_comes_after_every_other_card() {
+        let services = vec![
+            healthy(
+                "Validator (Miden)",
+                ServiceDetails::ValidatorStatus(ValidatorStatusDetails::default()),
+            ),
+            healthy("rpc", ServiceDetails::RpcStatus(rpc_details())),
+            healthy(
+                "note-transport",
+                ServiceDetails::NoteTransportStatus(NoteTransportStatusDetails {
+                    url: "https://nt.example".to_string(),
+                }),
+            ),
+        ];
+
+        let html = render(services);
+
+        let validators = html.find(r#"aria-label="Validators""#).unwrap();
+        assert!(html.find("Mempool stats").unwrap() < validators);
+        assert!(html.find("note-transport").unwrap() < validators);
+    }
+
+    #[test]
     fn no_validator_card_without_configured_validators() {
         let html = render(vec![healthy("rpc", ServiceDetails::RpcStatus(rpc_details()))]);
         assert!(!html.contains("Validators"));
@@ -762,7 +784,7 @@ mod tests {
             "2 USDC",
             "0.5 USDC",
             "Paused",
-            "Withdrawal at 2021-01-01 00:00:00 UTC (block 40)",
+            r#"Withdrawal <span class="relative-time" title="2021-01-01 00:00:00 UTC">just now</span> (block 40)"#,
             "synced to block 30 of 42",
             "failed to sync the faucet transactions",
         ] {
@@ -770,8 +792,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn renders_agglayer_tokens_card() {
+    fn agglayer_tokens_details() -> crate::status::AgglayerTokensDetails {
         use crate::status::{
             AgglayerTokenDetails,
             AgglayerTokenOrigin,
@@ -783,7 +804,6 @@ mod tests {
             faucet_id: &str,
             origin: AgglayerTokenOrigin,
             supply: Option<(&str, u8, u64)>,
-            l1_balance: Option<u128>,
         ) -> AgglayerTokenDetails {
             AgglayerTokenDetails {
                 faucet_id: faucet_id.to_string(),
@@ -794,79 +814,84 @@ mod tests {
                     decimals,
                     amount,
                 }),
-                l1_balance,
             }
         }
 
-        let details = AgglayerTokensDetails {
+        AgglayerTokensDetails {
             bridge_account_id: "0xbridge".to_string(),
             agglayer_network_id: Some(86),
             l1_bridge_address: "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582".to_string(),
             block_num: Some(42),
             l1_chain_id: Some(11_155_111),
+            l1_emergency_state: Some(false),
             origin_network_names: [(7, "Example Rollup".to_owned())].into(),
             tokens: vec![
-                token(
-                    "0xethfaucet",
-                    AgglayerTokenOrigin::L1,
-                    Some(("ETH", 8, 150_000_000)),
-                    Some(212_345_678),
-                ),
+                token("0xethfaucet", AgglayerTokenOrigin::L1, Some(("ETH", 8, 150_000_000))),
                 token(
                     "0xpolfaucet",
                     AgglayerTokenOrigin::Network(3),
                     Some(("POL", 8, 700_000_000)),
-                    None,
                 ),
                 token(
                     "0xusdcfaucet",
                     AgglayerTokenOrigin::L1,
-                    Some(("USDC", 6, 3_250_000)),
-                    Some(2_750_000),
+                    Some(("USDC", 6, 3_250_000_000_000)),
                 ),
-                token("0xnativefaucet", AgglayerTokenOrigin::Miden, None, None),
-                token(
-                    "0xotherfaucet",
-                    AgglayerTokenOrigin::Network(7),
-                    Some(("OTHER", 0, 5)),
-                    None,
-                ),
+                token("0xnativefaucet", AgglayerTokenOrigin::Miden, None),
+                token("0xotherfaucet", AgglayerTokenOrigin::Network(7), Some(("OTHER", 0, 5))),
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn renders_agglayer_tokens_card() {
         let html = render(vec![ServiceStatus::unhealthy(
             "Agglayer Tokens",
-            "the USDC supply exceeds the L1 bridge balance",
-            ServiceDetails::AgglayerTokens(details),
+            "faucet 0xnativefaucet: failed to load the faucet",
+            ServiceDetails::AgglayerTokens(agglayer_tokens_details()),
         )]);
-        // Amounts carry a line break opportunity after their decimal point.
-        let html = html.replace("<wbr>", "");
 
         for expected in [
             "0xbridge".to_string(),
             "0x528e26b25a34a4a5d0dbda1d57d318153d2ed582".to_string(),
             "11155111".to_string(),
             helpers::metric_row("Agglayer network ID:", "86").into_string(),
+            helpers::metric_row("L1 Bridge State:", "Active").into_string(),
             helpers::metric_row("Registered:", "5").into_string(),
-            r#"Supply within L1 bridge balance:</span><span class="metric-value unhealthy">1 of 2</span>"#
-                .to_string(),
-            r#"<span class="metric-value unhealthy">1</span>"#.to_string(),
             "View 5 tokens".to_string(),
             "0xethfaucet".to_string(),
-            "1.5".to_string(),
-            "2.12345678".to_string(),
-            r#"<td class="unhealthy">2.75</td>"#.to_string(),
+            r#"<td><span class="amount">1.5</span></td>"#.to_string(),
+            r#"<td><span class="amount" title="3,250,000">3.3M</span></td>"#.to_string(),
+            r#"<td class="unhealthy">-</td>"#.to_string(),
             "From network\u{a0}3".to_string(),
             "From Example Rollup".to_string(),
-            "N/A".to_string(),
             "0xnativefaucet".to_string(),
         ] {
             assert!(html.contains(&expected), "missing {expected}");
         }
-        // Tokens with a deficit or a failed read come before the others.
+        assert!(!html.contains("L1 bridge balance"));
+        // Tokens whose supply could not be read come before the others.
         let row = |name: &str| html.find(&format!(r#"class="token-name">{name}"#)).unwrap();
-        assert!(row("USDC") < row("ETH"));
         assert!(row("Unknown") < row("ETH"));
         assert!(row("Unknown") < row("POL"));
+    }
+
+    #[test]
+    fn agglayer_tokens_card_highlights_an_l1_bridge_in_emergency_state() {
+        let details = crate::status::AgglayerTokensDetails {
+            l1_emergency_state: Some(true),
+            ..agglayer_tokens_details()
+        };
+
+        let html = render(vec![ServiceStatus::unhealthy(
+            "Agglayer Tokens",
+            "the L1 bridge is in emergency state; bridging is paused",
+            ServiceDetails::AgglayerTokens(details),
+        )]);
+
+        assert!(html.contains(
+            r#"L1 Bridge State:</span><span class="metric-value unhealthy">Emergency (paused)</span>"#
+        ));
     }
 
     #[test]
@@ -900,7 +925,7 @@ mod tests {
             "supply exceeds collateral",
             ServiceDetails::UsdcxBridge(deficit),
         )]);
-        assert!(html.contains("-1 USDC (deficit)"));
+        assert!(html.contains(r#"<span class="amount">-1 USDC</span> (deficit)"#));
 
         let html = render(vec![ServiceStatus::unhealthy(
             "USDCx Bridge",

@@ -66,8 +66,6 @@ pub(super) struct RegisteredToken {
     pub origin_network: u32,
     /// Address of the token on its origin network.
     pub origin_token_address: Address,
-    /// Number of decimals the origin token has beyond those of the faucet.
-    pub scale: u8,
 }
 
 impl RegisteredToken {
@@ -300,15 +298,12 @@ fn decode(
         let origin_network = felt_to_u32(address_hi[1]).with_context(|| {
             format!("faucet {} has an invalid origin network", faucet_id.to_hex())
         })?;
-        let scale = u8::try_from(address_hi[2].as_canonical_u64())
-            .with_context(|| format!("faucet {} has an invalid scale", faucet_id.to_hex()))?;
 
         tokens.push(RegisteredToken {
             faucet_id,
             is_native: value[1] != Felt::ZERO,
             origin_network,
             origin_token_address,
-            scale,
         });
     }
     tokens.sort_by_key(|token| token.faucet_id);
@@ -385,7 +380,7 @@ mod tests {
         ConversionMetadata {
             faucet_account_id: token.faucet_id,
             origin_token_address: EthAddress::from(token.origin_token_address.into_array()),
-            scale: token.scale,
+            scale: 10,
             origin_network: token.origin_network,
             is_native: token.is_native,
             metadata_hash: MetadataHash::from_token_info("Token", "TKN", 6),
@@ -445,7 +440,6 @@ mod tests {
             is_native: false,
             origin_network: L1_NETWORK_ID,
             origin_token_address: USDC,
-            scale: 0,
         };
         // ETH has the zero address, so the bridge stores no entry for its first address limbs.
         let eth = RegisteredToken {
@@ -453,21 +447,18 @@ mod tests {
             is_native: false,
             origin_network: L1_NETWORK_ID,
             origin_token_address: Address::ZERO,
-            scale: 10,
         };
         let native = RegisteredToken {
             faucet_id: faucet(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1),
             is_native: true,
             origin_network: MIDEN_NETWORK_ID,
             origin_token_address: address!("0x00000000000000000000000000000000000000ff"),
-            scale: 10,
         };
         let deregistered = RegisteredToken {
             faucet_id: faucet(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_2),
             is_native: false,
             origin_network: 3,
             origin_token_address: address!("0x00000000000000000000000000000000000000aa"),
-            scale: 12,
         };
 
         let mut builder = MockChain::builder();

@@ -357,8 +357,8 @@ pub enum UsdcxBridgeEventKind {
 // AGGLAYER TOKENS DETAILS
 // ================================================================================================
 
-/// Tokens bridged through the Agglayer, read from the faucets registered in the Miden bridge account
-/// and from the bridge contract on L1.
+/// Tokens bridged through the Agglayer, read from the faucets registered in the Miden bridge
+/// account, and the state of the bridge contract on L1.
 ///
 /// The card keeps what the latest check could read, so an unhealthy card still shows the tokens
 /// that answered.
@@ -371,6 +371,8 @@ pub struct AgglayerTokensDetails {
     /// Block at which the bridge registry was read, or `None` if it could not be read.
     pub block_num: Option<u32>,
     pub l1_chain_id: Option<u64>,
+    /// Whether the L1 bridge contract is in emergency state, or `None` if it could not be read.
+    pub l1_emergency_state: Option<bool>,
     /// Names published by the rollup contracts registered with the Agglayer Manager.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origin_network_names: BTreeMap<u32, String>,
@@ -378,7 +380,7 @@ pub struct AgglayerTokensDetails {
     pub tokens: Vec<AgglayerTokenDetails>,
 }
 
-/// A faucet registered in the Agglayer bridge and the amounts of its token on Miden and L1.
+/// A faucet registered in the Agglayer bridge and the supply of its token on Miden.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgglayerTokenDetails {
     pub faucet_id: String,
@@ -387,10 +389,6 @@ pub struct AgglayerTokenDetails {
     pub origin_token_address: String,
     /// Faucet metadata and supply, or `None` if the faucet could not be read.
     pub supply: Option<AgglayerTokenSupply>,
-    /// Balance of the token held by the L1 bridge contract, in base units of the faucet.
-    ///
-    /// Only tokens that come from L1 have one. It is `None` for them if it could not be read.
-    pub l1_balance: Option<u128>,
 }
 
 /// Network a bridged token comes from.

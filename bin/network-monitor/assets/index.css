@@ -285,6 +285,7 @@ body {
     table-layout: fixed;
     border-collapse: collapse;
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
 }
 
 .validators-table th,
@@ -382,6 +383,16 @@ body {
 .token-table td.unhealthy,
 .metric-value.unhealthy {
     color: var(--color-unhealthy);
+}
+
+/* A shortened amount or a relative time carries its exact value in a tooltip. The dotted
+   underline tells the reader that hovering shows it. */
+.amount[title],
+.relative-time[title] {
+    text-decoration: underline dotted;
+    text-decoration-color: currentColor;
+    text-underline-offset: 2px;
+    cursor: help;
 }
 
 .token-name {
@@ -563,6 +574,7 @@ body {
 
 .metric-value {
     font-weight: 500;
+    font-variant-numeric: tabular-nums;
 }
 
 /* A long value is a flex row, so the value and its copy button stay on the same line.
