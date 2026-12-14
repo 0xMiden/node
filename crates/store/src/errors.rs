@@ -1,13 +1,12 @@
 use std::io;
 
-use miden_node_code_registry::CodeRegistryError;
+use miden_node_code_registry::{CodeRegistryError, CodeRegistryRestoreError};
 use miden_node_proto::domain::block::InvalidBlockRange;
 use miden_node_proto::errors::ConversionError;
 use miden_node_utils::limiter::QueryLimitError;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::block::code_tree::CodeTreeRoot;
 use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::mmr::MmrError;
 use miden_protocol::crypto::merkle::smt::{LargeSmtForestError, LineageId};
@@ -132,14 +131,8 @@ pub enum DatabaseError {
 
 #[derive(Error, Debug)]
 pub enum StateInitializationError {
-    #[error(
-        "loaded code root {actual} differs from committed code root {expected} at block {block_num}"
-    )]
-    CodeRegistryRootMismatch {
-        block_num: BlockNumber,
-        expected: CodeTreeRoot,
-        actual: CodeTreeRoot,
-    },
+    #[error("failed to restore the code registry")]
+    CodeRegistryRestore(#[source] CodeRegistryRestoreError<DatabaseError>),
     #[error(
         "missing forest tree for account {account_id}, slot {slot:?}. Delete the account state forest directory and restart to rebuild from SQLite."
     )]
