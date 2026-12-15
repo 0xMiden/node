@@ -48,19 +48,30 @@ fn sealing_key_commitment_from_environment() -> anyhow::Result<()> {
         missing.split("\n\n").next().unwrap(),
         "error: the following required arguments were not provided:\n  --sealing-key-commitment <HEX>"
     );
-    let malformed = start(Some("invalid"), None, 2)?;
-    assert_eq!(
-        malformed.lines().next().unwrap(),
-        "error: invalid value 'invalid' for '--sealing-key-commitment <HEX>': Odd number of digits"
-    );
-
     let hex = commitment.to_string();
     let wrong = "00".repeat(32);
-    let mismatch = start(Some(&wrong), None, 1)?;
+    for malformed in [
+        start(Some("invalid"), None, 2)?,
+        start(None, Some("invalid"), 2)?,
+        start(Some(&hex), Some("invalid"), 2)?,
+    ] {
+        assert_eq!(
+            malformed.lines().next().unwrap(),
+            "error: invalid value 'invalid' for '--sealing-key-commitment <HEX>': Odd number of digits"
+        );
+    }
+
     let expected =
         format!("sealing bundle DKG output commitment mismatch: expected {wrong}, got {hex}");
-    assert!(mismatch.lines().any(|line| line.trim() == expected), "{mismatch}");
+    for mismatch in [
+        start(Some(&wrong), None, 1)?,
+        start(None, Some(&wrong), 1)?,
+        start(Some(&hex), Some(&wrong), 1)?,
+    ] {
+        assert!(mismatch.lines().any(|line| line.trim() == expected), "{mismatch}");
+    }
     for result in [
+        start(None, Some(&hex), 1)?,
         start(Some(&hex), None, 1)?,
         start(Some("invalid"), Some(&hex), 1)?,
         start(Some(&wrong), Some(&hex), 1)?,
