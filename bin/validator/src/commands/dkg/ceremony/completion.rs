@@ -8,7 +8,7 @@ use super::super::wire::WireCodec;
 use super::dkg::StorageGroup;
 use super::dkg::confirmation::DkgDealingsCommitment;
 use super::session::SessionId;
-use super::{Ceremony, DkgParticipants};
+use super::{Ceremony, DkgParticipants, Session};
 
 /// Announces persistence of a bundle for one session, dealing transcript, and public output.
 ///
@@ -16,13 +16,22 @@ use super::{Ceremony, DkgParticipants};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Completion {
     session_id: SessionId,
-    dealings_commitment: DkgDealingsCommitment,
+    dealings_commitment: [u8; 32],
     output_commitment: [u8; 32],
 }
 
 impl Completion {
     pub const BYTES: usize = SessionId::BYTES + DkgDealingsCommitment::BYTES + 32;
     const OUTPUT_DOMAIN: &'static [u8] = b"miden-validator-dkg-p2p-public-output-v1";
+
+    /// Both accepted boards commit to the frozen configuration and determine the public output.
+    pub(super) fn reshared(session_id: SessionId, key: [u8; 32], zero: [u8; 32]) -> Self {
+        Self {
+            session_id,
+            dealings_commitment: key,
+            output_commitment: zero,
+        }
+    }
 
     pub fn new(
         participants: &DkgParticipants,
@@ -36,7 +45,7 @@ impl Completion {
         }
         Self {
             session_id: participants.session.id,
-            dealings_commitment,
+            dealings_commitment: dealings_commitment.as_bytes(),
             output_commitment: Hasher::hash(&transcript).as_bytes(),
         }
     }
@@ -45,7 +54,7 @@ impl Completion {
 impl WireCodec for Completion {
     fn encode(&self) -> Vec<u8> {
         let mut bytes = self.session_id.encode();
-        bytes.extend_from_slice(&self.dealings_commitment.encode());
+        bytes.extend_from_slice(&self.dealings_commitment);
         bytes.extend_from_slice(&self.output_commitment);
         bytes
     }
@@ -56,7 +65,7 @@ impl WireCodec for Completion {
         let (dealings, output) = rest.split_at(DkgDealingsCommitment::BYTES);
         Ok(Self {
             session_id: SessionId::decode(session)?,
-            dealings_commitment: DkgDealingsCommitment::decode(dealings)?,
+            dealings_commitment: dealings.try_into().context("invalid dealings commitment")?,
             output_commitment: output
                 .try_into()
                 .context("output commitment must contain 32 bytes")?,
@@ -74,7 +83,16 @@ impl Ceremony {
         participants: &mut DkgParticipants,
         completion: Completion,
     ) -> anyhow::Result<()> {
-        try_join_all(participants.session.authenticated_peers.iter_mut().map(|peer| async move {
+        participants.session.confirm_completion(completion).await
+    }
+}
+
+impl Session {
+    pub(super) async fn confirm_completion(
+        &mut self,
+        completion: Completion,
+    ) -> anyhow::Result<()> {
+        try_join_all(self.authenticated_peers.iter_mut().map(|peer| async move {
             let peer_completion = peer.exchange_completion(&completion).await?;
             ensure!(
                 peer_completion == completion,

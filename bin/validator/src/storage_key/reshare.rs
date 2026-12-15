@@ -84,6 +84,10 @@ impl StorageKeyPredecessor {
             !previous.setups.contains_key(&StorageKeyEpoch::new(setup.epoch)),
             "repeated storage epoch"
         );
+        ensure!(
+            previous.valid_for(setup.participants.len()),
+            "invalid recipient history for current committee"
+        );
         let state = Self { setup, public, previous };
         ensure!(bytes == state.to_bytes(), "noncanonical storage public state");
         Combiner::new(state.public.clone(), state.setup.clone())?;
@@ -119,6 +123,24 @@ impl StorageKeyPredecessor {
                 "VESS recipient key reused from an earlier rotation"
             );
         }
+        let old = self.old_state(kind)?;
+        // Largest f satisfying both secrecy (f < t) and availability (t <= n - f).
+        let bound = |n: usize, t: usize| (t - 1).min(n - t);
+        let bounds = CorruptionBounds {
+            old: bound(self.setup.participants.len(), self.setup.threshold),
+            new: bound(recipients.recipients().len(), recipients.threshold()),
+        };
+        Ok(ReshareConfig::new(
+            transition,
+            self.setup.epoch,
+            *epoch.as_bytes(),
+            old,
+            recipients,
+            bounds,
+        )?)
+    }
+
+    fn old_state(&self, kind: SharingKind) -> anyhow::Result<OldEpochState<StorageGroup>> {
         let (joint, root) = match kind {
             SharingKind::Key => {
                 (self.public.joint_public_key, self.setup.decryption_transcript_root)
@@ -137,21 +159,7 @@ impl StorageKeyPredecessor {
                 (index, point)
             })
             .collect();
-        let old = OldEpochState::new(self.public.threshold, joint, shares, root, kind)?;
-        // Largest f satisfying both secrecy (f < t) and availability (t <= n - f).
-        let bound = |n: usize, t: usize| (t - 1).min(n - t);
-        let bounds = CorruptionBounds {
-            old: bound(self.setup.participants.len(), self.setup.threshold),
-            new: bound(recipients.recipients().len(), recipients.threshold()),
-        };
-        Ok(ReshareConfig::new(
-            transition,
-            self.setup.epoch,
-            *epoch.as_bytes(),
-            old,
-            recipients,
-            bounds,
-        )?)
+        Ok(OldEpochState::new(self.public.threshold, joint, shares, root, kind)?)
     }
 
     /// Validates both completed runs and retains the original sealing metadata for old records.
@@ -162,10 +170,16 @@ impl StorageKeyPredecessor {
         zero_config: &ReshareConfig<StorageGroup>,
         zero: &ReshareOutput<StorageGroup>,
     ) -> anyhow::Result<GoldenOperatorKey> {
+        for (kind, config) in [(SharingKind::Key, key_config), (SharingKind::Zero, zero_config)] {
+            ensure!(
+                config.old_epoch() == self.setup.epoch
+                    && config.predecessor().root() == self.old_state(kind)?.root(),
+                "unexpected {kind:?} sharing predecessor"
+            );
+        }
         let material = material_from_vess_outputs(key_config, key, zero_config, zero)?;
         ensure!(
-            key_config.old_epoch() == self.setup.epoch
-                && material.public_key_set.joint_public_key == self.public.joint_public_key,
+            material.public_key_set.joint_public_key == self.public.joint_public_key,
             "resharing changed the storage key or predecessor"
         );
         let epoch = StorageKeyEpoch::new(material.setup_context.epoch);
@@ -194,7 +208,7 @@ impl StorageKeyPredecessor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use golden_core::ParticipantIndex;
     use golden_ehtdh1::derive_vess_context_transition_id;
     use golden_vess::{RecipientKey, VessParams, select_accepted_dealers};
@@ -203,26 +217,72 @@ mod tests {
     use crate::EncodedGoldenOperatorKey;
     use crate::storage_key::tests::operator_keys;
 
-    #[test]
-    fn reshared_bundle_rejects_reuse_of_either_recipient_key() -> anyhow::Result<()> {
-        let old = operator_keys();
+    fn completed_runs(
+        old: &[GoldenOperatorKey],
+        epoch: StorageKeyEpoch,
+    ) -> anyhow::Result<[(ReshareConfig<StorageGroup>, ReshareOutput<StorageGroup>); 2]> {
         let previous = old[0].predecessor();
         let index = ParticipantIndex::new(1)?;
-        let epoch = StorageKeyEpoch::new([10; 32]);
         let complete = |kind, run| -> anyhow::Result<_> {
             let recipient = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
             let setup = VessSetup::new(VessParams::Compact, 1, [(index, recipient.public_key())])?;
             let config = previous.config(kind, run, epoch, setup)?;
-            let board = [old[0].reshare_dealing(&config)?, old[2].reshare_dealing(&config)?];
+            let board = old
+                .iter()
+                .map(|key| key.reshare_dealing(&config))
+                .collect::<anyhow::Result<Vec<_>>>()?;
             let accepted = select_accepted_dealers(&config, &board)?;
             let output = recipient.complete_reshare(&accepted, index)?;
             Ok((config, output))
         };
-        let (key_config, key) = complete(SharingKind::Key, [3; 32])?;
-        let (zero_config, zero) =
-            complete(SharingKind::Zero, derive_vess_context_transition_id(&key_config))?;
-        let next = previous.complete(&key_config, &key, &zero_config, &zero)?;
-        let bytes = next.encode().to_bytes();
+        let key = complete(SharingKind::Key, *epoch.as_bytes())?;
+        let zero = complete(SharingKind::Zero, derive_vess_context_transition_id(&key.0))?;
+        Ok([key, zero])
+    }
+
+    pub(crate) fn reshare_to_one(
+        old: &[GoldenOperatorKey],
+        epoch: u8,
+    ) -> anyhow::Result<GoldenOperatorKey> {
+        let [(kc, key), (zc, zero)] = completed_runs(old, StorageKeyEpoch::new([epoch; 32]))?;
+        old[0].predecessor().complete(&kc, &key, &zc, &zero)
+    }
+
+    #[test]
+    fn rejects_another_sharing_of_the_same_key_and_epoch() -> anyhow::Result<()> {
+        let old = operator_keys();
+        let first = reshare_to_one(&old, 10)?;
+        let other = reshare_to_one(&old, 10)?;
+        assert_eq!(first.key_epoch(), other.key_epoch());
+        assert_eq!(first.sealing_key(), other.sealing_key());
+        let [(kc, key), (zc, zero)] = completed_runs(&[first], StorageKeyEpoch::new([11; 32]))?;
+        let err = other.predecessor().complete(&kc, &key, &zc, &zero).unwrap_err();
+        assert!(err.to_string().contains("sharing predecessor"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_recipient_history_in_private_and_public_files() -> anyhow::Result<()> {
+        let next = reshare_to_one(&operator_keys(), 10)?;
+        for invalid in [None, Some([0; 33]), Some([0xff; 33])] {
+            let mut encoded = next.encode();
+            encoded.previous.recipient_keys.pop_first();
+            encoded.previous.recipient_keys.extend(invalid);
+            let mut public = next.predecessor();
+            public.previous.clone_from(&encoded.previous);
+            assert!(EncodedGoldenOperatorKey::from_bytes(&encoded.to_bytes()).is_err());
+            assert!(StorageKeyPredecessor::from_bytes(&public.to_bytes()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reshared_bundle_rejects_reuse_of_either_recipient_key() -> anyhow::Result<()> {
+        let old = operator_keys();
+        let [(key_config, key), (zero_config, zero)] =
+            completed_runs(&old, StorageKeyEpoch::new([10; 32]))?;
+        let next = old[0].predecessor().complete(&key_config, &key, &zero_config, &zero)?;
+        let bytes = next.encode().into_parts().unwrap_err().to_bytes();
         let loaded = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
         assert_eq!(loaded.sealing_key(), old[0].sealing_key());
         let state = StorageKeyPredecessor::from_bytes(&loaded.predecessor().to_bytes())?;

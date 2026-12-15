@@ -26,7 +26,7 @@ use rand_core_06::OsRng;
 
 use super::super::ValidatorStorageKey;
 use super::super::wire::WireCodec;
-use super::peer::AuthenticatedPeer;
+use super::completion::Completion;
 use super::{Ceremony, Session, StorageGroup};
 
 const DOMAIN: &[u8] = b"miden-validator-reshare-v1";
@@ -72,6 +72,13 @@ impl Roster {
         Ok(Self(members))
     }
 
+    fn identity(&self, index: ParticipantIndex) -> String {
+        self.0
+            .iter()
+            .find_map(|(key, i)| (*i == index).then(|| hex::encode(key)))
+            .expect("message index came from this roster")
+    }
+
     fn index(&self, key: &PublicKey) -> Option<ParticipantIndex> {
         self.0.get(&key.to_bytes()).copied()
     }
@@ -96,22 +103,34 @@ impl Rotation {
         let new = Roster::new(&options.new)?;
         ensure!(
             old.0.values().eq(&previous.setup().participants),
-            "old roster does not match storage participants"
+            "old roster has {} entries, expected storage indices {:?}",
+            old.0.len(),
+            previous.setup().participants
         );
-        ensure!(ceremony.threshold.get() <= new.0.len(), "threshold exceeds new roster");
+        ensure!(
+            ceremony.threshold.get() <= new.0.len(),
+            "threshold {} exceeds new roster size {}",
+            ceremony.threshold,
+            new.0.len()
+        );
         let mut dealers = 0;
         let mut recipients = 0;
         for key in &ceremony.validator_set {
             let was_member = old.index(key).is_some();
             let is_member = new.index(key).is_some();
-            ensure!(was_member || is_member, "validator outside both rotation rosters");
+            ensure!(was_member || is_member, "validator {key} outside both rotation rosters");
             dealers += usize::from(was_member);
             recipients += usize::from(is_member);
         }
-        ensure!(recipients == new.0.len(), "missing new validator in ceremony");
+        ensure!(
+            recipients == new.0.len(),
+            "expected {} new validators, found {recipients}",
+            new.0.len()
+        );
         ensure!(
             dealers >= previous.setup().threshold,
-            "insufficient old validators for resharing"
+            "expected at least {} old validators, found {dealers}",
+            previous.setup().threshold
         );
 
         let local = ceremony.signer.public_key();
@@ -120,7 +139,9 @@ impl Rotation {
                 let key = ValidatorStorageKey { file }.load()?;
                 ensure!(
                     key.participant() == index && key.predecessor() == previous,
-                    "old bundle does not match validator or previous public state"
+                    "old bundle does not match validator {local} or previous public state, expected index {}, got {}",
+                    index.get(),
+                    key.participant().get()
                 );
                 Some(key)
             },
@@ -177,9 +198,7 @@ impl Rotation {
         let zeros = self.board(&mut session, &zero_config).await?;
         let keys = select_accepted_dealers(&key_config, keys.values())?;
         let zeros = select_accepted_dealers(&zero_config, zeros.values())?;
-        let mut completion = TranscriptBuilder::with_prefix(DOMAIN, b"persisted");
-        completion.bytes(b"key", &keys.root());
-        completion.bytes(b"zero", &zeros.root());
+        let completion = Completion::reshared(session.id, keys.root(), zeros.root());
 
         if let Some((index, file)) = self.recipient {
             let key =
@@ -191,11 +210,9 @@ impl Rotation {
         }
 
         session
-            .confirm_reshare(completion.root())
+            .confirm_completion(completion)
             .await
             .context("resharing completion unconfirmed, discard any new bundle")?;
-        try_join_all(session.authenticated_peers.iter_mut().map(AuthenticatedPeer::finish_reshare))
-            .await?;
         info!("Every incoming validator confirmed storage key bundle persistence");
         Ok(())
     }
@@ -219,7 +236,12 @@ impl Rotation {
         for (index, registration) in registrations {
             ensure!(
                 registration.run_id() == run && registration.participant() == index,
-                "VESS registration does not match session or authenticated recipient"
+                "VESS registration from {} expected index {} and run {}, got {} and {}",
+                self.new.identity(index),
+                index.get(),
+                hex::encode(run),
+                registration.participant().get(),
+                hex::encode(registration.run_id())
             );
             entries.push((index, *registration.public_key()));
         }
@@ -244,7 +266,12 @@ impl Rotation {
         for (&index, message) in &board {
             ensure!(
                 message.dealer == index && message.config_root == config.root(),
-                "VESS dealing does not match config or authenticated dealer"
+                "VESS dealing from {} expected index {} and config {}, got {} and {}",
+                self.old.identity(index),
+                index.get(),
+                hex::encode(config.root()),
+                message.dealer.get(),
+                hex::encode(message.config_root)
             );
             transcript.participant(b"dealer", index);
             transcript.bytes(b"dealing", &message.dealing.root());

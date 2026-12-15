@@ -23,7 +23,7 @@ async fn committed_fixture_has_one_valid_share_per_participant() -> anyhow::Resu
         .handle(CancellationToken::new())
         .await?;
         let bytes = Zeroizing::new(fs_err::read(bundle_file)?);
-        shares.push(EncodedGoldenOperatorKey::from_bytes(&bytes)?.into_parts().3);
+        shares.push(EncodedGoldenOperatorKey::from_bytes(&bytes)?.into_parts().unwrap().3);
     }
 
     assert_ne!(shares[0], shares[1]);

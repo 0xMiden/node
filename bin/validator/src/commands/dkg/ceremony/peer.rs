@@ -269,11 +269,6 @@ impl AuthenticatedPeer {
         Ok(bytes)
     }
 
-    pub async fn finish_reshare(&mut self) -> anyhow::Result<()> {
-        self.send.finish()?;
-        self.send.wait_for_delivery().await
-    }
-
     pub fn validator_public_key(&self) -> &PublicKey {
         &self.validator_public_key
     }

@@ -38,8 +38,13 @@ impl Ceremony {
         output_file: &Path,
         operator_key: &GoldenOperatorKey,
     ) -> anyhow::Result<()> {
-        let bytes = operator_key.encode().to_bytes();
+        Self::persist_bytes(output_file, &operator_key.encode().to_bytes())
+    }
 
+    pub(in crate::commands::dkg) fn persist_bytes(
+        output_file: &Path,
+        bytes: &[u8],
+    ) -> anyhow::Result<()> {
         // Write and sync a temporary bundle in the destination directory.
         //
         // The final path must not expose a partial bundle. Keeping both files on the same
@@ -58,7 +63,7 @@ impl Ceremony {
         let mut temporary = temporary
             .tempfile_in(parent)
             .context("failed to create temporary storage key bundle")?;
-        temporary.write_all(&bytes).context("failed to write storage key bundle")?;
+        temporary.write_all(bytes).context("failed to write storage key bundle")?;
         temporary.as_file().sync_all().context("failed to sync storage key bundle")?;
         temporary
             .persist_noclobber(output_file)

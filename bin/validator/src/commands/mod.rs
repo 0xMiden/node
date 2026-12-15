@@ -724,7 +724,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let file = root.path().join("operator.bundle");
         let (_, setup_context, public_key_set, secret_share) =
-            test_operator_keys(9, 3).remove(0).encode().into_parts();
+            test_operator_keys(9, 3).remove(0).encode().into_parts().unwrap();
         let bundle = EncodedGoldenOperatorKey::new(
             StorageKeyEpoch::new([10; 32]),
             setup_context,
