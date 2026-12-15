@@ -19,6 +19,7 @@ use golden_vess::{
     select_accepted_dealers,
 };
 use miden_node_tracing::info;
+use miden_protocol::Hasher;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::utils::serde::Serializable;
 use miden_validator::{GoldenOperatorKey, StorageKeyPredecessor};
@@ -138,10 +139,17 @@ impl Rotation {
             (Some(index), Some(file)) => {
                 let key = ValidatorStorageKey { file }.load()?;
                 ensure!(
-                    key.participant() == index && key.predecessor() == previous,
-                    "old bundle does not match validator {local} or previous public state, expected index {}, got {}",
+                    key.participant() == index,
+                    "old bundle does not match validator {local}, expected index {}, got {}",
                     index.get(),
                     key.participant().get()
+                );
+                let actual = key.predecessor();
+                ensure!(
+                    actual == previous,
+                    "old public state mismatch for validator {local}, expected {}, got {}",
+                    hex::encode(Hasher::hash(&previous.to_bytes()).as_bytes()),
+                    hex::encode(Hasher::hash(&actual.to_bytes()).as_bytes())
                 );
                 Some(key)
             },

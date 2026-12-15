@@ -522,7 +522,7 @@ mod tests {
         }
     }
 
-    fn test_operator_keys(epoch: u8, setup_marker: u8) -> Vec<GoldenOperatorKey> {
+    pub(super) fn test_operator_keys(epoch: u8, setup_marker: u8) -> Vec<GoldenOperatorKey> {
         let participants = [1, 2, 3].map(|value| ParticipantIndex::new(value).unwrap());
         let decryption_secret = Secp256k1Scalar::from_u64(11).unwrap();
         let decryption_coefficient = Secp256k1Scalar::from_u64(7).unwrap();

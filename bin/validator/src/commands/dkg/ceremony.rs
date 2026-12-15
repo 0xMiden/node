@@ -94,7 +94,7 @@ pub(super) struct Ceremony {
 }
 
 impl Ceremony {
-    const ALPN: &'static [u8] = b"/miden/validator-dkg-p2p/2";
+    const ALPN: &'static [u8] = b"/miden/validator-dkg-p2p/3";
     const MAX_PENDING_CONNECTIONS: usize = 16;
 
     /// Binds the persistent endpoint identity, opting into public infrastructure only when requested.

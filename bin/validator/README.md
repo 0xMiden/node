@@ -51,6 +51,16 @@ participants must configure the same validator set.
 For HTTP and offline private-record recovery, see the
 [validator operator guide](../../docs/external/src/network-operator/validator.md#decrypt-a-stored-record).
 
+## Storage key rotation
+
+Upgrade all operators together before running a ceremony. See the
+[rotation procedure](../../docs/external/src/network-operator/validator.md#reshare-the-storage-key) for instructions.
+
+Rust callers should keep the complete bundle with `EncodedGoldenOperatorKey::to_bytes` and load it with `from_bytes`
+followed by `decode`. The `into_parts` method now returns a result. Initial DKG bundles yield the original four fields.
+For a rotated key, the error contains the intact bundle because the four fields cannot preserve its history. Callers
+matching `GoldenOperatorKeyError` must handle `InvalidHistory` and reject that bundle.
+
 ## License
 
 This project is [MIT licensed](../../LICENSE).

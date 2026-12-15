@@ -35,20 +35,27 @@ pub(crate) type EpochSetups = BTreeMap<StorageKeyEpoch, [u8; 32]>;
 /// Public metadata retained across accepted rotations.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct ReshareHistory {
-    setups: EpochSetups,
+    // Each prior setup records its root and the number of recipients when it was created. Exactly
+    // one epoch came from initial DKG and has no VESS registrations.
+    setups: BTreeMap<StorageKeyEpoch, ([u8; 32], u32)>,
     recipient_keys: BTreeSet<[u8; 33]>,
 }
 
 impl ReshareHistory {
     /// Each transition adds a key and a zero registration per incoming validator.
     fn valid_for(&self, current: usize) -> bool {
-        let Some(earlier) = self.setups.len().checked_sub(1) else {
+        if self.setups.is_empty() {
             return self.recipient_keys.is_empty();
-        };
-        let registrations = self.recipient_keys.len() / 2;
-        registrations.checked_sub(current).is_some_and(|count| {
-            (earlier..=earlier.saturating_mul(golden_vess::params::MAX_RECIPIENTS)).contains(&count)
-        })
+        }
+        let mut initial = 0;
+        let mut recipients = current as u64;
+        for (_, count) in self.setups.values() {
+            if *count == 0 {
+                initial += 1;
+            }
+            recipients += u64::from(*count);
+        }
+        initial == 1 && recipients * 2 == self.recipient_keys.len() as u64
     }
 }
 
@@ -61,7 +68,15 @@ impl Serializable for ReshareHistory {
 
 impl Deserializable for ReshareHistory {
     fn read_from<R: ByteReader>(source: &mut R) -> Result<Self, DeserializationError> {
-        let setups = EpochSetups::read_from(source)?;
+        let setups = BTreeMap::<StorageKeyEpoch, ([u8; 32], u32)>::read_from(source)?;
+        if setups
+            .values()
+            .any(|(_, count)| *count as usize > golden_vess::params::MAX_RECIPIENTS)
+        {
+            return Err(DeserializationError::InvalidValue(
+                "invalid historical recipient count".into(),
+            ));
+        }
         let recipient_keys = BTreeSet::<[u8; 33]>::read_from(source)?;
         if !recipient_keys.len().is_multiple_of(2)
             || setups.is_empty() != recipient_keys.is_empty()
@@ -155,7 +170,7 @@ impl fmt::Debug for EncodedGoldenOperatorKey {
 
 impl EncodedGoldenOperatorKey {
     const BUNDLE_HEADER: &[u8] = b"miden-validator-storage-key\x01";
-    const RESHARED_HEADER: &[u8] = b"miden-validator-storage-key\x02";
+    const RESHARED_HEADER: &[u8] = b"miden-validator-storage-key\x03";
 
     /// Encodes the version header and epoch, followed by the setup context, public key set, and
     /// secret share. Each Golden wire value has a little-endian `u32` byte-length prefix.
@@ -380,7 +395,8 @@ impl GoldenOperatorKey {
 
     /// Maps retained record epochs to the setup used when sealing them.
     pub(crate) fn record_setups(&self) -> EpochSetups {
-        let mut setups = self.previous.setups.clone();
+        let mut setups: EpochSetups =
+            self.previous.setups.iter().map(|(epoch, (root, _))| (*epoch, *root)).collect();
         setups.insert(self.key_epoch, self.setup_context_id());
         setups
     }
@@ -389,7 +405,7 @@ impl GoldenOperatorKey {
         if epoch == self.key_epoch {
             Some(self.setup_context_id())
         } else {
-            self.previous.setups.get(&epoch).copied()
+            self.previous.setups.get(&epoch).map(|(root, _)| *root)
         }
     }
 
@@ -650,7 +666,7 @@ pub(crate) mod tests {
     #[test]
     fn bundle_rejects_unknown_format() {
         let mut bytes = operator_key().encode().to_bytes();
-        bytes[EncodedGoldenOperatorKey::BUNDLE_HEADER.len() - 1] = 3;
+        bytes[EncodedGoldenOperatorKey::BUNDLE_HEADER.len() - 1] = 2;
         assert!(matches!(
             EncodedGoldenOperatorKey::from_bytes(&bytes),
             Err(DeserializationError::InvalidValue(_)),

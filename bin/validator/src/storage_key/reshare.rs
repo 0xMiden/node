@@ -59,7 +59,7 @@ impl GoldenOperatorKey {
 }
 
 impl StorageKeyPredecessor {
-    const HEADER: &[u8] = b"miden-validator-storage-public\x01";
+    const HEADER: &[u8] = b"miden-validator-storage-public\x02";
 
     /// Encodes public material for comparison with the old validators' local bundles.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -199,10 +199,15 @@ impl StorageKeyPredecessor {
                 );
             }
         }
+        let count = if self.previous.setups.is_empty() {
+            0
+        } else {
+            u32::try_from(self.setup.participants.len())?
+        };
         operator
             .previous
             .setups
-            .insert(StorageKeyEpoch::new(self.setup.epoch), self.setup.root());
+            .insert(StorageKeyEpoch::new(self.setup.epoch), (self.setup.root(), count));
         Ok(operator)
     }
 }
@@ -220,12 +225,18 @@ pub(crate) mod tests {
     fn completed_runs(
         old: &[GoldenOperatorKey],
         epoch: StorageKeyEpoch,
+        recipients: u32,
     ) -> anyhow::Result<[(ReshareConfig<StorageGroup>, ReshareOutput<StorageGroup>); 2]> {
         let previous = old[0].predecessor();
         let index = ParticipantIndex::new(1)?;
         let complete = |kind, run| -> anyhow::Result<_> {
             let recipient = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
-            let setup = VessSetup::new(VessParams::Compact, 1, [(index, recipient.public_key())])?;
+            let mut registry = vec![(index, recipient.public_key())];
+            for i in 2..=recipients {
+                let extra = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+                registry.push((ParticipantIndex::new(i)?, extra.public_key()));
+            }
+            let setup = VessSetup::new(VessParams::Compact, 1, registry)?;
             let config = previous.config(kind, run, epoch, setup)?;
             let board = old
                 .iter()
@@ -244,20 +255,76 @@ pub(crate) mod tests {
         old: &[GoldenOperatorKey],
         epoch: u8,
     ) -> anyhow::Result<GoldenOperatorKey> {
-        let [(kc, key), (zc, zero)] = completed_runs(old, StorageKeyEpoch::new([epoch; 32]))?;
+        let [(kc, key), (zc, zero)] = completed_runs(old, StorageKeyEpoch::new([epoch; 32]), 1)?;
         old[0].predecessor().complete(&kc, &key, &zc, &zero)
     }
 
-    #[test]
-    fn rejects_another_sharing_of_the_same_key_and_epoch() -> anyhow::Result<()> {
+    #[rstest::rstest]
+    #[case::key(SharingKind::Key)]
+    #[case::zero(SharingKind::Zero)]
+    fn rejects_another_sharing_of_the_same_key_and_epoch(
+        #[case] kind: SharingKind,
+    ) -> anyhow::Result<()> {
         let old = operator_keys();
-        let first = reshare_to_one(&old, 10)?;
-        let other = reshare_to_one(&old, 10)?;
-        assert_eq!(first.key_epoch(), other.key_epoch());
-        assert_eq!(first.sealing_key(), other.sealing_key());
-        let [(kc, key), (zc, zero)] = completed_runs(&[first], StorageKeyEpoch::new([11; 32]))?;
-        let err = other.predecessor().complete(&kc, &key, &zc, &zero).unwrap_err();
-        assert!(err.to_string().contains("sharing predecessor"));
+        let mut other = old[0].predecessor();
+        match kind {
+            SharingKind::Key => other.setup.decryption_transcript_root[0] ^= 1,
+            SharingKind::Zero => other.setup.context_transcript_root[0] ^= 1,
+        }
+        let [(kc, key), (zc, zero)] = completed_runs(&old, StorageKeyEpoch::new([10; 32]), 1)?;
+        let err = other.complete(&kc, &key, &zc, &zero).unwrap_err();
+        assert_eq!(err.to_string(), format!("unexpected {kind:?} sharing predecessor"));
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::missing_pair(false)]
+    #[case::extra_pair(true)]
+    fn enforces_counts_across_different_committee_sizes(#[case] extra: bool) -> anyhow::Result<()> {
+        let old = operator_keys();
+        let [(kc, key), (zc, zero)] = completed_runs(&old, StorageKeyEpoch::new([10; 32]), 3)?;
+        let first = old[0].predecessor().complete(&kc, &key, &zc, &zero)?;
+        let next = reshare_to_one(std::slice::from_ref(&first), 11)?;
+        let mut encoded = next.encode();
+        let mut public = next.predecessor();
+        EncodedGoldenOperatorKey::from_bytes(&encoded.to_bytes())?.decode()?;
+        StorageKeyPredecessor::from_bytes(&public.to_bytes())?;
+        for key in first.previous.recipient_keys.iter().take(2) {
+            if extra {
+                let fresh = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+                encoded
+                    .previous
+                    .recipient_keys
+                    .insert(StorageGroup::encode_element(&fresh.public_key()));
+            } else {
+                encoded.previous.recipient_keys.remove(key);
+            }
+        }
+        public.previous.clone_from(&encoded.previous);
+        let error =
+            EncodedGoldenOperatorKey::from_bytes(&encoded.to_bytes())?.decode().unwrap_err();
+        assert!(matches!(error, crate::GoldenOperatorKeyError::InvalidHistory));
+        let error = StorageKeyPredecessor::from_bytes(&public.to_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "invalid recipient history for current committee");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_reordered_recipient_keys() -> anyhow::Result<()> {
+        let key = reshare_to_one(&operator_keys(), 10)?;
+        let first = key.previous.recipient_keys.first().unwrap();
+        let reorder = |bytes: &mut [u8]| {
+            let offset = bytes.windows(first.len()).position(|window| window == first).unwrap();
+            bytes[offset..offset + 2 * first.len()].rotate_left(first.len());
+        };
+        let mut bundle = key.encode().to_bytes();
+        reorder(&mut bundle);
+        let error = EncodedGoldenOperatorKey::from_bytes(&bundle).unwrap_err();
+        assert!(error.to_string().contains("noncanonical storage key history"));
+        let mut public = key.predecessor().to_bytes();
+        reorder(&mut public);
+        let error = StorageKeyPredecessor::from_bytes(&public).unwrap_err();
+        assert_eq!(error.to_string(), "noncanonical storage public state");
         Ok(())
     }
 
@@ -280,7 +347,7 @@ pub(crate) mod tests {
     fn reshared_bundle_rejects_reuse_of_either_recipient_key() -> anyhow::Result<()> {
         let old = operator_keys();
         let [(key_config, key), (zero_config, zero)] =
-            completed_runs(&old, StorageKeyEpoch::new([10; 32]))?;
+            completed_runs(&old, StorageKeyEpoch::new([10; 32]), 1)?;
         let next = old[0].predecessor().complete(&key_config, &key, &zero_config, &zero)?;
         let bytes = next.encode().into_parts().unwrap_err().to_bytes();
         let loaded = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;

@@ -215,22 +215,8 @@ async fn run_rotation(
                 root.join(format!("new-{destination}.bundle")).display().to_string(),
             ]);
         }
-        if member == 0 {
-            let mut wrong = args.clone();
-            wrong.extend([
-                "--old-bundle".into(),
-                fixture.join("validator-2/storage-key.bundle").display().to_string(),
-            ]);
-            let error = ValidatorCommand::try_parse_from(wrong)?
-                .handle(CancellationToken::new())
-                .await
-                .unwrap_err();
-            let error = format!("{error:#}");
-            assert!(error.contains(&format!(
-                "old bundle does not match validator {}",
-                keys[0].public_key()
-            )));
-            assert!(error.contains("expected index 1, got 2"));
+        if member == 0 && matches!(scenario, Scenario::Success) {
+            reject_mismatched_bundles(&args, root, fixture, public, &keys[0]).await?;
         }
         if member < 3 {
             args.extend([
@@ -248,4 +234,38 @@ async fn run_rotation(
         commands.into_iter().map(|cmd| cmd.handle(CancellationToken::new())),
     )
     .await)
+}
+
+async fn reject_mismatched_bundles(
+    args: &[String],
+    root: &Path,
+    fixture: &Path,
+    public: &Path,
+    signer: &SigningKey,
+) -> anyhow::Result<()> {
+    let rejection = async |bundle: &Path| -> anyhow::Result<String> {
+        let mut wrong = args.to_vec();
+        wrong.extend(["--old-bundle".into(), bundle.display().to_string()]);
+        let error = ValidatorCommand::try_parse_from(wrong)?
+            .handle(CancellationToken::new())
+            .await
+            .unwrap_err();
+        Ok(format!("{error:#}"))
+    };
+
+    let error = rejection(&fixture.join("validator-2/storage-key.bundle")).await?;
+    assert!(
+        error.contains(&format!("old bundle does not match validator {}", signer.public_key()))
+    );
+    assert!(error.contains("expected index 1, got 2"));
+
+    let different = root.join("different.bundle");
+    let other = crate::commands::tests::test_operator_keys(9, 8).remove(0);
+    fs_err::write(&different, other.encode().to_bytes())?;
+    let error = rejection(&different).await?;
+    assert!(error.contains("old public state mismatch"));
+    for state in [fs_err::read(public)?, other.predecessor().to_bytes()] {
+        assert!(error.contains(&hex::encode(miden_protocol::Hasher::hash(&state).as_bytes())));
+    }
+    Ok(())
 }
