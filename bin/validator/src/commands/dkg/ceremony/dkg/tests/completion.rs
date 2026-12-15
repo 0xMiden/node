@@ -8,7 +8,8 @@ async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::
     use miden_node_utils::shutdown::CancellationToken;
 
     use crate::commands::privacy::{PrivacyCommand, PrivacyOptions};
-    use crate::commands::{ValidatorStorageKey, load_storage_keys};
+    use crate::commands::tests::parse_sealing_start;
+    use crate::commands::{ValidatorCommand, ValidatorStorageKey, load_storage_keys};
 
     async fn persist_ceremony(path: &std::path::Path) -> anyhow::Result<Completion> {
         let mut network = TestCeremony::create_dealings(1, 1).await?;
@@ -39,14 +40,33 @@ async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::
     .await?;
 
     let load = |completion: Completion| {
-        load_storage_keys(None, Some(public.clone()), Some(completion.output_commitment()), None)
+        let ValidatorCommand::Start {
+            storage_key_path,
+            sealing_key_path,
+            sealing_key_commitment,
+            admin_address,
+            ..
+        } = parse_sealing_start(&[
+            "--sealing-key-path",
+            public.to_str().unwrap(),
+            "--sealing-key-commitment",
+            &completion.output_commitment().to_string(),
+        ])?
+        else {
+            panic!("expected the start command");
+        };
+        load_storage_keys(storage_key_path, sealing_key_path, sealing_key_commitment, admin_address)
     };
     let (_, admin) = load(original)?;
     assert!(admin.is_none());
     let error = load(other).expect_err("an unrelated ceremony must be rejected");
     assert_eq!(
         error.root_cause().to_string(),
-        "sealing bundle does not match the trusted DKG output commitment"
+        format!(
+            "sealing bundle DKG output commitment mismatch: expected {}, got {}",
+            other.output_commitment(),
+            original.output_commitment(),
+        )
     );
     Ok(())
 }

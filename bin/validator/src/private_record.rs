@@ -1044,13 +1044,13 @@ mod tests {
         let inputs = transaction_inputs();
         let plaintext = miden_node_persistence::encode(&inputs);
         let bytes = fs_err::read(dir.join("sealing-key-v1.bundle")).unwrap();
-        let expected = operator_keys[0].sealing_bundle().encode().output_commitment();
+        let (exported, expected) = operator_keys[0].export_sealing_bundle();
         let bundle = crate::EncodedGoldenSealingBundle::from_bytes(&bytes)
             .unwrap()
             .decode(expected)
             .unwrap();
         assert_eq!(bundle.encode().to_bytes(), bytes);
-        assert_eq!(operator_keys[0].sealing_bundle().encode().to_bytes(), bytes);
+        assert_eq!(exported.to_bytes(), bytes);
         let context = PrivateRecordContext::new(CHAIN_ID, bundle.key_epoch(), transaction_id());
         let mut rng = ChaCha20Rng::from_seed([20; 32]);
         let original = PrivateRecordSealer::from_sealing_key(&bundle)

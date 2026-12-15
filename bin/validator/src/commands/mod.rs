@@ -560,8 +560,31 @@ mod tests {
     ];
     const RECOVERY_URL_ARGS: [&str; 2] = ["--recovery.url", "http://127.0.0.1:57291"];
     const ENCRYPTION_KEY_ARGS: [&str; 2] = ["--encryption-key.hex", TEST_ENCRYPTION_KEY_HEX];
+
+    // Keep argument tests independent of the operator's shell. The binary tests exercise env vars.
+    fn parse_start_args<'a>(
+        args: impl IntoIterator<Item = &'a str>,
+    ) -> Result<ValidatorCommand, clap::Error> {
+        use clap::{CommandFactory, FromArgMatches};
+
+        let matches = ValidatorCommand::command()
+            .mut_subcommand("start", |cmd| cmd.mut_args(|arg| arg.env(None)))
+            .try_get_matches_from(args)?;
+        ValidatorCommand::from_arg_matches(&matches)
+    }
+
+    pub(super) fn parse_sealing_start(extra: &[&str]) -> Result<ValidatorCommand, clap::Error> {
+        parse_start_args(
+            BASE_START_ARGS
+                .into_iter()
+                .chain(RECOVERY_URL_ARGS)
+                .chain(ENCRYPTION_KEY_ARGS)
+                .chain(extra.iter().copied()),
+        )
+    }
+
     fn parse_start(extra: &[&str]) -> Result<ValidatorCommand, clap::Error> {
-        ValidatorCommand::try_parse_from(
+        parse_start_args(
             BASE_START_ARGS
                 .into_iter()
                 .chain(["--storage-key.file", "/tmp/storage-key.bundle"])
@@ -715,7 +738,7 @@ mod tests {
 
     #[test]
     fn signing_key_is_required() {
-        let Err(error) = ValidatorCommand::try_parse_from(
+        let Err(error) = parse_start_args(
             ["miden-validator", "start", "--listen", "127.0.0.1:50101"]
                 .into_iter()
                 .chain(RECOVERY_URL_ARGS)
@@ -730,33 +753,26 @@ mod tests {
 
     #[test]
     fn sealing_only_start_requires_a_single_bundle_and_no_admin_listener() {
-        let parse = |extra: &[&str]| {
-            ValidatorCommand::try_parse_from(
-                BASE_START_ARGS
-                    .into_iter()
-                    .chain(RECOVERY_URL_ARGS)
-                    .chain(ENCRYPTION_KEY_ARGS)
-                    .chain(extra.iter().copied()),
-            )
-        };
         let public = ["--sealing-key-path", "public.bundle"];
         let hex = "01".repeat(32);
         let commitment = ["--sealing-key-commitment", &hex];
         assert!(matches!(
-            parse(&[public, commitment].concat()),
+            parse_sealing_start(&[public, commitment].concat()),
             Ok(ValidatorCommand::Start {
                 admin_address: None, storage_key_path: None, sealing_key_path: Some(path), ..
             }) if path == Path::new("public.bundle")
         ));
         for missing in [&[][..], &public, &commitment] {
             assert_eq!(
-                parse(missing).err().unwrap().kind(),
+                parse_sealing_start(missing).err().unwrap().kind(),
                 clap::error::ErrorKind::MissingRequiredArgument
             );
         }
         for invalid in ["01", &"zz".repeat(32)] {
             let err =
-                parse(&[public, ["--sealing-key-commitment", invalid]].concat()).err().unwrap();
+                parse_sealing_start(&[public, ["--sealing-key-commitment", invalid]].concat())
+                    .err()
+                    .unwrap();
             assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         }
         for conflict in [
@@ -765,7 +781,7 @@ mod tests {
             ["--admin-address", "127.0.0.1:50102"],
             ["--admin.listen", "127.0.0.1:50102"],
         ] {
-            let err = parse(&[public, commitment, conflict].concat()).err().unwrap();
+            let err = parse_sealing_start(&[public, commitment, conflict].concat()).err().unwrap();
             assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
             assert!(err.to_string().contains("--sealing-key-path"));
         }
@@ -797,7 +813,7 @@ mod tests {
         assert_eq!(fs_err::read(&operator)?, *key.encode().to_bytes());
         assert_eq!(fs_err::read_dir(root.path())?.count(), 2);
         fs_err::remove_file(operator)?;
-        let expected = key.sealing_bundle().encode().output_commitment();
+        let (_, expected) = key.export_sealing_bundle();
         let (sealer, admin) = load_storage_keys(None, Some(public), Some(expected), None)?;
         assert_eq!(sealer.key_epoch(), key.key_epoch());
         assert!(admin.is_none());
@@ -852,7 +868,7 @@ mod tests {
     async fn start_requires_storage_key_bundle() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let bundle_file = root.path().join("missing.bundle");
-        let command = ValidatorCommand::try_parse_from([
+        let command = parse_start_args([
             "miden-validator",
             "start",
             "--listen",

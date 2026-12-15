@@ -53,9 +53,9 @@ impl PrivacyOptions {
         match self.command {
             PrivacyCommand::Dkg(options) => options.handle(shutdown).await,
             PrivacyCommand::ExportSealingKey { storage_key, output } => {
-                let bundle = storage_key.load()?.sealing_bundle().encode();
+                let (bundle, commitment) = storage_key.load()?.export_sealing_bundle();
                 persist_bundle(&output, &bundle.to_bytes())?;
-                println!("DKG output commitment: {}", bundle.output_commitment());
+                println!("DKG output commitment: {commitment}");
                 Ok(())
             },
             PrivacyCommand::Record(options) => match options.command {

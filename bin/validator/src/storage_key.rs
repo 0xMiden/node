@@ -124,8 +124,7 @@ impl EncodedGoldenSealingBundle {
         bytes
     }
 
-    /// Returns the commitment to compare with a trusted DKG completion.
-    pub fn output_commitment(&self) -> DkgOutputCommitment {
+    fn output_commitment(&self) -> DkgOutputCommitment {
         DkgOutputCommitment::new(&self.setup_context, &self.public_key_set)
     }
 
@@ -151,8 +150,9 @@ impl EncodedGoldenSealingBundle {
         self,
         expected: DkgOutputCommitment,
     ) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
-        if self.output_commitment() != expected {
-            return Err(GoldenOperatorKeyError::OutputCommitmentMismatch);
+        let actual = self.output_commitment();
+        if actual != expected {
+            return Err(GoldenOperatorKeyError::OutputCommitmentMismatch { expected, actual });
         }
         self.decode_material()
     }
@@ -430,6 +430,13 @@ impl GoldenOperatorKey {
         }
     }
 
+    /// Exports the public bundle and the commitment to compare with the ceremony log.
+    pub fn export_sealing_bundle(&self) -> (EncodedGoldenSealingBundle, DkgOutputCommitment) {
+        let bundle = self.bundle.encode();
+        let commitment = bundle.output_commitment();
+        (bundle, commitment)
+    }
+
     /// Returns the public material shared by every participant in the ceremony.
     pub const fn sealing_bundle(&self) -> &GoldenSealingBundle {
         &self.bundle
@@ -515,8 +522,11 @@ impl GoldenOperatorKey {
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenOperatorKeyError {
     /// The public bundle differs from the output confirmed by the intended ceremony.
-    #[error("sealing bundle does not match the trusted DKG output commitment")]
-    OutputCommitmentMismatch,
+    #[error("sealing bundle DKG output commitment mismatch: expected {expected}, got {actual}")]
+    OutputCommitmentMismatch {
+        expected: DkgOutputCommitment,
+        actual: DkgOutputCommitment,
+    },
     /// A canonical Golden value could not be decoded.
     #[error("invalid Golden {field}")]
     InvalidWireValue {
@@ -686,7 +696,7 @@ pub(crate) mod tests {
         let keys = operator_keys();
         let bytes = keys[0].sealing_bundle().encode().to_bytes();
         assert_eq!(bytes, keys[1].sealing_bundle().encode().to_bytes());
-        let expected = keys[1].sealing_bundle().encode().output_commitment();
+        let (_, expected) = keys[1].export_sealing_bundle();
         let bundle = EncodedGoldenSealingBundle::from_bytes(&bytes)
             .unwrap()
             .decode(expected)
@@ -730,7 +740,7 @@ pub(crate) mod tests {
         let rehashed = EncodedGoldenSealingBundle::from_bytes(&mixed.to_bytes()).unwrap();
         assert!(matches!(
             rehashed.decode(commitment),
-            Err(GoldenOperatorKeyError::OutputCommitmentMismatch)
+            Err(GoldenOperatorKeyError::OutputCommitmentMismatch { .. })
         ));
     }
 
