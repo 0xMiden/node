@@ -204,8 +204,15 @@ impl Rotation {
             .await
             .context("VESS registries disagree")?;
 
+        info!(
+            "VESS recipient registries confirmed",
+            dkg.recipients = self.new.0.len() #[nonstandard]
+        );
+
         let keys = self.board(&mut session, &key_config).await?;
+        info!("VESS key dealing board confirmed", dkg.dealings = keys.len() #[nonstandard]);
         let zeros = self.board(&mut session, &zero_config).await?;
+        info!("VESS zero dealing board confirmed", dkg.dealings = zeros.len() #[nonstandard]);
         let keys = select_accepted_dealers(&key_config, keys.values())?;
         let zeros = select_accepted_dealers(&zero_config, zeros.values())?;
         let completion = Completion::reshared(session.id, keys.root(), zeros.root());

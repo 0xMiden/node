@@ -100,6 +100,33 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<O
     Ok((validators, outputs))
 }
 
+fn assert_rotation_progress(stderr: &str, published: Option<&str>, confirmed: bool) {
+    let mut expected = vec![
+        ("VESS recipient registries confirmed", "dkg.recipients: 2"),
+        ("VESS key dealing board confirmed", "dkg.dealings: 1"),
+        ("VESS zero dealing board confirmed", "dkg.dealings: 1"),
+    ];
+    let file;
+    if let Some(path) = published {
+        file = format!("dkg.storage_key_file: {path}");
+        expected.push(("Local storage key bundle written", &file));
+    }
+    if confirmed {
+        expected.push(("Every incoming validator confirmed storage key bundle persistence", ""));
+    }
+    let events = stderr
+        .lines()
+        .filter(|line| line.contains("VESS ") || line.contains("storage key bundle"))
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), expected.len(), "{stderr}");
+    for (event, (message, field)) in events.into_iter().zip(expected) {
+        assert!(
+            event.contains(message) && event.ends_with(field),
+            "{event} lacks {message} {field}"
+        );
+    }
+}
+
 #[rstest::rstest]
 #[case::successful_handover(Scenario::Success)]
 #[case::failed_publication(Scenario::Conflict)]
@@ -118,6 +145,8 @@ fn recipients_print_a_common_fingerprint_only_after_success(
             let stderr = String::from_utf8(output.stderr)?;
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert_eq!(String::from_utf8(output.stdout)?, "");
+            let published = (i + 1 == publisher).then_some("shared.bundle");
+            assert_rotation_progress(&stderr, published, false);
             let expected = if i + 1 == publisher {
                 "Error: resharing completion unconfirmed, discard any new bundle"
             } else {
@@ -131,7 +160,9 @@ fn recipients_print_a_common_fingerprint_only_after_success(
 
     let mut states = Vec::new();
     for (i, output) in outputs.into_iter().enumerate() {
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{stderr}");
+        assert_rotation_progress(&stderr, Some(&format!("{i}.bundle")), true);
         let bytes = Zeroizing::new(fs_err::read(root.path().join(format!("{i}.bundle")))?);
         let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
         assert_eq!(key.participant().get() as usize, i + 1);
@@ -231,5 +262,36 @@ fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
         }
     }
     assert!(reported, "neither operator reported the mismatched commands");
+    Ok(())
+}
+
+#[test]
+fn export_reports_a_missing_destination_directory() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rotation-v4.bundle");
+    let output = validator(root.path())
+        .args(["export-public", "--bundle-file"])
+        .arg(bundle)
+        .args(["--output-file", "missing/state.public"])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8(output.stdout)?, "");
+    let diagnostic = stderr
+        .lines()
+        .skip_while(|line| !line.starts_with("Error: "))
+        .take(4)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        diagnostic,
+        [
+            "Error: failed to export public state to missing/state.public",
+            "",
+            "Caused by:",
+            "    0: failed to create temporary storage key output",
+        ],
+        "{stderr}"
+    );
+    assert!(!root.path().join("missing").exists());
     Ok(())
 }

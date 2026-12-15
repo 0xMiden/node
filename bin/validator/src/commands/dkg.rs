@@ -307,10 +307,6 @@ impl CeremonyOptions {
             // A file on disk is not proof of ceremony success. If peer confirmation fails, the
             // bundle remains on disk but must not be used.
             ceremony.persist(&output_file, output)?;
-            info!(
-                "Local storage key bundle written",
-                dkg.storage_key_file = output_file #[nonstandard]
-            );
             participants
                 .confirm_completion(completion)
                 .await

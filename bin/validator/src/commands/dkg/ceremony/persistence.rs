@@ -4,6 +4,7 @@ use std::path::Path;
 use anyhow::{Context, ensure};
 use fs_err::PathExt;
 use golden_ehtdh1::Ehtdh1Material;
+use miden_node_tracing::info;
 use miden_validator::GoldenOperatorKey;
 
 use super::Ceremony;
@@ -38,17 +39,19 @@ impl Ceremony {
         output_file: &Path,
         operator_key: &GoldenOperatorKey,
     ) -> anyhow::Result<()> {
-        Self::persist_bytes(output_file, &operator_key.encode().to_bytes())
+        Self::persist_bytes(output_file, &operator_key.encode().to_bytes())?;
+        info!(
+            "Local storage key bundle written",
+            dkg.storage_key_file = output_file #[nonstandard]
+        );
+        Ok(())
     }
 
     pub(in crate::commands::dkg) fn persist_bytes(
         output_file: &Path,
         bytes: &[u8],
     ) -> anyhow::Result<()> {
-        // Write and sync a temporary bundle in the destination directory.
-        //
-        // The final path must not expose a partial bundle. Keeping both files on the same
-        // filesystem allows atomic publication of the complete bundle.
+        // Keep the temporary file on the same filesystem for atomic publication.
         let parent = output_file
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -62,9 +65,9 @@ impl Ceremony {
         }
         let mut temporary = temporary
             .tempfile_in(parent)
-            .context("failed to create temporary storage key bundle")?;
-        temporary.write_all(bytes).context("failed to write storage key bundle")?;
-        temporary.as_file().sync_all().context("failed to sync storage key bundle")?;
+            .context("failed to create temporary storage key output")?;
+        temporary.write_all(bytes).context("failed to write storage key output")?;
+        temporary.as_file().sync_all().context("failed to sync storage key output")?;
         if let Err(error) = temporary.persist_noclobber(output_file) {
             let context = if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 "storage key output already exists"

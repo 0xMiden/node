@@ -417,14 +417,13 @@ impl GoldenOperatorKey {
 
     /// Returns canonical values that can restore this operator key.
     pub fn encode(&self) -> EncodedGoldenOperatorKey {
-        let mut bundle = EncodedGoldenOperatorKey::new(
-            self.key_epoch,
-            to_wire_bytes(&self.setup_context),
-            to_wire_bytes(&self.public_key_set),
-            to_wire_bytes(&*self.secret_share),
-        );
-        bundle.previous.clone_from(&self.previous);
-        bundle
+        EncodedGoldenOperatorKey {
+            key_epoch: self.key_epoch,
+            setup_context: to_wire_bytes(&self.setup_context),
+            public_key_set: to_wire_bytes(&self.public_key_set),
+            secret_share: Zeroizing::new(to_wire_bytes(&*self.secret_share)),
+            previous: self.previous.clone(),
+        }
     }
 
     /// Maps retained record epochs to the setup used when sealing them.
