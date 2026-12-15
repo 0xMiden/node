@@ -110,36 +110,40 @@ fn assert_rotation_progress(
     published: Option<&str>,
     confirmed: bool,
 ) {
+    let count = recipients.to_string();
     let mut expected = vec![
-        format!("VESS recipient registries confirmed dkg.recipients={recipients}"),
-        "VESS key dealing board confirmed dkg.dealings=1".to_owned(),
-        "VESS zero dealing board confirmed dkg.dealings=1".to_owned(),
+        ("VESS recipient registries confirmed", Some(("dkg.recipients", count.as_str()))),
+        ("VESS key dealing board confirmed", Some(("dkg.dealings", "1"))),
+        ("VESS zero dealing board confirmed", Some(("dkg.dealings", "1"))),
     ];
     if let Some(path) = published {
-        expected.push(format!("Local storage key bundle written dkg.storage_key_file={path}"));
+        expected.push(("Local storage key bundle written", Some(("dkg.storage_key_file", path))));
     }
     if confirmed {
-        expected
-            .push("Every incoming validator confirmed storage key bundle persistence".to_owned());
+        expected.push(("Every incoming validator confirmed storage key bundle persistence", None));
     }
     let events = stderr
         .lines()
-        .filter(|line| line.contains("VESS ") || line.contains("storage key bundle"))
-        .filter_map(|line| {
-            // Compare both tracing formats using compact message and field syntax.
-            if let Some((_, event)) = line.split_once("[info]: ") {
-                let (message, field) = event.split_once(" | ").unwrap_or((event, ""));
-                let message = message.trim_matches('"');
-                return Some(if field.is_empty() {
-                    message.to_owned()
-                } else {
-                    format!("{message} {}", field.replacen(": ", "=", 1))
-                });
-            }
-            line.split_once(" INFO ").map(|(_, event)| event.to_owned())
-        })
+        .filter_map(|line| line.split_once(" INFO ").map(|(_, event)| event))
+        .filter(|event| event.contains("VESS ") || event.contains("storage key bundle"))
         .collect::<Vec<_>>();
-    assert_eq!(events, expected, "{stderr}");
+    assert_eq!(events.len(), expected.len(), "{stderr}");
+    for (event, (message, field)) in events.into_iter().zip(expected) {
+        if let Some((_, forest)) = event.split_once("[info]: ") {
+            let (text, fields) = forest
+                .split_once(" | ")
+                .map_or((forest, None), |(text, fields)| (text, Some(fields)));
+            assert_eq!(text, format!("{message:?}"), "{stderr}");
+            let expected_field = field.map(|(key, value)| format!("{key}: {value}"));
+            assert_eq!(fields, expected_field.as_deref(), "{stderr}");
+        } else {
+            let rendered = match field {
+                Some((key, value)) => format!("{message} {key}={value}"),
+                None => message.to_owned(),
+            };
+            assert_eq!(event, rendered, "{stderr}");
+        }
+    }
 }
 
 #[test]
