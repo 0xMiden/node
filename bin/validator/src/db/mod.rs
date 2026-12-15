@@ -1082,11 +1082,25 @@ mod tests {
                 .unwrap(),
             InsertValidatedTransactionResult::Expired,
         );
-        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
+        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record.clone()));
         assert_eq!(
             db.load_validated_transactions(vec![valid_id]).await.unwrap().get(&valid_id),
             Some(&vec![valid_meta]),
         );
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
+
+        // An exact duplicate reaching the writer (e.g. from concurrent submissions) is a no-op that
+        // preserves the original ciphertext and single metadata variant.
+        let duplicate_record = private_record(valid_id, 4);
+        assert_ne!(duplicate_record, valid_record);
+        assert_eq!(
+            db.insert_validated_transaction(duplicate_record, valid_meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored {
+                inserted_count: 0,
+                variants: vec![valid_meta],
+            },
+        );
+        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
         assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
     }
 

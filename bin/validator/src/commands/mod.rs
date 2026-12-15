@@ -602,13 +602,14 @@ mod tests {
     }
 
     fn store_private_record(db_path: &Path, record: &miden_validator::StoredPrivateRecord) {
+        const SQL: &str = include_str!(
+            "../db/queries/insert_validated_private_transaction/\
+             insert_validated_private_transaction.sql"
+        );
         let conn = miden_node_db::Connection::open(db_path).unwrap();
         let context = record.context();
         conn.execute(
-            "INSERT INTO validated_transactions (
-                 id, validator_id, chain_id, key_epoch, setup_context_id,
-                 format_version, cipher_nonce, encrypted_record, encrypted_record_key
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            SQL,
             (
                 context.transaction_id().as_word().to_bytes(),
                 record.record_id().validator_id().to_vec(),

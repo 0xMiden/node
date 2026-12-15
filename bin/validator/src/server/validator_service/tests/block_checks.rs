@@ -1113,12 +1113,25 @@ mod proven_fixture_tests {
         }
 
         // Submitting the shorter-lived fixture with mismatched sealed inputs must NOT short-circuit
-        // against the longer-lived variant; it must fail input verification.
+        // against the longer-lived variant; it must fail input verification without mutating
+        // persisted or cached metadata.
         let bad_sealed =
             tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
         let err = tv.call_submit_proven_transaction(tx, bad_sealed).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(err.message().contains("did not match"), "got: {}", err.message());
+        assert!(
+            err.message().contains("re-executed transaction did not match"),
+            "got: {}",
+            err.message(),
+        );
+        let loaded_after_err =
+            tv.server.db.load_validated_transactions(vec![tx.id()]).await.unwrap();
+        assert_eq!(loaded_after_err.get(&tx.id()), Some(&vec![longer_meta]));
+        let expected_cache = keep_in_cache.then_some([longer_meta]);
+        assert_eq!(
+            tv.server.index.get_tx_metadata(&tx.id()).as_deref(),
+            expected_cache.as_ref().map(AsRef::as_ref),
+        );
 
         // Submitting the same shorter-lived fixture with valid matching inputs must succeed and
         // record its exact metadata alongside the longer-lived variant so retries survive even
