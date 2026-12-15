@@ -3,7 +3,13 @@
 
 use maud::{Markup, html};
 
-use super::super::helpers::{commitment_or_dash, format_timestamp, metric_row, num_or_dash};
+use super::super::helpers::{
+    commitment_or_dash,
+    count_or_dash,
+    metric_row,
+    metric_row_with,
+    relative_time,
+};
 use crate::status::ExplorerStatusDetails;
 
 /// Maximum allowed block delta between the explorer's tip and the RPC's tip before we surface a
@@ -14,6 +20,7 @@ pub(in crate::view) fn render_explorer(
     stats: &ExplorerStatusDetails,
     rpc_chain_tip: Option<u32>,
     healthy: bool,
+    now: u64,
 ) -> Markup {
     let block_number_str = if healthy {
         stats.block_number.to_string()
@@ -24,11 +31,7 @@ pub(in crate::view) fn render_explorer(
         Some(t) if healthy => t.to_string(),
         _ => "-".to_string(),
     };
-    let block_time = if healthy {
-        format_timestamp(stats.timestamp)
-    } else {
-        "-".to_string()
-    };
+    let block_time = relative_time(if healthy { stats.timestamp } else { 0 }, now);
 
     let delta_warning = rpc_chain_tip.filter(|_| healthy).and_then(|tip| {
         let tip = u64::from(tip);
@@ -50,7 +53,7 @@ pub(in crate::view) fn render_explorer(
                 strong { "Explorer:" }
                 (metric_row("Block Height:", &block_number_str))
                 (metric_row("RPC Chain Tip:", &rpc_chain_tip_str))
-                (metric_row("Block Time:", &block_time))
+                (metric_row_with("Block Time:", &block_time))
                 div class="metric-row" {
                     span class="metric-label" { "Block Commitment:" }
                     span class="metric-value" {
@@ -71,13 +74,13 @@ pub(in crate::view) fn render_explorer(
                 }
                 (metric_row(
                     "Total Transactions:",
-                    &num_or_dash(stats.total_transactions, healthy),
+                    &count_or_dash(stats.total_transactions, healthy),
                 ))
-                (metric_row("Total Nullifiers:", &num_or_dash(stats.total_nullifiers, healthy)))
-                (metric_row("Total Notes:", &num_or_dash(stats.total_notes, healthy)))
+                (metric_row("Total Nullifiers:", &count_or_dash(stats.total_nullifiers, healthy)))
+                (metric_row("Total Notes:", &count_or_dash(stats.total_notes, healthy)))
                 (metric_row(
                     "Total Account Updates:",
-                    &num_or_dash(stats.total_account_updates, healthy),
+                    &count_or_dash(stats.total_account_updates, healthy),
                 ))
             }
         }

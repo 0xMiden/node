@@ -1,12 +1,11 @@
 //! Read-only JSON-RPC client for EVM chains.
 //!
-//! The client reads contract state with `eth_call` and account balances with `eth_getBalance`, on
-//! the latest block. Public errors omit the endpoint URL and provider response text because either
-//! can contain a provider API key.
+//! The client reads contract state at the latest block with `eth_call`. Public errors omit the
+//! endpoint URL and provider response text because either can contain a provider API key.
 
 use std::time::Duration;
 
-use alloy_primitives::{Address, U256};
+use alloy_primitives::Address;
 use alloy_sol_types::SolCall;
 use anyhow::{Context, Result};
 use reqwest::Client;
@@ -32,15 +31,6 @@ impl EvmRpcClient {
     pub async fn chain_id(&self) -> Result<u64> {
         let chain_id = self.request("eth_chainId", json!([])).await?;
         parse_quantity(&chain_id).context("failed to read the chain ID")
-    }
-
-    /// Returns the native balance of `address`, in wei.
-    pub async fn balance(&self, address: Address) -> Result<U256> {
-        let balance =
-            self.request("eth_getBalance", json!([address.to_string(), "latest"])).await?;
-        let hex = balance.strip_prefix("0x").context("the balance is not 0x-prefixed")?;
-        U256::from_str_radix(hex, 16)
-            .map_err(|_| anyhow::anyhow!("the balance is not a valid hex number"))
     }
 
     /// Calls a view function of the contract at `to`.

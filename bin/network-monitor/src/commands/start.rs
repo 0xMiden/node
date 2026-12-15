@@ -86,17 +86,17 @@ async fn monitor(config: MonitorConfig) -> Result<()> {
 
     // Build the flat services Vec in the order the dashboard expects to render cards.
     let services = std::iter::once(rpc_rx)
+        .chain(explorer_rx)
         .chain(prover_rxs)
         .chain(faucet_rx)
         .chain(funding_rx)
-        .chain(explorer_rx)
         .chain(ntx_increment_rx)
         .chain(ntx_tracking_rx)
         .chain(note_transport_rx)
-        .chain(validator_rxs)
         .chain(agglayer_rx)
-        .chain(usdcx_bridge_rx)
         .chain(agglayer_tokens_rx)
+        .chain(usdcx_bridge_rx)
+        .chain(validator_rxs)
         .collect();
 
     let server_state = ServerState {

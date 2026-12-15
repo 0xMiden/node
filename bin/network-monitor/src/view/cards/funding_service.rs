@@ -1,10 +1,15 @@
 //! Renders funding account status and native asset metadata.
 
-use std::time::Duration;
-
 use maud::{Markup, html};
 
-use super::super::helpers::{copyable_value, metric_row, token_amount};
+use super::super::helpers::{
+    copyable_value,
+    format_count,
+    format_duration_secs,
+    metric_row,
+    metric_row_with,
+    token_amount,
+};
 use crate::status::FundingStatusDetails;
 
 pub(in crate::view) fn render_funding_service(
@@ -34,9 +39,9 @@ pub(in crate::view) fn render_funding_service(
                             span class="metric-value" { (copyable_value(&status.account_id, "Account ID")) }
                         }
                         (metric_row("Chain Tip:", &status.chain_tip.to_string()))
-                        (metric_row("Balance:", &token_amount(status.balance, decimals, symbol)))
-                        (metric_row("Max Request:", &token_amount(status.max_amount, decimals, symbol)))
-                        (metric_row("Verification Base Fee:", &token_amount(u64::from(status.verification_base_fee), decimals, symbol)))
+                        (metric_row_with("Balance:", &token_amount(status.balance, decimals, symbol)))
+                        (metric_row_with("Max Request:", &token_amount(status.max_amount, decimals, symbol)))
+                        (metric_row_with("Verification Base Fee:", &token_amount(u64::from(status.verification_base_fee), decimals, symbol)))
                     }
                 }
             }
@@ -46,12 +51,12 @@ pub(in crate::view) fn render_funding_service(
                 div class="nested-status" {
                     strong { "Delivery Backlog:" }
                     div class=(metrics_class) {
-                        (metric_row("Pending Requests:", &format!("{} ({} in flight)", backlog.requests, backlog.in_flight)))
-                        (metric_row("Pending Amount:", &token_amount(backlog.amount, status.native_asset.decimals, &status.native_asset.symbol)))
-                        (metric_row("Oldest Request Waiting:", &backlog.oldest_wait_secs.map_or_else(|| "-".to_owned(), seconds)))
+                        (metric_row("Pending Requests:", &format!("{} ({} in flight)", format_count(backlog.requests), format_count(backlog.in_flight))))
+                        (metric_row_with("Pending Amount:", &token_amount(backlog.amount, status.native_asset.decimals, &status.native_asset.symbol)))
+                        (metric_row("Oldest Request Waiting:", &backlog.oldest_wait_secs.map_or_else(|| "-".to_owned(), format_duration_secs)))
                         (metric_row("Last Delivery:", &status.last_delivery.as_ref().map_or_else(
                             || "none yet".to_owned(),
-                            |delivery| format!("block {}, {} ago", delivery.committed_in_block, seconds(delivery.age_secs)),
+                            |delivery| format!("block {}, {} ago", delivery.committed_in_block, format_duration_secs(delivery.age_secs)),
                         )))
                     }
                 }
@@ -72,9 +77,4 @@ pub(in crate::view) fn render_funding_service(
             }
         }
     }
-}
-
-/// Formats a number of seconds as a human-readable duration, such as `2m 13s`.
-fn seconds(secs: u64) -> String {
-    humantime::format_duration(Duration::from_secs(secs)).to_string()
 }

@@ -6,6 +6,8 @@ use maud::{Markup, html};
 use super::super::helpers::{
     copy_button,
     copyable_value,
+    format_bytes,
+    format_duration_ms,
     format_success_rate,
     metric_row,
     probe_section_placeholder,
@@ -78,8 +80,6 @@ fn render_prover_test(test: &ProverTestOutcome) -> Markup {
     } else {
         "test-metrics unhealthy"
     };
-    #[expect(clippy::cast_precision_loss, reason = "display only")]
-    let kb = test.details.proof_size_bytes as f64 / 1024.0;
     html! {
         div class="nested-status" {
             strong {
@@ -90,8 +90,8 @@ fn render_prover_test(test: &ProverTestOutcome) -> Markup {
                     "Success Rate:",
                     &format_success_rate(test.details.success_count, test.details.failure_count),
                 ))
-                (metric_row("Last Response Time:", &format!("{}ms", test.details.test_duration_ms)))
-                (metric_row("Last Proof Size:", &format!("{kb:.2} KB")))
+                (metric_row("Last Response Time:", &format_duration_ms(test.details.test_duration_ms)))
+                (metric_row("Last Proof Size:", &format_bytes(test.details.proof_size_bytes)))
             }
         }
     }

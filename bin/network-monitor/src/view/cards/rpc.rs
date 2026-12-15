@@ -3,7 +3,7 @@
 
 use maud::{Markup, html};
 
-use super::super::helpers::{copy_button, copyable_value, metric_row};
+use super::super::helpers::{copy_button, copyable_value, format_count, metric_row};
 use crate::status::RpcStatusDetails;
 
 pub(in crate::view) fn render_rpc_status(details: &RpcStatusDetails) -> Markup {
@@ -37,10 +37,10 @@ pub(in crate::view) fn render_rpc_status(details: &RpcStatusDetails) -> Markup {
                     div class="nested-status mempool-stats" {
                         strong { "Mempool stats:" }
                         @if let Some(mempool) = &block_producer.mempool {
-                            (metric_row("Uncommitted TXs:", &mempool.uncommitted_transactions.to_string()))
-                            (metric_row("Unbatched TXs:", &mempool.unbatched_transactions.to_string()))
-                            (metric_row("Proposed Batches:", &mempool.proposed_batches.to_string()))
-                            (metric_row("Proven Batches:", &mempool.proven_batches.to_string()))
+                            (metric_row("Uncommitted TXs:", &format_count(mempool.uncommitted_transactions)))
+                            (metric_row("Unbatched TXs:", &format_count(mempool.unbatched_transactions)))
+                            (metric_row("Proposed Batches:", &format_count(mempool.proposed_batches)))
+                            (metric_row("Proven Batches:", &format_count(mempool.proven_batches)))
                         } @else {
                             (metric_row("Uncommitted TXs:", "-"))
                             (metric_row("Unbatched TXs:", "-"))

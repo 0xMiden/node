@@ -2,11 +2,12 @@
 
 use maud::{Markup, html};
 
-use super::super::helpers::{format_timestamp, num_or_dash};
+use super::super::helpers::{count_or_dash, num_or_dash, relative_time};
 use crate::status::{ServiceStatus, Status, ValidatorStatusDetails};
 
 pub(in crate::view) fn render_validators(
     validators: &[(&ServiceStatus, &ValidatorStatusDetails)],
+    now: u64,
 ) -> Markup {
     let healthy = validators
         .iter()
@@ -60,15 +61,15 @@ pub(in crate::view) fn render_validators(
                                     div class="validator-meta" { "Version " (details.version) }
                                 }
                                 div class="validator-meta" {
-                                    "Last checked: " (format_timestamp(service.last_checked))
+                                    "Last checked: " (relative_time(service.last_checked, now))
                                 }
                             }
                             td data-label="Health" {
                                 span class={"service-status " (status_class)} { (status_text) }
                             }
                             td data-label="Chain Tip" { (num_or_dash(u64::from(details.chain_tip), healthy)) }
-                            td data-label="Validated Transactions" { (num_or_dash(details.validated_transactions_count, healthy)) }
-                            td data-label="Signed Blocks" { (num_or_dash(details.signed_blocks_count, healthy)) }
+                            td data-label="Validated Transactions" { (count_or_dash(details.validated_transactions_count, healthy)) }
+                            td data-label="Signed Blocks" { (count_or_dash(details.signed_blocks_count, healthy)) }
                         }
                         @if let Some(error) = &service.error {
                             tr class="validator-error-row" {

@@ -352,6 +352,9 @@ pub struct MonitorConfig {
     pub agglayer_l1_rpc_url: Option<Url>,
 
     /// The address of the Agglayer bridge contract on L1.
+    ///
+    /// The Agglayer tokens card shows the chain ID of `--agglayer-l1-rpc-url` and whether this
+    /// contract is in emergency state.
     #[arg(
         long = "agglayer-l1-bridge-address",
         env = "MIDEN_MONITOR_AGGLAYER_L1_BRIDGE_ADDRESS",
@@ -374,8 +377,8 @@ pub struct MonitorConfig {
 
     /// The interval at which to check the Agglayer tokens.
     ///
-    /// It is longer than the status check interval because each check reads every bridged token
-    /// from the L1 endpoint, and public RPC providers rate-limit their clients.
+    /// It is longer than the status check interval because each check reads the faucet of every
+    /// bridged token from the Miden RPC.
     #[arg(
         long = "agglayer-tokens-check-interval",
         env = "MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL",

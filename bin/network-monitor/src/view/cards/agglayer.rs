@@ -6,13 +6,14 @@ use maud::{Markup, html};
 use super::super::helpers::{
     copyable_value,
     format_success_rate,
-    format_timestamp,
     metric_row,
+    metric_row_with,
+    relative_time,
     status_label,
 };
 use crate::status::{AgglayerDirectionDetails, AgglayerStatusDetails, Status};
 
-pub(in crate::view) fn render_agglayer(details: &AgglayerStatusDetails) -> Markup {
+pub(in crate::view) fn render_agglayer(details: &AgglayerStatusDetails, now: u64) -> Markup {
     html! {
         div class="service-details" {
             div class="detail-item" {
@@ -25,7 +26,7 @@ pub(in crate::view) fn render_agglayer(details: &AgglayerStatusDetails) -> Marku
             }
             div class="detail-item" {
                 strong { "Heartbeat: " }
-                (format_timestamp(details.heartbeat_at))
+                (relative_time(details.heartbeat_at, now))
             }
             @if let Some(reason) = &details.reason_code {
                 div class="detail-item" {
@@ -33,23 +34,22 @@ pub(in crate::view) fn render_agglayer(details: &AgglayerStatusDetails) -> Marku
                     (reason)
                 }
             }
-            (render_direction("L1 → Miden:", &details.inbound))
-            (render_direction("Miden → L1:", &details.outbound))
+            (render_direction("L1 → Miden:", &details.inbound, now))
+            (render_direction("Miden → L1:", &details.outbound, now))
         }
     }
 }
 
-fn render_direction(title: &str, direction: &AgglayerDirectionDetails) -> Markup {
+fn render_direction(title: &str, direction: &AgglayerDirectionDetails, now: u64) -> Markup {
     let metrics_class = if matches!(direction.status, Status::Healthy) {
         "test-metrics healthy"
     } else {
         "test-metrics unhealthy"
     };
-    let last_success = direction.last_success_at.map_or_else(|| "-".to_string(), format_timestamp);
+    let last_success = relative_time(direction.last_success_at.unwrap_or_default(), now);
     let last_failure = match (direction.last_failure_at, &direction.last_failure_code) {
-        (Some(at), Some(code)) => format!("{} ({code})", format_timestamp(at)),
-        (Some(at), None) => format_timestamp(at),
-        (None, _) => "-".to_string(),
+        (Some(at), Some(code)) => html! { (relative_time(at, now)) " (" (code) ")" },
+        (at, _) => relative_time(at.unwrap_or_default(), now),
     };
     html! {
         div class="nested-status" {
@@ -59,8 +59,8 @@ fn render_direction(title: &str, direction: &AgglayerDirectionDetails) -> Markup
                 @if let Some(reason) = &direction.reason_code {
                     (metric_row("Reason:", reason))
                 }
-                (metric_row("Last Success:", &last_success))
-                (metric_row("Last Failure:", &last_failure))
+                (metric_row_with("Last Success:", &last_success))
+                (metric_row_with("Last Failure:", &last_failure))
                 @if let Some(phase) = &direction.current_phase {
                     (metric_row("Current Phase:", phase))
                 }

@@ -3,7 +3,14 @@
 
 use maud::{Markup, html};
 
-use super::super::helpers::{copyable_value, format_success_rate, metric_row, token_amount};
+use super::super::helpers::{
+    copyable_value,
+    format_duration_ms,
+    format_success_rate,
+    metric_row,
+    metric_row_with,
+    token_amount,
+};
 use crate::faucet::{FaucetTestDetails, GetMetadataResponse};
 
 pub(in crate::view) fn render_faucet_test(details: &FaucetTestDetails, healthy: bool) -> Markup {
@@ -27,7 +34,7 @@ pub(in crate::view) fn render_faucet_test(details: &FaucetTestDetails, healthy: 
                         "Success Rate:",
                         &format_success_rate(details.success_count, details.failure_count),
                     ))
-                    (metric_row("Last Response Time:", &format!("{}ms", details.test_duration_ms)))
+                    (metric_row("Last Response Time:", &format_duration_ms(details.test_duration_ms)))
                     @if let Some(note_id) = &details.last_note_id {
                         div class="metric-row" {
                             span class="metric-label" { "Last Note ID:" }
@@ -65,12 +72,12 @@ fn render_faucet_metadata(metadata: &GetMetadataResponse, healthy: bool) -> Mark
                     "Version:",
                     if metadata.version.is_empty() { "-" } else { metadata.version.as_str() },
                 ))
-                (metric_row(
+                (metric_row_with(
                     "Balance:",
-                    &metadata.balance.map_or_else(|| "-".to_string(), |balance| token_amount(balance, metadata.decimals, "tokens")),
+                    &metadata.balance.map_or_else(|| html! { "-" }, |balance| token_amount(balance, metadata.decimals, "tokens")),
                 ))
                 (metric_row("Decimals:", &metadata.decimals.to_string()))
-                (metric_row("Base Amount:", &token_amount(metadata.base_amount, metadata.decimals, "tokens")))
+                (metric_row_with("Base Amount:", &token_amount(metadata.base_amount, metadata.decimals, "tokens")))
                 (metric_row("PoW Difficulty:", &metadata.pow_load_difficulty.to_string()))
                 @if let Some(url) = &metadata.explorer_url {
                     div class="metric-row" {

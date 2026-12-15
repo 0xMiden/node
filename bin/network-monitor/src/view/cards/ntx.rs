@@ -3,7 +3,14 @@
 
 use maud::{Markup, html};
 
-use super::super::helpers::{copyable_value, format_success_rate, format_timestamp, metric_row};
+use super::super::helpers::{
+    copyable_value,
+    format_count,
+    format_success_rate,
+    metric_row,
+    metric_row_with,
+    relative_time,
+};
 use crate::status::{CounterTrackingDetails, IncrementDetails};
 
 pub(in crate::view) fn render_ntx_increment(details: &IncrementDetails, healthy: bool) -> Markup {
@@ -25,7 +32,7 @@ pub(in crate::view) fn render_ntx_increment(details: &IncrementDetails, healthy:
                         (metric_row("Latency:", &format!("{blocks} blocks")))
                     }
                     @if let Some(balance) = details.fee_balance {
-                        (metric_row("Fee Balance:", &balance.to_string()))
+                        (metric_row("Fee Balance:", &format_count(balance)))
                     }
                     @if let Some(tx) = &details.last_tx_id {
                         div class="metric-row" {
@@ -44,6 +51,7 @@ pub(in crate::view) fn render_ntx_increment(details: &IncrementDetails, healthy:
 pub(in crate::view) fn render_ntx_tracking(
     details: &CounterTrackingDetails,
     healthy: bool,
+    now: u64,
 ) -> Markup {
     let metrics_class = if healthy {
         "test-metrics healthy"
@@ -59,16 +67,16 @@ pub(in crate::view) fn render_ntx_tracking(
                         "Current Value:",
                         &details
                             .current_value
-                            .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                            .map_or_else(|| "-".to_string(), format_count),
                     ))
                     @if let Some(expected) = details.expected_value {
-                        (metric_row("Expected Value:", &expected.to_string()))
+                        (metric_row("Expected Value:", &format_count(expected)))
                     }
                     @if let Some(pending) = details.pending_increments {
-                        (metric_row("Pending Notes:", &pending.to_string()))
+                        (metric_row("Pending Notes:", &format_count(pending)))
                     }
                     @if let Some(ts) = details.last_updated {
-                        (metric_row("Last Updated:", &format_timestamp(ts)))
+                        (metric_row_with("Last Updated:", &relative_time(ts, now)))
                     }
                 }
             }
