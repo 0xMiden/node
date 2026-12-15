@@ -91,7 +91,7 @@ impl TransactionBatchSubmission {
             .batch
             .verify_with(&proposed_batch)
             .context("batch")
-            .map_err(InvalidProof)?;
+            .map_err(InvalidRequest)?;
 
         if decoded.sealed_transaction_inputs.as_slice().len() != proposed_batch.transactions().len()
         {

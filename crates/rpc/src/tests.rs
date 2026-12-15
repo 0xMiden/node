@@ -5098,6 +5098,19 @@ async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
     assert_eq!(failure.code(), Code::InvalidArgument);
     error_info(&failure, "INVALID_PROOF");
 
+    let mut mismatched = fixture.request.clone();
+    mismatched
+        .batch
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num -= 1;
+    let failure = submit(mismatched).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_REQUEST");
+
     let mut opaque_message = None;
     for (code, reason) in [
         (Code::ResourceExhausted, "MEMPOOL_CAPACITY_EXCEEDED"),
