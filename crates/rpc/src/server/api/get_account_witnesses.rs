@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use miden_node_proto::generated as proto;
+use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountIdLimit;
@@ -13,7 +13,7 @@ use tonic::Status;
 
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
-use super::get_account_infos::{account_id, account_read_error_to_status};
+use super::get_account_infos::account_read_error_to_status;
 use super::{RpcService, check};
 
 /// Maps failures of a historical witness read to its status and account-read detail code.
@@ -46,11 +46,13 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
     fn decode(request: v2::GetAccountWitnessesRequest) -> tonic::Result<Self::Input> {
         let target = request.block_num.into();
         check::<QueryParamAccountIdLimit>(request.account_ids.len())?;
+        let request = request
+            .decode_fields()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
         let ids = request
             .account_ids
-            .into_iter()
-            .map(|raw| account_id(Some(raw)))
-            .collect::<Result<Vec<_>, _>>()?;
+            .verify()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
         if ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
             return Err(ErrorCode::DeserializationFailed
                 .invalid_argument("expected one or more distinct account IDs"));
