@@ -55,9 +55,7 @@ miden-crypto = { features = ["rocksdb"], workspace = true }
 
 [dev-dependencies]
 miden-protocol = { features = ["testing"], workspace = true }
+rcgen          = "0.14"
 rstest         = { workspace = true }
 tempfile       = { workspace = true }
-
-[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-rcgen        = "0.14"
-tokio-rustls = { default-features = false, features = ["aws-lc-rs"], version = "0.26" }
+tokio-rustls   = { default-features = false, features = ["aws-lc-rs"], version = "0.26" }
