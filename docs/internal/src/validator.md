@@ -60,8 +60,10 @@ The validator unseals the inputs before checking whether it has already validate
 
 After the proof, re-execution, and header checks pass, the validator encrypts the effects of the
 re-executed transaction under a fresh content key. Golden EHTDH1 protects that content key with the
-validators' threshold key. The validator stores only the transaction ID and the protected record. It
-does not store the client envelope or plaintext. A rejected transaction never creates a record.
+validators' threshold key. The validator stores the transaction ID, the public block-validation
+metadata (`account_id`, reference block number and commitment, and expiration block number) needed
+for pre-signing checks until the full batch kernel lands, and the protected record. It does not
+store the client envelope or plaintext inputs. A rejected transaction never creates a record.
 
 The record holds a `TransactionEffects` message in its canonical Protobuf encoding. The effects
 state what the transaction did: the account state commitments, the account patch, the input and

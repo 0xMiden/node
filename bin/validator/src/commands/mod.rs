@@ -605,7 +605,16 @@ mod tests {
         writer: &miden_validator::db::ValidatorDbWriter,
         record: miden_validator::StoredPrivateRecord,
     ) {
-        writer.insert_validated_private_transaction(record).await.unwrap();
+        let metadata = miden_validator::db::ValidatedTransactionMetadata {
+            account_id: miden_protocol::account::AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: miden_protocol::block::BlockNumber::GENESIS,
+            ref_block_commitment: miden_protocol::Word::empty(),
+            expiration_block_num: miden_protocol::block::BlockNumber::from(100),
+        };
+        writer.insert_validated_transaction(record, metadata).await.unwrap();
     }
 
     async fn export_record_file(

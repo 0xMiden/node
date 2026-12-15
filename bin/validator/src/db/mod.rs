@@ -113,21 +113,6 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// Returns the subset of `tx_ids` that this validator has not validated yet.
-    ///
-    /// An empty result means all supplied transaction ids have been validated in the past.
-    #[cfg(test)]
-    pub(crate) async fn find_unvalidated_transactions(
-        &self,
-        tx_ids: Vec<TransactionId>,
-    ) -> Result<Vec<TransactionId>, DatabaseError> {
-        self.reader
-            .read("find_unvalidated_transactions", move |tx| {
-                queries::find_unvalidated_transactions(tx, &tx_ids)
-            })
-            .await
-    }
-
     /// Loads validation metadata for every transaction id in `tx_ids` that exists in
     /// `validated_transactions`.
     pub(crate) async fn load_validated_transactions(
@@ -351,7 +336,8 @@ impl ValidatorDbWriter {
     }
 
     /// Inserts a validated transaction and its encrypted private record without block-validation
-    /// metadata.
+    /// metadata. Only tests use this helper to model rows created before migration 010.
+    #[cfg(test)]
     #[instrument()]
     pub async fn insert_validated_private_transaction(
         &self,
@@ -367,7 +353,7 @@ impl ValidatorDbWriter {
     /// Inserts a validated transaction, its encrypted private record, and its block-validation
     /// metadata, returning the number of inserted rows.
     #[instrument()]
-    pub(crate) async fn insert_validated_transaction(
+    pub async fn insert_validated_transaction(
         &self,
         record: StoredPrivateRecord,
         metadata: ValidatedTransactionMetadata,
@@ -892,10 +878,10 @@ mod tests {
         );
     }
 
-    /// The `rarray`-based lookup must return exactly the ids that are absent, preserving the order
-    /// they were supplied in.
+    /// The `rarray`-based metadata lookup returns only present ids (with legacy `None` or
+    /// populated `Some` metadata), handles empty inputs, and rejects malformed partial rows.
     #[tokio::test]
-    async fn find_unvalidated_transactions_returns_only_missing_ids() {
+    async fn load_validated_transactions_returns_metadata_and_rejects_partial_rows() {
         let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
         let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
 
@@ -903,19 +889,53 @@ mod tests {
             .map(|i| TransactionId::from_raw(Word::try_from([i, i, i, i]).unwrap()))
             .collect::<Vec<_>>();
 
-        // Validate the second and fourth ids only.
+        let meta = ValidatedTransactionMetadata {
+            account_id: AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: Word::from([7_u32, 8, 9, 10]),
+            expiration_block_num: BlockNumber::from(25),
+        };
+
+        // Insert id[1] as a legacy NULL-metadata row and id[3] with populated metadata.
         db.insert_validated_private_transaction(private_record(ids[1], 1))
             .await
             .unwrap();
-        db.insert_validated_private_transaction(private_record(ids[3], 2))
+        db.insert_validated_transaction(private_record(ids[3], 2), meta)
             .await
             .unwrap();
 
-        let unvalidated = db.find_unvalidated_transactions(ids.clone()).await.unwrap();
-        assert_eq!(unvalidated, vec![ids[0], ids[2]]);
+        let loaded = db.load_validated_transactions(ids.clone()).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get(&ids[0]), None);
+        assert_eq!(loaded.get(&ids[1]), Some(&None));
+        assert_eq!(loaded.get(&ids[2]), None);
+        assert_eq!(loaded.get(&ids[3]), Some(&Some(meta)));
 
-        // An empty request must not error and must return nothing.
-        assert_eq!(db.find_unvalidated_transactions(vec![]).await.unwrap(), []);
+        // An empty request must not error and must return an empty map.
+        assert!(db.load_validated_transactions(vec![]).await.unwrap().is_empty());
+
+        // Corrupt id[3] so one metadata column is NULL while the others remain populated.
+        let target_id = ids[3];
+        db.writer
+            .write("corrupt partial metadata", move |tx| {
+                tx.execute(
+                    "UPDATE validated_transactions SET expiration_block_num = NULL WHERE id = ?1",
+                    &[&target_id],
+                )?;
+                Ok::<_, DatabaseError>(())
+            })
+            .await
+            .unwrap();
+
+        let err = db.load_validated_transactions(vec![ids[3]]).await.unwrap_err();
+        let debug = format!("{err:?}");
+        assert!(
+            debug.contains("expiration_block_num"),
+            "error should identify missing field, got {debug}",
+        );
     }
 
     #[tokio::test]

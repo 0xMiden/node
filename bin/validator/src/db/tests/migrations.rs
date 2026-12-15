@@ -1,5 +1,6 @@
 mod migration_004_block_data;
 mod migration_005_proving_inputs;
+mod migration_010_block_validation_metadata;
 
 use super::*;
 

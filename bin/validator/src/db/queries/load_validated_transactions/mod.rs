@@ -1,6 +1,7 @@
 //! Loads validation metadata for a batch of transaction ids.
 
 use std::collections::HashMap;
+use std::io;
 
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{InList, ReadTx};
@@ -17,7 +18,9 @@ const SQL: &str = include_str!("load_validated_transactions.sql");
 /// `validated_transactions`.
 ///
 /// An absent key means the transaction has not been validated. A key mapped to `None` means the
-/// transaction was validated before migration 010 and has no stored metadata.
+/// transaction was validated before migration 010 and has all four metadata columns set to `NULL`.
+/// A row with only a subset of the four metadata columns populated is treated as database
+/// corruption and returns an error.
 pub fn load_validated_transactions(
     tx: &ReadTx<'_>,
     tx_ids: &[TransactionId],
@@ -45,7 +48,32 @@ pub fn load_validated_transactions(
                 ref_block_commitment,
                 expiration_block_num,
             }),
-            _ => None,
+            (None, None, None, None) => None,
+            (account_id, ref_block_num, ref_block_commitment, expiration_block_num) => {
+                let mut missing = Vec::new();
+                if account_id.is_none() {
+                    missing.push("account_id");
+                }
+                if ref_block_num.is_none() {
+                    missing.push("ref_block_num");
+                }
+                if ref_block_commitment.is_none() {
+                    missing.push("ref_block_commitment");
+                }
+                if expiration_block_num.is_none() {
+                    missing.push("expiration_block_num");
+                }
+                return Err(DatabaseError::deserialization(
+                    "ValidatedTransactionMetadata",
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "validated transaction {id} has partially populated metadata; missing {}",
+                            missing.join(", ")
+                        ),
+                    ),
+                ));
+            },
         };
         Ok((id, metadata))
     })?;

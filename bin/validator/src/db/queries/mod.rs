@@ -21,11 +21,6 @@ pub use count_validated_transactions::count_validated_transactions;
 mod delete_block;
 pub use delete_block::delete_block;
 
-#[cfg(test)]
-mod find_unvalidated_transactions;
-#[cfg(test)]
-pub use find_unvalidated_transactions::find_unvalidated_transactions;
-
 mod insert_block;
 pub use insert_block::insert_block;
 
