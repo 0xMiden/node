@@ -91,7 +91,6 @@ use miden_protocol::testing::account_id::{
 };
 use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
 use miden_protocol::transaction::{
-    InputNoteCommitment,
     InputNotes,
     OutputNote,
     ProvenTransaction,
@@ -1974,23 +1973,6 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
         guard.0.clone(),
     );
 
-    // Advance the pending account state without consuming the submitted transaction's input note.
-    let pending = ProvenTransaction::new(
-        transaction.account_update().clone(),
-        std::iter::empty::<InputNoteCommitment>(),
-        std::iter::empty::<OutputNote>(),
-        transaction.ref_block_num(),
-        transaction.ref_block_commitment(),
-        transaction.expiration_block_num(),
-        miden_protocol::testing::dummy_execution_proof(),
-        transaction.log_details().clone(),
-        transaction.code_patch().clone(),
-    )
-    .unwrap();
-    let inputs = get_tx_inputs(&store.state, &pending).await.unwrap();
-    let candidate = TransactionCandidate::new_unchecked(pending.into(), inputs).unwrap();
-    block_producer.submit_authenticated_tx(candidate).await.unwrap();
-
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
     let validators = vec![validator; usize::from(store.state.validator_quorum())];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2012,16 +1994,21 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     task::spawn(rpc.serve(guard.0.clone()));
 
     let mut client = connect_rpc::<RpcV2Client>(address).await;
-    let mut request = Request::new(v2::SubmitProvenTxRequest {
-        submission: Some(proto::submission::ProvenTransactionSubmission {
-            transaction: Some(transaction.into()),
-            sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
-        }),
-    });
-    let accept = format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
-    request.metadata_mut().insert(ACCEPT.as_str(), accept.parse().unwrap());
+    let request = || {
+        let mut request = Request::new(v2::SubmitProvenTxRequest {
+            submission: Some(proto::submission::ProvenTransactionSubmission {
+                transaction: Some(transaction.into()),
+                sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+            }),
+        });
+        let accept =
+            format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
+        request.metadata_mut().insert(ACCEPT.as_str(), accept.parse().unwrap());
+        request
+    };
 
-    let status = client.submit_proven_tx(request).await.unwrap_err();
+    client.submit_proven_tx(request()).await.unwrap();
+    let status = client.submit_proven_tx(request()).await.unwrap_err();
     assert_eq!(status.code(), Code::Aborted, "{status}");
     let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
     assert_eq!(info.metadata["accountId"], transaction.account_id().to_hex());
