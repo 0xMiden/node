@@ -203,6 +203,11 @@ share against its local bundle.
 Wait for every operator to report success. If anyone fails or times out, keep the old bundles and discard all new
 outputs. Retry with fresh paths. A file alone does not prove completion.
 
+Compare the public state fingerprints printed by all incoming validators through the trusted channel. Stop if they
+differ. Keep the agreed fingerprint separately from the bundles. Compare it with the fingerprint printed by
+`export-public` before the next rotation. A history commitment detects corruption but cannot authenticate a replacement
+file by itself.
+
 At the agreed handover, start each incoming validator with its own `--storage-key.file next.bundle`. Check recovery of
 an earlier record with shares from the new set. Once the transition is final and recovery is verified, securely retire
 all old shares, including backups and offline copies. The command never deletes them. Anyone who retains an old

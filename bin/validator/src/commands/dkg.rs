@@ -165,10 +165,12 @@ impl DkgOptions {
             DkgCommand::Participate(options) => Box::pin(options.handle(shutdown)).await,
             DkgCommand::ExportPublic { bundle_file, output_file } => {
                 let operator = ValidatorStorageKey { file: bundle_file }.load()?;
-                ceremony::Ceremony::persist_bytes(&output_file, &operator.predecessor().to_bytes())
-                    .with_context(|| {
-                        format!("failed to export public state to {}", output_file.display())
-                    })
+                let public = operator.predecessor();
+                ceremony::Ceremony::persist_bytes(&output_file, &public.to_bytes()).with_context(
+                    || format!("failed to export public state to {}", output_file.display()),
+                )?;
+                println!("Storage public state fingerprint: {}", public.fingerprint());
+                Ok(())
             },
             DkgCommand::Reshare { ceremony, rotation } => {
                 Box::pin(ceremony.run(shutdown, rotation.output_file.clone(), Some(*rotation)))

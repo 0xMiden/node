@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Cursor;
 
-use golden_core::{GoldenGroup, ParticipantIndex};
+use golden_core::{GoldenGroup, ParticipantIndex, TranscriptBuilder};
 use golden_ehtdh1::wire::{from_wire_bytes, to_wire_bytes};
 use golden_ehtdh1::{
     Ciphertext,
@@ -39,23 +39,37 @@ struct ReshareHistory {
     // one epoch came from initial DKG and has no VESS registrations.
     setups: BTreeMap<StorageKeyEpoch, ([u8; 32], u32)>,
     recipient_keys: BTreeSet<[u8; 33]>,
+    commitment: [u8; 32],
 }
 
 impl ReshareHistory {
+    /// Binds the accepted setup to the exact public history. The trusted operator bundle and the
+    /// independently distributed public state anchor this value.
+    fn commitment_for(&self, setup: &SetupContext) -> [u8; 32] {
+        let mut transcript =
+            TranscriptBuilder::with_prefix(b"miden-validator-reshare-v1", b"history");
+        transcript.bytes(b"setup", &setup.root());
+        transcript.bytes(b"epochs", &self.setups.to_bytes());
+        transcript.bytes(b"recipients", &self.recipient_keys.to_bytes());
+        transcript.root()
+    }
+
     /// Each transition adds a key and a zero registration per incoming validator.
-    fn valid_for(&self, current: usize) -> bool {
+    fn valid_for(&self, setup: &SetupContext) -> bool {
         if self.setups.is_empty() {
             return self.recipient_keys.is_empty();
         }
         let mut initial = 0;
-        let mut recipients = current as u64;
+        let mut recipients = setup.participants.len() as u64;
         for (_, count) in self.setups.values() {
             if *count == 0 {
                 initial += 1;
             }
             recipients += u64::from(*count);
         }
-        initial == 1 && recipients * 2 == self.recipient_keys.len() as u64
+        initial == 1
+            && recipients * 2 == self.recipient_keys.len() as u64
+            && self.commitment == self.commitment_for(setup)
     }
 }
 
@@ -63,19 +77,23 @@ impl Serializable for ReshareHistory {
     fn write_into<W: ByteWriter>(&self, target: &mut W) {
         self.setups.write_into(target);
         self.recipient_keys.write_into(target);
+        if !self.setups.is_empty() {
+            target.write_bytes(&self.commitment);
+        }
     }
 }
 
 impl Deserializable for ReshareHistory {
     fn read_from<R: ByteReader>(source: &mut R) -> Result<Self, DeserializationError> {
         let setups = BTreeMap::<StorageKeyEpoch, ([u8; 32], u32)>::read_from(source)?;
-        if setups
-            .values()
-            .any(|(_, count)| *count as usize > golden_vess::params::MAX_RECIPIENTS)
-        {
-            return Err(DeserializationError::InvalidValue(
-                "invalid historical recipient count".into(),
-            ));
+        let maximum = golden_vess::params::MAX_RECIPIENTS;
+        for (epoch, (_, count)) in &setups {
+            if *count as usize > maximum {
+                return Err(DeserializationError::InvalidValue(format!(
+                    "epoch {} has {count} historical recipients, maximum {maximum}",
+                    hex::encode(epoch.as_bytes())
+                )));
+            }
         }
         let recipient_keys = BTreeSet::<[u8; 33]>::read_from(source)?;
         if !recipient_keys.len().is_multiple_of(2)
@@ -98,7 +116,12 @@ impl Deserializable for ReshareHistory {
                 ));
             }
         }
-        Ok(Self { setups, recipient_keys })
+        let commitment = if setups.is_empty() {
+            [0; 32]
+        } else {
+            source.read_array()?
+        };
+        Ok(Self { setups, recipient_keys, commitment })
     }
 }
 
@@ -170,13 +193,13 @@ impl fmt::Debug for EncodedGoldenOperatorKey {
 
 impl EncodedGoldenOperatorKey {
     const BUNDLE_HEADER: &[u8] = b"miden-validator-storage-key\x01";
-    const RESHARED_HEADER: &[u8] = b"miden-validator-storage-key\x03";
+    const RESHARED_HEADER: &[u8] = b"miden-validator-storage-key\x04";
 
     /// Encodes the version header and epoch, followed by the setup context, public key set, and
     /// secret share. Each Golden wire value has a little-endian `u32` byte-length prefix.
     ///
-    /// Reshared bundles carry earlier epoch and setup pairs and used recipient keys before the
-    /// wire values. The output contains the private share, so its buffer is cleared on drop.
+    /// Reshared bundles carry previous setup roots, committee sizes, recipient keys and
+    /// the history commitment before the wire values. The output contains the private share, so its buffer is cleared on drop.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut bytes = Zeroizing::new(Vec::new());
         let header = if self.previous.setups.is_empty() {
@@ -284,7 +307,7 @@ impl EncodedGoldenOperatorKey {
 
         let mut key =
             GoldenOperatorKey::new(self.key_epoch, setup_context, public_key_set, secret_share)?;
-        if !self.previous.valid_for(key.setup_context.participants.len()) {
+        if !self.previous.valid_for(&key.setup_context) {
             return Err(GoldenOperatorKeyError::InvalidHistory);
         }
         key.previous = self.previous;
@@ -666,7 +689,7 @@ pub(crate) mod tests {
     #[test]
     fn bundle_rejects_unknown_format() {
         let mut bytes = operator_key().encode().to_bytes();
-        bytes[EncodedGoldenOperatorKey::BUNDLE_HEADER.len() - 1] = 2;
+        bytes[EncodedGoldenOperatorKey::BUNDLE_HEADER.len() - 1] = 0xff;
         assert!(matches!(
             EncodedGoldenOperatorKey::from_bytes(&bytes),
             Err(DeserializationError::InvalidValue(_)),

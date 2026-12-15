@@ -263,9 +263,14 @@ async fn reject_mismatched_bundles(
     let other = crate::commands::tests::test_operator_keys(9, 8).remove(0);
     fs_err::write(&different, other.encode().to_bytes())?;
     let error = rejection(&different).await?;
-    assert!(error.contains("old public state mismatch"));
-    for state in [fs_err::read(public)?, other.predecessor().to_bytes()] {
-        assert!(error.contains(&hex::encode(miden_protocol::Hasher::hash(&state).as_bytes())));
-    }
+    let expected = StorageKeyPredecessor::from_bytes(&fs_err::read(public)?)?.fingerprint();
+    let actual = other.predecessor().fingerprint();
+    assert_eq!(
+        error,
+        format!(
+            "old public state mismatch for validator {}, expected {expected}, got {actual}",
+            signer.public_key()
+        )
+    );
     Ok(())
 }

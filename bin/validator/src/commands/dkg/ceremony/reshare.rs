@@ -19,7 +19,6 @@ use golden_vess::{
     select_accepted_dealers,
 };
 use miden_node_tracing::info;
-use miden_protocol::Hasher;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::utils::serde::Serializable;
 use miden_validator::{GoldenOperatorKey, StorageKeyPredecessor};
@@ -148,8 +147,8 @@ impl Rotation {
                 ensure!(
                     actual == previous,
                     "old public state mismatch for validator {local}, expected {}, got {}",
-                    hex::encode(Hasher::hash(&previous.to_bytes()).as_bytes()),
-                    hex::encode(Hasher::hash(&actual.to_bytes()).as_bytes())
+                    previous.fingerprint(),
+                    actual.fingerprint()
                 );
                 Some(key)
             },
@@ -208,19 +207,25 @@ impl Rotation {
         let zeros = select_accepted_dealers(&zero_config, zeros.values())?;
         let completion = Completion::reshared(session.id, keys.root(), zeros.root());
 
-        if let Some((index, file)) = self.recipient {
+        let fingerprint = if let Some((index, file)) = self.recipient {
             let key =
                 key_secret.context("missing key recipient")?.complete_reshare(&keys, index)?;
             let zero =
                 zero_secret.context("missing zero recipient")?.complete_reshare(&zeros, index)?;
             let operator = self.previous.complete(&key_config, &key, &zero_config, &zero)?;
             Ceremony::persist_key(&file, &operator)?;
-        }
+            Some(operator.predecessor().fingerprint())
+        } else {
+            None
+        };
 
         session
             .confirm_completion(completion)
             .await
             .context("resharing completion unconfirmed, discard any new bundle")?;
+        if let Some(fingerprint) = fingerprint {
+            println!("Storage public state fingerprint: {fingerprint}");
+        }
         info!("Every incoming validator confirmed storage key bundle persistence");
         Ok(())
     }

@@ -59,7 +59,7 @@ impl GoldenOperatorKey {
 }
 
 impl StorageKeyPredecessor {
-    const HEADER: &[u8] = b"miden-validator-storage-public\x02";
+    const HEADER: &[u8] = b"miden-validator-storage-public\x03";
 
     /// Encodes public material for comparison with the old validators' local bundles.
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -68,6 +68,11 @@ impl StorageKeyPredecessor {
         to_wire_bytes(&self.public).write_into(&mut bytes);
         self.previous.write_into(&mut bytes);
         bytes
+    }
+
+    /// Fingerprint to compare with the accepted value from the ceremony.
+    pub fn fingerprint(&self) -> String {
+        hex::encode(miden_protocol::Hasher::hash(&self.to_bytes()).as_bytes())
     }
 
     /// Checks the public setup and canonical framing. The caller authenticates its provenance.
@@ -84,10 +89,7 @@ impl StorageKeyPredecessor {
             !previous.setups.contains_key(&StorageKeyEpoch::new(setup.epoch)),
             "repeated storage epoch"
         );
-        ensure!(
-            previous.valid_for(setup.participants.len()),
-            "invalid recipient history for current committee"
-        );
+        ensure!(previous.valid_for(&setup), "invalid recipient history for current committee");
         let state = Self { setup, public, previous };
         ensure!(bytes == state.to_bytes(), "noncanonical storage public state");
         Combiner::new(state.public.clone(), state.setup.clone())?;
@@ -208,6 +210,7 @@ impl StorageKeyPredecessor {
             .previous
             .setups
             .insert(StorageKeyEpoch::new(self.setup.epoch), (self.setup.root(), count));
+        operator.previous.commitment = operator.previous.commitment_for(&operator.setup_context);
         Ok(operator)
     }
 }
@@ -216,7 +219,9 @@ impl StorageKeyPredecessor {
 pub(crate) mod tests {
     use golden_core::ParticipantIndex;
     use golden_ehtdh1::derive_vess_context_transition_id;
+    use golden_vess::params::MAX_RECIPIENTS;
     use golden_vess::{RecipientKey, VessParams, select_accepted_dealers};
+    use miden_protocol::utils::serde::{ByteWriter, DeserializationError};
 
     use super::*;
     use crate::EncodedGoldenOperatorKey;
@@ -278,9 +283,13 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
-    #[case::missing_pair(false)]
-    #[case::extra_pair(true)]
-    fn enforces_counts_across_different_committee_sizes(#[case] extra: bool) -> anyhow::Result<()> {
+    #[case::missing_pair(false, false)]
+    #[case::extra_pair(true, false)]
+    #[case::adjusted_count(false, true)]
+    fn enforces_counts_across_different_committee_sizes(
+        #[case] extra: bool,
+        #[case] adjust: bool,
+    ) -> anyhow::Result<()> {
         let old = operator_keys();
         let [(kc, key), (zc, zero)] = completed_runs(&old, StorageKeyEpoch::new([10; 32]), 3)?;
         let first = old[0].predecessor().complete(&kc, &key, &zc, &zero)?;
@@ -300,12 +309,115 @@ pub(crate) mod tests {
                 encoded.previous.recipient_keys.remove(key);
             }
         }
+        if adjust {
+            encoded.previous.setups.get_mut(&first.key_epoch()).unwrap().1 -= 1;
+        } else {
+            // Exercise count validation even if the history commitment is recomputed.
+            encoded.previous.commitment = encoded.previous.commitment_for(next.setup_context());
+        }
         public.previous.clone_from(&encoded.previous);
         let error =
             EncodedGoldenOperatorKey::from_bytes(&encoded.to_bytes())?.decode().unwrap_err();
         assert!(matches!(error, crate::GoldenOperatorKeyError::InvalidHistory));
         let error = StorageKeyPredecessor::from_bytes(&public.to_bytes()).unwrap_err();
         assert_eq!(error.to_string(), "invalid recipient history for current committee");
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::minimum(&[0, 1], true)]
+    #[case::maximum(&[0, MAX_RECIPIENTS], true)]
+    #[case::oversized(&[0, MAX_RECIPIENTS + 1], false)]
+    #[case::no_initial(&[1, 1], false)]
+    #[case::two_initial(&[0, 0, 2], false)]
+    fn historical_committee_sizes(
+        #[case] sizes: &[usize],
+        #[case] valid: bool,
+    ) -> anyhow::Result<()> {
+        let mut key = reshare_to_one(&operator_keys(), 10)?;
+        let history = &mut key.previous;
+        history.setups.clear();
+        for (i, &count) in sizes.iter().enumerate() {
+            let epoch = StorageKeyEpoch::new([u8::try_from(i)?; 32]);
+            history.setups.insert(epoch, ([9; 32], u32::try_from(count)?));
+            for _ in 0..2 * count {
+                let fresh = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+                history.recipient_keys.insert(StorageGroup::encode_element(&fresh.public_key()));
+            }
+        }
+        history.commitment = history.commitment_for(&key.setup_context);
+        let bundle = key.encode().to_bytes();
+        let public = key.predecessor().to_bytes();
+        let private_result = EncodedGoldenOperatorKey::from_bytes(&bundle);
+        let public_result = StorageKeyPredecessor::from_bytes(&public);
+        if valid {
+            assert_eq!(private_result?.decode()?.encode().to_bytes(), bundle);
+            assert_eq!(public_result?.to_bytes(), public);
+        } else if sizes[1] > MAX_RECIPIENTS {
+            let expected = format!(
+                "epoch {} has {} historical recipients, maximum {MAX_RECIPIENTS}",
+                hex::encode([1; 32]),
+                sizes[1]
+            );
+            assert!(
+                matches!(private_result, Err(DeserializationError::InvalidValue(message)) if message == expected)
+            );
+            let error = public_result.unwrap_err().downcast::<DeserializationError>()?;
+            assert!(
+                matches!(error, DeserializationError::InvalidValue(message) if message == expected)
+            );
+        } else {
+            assert!(matches!(
+                private_result?.decode(),
+                Err(crate::GoldenOperatorKeyError::InvalidHistory)
+            ));
+            assert_eq!(
+                public_result.unwrap_err().to_string(),
+                "invalid recipient history for current committee"
+            );
+        }
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::before_counts(2, 1)]
+    #[case::before_commitments(3, 2)]
+    fn rejects_superseded_rotation_formats(
+        #[case] private_version: u8,
+        #[case] public_version: u8,
+    ) -> anyhow::Result<()> {
+        let key = reshare_to_one(&operator_keys(), 10)?;
+        let mut history = Vec::new();
+        if private_version == 2 {
+            let roots: super::super::EpochSetups =
+                key.previous.setups.iter().map(|(epoch, (root, _))| (*epoch, *root)).collect();
+            roots.write_into(&mut history);
+        } else {
+            key.previous.setups.write_into(&mut history);
+        }
+        key.previous.recipient_keys.write_into(&mut history);
+
+        let encoded = key.encode();
+        let mut bundle = Zeroizing::new(b"miden-validator-storage-key".to_vec());
+        bundle.push(private_version);
+        bundle.extend_from_slice(encoded.key_epoch.as_bytes());
+        bundle.extend_from_slice(&history);
+        for field in [&encoded.setup_context, &encoded.public_key_set, &*encoded.secret_share] {
+            bundle.write_u32(u32::try_from(field.len())?);
+            bundle.extend_from_slice(field);
+        }
+        let mut public = b"miden-validator-storage-public".to_vec();
+        public.push(public_version);
+        encoded.setup_context.write_into(&mut public);
+        encoded.public_key_set.write_into(&mut public);
+        public.extend_from_slice(&history);
+
+        assert!(matches!(EncodedGoldenOperatorKey::from_bytes(&bundle),
+            Err(DeserializationError::InvalidValue(message)) if message == "unsupported storage key bundle format"));
+        assert_eq!(
+            StorageKeyPredecessor::from_bytes(&public).unwrap_err().to_string(),
+            "invalid storage public header"
+        );
         Ok(())
     }
 
