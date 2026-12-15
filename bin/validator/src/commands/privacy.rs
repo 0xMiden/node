@@ -1,5 +1,8 @@
 //! Storage-key ceremonies and private-record recovery commands.
 
+use std::io::Write;
+use std::path::PathBuf;
+
 use miden_node_utils::shutdown::CancellationToken;
 
 /// Inputs for one privacy operation.
@@ -14,6 +17,14 @@ pub struct PrivacyOptions {
 pub(super) enum PrivacyCommand {
     /// Runs peer-to-peer storage-key setup commands.
     Dkg(super::dkg::DkgOptions),
+    /// Exports a public bundle for `start --sealing-key-path` without the operator's private share.
+    ExportSealingKey {
+        #[command(flatten)]
+        storage_key: super::ValidatorStorageKey,
+        /// New file that receives the public sealing bundle.
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
     /// Exports records, issues shares, and recovers plaintext.
     Record(RecordOptions),
 }
@@ -40,6 +51,13 @@ impl PrivacyOptions {
     pub(super) async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         match self.command {
             PrivacyCommand::Dkg(options) => options.handle(shutdown).await,
+            PrivacyCommand::ExportSealingKey { storage_key, output } => {
+                let bundle = storage_key.load()?.sealing_bundle().encode();
+                let mut file =
+                    fs_err::OpenOptions::new().write(true).create_new(true).open(output)?;
+                file.write_all(&bundle.to_bytes())?;
+                Ok(())
+            },
             PrivacyCommand::Record(options) => match options.command {
                 RecordCommand::Export(options) => {
                     super::export_private_record::export(options).await

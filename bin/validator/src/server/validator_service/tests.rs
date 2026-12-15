@@ -1726,16 +1726,7 @@ async fn correctly_sealed_inputs_reach_the_deserialization_stage() {
     let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(
-        status.message().contains("Invalid transaction inputs"),
-        "the unseal should have succeeded and failed at deserialization instead, got: {}",
-        status.message(),
-    );
-    assert!(
-        !status.message().contains("unseal"),
-        "the unseal must have succeeded, got: {}",
-        status.message(),
-    );
+    assert_eq!(status.message(), "Invalid transaction inputs");
     tv.assert_transaction_absent(tx.id(), 0).await;
 }
 
@@ -2088,7 +2079,7 @@ mod proven_fixture_tests {
         let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert!(status.message().contains("re-executed"), "got: {}", status.message());
+        assert_eq!(status.message(), "Invalid transaction: transaction could not be re-executed");
         tv.assert_transaction_absent(tx.id(), 0).await;
     }
 

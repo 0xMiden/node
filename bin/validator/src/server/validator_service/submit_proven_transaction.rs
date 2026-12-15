@@ -9,6 +9,7 @@ use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, w
 use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
 use rand_core_06::OsRng;
 use tonic::Status;
+use zeroize::Zeroizing;
 
 use super::index::CommitmentLookup;
 use super::{StatusResultExt, ValidatorService};
@@ -88,13 +89,14 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         // Validate the transaction.
         let effects = validate_transaction(tx, inputs)
             .await
-            .or_invalid_argument("Invalid transaction")?;
+            .map_err(|err| Status::invalid_argument(format!("Invalid transaction: {err}")))?;
 
         // Encode the transaction effects in their canonical Protobuf form. The effects are the
         // forensic record of what the transaction did. They exclude the account, blockchain and
         // witness data that execution requires, which keeps the record small.
         let private_record_payload =
-            grpc::transaction::TransactionEffects::from(&effects).encode_to_vec();
+            Zeroizing::new(grpc::transaction::TransactionEffects::from(&effects).encode_to_vec());
+        drop(effects);
 
         // Encrypt the effects under a fresh content key. Sealing runs secp256k1 group operations,
         // so it goes to a blocking thread rather than stalling an async worker.
@@ -110,7 +112,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-        .or_internal("Failed to protect transaction effects")?;
+        .map_err(|_| Status::internal("Failed to protect transaction effects"))?;
 
         // Acquire `tx_commit_lock` before spawning so waiting submissions stay cancellable and
         // bounded by `tx_validation_semaphore`. Once acquired, invalidate any stale cached entry
@@ -262,24 +264,16 @@ impl ValidatorService {
             .decrypter
             .decrypt_transaction_inputs(&sealed.ciphertext, &associated_data)
             .await
-            .map_err(|err| {
-                // The underlying scheme collapses a wrong key, tampered ciphertext, mismatched
-                // associated data and corrupt framing into one error, so this cannot be any more
-                // specific than "it did not authenticate". `{:#}` renders the anyhow context chain,
-                // which `ErrorReport` cannot because it is not a `std::error::Error`.
-                Status::invalid_argument(format!(
-                    "Failed to unseal the transaction inputs: {err:#}"
-                ))
-            })?;
+            .map_err(|_| Status::invalid_argument("Failed to unseal the transaction inputs"))?;
 
         grpc::transaction::TransactionInputs::decode(plaintext.as_slice())
-            .map_err(|err| Status::invalid_argument(format!("Invalid transaction inputs: {err}")))?
+            .map_err(|_| Status::invalid_argument("Invalid transaction inputs"))?
             // SAFETY: This checks input consistency and note inclusion against the supplied
             // headers. New transaction IDs pass proof verification and re-execution before storage.
             // Previously validated IDs use the handler's duplicate-submission shortcut. The handler
             // authenticates the reference block and expiration against chain state;
             // `validate_transaction` binds the inputs to those values.
             .decode_and_build_unchecked()
-            .or_invalid_argument("Invalid transaction inputs")
+            .map_err(|_| Status::invalid_argument("Invalid transaction inputs"))
     }
 }

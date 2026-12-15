@@ -23,18 +23,19 @@ use miden_tx::{TransactionExecutor, TransactionExecutorError};
 // TRANSACTION VALIDATION ERROR
 // ================================================================================================
 
+/// Display messages go to submitters. Keep input values and nested errors out of them.
 #[derive(thiserror::Error, Debug)]
 pub enum TransactionValidationError {
-    #[error("reference block number mismatch: proven {proven}, inputs {inputs}")]
+    #[error("reference block number mismatch")]
     ReferenceBlockNumberMismatch { proven: BlockNumber, inputs: BlockNumber },
-    #[error("reference block commitment mismatch: proven {proven}, inputs {inputs}")]
+    #[error("reference block commitment mismatch")]
     ReferenceBlockCommitmentMismatch { proven: Word, inputs: Word },
-    #[error("expiration block mismatch: proven {proven}, executed {executed}")]
+    #[error("expiration block mismatch")]
     ExpirationBlockMismatch {
         proven: BlockNumber,
         executed: BlockNumber,
     },
-    #[error("failed to re-executed the transaction")]
+    #[error("transaction could not be re-executed")]
     ExecutionError(#[from] TransactionExecutorError),
     #[error("re-executed transaction did not match the provided proven transaction")]
     Mismatch {
@@ -55,7 +56,7 @@ pub enum TransactionValidationError {
 /// state. Returns the effects of the re-executed transaction. The effects hold the account state
 /// commitments, the account patch, the input and output notes, the reference block and the
 /// expiration block.
-#[instrument]
+#[instrument(fields(transaction.id = proven_tx.id()))]
 pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
     tx_inputs: TransactionInputs,

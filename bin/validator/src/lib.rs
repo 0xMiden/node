@@ -42,7 +42,9 @@ pub use signers::{
 };
 pub use storage_key::{
     EncodedGoldenOperatorKey,
+    EncodedGoldenSealingBundle,
     GoldenOperatorKey,
     GoldenOperatorKeyError,
+    GoldenSealingBundle,
     StorageKeyEpoch,
 };

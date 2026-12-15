@@ -7,6 +7,7 @@ mod privacy;
 mod start;
 mod validator_config;
 
+use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,8 +24,10 @@ use miden_protocol::utils::serde::{Deserializable, Serializable};
 use miden_validator::{
     DataDirectory,
     EncodedGoldenOperatorKey,
+    EncodedGoldenSealingBundle,
     GoldenOperatorKey,
     LocalX25519TransactionInputDecrypter,
+    PrivateRecordSealer,
     TransactionInputDecrypter,
     ValidatorSigner,
 };
@@ -171,8 +174,15 @@ pub enum ValidatorCommand {
         #[arg(long = "listen", env = ENV_LISTEN, value_name = "IP:PORT")]
         listen: std::net::SocketAddr,
 
-        #[command(flatten)]
-        admin: miden_node_utils::admin::AdminOptions,
+        /// Private administration API. Requires --storage-key-path and external authentication and
+        /// network isolation.
+        #[arg(
+            long,
+            visible_alias = "admin.listen",
+            env = "MIDEN_ADMIN_LISTEN",
+            value_name = "IP:PORT"
+        )]
+        admin_address: Option<SocketAddr>,
 
         #[command(flatten)]
         grpc_options: GrpcOptions,
@@ -208,9 +218,19 @@ pub enum ValidatorCommand {
         #[command(flatten)]
         encryption_key: ValidatorEncryptionKey,
 
-        /// Storage key bundle for this validator.
-        #[command(flatten)]
-        storage_key: ValidatorStorageKey,
+        /// Operator bundle with this validator's private share. Required for the admin API.
+        #[arg(
+            long,
+            visible_alias = "storage-key.file",
+            env = ENV_STORAGE_KEY_FILE,
+            value_name = "FILE",
+            required_unless_present = "sealing_key_path"
+        )]
+        storage_key_path: Option<PathBuf>,
+
+        /// Public bundle from `privacy export-sealing-key`. Use only without the admin API.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["storage_key_path", "admin_address"])]
+        sealing_key_path: Option<PathBuf>,
     },
 }
 
@@ -254,24 +274,25 @@ impl ValidatorCommand {
             Self::Start {
                 recovery_url,
                 listen,
-                admin,
+                admin_address,
                 grpc_options,
                 signing_key,
                 data_directory,
                 sqlite_connection_pool_size,
                 proving_input_retention_blocks,
                 encryption_key,
-                storage_key,
+                storage_key_path,
+                sealing_key_path,
             } => {
                 let address = listen;
-                let operator_key = storage_key.load()?;
+                let (sealer, admin) =
+                    load_storage_keys(storage_key_path, sealing_key_path, admin_address)?;
                 info!(
                     "Starting validator",
                     service.name = "miden-validator",
                     service.version = env!("CARGO_PKG_VERSION"),
                     validator.listen = address.to_string(),
-                    validator.admin_listen = admin
-                        .listen
+                    validator.admin_listen = admin_address
                         .map_or_else(|| "disabled".to_owned(), |address| address.to_string(),),
                     data.directory = data_directory.as_path(),
                     validator.signer = if signing_key.signing_key_kms_id.is_some() {
@@ -292,10 +313,9 @@ impl ValidatorCommand {
 
                 start::start(
                     address,
-                    admin.listen,
                     *recovery_url,
                     grpc_options,
-                    start::ValidatorKeys { signer, decrypter, operator_key },
+                    start::ValidatorKeys { signer, decrypter, sealer, admin },
                     start::ValidatorDatabaseOptions {
                         data_directory,
                         connection_pool_size: sqlite_connection_pool_size,
@@ -376,6 +396,31 @@ impl ValidatorEncryptionKey {
     }
 }
 
+/// Loads the public sealer and retains the private share only for a configured admin listener.
+fn load_storage_keys(
+    storage_key_path: Option<PathBuf>,
+    sealing_key_path: Option<PathBuf>,
+    admin_address: Option<SocketAddr>,
+) -> anyhow::Result<(PrivateRecordSealer, Option<(SocketAddr, GoldenOperatorKey)>)> {
+    match (storage_key_path, sealing_key_path, admin_address) {
+        (Some(file), None, address) => {
+            let key = ValidatorStorageKey { file }.load()?;
+            Ok((PrivateRecordSealer::from_operator_key(&key), address.map(|addr| (addr, key))))
+        },
+        (None, Some(file), None) => {
+            let bytes = Zeroizing::new(fs_err::read(file)?);
+            let bundle = EncodedGoldenSealingBundle::from_bytes(&bytes)
+                .context("failed to decode sealing bundle")?
+                .decode()
+                .context("failed to validate sealing bundle")?;
+            Ok((PrivateRecordSealer::from_sealing_key(&bundle), None))
+        },
+        _ => {
+            anyhow::bail!("choose one storage bundle and use --storage-key-path for the admin API")
+        },
+    }
+}
+
 /// Path to the storage-key bundle for one validator.
 ///
 /// The path is independent of the validator data directory so deployments can supply the bundle
@@ -383,7 +428,7 @@ impl ValidatorEncryptionKey {
 #[derive(clap::Args)]
 pub struct ValidatorStorageKey {
     /// File containing this validator's epoch, public setup and private share.
-    #[arg(long = "storage-key.file", env = ENV_STORAGE_KEY_FILE, value_name = "FILE")]
+    #[arg(long = "storage-key.file", visible_alias = "storage-key-path", env = ENV_STORAGE_KEY_FILE, value_name = "FILE")]
     file: PathBuf,
 }
 
@@ -483,7 +528,7 @@ mod tests {
     const TEST_ENCRYPTION_KEY_HEX: &str =
         "0202020202020202020202020202020202020202020202020202020202020202";
 
-    const BASE_START_ARGS: [&str; 10] = [
+    const BASE_START_ARGS: [&str; 8] = [
         "miden-validator",
         "start",
         "--listen",
@@ -492,8 +537,6 @@ mod tests {
         "/tmp/validator-data",
         "--signing-key.hex",
         TEST_SIGNING_KEY_HEX,
-        "--storage-key.file",
-        "/tmp/storage-key.bundle",
     ];
     const RECOVERY_URL_ARGS: [&str; 2] = ["--recovery.url", "http://127.0.0.1:57291"];
     const ENCRYPTION_KEY_ARGS: [&str; 2] = ["--encryption-key.hex", TEST_ENCRYPTION_KEY_HEX];
@@ -501,6 +544,7 @@ mod tests {
         ValidatorCommand::try_parse_from(
             BASE_START_ARGS
                 .into_iter()
+                .chain(["--storage-key.file", "/tmp/storage-key.bundle"])
                 .chain(RECOVERY_URL_ARGS)
                 .chain(extra.iter().copied()),
         )
@@ -665,22 +709,87 @@ mod tests {
     }
 
     #[test]
+    fn sealing_only_start_requires_a_single_bundle_and_no_admin_listener() {
+        let parse = |extra: &[&str]| {
+            ValidatorCommand::try_parse_from(
+                BASE_START_ARGS
+                    .into_iter()
+                    .chain(RECOVERY_URL_ARGS)
+                    .chain(ENCRYPTION_KEY_ARGS)
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let public = ["--sealing-key-path", "public.bundle"];
+        assert!(matches!(
+            parse(&public),
+            Ok(ValidatorCommand::Start {
+                admin_address: None, storage_key_path: None, sealing_key_path: Some(path), ..
+            }) if path == Path::new("public.bundle")
+        ));
+        assert_eq!(
+            parse(&[]).err().unwrap().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        for conflict in [
+            ["--storage-key-path", "operator.bundle"],
+            ["--storage-key.file", "operator.bundle"],
+            ["--admin-address", "127.0.0.1:50102"],
+            ["--admin.listen", "127.0.0.1:50102"],
+        ] {
+            let err = parse(&[public, conflict].concat()).err().unwrap();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            assert!(err.to_string().contains("--sealing-key-path"));
+        }
+    }
+
+    #[tokio::test]
+    async fn export_sealing_key_writes_only_the_public_bundle() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let operator = root.path().join("operator.bundle");
+        let public = root.path().join("public.bundle");
+        let key = test_operator_keys(9, 3).remove(0);
+        fs_err::write(&operator, key.encode().to_bytes())?;
+        let export = |output: &Path| {
+            ValidatorCommand::try_parse_from([
+                "miden-validator",
+                "privacy",
+                "export-sealing-key",
+                "--storage-key-path",
+                operator.to_str().unwrap(),
+                "--output",
+                output.to_str().unwrap(),
+            ])
+        };
+        export(&public)?.handle(CancellationToken::new()).await?;
+        let bytes = fs_err::read(&public)?;
+        assert_eq!(bytes, key.sealing_bundle().encode().to_bytes());
+        assert!(EncodedGoldenOperatorKey::from_bytes(&bytes).is_err());
+        assert!(export(&operator)?.handle(CancellationToken::new()).await.is_err());
+        assert_eq!(fs_err::read(&operator)?, *key.encode().to_bytes());
+        fs_err::remove_file(operator)?;
+        let (sealer, admin) = load_storage_keys(None, Some(public), None)?;
+        assert_eq!(sealer.key_epoch(), key.key_epoch());
+        assert!(admin.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn admin_listener_is_opt_in() {
         let command =
             parse_start(&ENCRYPTION_KEY_ARGS).expect("start without an admin listener must parse");
-        let ValidatorCommand::Start { admin, .. } = command else {
+        let ValidatorCommand::Start { admin_address, .. } = command else {
             panic!("expected the start command");
         };
-        assert_eq!(admin.listen, None);
+        assert_eq!(admin_address, None);
 
         let command = parse_start(
             &[ENCRYPTION_KEY_ARGS.as_slice(), &["--admin.listen", "127.0.0.1:50102"]].concat(),
         )
         .expect("start with an admin listener must parse");
-        let ValidatorCommand::Start { admin, .. } = command else {
+        let ValidatorCommand::Start { admin_address, .. } = command else {
             panic!("expected the start command");
         };
-        assert_eq!(admin.listen, Some("127.0.0.1:50102".parse().unwrap()));
+        assert_eq!(admin_address, Some("127.0.0.1:50102".parse().unwrap()));
     }
 
     #[test]

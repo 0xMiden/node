@@ -94,8 +94,9 @@ For other conflicts, run `status` to see which change, if any, is pending.
 
 ## Storage Key Setup
 
-The distributed key generation (DKG) ceremony creates the key material used to protect stored private inputs. Every
-validator must participate, and each produces its own private bundle for starting the validator service.
+The distributed key generation (DKG) ceremony creates the keys that protect stored transaction effects. Every validator
+participates. Each operator receives a private bundle with its own decryption share and the public setup shared by all
+participants.
 
 Validators compare ceremony transcript commitments and abort on a mismatch, including when a participant sends
 conflicting contributions to different peers (equivocation).
@@ -156,16 +157,31 @@ participants and new output paths, reusing the endpoint secrets.
 
 ## Start
 
-Pass the bundle produced for this validator using `--storage-key.file <FILE>` or `MIDEN_VALIDATOR_STORAGE_KEY_FILE`. The
-validator will not start without a valid bundle. To use a text-only secret store, base64-encode the bundle for upload
-and decode it back to the original bytes before loading it.
+Choose exactly one bundle for the validator. If you need the [administration API](#administration-api), pass the private
+operator bundle from the ceremony with `--storage-key-path` (also called `--storage-key.file`) or set
+`MIDEN_VALIDATOR_STORAGE_KEY_FILE`. For a text-only secret store, base64-encode the bundle for upload and decode it back
+to the original bytes before loading it.
+
+A validator with the administration API disabled can seal records using a public bundle. On the machine that holds the
+private operator bundle, export the public setup to a new file after the ceremony succeeds.
+
+```bash
+miden-validator privacy export-sealing-key \
+  --storage-key-path /secure/storage-key.bundle \
+  --output sealing-key.bundle
+```
+
+After the command succeeds, copy only `sealing-key.bundle` to the validator over an authenticated channel. Verify the
+bundle's origin and epoch before deployment. Startup checks only its internal consistency. Keep the private bundle safe
+for issuing decryption shares. Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting the
+validator with the public bundle.
 
 ```bash
 miden-validator start \
   --recovery.url https://your-full-node.example:57291 \
   --listen 0.0.0.0:50101 \
   --data-directory validator-data \
-  --storage-key.file storage-key.bundle \
+  --sealing-key-path sealing-key.bundle \
   --signing-key.kms-id <validator-kms-key-id> \
   --encryption-key.kms-ciphertext <encryption-key-ciphertext-base64>
 ```
@@ -212,13 +228,15 @@ child. Bootstrap works with the endpoint offline.
 ## Administration API
 
 Use the private JSON API to [register a pending quorum change](#changing-the-chains-validator-quorum), inspect stored
-transactions, and request decryption shares. The listener is disabled by default. Enable it with:
+transactions, and request decryption shares. The listener is disabled by default. To enable it, use the private operator
+bundle and add the listener address to the start command. The validator rejects `--sealing-key-path` when an admin
+address is configured.
 
 ```bash
---admin.listen 127.0.0.1:50102
+--storage-key-path /secure/storage-key.bundle --admin-address 127.0.0.1:50102
 ```
 
-The corresponding environment variable is `MIDEN_ADMIN_LISTEN`. The API does not authenticate requests. Enforce
+The listener also accepts `--admin.listen` or `MIDEN_ADMIN_LISTEN`. The API does not authenticate requests. Enforce
 authentication and authorization externally, and prevent direct access to this listener. Keep it on an isolated operator
 network behind an authenticated proxy or gateway. The listener serves HTTP; terminate TLS at the proxy for remote
 access.

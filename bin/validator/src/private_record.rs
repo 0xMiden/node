@@ -14,7 +14,7 @@ use miden_protocol::utils::serde::{Deserializable, DeserializationError, Seriali
 use rand_core_06::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
-use crate::{GoldenOperatorKey, StorageKeyEpoch};
+use crate::{GoldenOperatorKey, GoldenSealingBundle, StorageKeyEpoch};
 
 /// Supported private record formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -260,10 +260,15 @@ pub struct PrivateRecordSealer {
 impl PrivateRecordSealer {
     /// Creates a sealer from a validated operator key without copying its secret share.
     pub fn from_operator_key(operator_key: &GoldenOperatorKey) -> Self {
+        Self::from_sealing_key(operator_key.sealing_bundle())
+    }
+
+    /// Creates a sealer using only the public setup for the storage epoch.
+    pub fn from_sealing_key(bundle: &GoldenSealingBundle) -> Self {
         Self {
-            key_epoch: operator_key.key_epoch(),
-            setup_context_id: operator_key.setup_context_id(),
-            sealing_key: operator_key.sealing_key().clone(),
+            key_epoch: bundle.key_epoch(),
+            setup_context_id: bundle.setup_context_id(),
+            sealing_key: bundle.sealing_key().clone(),
         }
     }
 
@@ -1027,11 +1032,18 @@ mod tests {
     }
 
     #[test]
-    fn two_of_three_canonical_shares_open_the_record() {
+    fn two_of_three_canonical_shares_open_a_record_sealed_with_the_public_bundle() {
         let operator_keys = operator_keys();
         let inputs = transaction_inputs();
         let plaintext = miden_node_persistence::encode(&inputs);
-        let original = threshold_record(&operator_keys[0], transaction_id(), 20, &plaintext);
+        let bytes = operator_keys[0].sealing_bundle().encode().to_bytes();
+        let bundle =
+            crate::EncodedGoldenSealingBundle::from_bytes(&bytes).unwrap().decode().unwrap();
+        let context = PrivateRecordContext::new(CHAIN_ID, bundle.key_epoch(), transaction_id());
+        let mut rng = ChaCha20Rng::from_seed([20; 32]);
+        let original = PrivateRecordSealer::from_sealing_key(&bundle)
+            .seal(&mut rng, record_id(transaction_id()), context, &plaintext)
+            .unwrap();
         let record: StoredPrivateRecord =
             miden_node_persistence::decode(&miden_node_persistence::encode(&original)).unwrap();
         let request = PrivateRecordShareRequest::for_record(&record);
