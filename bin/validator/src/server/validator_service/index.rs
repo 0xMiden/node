@@ -96,19 +96,12 @@ impl ValidatorIndex {
         &self,
         tx_id: &TransactionId,
     ) -> Option<ValidatedTransactionMetadata> {
-        self.tx_metadata
-            .read()
-            .expect("tx metadata cache lock poisoned")
-            .get(tx_id)
+        self.tx_metadata.read().expect("tx metadata cache lock poisoned").get(tx_id)
     }
 
     /// Advances the chain index after a signed or recovered block commits and evicts transactions
     /// from any block that was just confirmed.
-    pub(super) fn record_signed_block(
-        &self,
-        header: BlockHeader,
-        tx_ids: Vec<TransactionId>,
-    ) {
+    pub(super) fn record_signed_block(&self, header: BlockHeader, tx_ids: Vec<TransactionId>) {
         let confirmed_tx_ids = self
             .chain
             .write()
@@ -275,10 +268,7 @@ impl TxMetadataCache {
     }
 
     fn get(&self, tx_id: &TransactionId) -> Option<ValidatedTransactionMetadata> {
-        self.current
-            .get(tx_id)
-            .or_else(|| self.previous.get(tx_id))
-            .copied()
+        self.current.get(tx_id).or_else(|| self.previous.get(tx_id)).copied()
     }
 
     fn remove(&mut self, tx_id: &TransactionId) {
@@ -369,7 +359,10 @@ mod tests {
         let tx_gap = TransactionId::from_raw(Word::from([8_u32, 0, 0, 0]));
 
         let mut index = ChainIndex::from_parts(
-            ChainState { tip: h0.clone(), pending: Some(h2.clone()) },
+            ChainState {
+                tip: h0.clone(),
+                pending: Some(h2.clone()),
+            },
             std::slice::from_ref(&h0),
             NonZeroU32::new(10).unwrap(),
         );

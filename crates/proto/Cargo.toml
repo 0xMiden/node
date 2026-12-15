@@ -39,6 +39,7 @@ url                         = { workspace = true }
 assert_matches     = { workspace = true }
 futures            = { workspace = true }
 h2                 = { workspace = true }
+miden-node-utils   = { features = ["testing"], workspace = true }
 miden-protocol     = { features = ["testing"], workspace = true }
 rstest             = { workspace = true }
 tokio              = { features = ["net"], workspace = true }

@@ -128,7 +128,9 @@ async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
         )])
         .unwrap(),
     );
-    import_one(&validator.server.db, &validator.server.index, &parent, block).await.unwrap();
+    import_one(&validator.server.db, &validator.server.index, &parent, block)
+        .await
+        .unwrap();
     assert_eq!(validator.call_status().await.signed_blocks_count, 1);
 
     let replacement = empty_block_at(&parent, &validator.chain, parent.timestamp() + 2);

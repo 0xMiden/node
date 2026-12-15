@@ -55,8 +55,8 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         };
 
         // Short-circuit retries whose validation metadata matches what is already stored.
-        // Re-submissions with a new reference block or expiration (same TransactionId) fall
-        // through to revalidation so stored metadata stays current.
+        // Re-submissions with a new reference block or expiration (same TransactionId) fall through
+        // to revalidation so stored metadata stays current.
         if self.index.get_tx_metadata(&tx_id) == Some(tx_metadata) {
             return Ok(());
         }
@@ -120,20 +120,18 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         let commit_task = tokio::spawn(
             async move {
                 let _guard = tx_commit_lock.lock_owned().await;
-                let (count, authoritative) = match db
-                    .insert_validated_transaction(private_record, tx_metadata)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        warn!(
-                            error,
-                            "Failed to persist validated transaction",
-                            transaction.id = tx_id
-                        );
-                        return Err(error);
-                    },
-                };
+                let (count, authoritative) =
+                    match db.insert_validated_transaction(private_record, tx_metadata).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            warn!(
+                                error,
+                                "Failed to persist validated transaction",
+                                transaction.id = tx_id
+                            );
+                            return Err(error);
+                        },
+                    };
                 index.insert_tx_metadata(tx_id, authoritative);
                 validated_count.fetch_add(count as u64, Ordering::Relaxed);
                 Ok(())
@@ -142,9 +140,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         );
         commit_task
             .await
-            .map_err(|err| {
-                Status::internal(format!("transaction commit task failed: {err}"))
-            })?
+            .map_err(|err| Status::internal(format!("transaction commit task failed: {err}")))?
             .or_internal("Failed to insert transaction")?;
 
         Ok(())

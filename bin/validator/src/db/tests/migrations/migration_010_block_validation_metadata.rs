@@ -45,7 +45,8 @@ async fn migration_backfills_block_notes_from_existing_blocks() {
         None,
         genesis.header().timestamp() + 1,
     );
-    let block_1 = SignedBlock::new_unchecked(header_1, body_1, BlockSignatures::new(vec![]).unwrap());
+    let block_1 =
+        SignedBlock::new_unchecked(header_1, body_1, BlockSignatures::new(vec![]).unwrap());
 
     let legacy = open_with_pool_size(&db_path, NonZeroUsize::new(2).unwrap()).unwrap();
     let genesis_clone = genesis.clone();
@@ -115,8 +116,8 @@ async fn migration_rolls_back_on_corrupt_block_data() {
         "migration error should identify corrupt block 0, got: {err:?}",
     );
 
-    // Reopening at version 9 must verify the exact v009 schema hash, proving rollback left no
-    // new columns or tables behind.
+    // Reopening at version 9 must verify the exact v009 schema hash, proving rollback left no new
+    // columns or tables behind.
     crate::db::migrations::migrator()
         .unwrap()
         .open_database(&db_path)

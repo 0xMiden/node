@@ -151,9 +151,8 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
         // Commit the block and publish it to the in-memory index inside a detached task that owns
-        // `signing_guard` until both complete. If the RPC future is cancelled mid-commit, the
-        // index still reflects the persisted block before the next signing request acquires the
-        // lock.
+        // `signing_guard` until both complete. If the RPC future is cancelled mid-commit, the index
+        // still reflects the persisted block before the next signing request acquires the lock.
         let db = self.db.clone();
         let index = Arc::clone(&self.index);
         let commit_task = tokio::spawn(

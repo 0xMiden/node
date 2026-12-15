@@ -31,52 +31,49 @@ pub fn insert_validated_private_transaction(
     let encrypted_record = record.encrypted_record().to_vec();
     let encrypted_record_key = record.encrypted_record_key().to_vec();
 
-    match metadata {
-        Some(meta) => {
-            let existed = crate::db::queries::transaction_exists(tx, transaction_id)?;
-            tx.execute(
-                SQL_WITH_METADATA,
-                &[
-                    &transaction_id,
-                    &validator_id,
-                    &chain_id,
-                    &key_epoch,
-                    &setup_context_id,
-                    &format_version,
-                    &nonce,
-                    &encrypted_record,
-                    &encrypted_record_key,
-                    &meta.account_id,
-                    &meta.ref_block_num,
-                    &meta.ref_block_commitment,
-                    &meta.expiration_block_num,
-                ],
-            )?;
-            let authoritative = crate::db::queries::load_validated_transactions(
-                tx,
-                std::slice::from_ref(&transaction_id),
-            )?
-            .remove(&transaction_id)
-            .flatten()
-            .unwrap_or(meta);
-            Ok((usize::from(!existed), Some(authoritative)))
-        },
-        None => {
-            let inserted = tx.execute(
-                SQL_WITHOUT_METADATA,
-                &[
-                    &transaction_id,
-                    &validator_id,
-                    &chain_id,
-                    &key_epoch,
-                    &setup_context_id,
-                    &format_version,
-                    &nonce,
-                    &encrypted_record,
-                    &encrypted_record_key,
-                ],
-            )?;
-            Ok((inserted, None))
-        },
+    if let Some(meta) = metadata {
+        let existed = crate::db::queries::transaction_exists(tx, transaction_id)?;
+        tx.execute(
+            SQL_WITH_METADATA,
+            &[
+                &transaction_id,
+                &validator_id,
+                &chain_id,
+                &key_epoch,
+                &setup_context_id,
+                &format_version,
+                &nonce,
+                &encrypted_record,
+                &encrypted_record_key,
+                &meta.account_id,
+                &meta.ref_block_num,
+                &meta.ref_block_commitment,
+                &meta.expiration_block_num,
+            ],
+        )?;
+        let authoritative = crate::db::queries::load_validated_transactions(
+            tx,
+            std::slice::from_ref(&transaction_id),
+        )?
+        .remove(&transaction_id)
+        .flatten()
+        .unwrap_or(meta);
+        Ok((usize::from(!existed), Some(authoritative)))
+    } else {
+        let inserted = tx.execute(
+            SQL_WITHOUT_METADATA,
+            &[
+                &transaction_id,
+                &validator_id,
+                &chain_id,
+                &key_epoch,
+                &setup_context_id,
+                &format_version,
+                &nonce,
+                &encrypted_record,
+                &encrypted_record_key,
+            ],
+        )?;
+        Ok((inserted, None))
     }
 }

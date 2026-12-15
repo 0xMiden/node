@@ -882,8 +882,8 @@ mod tests {
         );
     }
 
-    /// The `rarray`-based metadata lookup returns only present ids (with legacy `None` or
-    /// populated `Some` metadata) and handles empty inputs.
+    /// The `rarray`-based metadata lookup returns only present ids (with legacy `None` or populated
+    /// `Some` metadata) and handles empty inputs.
     #[tokio::test]
     async fn load_validated_transactions_returns_metadata_and_handles_empty_input() {
         let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
@@ -907,9 +907,7 @@ mod tests {
         db.insert_validated_private_transaction(private_record(ids[1], 1))
             .await
             .unwrap();
-        db.insert_validated_transaction(private_record(ids[3], 2), meta)
-            .await
-            .unwrap();
+        db.insert_validated_transaction(private_record(ids[3], 2), meta).await.unwrap();
 
         let loaded = db.load_validated_transactions(ids.clone()).await.unwrap();
         assert_eq!(loaded.len(), 2);

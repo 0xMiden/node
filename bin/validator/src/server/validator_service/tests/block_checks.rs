@@ -365,7 +365,11 @@ async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
         expiration_block_num: BlockNumber::from(10),
     };
     let valid_record = private_record_for(&tv, valid_tx.id());
-    tv.server.db.insert_validated_transaction(valid_record, valid_meta).await.unwrap();
+    tv.server
+        .db
+        .insert_validated_transaction(valid_record, valid_meta)
+        .await
+        .unwrap();
     tv.server.index.insert_tx_metadata(valid_tx.id(), valid_meta);
 
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
@@ -515,8 +519,8 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
     assert_eq!(inserted, 1);
     assert_eq!(authoritative, expired_meta);
 
-    // Re-inserting the same TransactionId with a later expiration updates both the encrypted
-    // record and persisted metadata without double-counting the row.
+    // Re-inserting the same TransactionId with a later expiration updates both the encrypted record
+    // and persisted metadata without double-counting the row.
     let extended_meta = ValidatedTransactionMetadata {
         expiration_block_num: BlockNumber::from(5),
         ..expired_meta
@@ -530,7 +534,10 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         .unwrap();
     assert_eq!(inserted_again, 0);
     assert_eq!(authoritative, extended_meta);
-    assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(renewed_record.clone()));
+    assert_eq!(
+        tv.server.db.load_private_record(tx_id).await.unwrap(),
+        Some(renewed_record.clone())
+    );
 
     // Replaying the shorter-expiration variant must not regress the renewed expiration or record.
     let (replayed_count, authoritative) = tv
@@ -545,10 +552,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
 
     // Validate against a fresh index (no manual cache seeding) so the DB state itself is tested.
     tv.server.index = std::sync::Arc::new(
-        super::super::index::ValidatorIndex::load(&tv.server.db)
-            .await
-            .unwrap()
-            .unwrap(),
+        super::super::index::ValidatorIndex::load(&tv.server.db).await.unwrap().unwrap(),
     );
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
     let chain = tv.server.index.chain_state();
@@ -563,7 +567,8 @@ async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
     let mut tv = TestValidator::new().await;
     let genesis_header = tv.chain_tip.clone();
     let chain_at_genesis = tv.chain.clone();
-    let block_1 = empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 1);
+    let block_1 =
+        empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 1);
     tv.apply_block(block_1).await;
     let header_1 = tv.chain_tip.clone();
 
@@ -595,8 +600,8 @@ async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
     // `signing_lock`.
     release_write_tx.send(()).unwrap();
     blocker.await.unwrap();
-    let _guard = tv.server.signing_lock.lock().await;
-    drop(_guard);
+    let guard = tv.server.signing_lock.lock().await;
+    drop(guard);
 
     // Both SQLite and the in-memory index must reflect block 2 as pending and block 1 as confirmed.
     assert_eq!(tv.load_chain_tip().await, header_2);
