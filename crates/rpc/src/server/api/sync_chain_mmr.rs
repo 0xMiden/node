@@ -89,14 +89,18 @@ impl proto::server::miden_node_v2_node_service::SyncChainMmr for RpcService {
                 self.state.committed_tip()
             },
         };
-        let target = request.target_block_num.map_or(ceiling, BlockNumber::from);
+        let start = BlockNumber::from(request.current_client_block_height);
+        let target = match request.target_block_num.map(BlockNumber::from) {
+            Some(target) if target < start => return Err(v2_error::invalid_range(start, target)),
+            Some(target) => target,
+            None => ceiling.max(start),
+        };
         if target > ceiling {
             return Err(v2_error::future_target(&RangeBeyondTip {
                 block_to: target,
                 chain_tip: ceiling,
             }));
         }
-        let start = BlockNumber::from(request.current_client_block_height);
         let output = self.chain_mmr_at(start, target, SyncMode::Checkpoint, Version::V2).await?;
         Ok(v2::SyncChainMmrResponse {
             block_range: output.block_range.map(|range| v2::BlockRange {

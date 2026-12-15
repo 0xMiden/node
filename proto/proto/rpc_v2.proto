@@ -731,6 +731,7 @@ message SyncChainMmrRequest {
     // Omit to sync to the selected tip. An explicit target (including zero for genesis) must
     // be at or above current_client_block_height, otherwise the request fails with INVALID_ARGUMENT.
     // Targets above the selected tip or outside retained history fail with OUT_OF_RANGE.
+    // An omitted target also fails with OUT_OF_RANGE if the tip is behind the client.
     optional fixed32 target_block_num = 3;
 }
 

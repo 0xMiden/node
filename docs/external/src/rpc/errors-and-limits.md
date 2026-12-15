@@ -230,9 +230,10 @@ whole batch.
 across the requested map slots. The `storage_maps` limit bounds the number of slots. Oversized lists return
 `OUT_OF_RANGE`. Unknown slots, value slots and duplicate slot names fail the request.
 
-V2 `SyncChainMmr` returns `INVALID_ARGUMENT` for a target below the starting height and `OUT_OF_RANGE` for a target
-above the requested finality tip. If the node has pruned account state at the authenticated height, select a newer
-authenticated block and repeat all account reads there.
+V2 `SyncChainMmr` returns `INVALID_RANGE` (`INVALID_ARGUMENT`) for an explicit target below the starting height. It
+returns `FUTURE_TARGET` (`OUT_OF_RANGE`) when the explicit target is above the selected finality tip or when the target
+is omitted and the tip is behind the client. If the node has pruned account state at the authenticated height, select a
+newer authenticated block and repeat all account reads there.
 
 ## Finite synchronization stream limits
 

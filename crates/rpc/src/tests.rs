@@ -4832,14 +4832,17 @@ async fn v2_chain_target() {
         .into_inner();
     assert_eq!(equal.mmr_delta.unwrap().update_data, []);
     for (start, target, level, code, reason, tip) in [
-        (1, 0, Committed, tonic::Code::InvalidArgument, "INVALID_RANGE", None),
-        (0, 3, Proven, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("2")),
-        (0, 4, Committed, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("3")),
+        (1, Some(0), Committed, tonic::Code::InvalidArgument, "INVALID_RANGE", None),
+        (5, Some(4), Committed, tonic::Code::InvalidArgument, "INVALID_RANGE", None),
+        (0, Some(3), Proven, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("2")),
+        (0, Some(4), Committed, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("3")),
+        (3, None, Proven, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("2")),
+        (4, None, Committed, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("3")),
     ] {
-        let status = client.sync_chain_mmr(request(start, Some(target), level)).await.unwrap_err();
+        let status = client.sync_chain_mmr(request(start, target, level)).await.unwrap_err();
         assert_eq!(status.code(), code);
         let info = error_info(&status, reason);
-        assert_eq!(info.metadata["targetBlock"], target.to_string());
+        assert_eq!(info.metadata["targetBlock"], target.unwrap_or(start).to_string());
         assert_eq!(info.metadata.get("chainTip").map(String::as_str), tip);
     }
 }
