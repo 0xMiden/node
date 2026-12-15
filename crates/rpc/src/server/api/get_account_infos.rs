@@ -14,12 +14,6 @@ use proto::miden::node::v2::{self};
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::{RpcService, check, database_error_to_status};
 
-pub(super) fn required_height(height: Option<u32>) -> tonic::Result<BlockNumber> {
-    height
-        .map(Into::into)
-        .ok_or_else(|| ErrorCode::MissingTarget.invalid_argument("block_num is required"))
-}
-
 pub(super) fn account_id(raw: Option<proto::account::AccountId>) -> tonic::Result<AccountId> {
     raw.ok_or_else(|| ErrorCode::DeserializationFailed.invalid_argument("account_id is required"))?
         .decode_and_verify()
@@ -44,7 +38,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
     type Output = v2::GetAccountInfosResponse;
 
     fn decode(request: v2::GetAccountInfosRequest) -> tonic::Result<Self::Input> {
-        let target = required_height(request.block_num)?;
+        let target = request.block_num.into();
         check::<QueryParamAccountInfoLimit>(request.accounts.len())?;
         let mut seen = HashSet::new();
         let accounts = request
@@ -211,7 +205,7 @@ mod tests {
     #[test]
     fn requests_above_the_account_limit_are_rejected() {
         let request = v2::GetAccountInfosRequest {
-            block_num: Some(0),
+            block_num: 0,
             accounts: vec![AccountQuery::default(); QueryParamAccountInfoLimit::LIMIT + 1],
         };
 

@@ -640,7 +640,8 @@ message GetAccountInfosRequest {
         // Omit to request headers unconditionally. A match selects the unchanged response.
         optional primitives.Word known_commitment = 2;
     }
-    optional fixed32 block_num = 1;
+    // The block height at which to read the accounts. Zero selects genesis.
+    fixed32 block_num = 1;
     // Unique public account IDs. GetLimits advertises the account_id request limit.
     repeated AccountQuery accounts = 2;
 }

@@ -85,7 +85,7 @@ async fn v2_account_infos() {
         }))
     };
     for known in [None, Some(Word::empty()), Some(initial.to_commitment())] {
-        let response = call(Some(0), vec![absent.clone(), query(initial.id(), known)])
+        let response = call(0, vec![absent.clone(), query(initial.id(), known)])
             .await
             .unwrap()
             .into_inner();
@@ -103,20 +103,19 @@ async fn v2_account_infos() {
     // Each rejected request carries its account-read detail code.
     let private = query(AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap(), None);
     for (height, accounts, detail) in [
-        (None, vec![existing.clone()], 2),
-        (Some(0), vec![AccountQuery::default()], 1),
+        (0, vec![AccountQuery::default()], 1),
         (
-            Some(0),
+            0,
             vec![AccountQuery {
                 account_id: Some(proto::account::AccountId::default()),
                 known_commitment: None,
             }],
             1,
         ),
-        (Some(0), vec![existing.clone(), existing.clone()], 1),
-        (Some(0), vec![existing, private], 6),
-        (Some(2), vec![absent], 3),
-        (Some(2), vec![], 3),
+        (0, vec![existing.clone(), existing.clone()], 1),
+        (0, vec![existing, private], 6),
+        (2, vec![absent], 3),
+        (2, vec![], 3),
     ] {
         let status = call(height, accounts).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
