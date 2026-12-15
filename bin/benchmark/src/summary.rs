@@ -3,6 +3,7 @@
 //! `PhaseStats` and `InclusionResult` references in; this module never mutates or owns them.
 
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::time::Duration;
 
 use crate::inclusion::{BlockHit, InclusionResult};
@@ -119,20 +120,28 @@ fn print_phase_summary(title: &str, stats: &PhaseStats) {
 }
 
 fn print_inclusion_summary(inclusion: &InclusionResult) {
+    write_inclusion_summary(&mut io::stdout().lock(), inclusion)
+        .expect("failed to write inclusion summary");
+}
+
+fn write_inclusion_summary(out: &mut impl Write, inclusion: &InclusionResult) -> io::Result<()> {
     let submitted = inclusion.submitted_count;
     let included = inclusion.included_count;
     let drop = submitted.saturating_sub(included);
     let drop_pct = ratio_pct(drop, submitted);
 
-    println!("Consume inclusion (per-tx ID match against block contents; mints excluded):");
-    println!(
+    writeln!(
+        out,
+        "Consume inclusion (per-tx ID match against block contents; mints excluded):"
+    )?;
+    writeln!(
+        out,
         "  included = {included} / {submitted} submitted   ({drop} missing, {drop_pct:.1}% drop)",
-    );
+    )?;
 
     let hits = &inclusion.per_block_hits;
     if hits.is_empty() {
-        println!("  no blocks observed containing any of our txs");
-        return;
+        return writeln!(out, "  no blocks observed containing any of our txs");
     }
 
     // Per-block aggregates.
@@ -146,91 +155,106 @@ fn print_inclusion_summary(inclusion: &InclusionResult) {
     let first_block = hits.first().expect("non-empty hits");
     let last_block = hits.last().expect("non-empty hits");
 
-    println!(
+    writeln!(
+        out,
         "  blocks with our txs = {n_blocks} \
          (block range {}..={}, mean txs/block when present = {mean_count:.1}, max = {max_count})",
         first_block.block_num, last_block.block_num,
-    );
+    )?;
 
-    // Derive the block interval from the scan span.
-    let Some(block_interval) = inclusion.derived_block_interval() else {
-        println!(
+    let block_interval = inclusion.derived_block_interval();
+    if let Some(block_interval) = block_interval {
+        writeln!(
+            out,
+            "  derived block interval = {} (heights {}..={}, {} headers read, {}s elapsed)",
+            format_duration_secs(block_interval),
+            inclusion.scanned_first_block,
+            inclusion.scanned_last_block,
+            inclusion.scanned_block_count,
+            inclusion.scanned_last_ts - inclusion.scanned_first_ts,
+        )?;
+
+        // Throughput. Each block-with-our-txs is treated as `block_interval` seconds of node work.
+        let interval_secs = block_interval.as_secs_f64();
+        let peak_rate = rate_per_second(u64::from(peak_block.hit_count), block_interval);
+        let mean_rate = if interval_secs > 0.0 {
+            mean_count / interval_secs
+        } else {
+            0.0
+        };
+        let window_rate = rate_per_second(included, block_interval.saturating_mul(n_blocks));
+
+        writeln!(
+            out,
+            "  peak per-block rate  = {} txs in block {}  =>  {peak_rate:.1} tx/s",
+            peak_block.hit_count, peak_block.block_num,
+        )?;
+        writeln!(
+            out,
+            "  mean per-block rate  = {mean_count:.1} txs/block  =>  {mean_rate:.1} tx/s"
+        )?;
+        writeln!(
+            out,
+            "  window-average TPS   = {included} included / ({n_blocks} blocks * {}) \
+             =>  {window_rate:.1} tx/s",
+            format_duration_secs(block_interval),
+        )?;
+    } else {
+        writeln!(
+            out,
             "  block interval: could not derive from {} scanned block(s) \
              (need >=2 blocks spanning at least one second boundary)",
             inclusion.scanned_block_count,
-        );
-        println!("  throughput metrics skipped; per-block series follows.");
-        print_per_block_series(hits, None);
-        return;
-    };
+        )?;
+        writeln!(out, "  throughput metrics skipped; per-block series follows.")?;
+    }
 
-    println!(
-        "  derived block interval = {} (heights {}..={}, {} headers read, {}s elapsed)",
-        format_duration_secs(block_interval),
-        inclusion.scanned_first_block,
-        inclusion.scanned_last_block,
-        inclusion.scanned_block_count,
-        inclusion.scanned_last_ts - inclusion.scanned_first_ts,
-    );
-
-    // Throughput. Each block-with-our-txs is treated as `block_interval` seconds of node work.
-    let interval_secs = block_interval.as_secs_f64();
-    let peak_rate = rate_per_second(u64::from(peak_block.hit_count), block_interval);
-    let mean_rate = if interval_secs > 0.0 {
-        mean_count / interval_secs
-    } else {
-        0.0
-    };
-    let window_rate = rate_per_second(included, block_interval.saturating_mul(n_blocks));
-
-    println!(
-        "  peak per-block rate  = {} txs in block {}  =>  {peak_rate:.1} tx/s",
-        peak_block.hit_count, peak_block.block_num,
-    );
-    println!("  mean per-block rate  = {mean_count:.1} txs/block  =>  {mean_rate:.1} tx/s");
-    println!(
-        "  window-average TPS   = {included} included / ({n_blocks} blocks * {}) \
-         =>  {window_rate:.1} tx/s",
-        format_duration_secs(block_interval),
-    );
-
-    print_per_block_series(hits, Some(block_interval));
+    write_per_block_series(out, hits, block_interval)?;
 
     let mut lats = inclusion.inclusion_latencies.clone();
     if let Some(p) = percentiles(&mut lats) {
-        println!(
+        writeln!(
+            out,
             "  inclusion latency (submit_ack -> block timestamp): mean={mean}  p50={p50}  p95={p95}  p99={p99}  max={max}",
             mean = format_duration_secs(p.mean),
             p50 = format_duration_secs(p.p50),
             p95 = format_duration_secs(p.p95),
             p99 = format_duration_secs(p.p99),
             max = format_duration_secs(p.max),
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// Print a compact per-block series so the operator can eyeball the time-series shape (ramp,
 /// plateau, dip). Empty blocks in the scan range are intentionally omitted. If `block_interval` is
 /// `Some`, each line also shows the equivalent rate; if `None`, only the raw count.
-fn print_per_block_series(hits: &[BlockHit], block_interval: Option<Duration>) {
-    println!("  per-block series:");
+fn write_per_block_series(
+    out: &mut impl Write,
+    hits: &[BlockHit],
+    block_interval: Option<Duration>,
+) -> io::Result<()> {
+    writeln!(out, "  per-block series:")?;
     for hit in hits {
         match block_interval {
             Some(interval) => {
                 let rate = rate_per_second(u64::from(hit.hit_count), interval);
-                println!(
+                writeln!(
+                    out,
                     "    block {} (ts={}): {} txs   ({rate:.1} tx/s @ block_interval)",
                     hit.block_num, hit.block_ts, hit.hit_count,
-                );
+                )?;
             },
             None => {
-                println!(
+                writeln!(
+                    out,
                     "    block {} (ts={}): {} txs",
                     hit.block_num, hit.block_ts, hit.hit_count,
-                );
+                )?;
             },
         }
     }
+    Ok(())
 }
 
 // METRIC HELPERS
@@ -310,4 +334,45 @@ fn percentiles(samples: &mut [Duration]) -> Option<Percentiles> {
         p99: pick(99, 100),
         max: *samples.last().unwrap(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_inclusion_latency_without_a_block_interval() {
+        for (submitted_count, scanned_block_count, scanned_last_block) in [(1, 1, 100), (2, 2, 101)]
+        {
+            let inclusion = InclusionResult {
+                submitted_count,
+                included_count: 1,
+                per_block_hits: vec![BlockHit {
+                    block_num: 100,
+                    block_ts: 10,
+                    hit_count: 1,
+                }],
+                inclusion_latencies: vec![Duration::from_secs(2)],
+                scanned_block_count,
+                scanned_first_block: 100,
+                scanned_last_block,
+                scanned_first_ts: 10,
+                scanned_last_ts: 10,
+            };
+
+            let mut output = Vec::new();
+            write_inclusion_summary(&mut output, &inclusion).unwrap();
+            let output = String::from_utf8(output).unwrap();
+
+            assert!(output.contains("throughput metrics skipped"), "{output}");
+            assert!(!output.contains("window-average TPS"), "{output}");
+            assert!(output.contains("block 100 (ts=10): 1 txs\n"), "{output}");
+            assert!(
+                output.contains(
+                    "inclusion latency (submit_ack -> block timestamp): mean=2.00s  p50=2.00s  p95=2.00s  p99=2.00s  max=2.00s"
+                ),
+                "{output}"
+            );
+        }
+    }
 }
