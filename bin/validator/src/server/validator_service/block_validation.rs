@@ -113,10 +113,10 @@ impl ValidatorService {
         &self,
         tx_headers: &[&'a TransactionHeader],
     ) -> Result<
-        Vec<(&'a TransactionHeader, Vec<crate::db::ValidatedTransactionMetadata>)>,
+        Vec<(&'a TransactionHeader, std::sync::Arc<[crate::db::ValidatedTransactionMetadata]>)>,
         ValidatorError,
     > {
-        let mut resolved: Vec<(&'a TransactionHeader, Option<Vec<_>>)> =
+        let mut resolved: Vec<(&'a TransactionHeader, Option<std::sync::Arc<[_]>>)> =
             Vec::with_capacity(tx_headers.len());
         let mut cold_tx_ids = Vec::new();
         for tx_header in tx_headers {
@@ -141,7 +141,7 @@ impl ValidatorService {
                     continue;
                 }
                 match db_rows.get(&tx_header.id()) {
-                    Some(variants) => *slot = Some(variants.clone()),
+                    Some(variants) => *slot = Some(std::sync::Arc::from(variants.as_slice())),
                     None => unvalidated.push(tx_header.id()),
                 }
             }
@@ -152,7 +152,9 @@ impl ValidatorService {
 
         Ok(resolved
             .into_iter()
-            .map(|(header, variants)| (header, variants.unwrap_or_default()))
+            .map(|(header, variants)| {
+                (header, variants.unwrap_or_else(|| std::sync::Arc::from([])))
+            })
             .collect())
     }
 

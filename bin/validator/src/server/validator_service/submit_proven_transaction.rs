@@ -54,13 +54,13 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             expiration_block_num: tx.expiration_block_num(),
         };
 
-        // Short-circuit retries whose validation metadata is already covered by a stored variant.
-        // Re-submissions with a new reference block or higher expiration (same TransactionId) fall
-        // through to revalidation so the new variant is recorded.
+        // Short-circuit retries whose exact validation metadata tuple was already validated and
+        // stored. Re-submissions with any different reference block or expiration (including a
+        // shorter expiration) fall through to full authentication and proof verification.
         if self
             .index
             .get_tx_metadata(&tx_id)
-            .is_some_and(|variants| has_covering_metadata(&variants, tx_metadata))
+            .is_some_and(|variants| variants.contains(&tx_metadata))
         {
             return Ok(());
         }
@@ -69,10 +69,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .load_validated_transactions(vec![tx_id])
             .await
             .or_internal("Failed to query transaction")?;
-        if existing
-            .get(&tx_id)
-            .is_some_and(|variants| has_covering_metadata(variants, tx_metadata))
-        {
+        if existing.get(&tx_id).is_some_and(|variants| variants.contains(&tx_metadata)) {
             return Ok(());
         }
 
@@ -127,6 +124,10 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         let validated_count = Arc::clone(&self.validated_transactions_count);
         #[cfg(test)]
         let tx_commit_started = Arc::clone(&self.tx_commit_started);
+        #[cfg(test)]
+        let tx_commit_db_committed = Arc::clone(&self.tx_commit_db_committed);
+        #[cfg(test)]
+        let tx_commit_publish_lock = Arc::clone(&self.tx_commit_publish_lock);
         let commit_task = tokio::spawn(
             async move {
                 let _guard = commit_guard;
@@ -145,6 +146,11 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
                             return Err(error);
                         },
                     };
+                #[cfg(test)]
+                {
+                    tx_commit_db_committed.notify_waiters();
+                    let _publish_gate = tx_commit_publish_lock.lock().await;
+                }
                 if let InsertValidatedTransactionResult::Stored { inserted_count, variants } =
                     &outcome
                 {
@@ -202,20 +208,6 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
 pub struct Input {
     tx: ProvenTransaction,
     sealed: grpc::submission::SealedTransactionInputs,
-}
-
-/// Returns whether any stored metadata variant already covers `target` (same account and reference
-/// block, with an equal or greater expiration height).
-fn has_covering_metadata(
-    variants: &[ValidatedTransactionMetadata],
-    target: ValidatedTransactionMetadata,
-) -> bool {
-    variants.iter().any(|stored| {
-        stored.account_id == target.account_id
-            && stored.ref_block_num == target.ref_block_num
-            && stored.ref_block_commitment == target.ref_block_commitment
-            && stored.expiration_block_num >= target.expiration_block_num
-    })
 }
 
 impl ValidatorService {

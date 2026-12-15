@@ -9,7 +9,9 @@ use miden_node_db::sqlite::WriteTx;
 use crate::StoredPrivateRecord;
 use crate::db::{ReadTransaction, ValidatedTransactionMetadata, queries};
 
+#[cfg(test)]
 const SQL_INSERT_RECORD: &str = include_str!("insert_validated_private_transaction.sql");
+const SQL_UPSERT_UNLINKED_RECORD: &str = include_str!("upsert_validated_private_transaction.sql");
 const SQL_UPSERT_METADATA: &str = include_str!("upsert_validated_transaction_metadata.sql");
 
 /// Outcome of persisting a validated transaction and its block-validation metadata.
@@ -31,13 +33,11 @@ pub enum InsertValidatedTransactionResult {
     Expired,
 }
 
-/// Inserts a validated transaction without block-validation metadata.
-///
-/// The underlying SQL uses `INSERT OR IGNORE`, so an existing forensic record is never overwritten.
-/// Production code calls this from [`insert_validated_transaction`]; tests also call it directly
-/// to model rows created before migration 010.
-pub fn insert_validated_private_transaction(
+/// Executes a record-writing statement (`INSERT OR IGNORE` or `INSERT ... ON CONFLICT DO UPDATE`)
+/// with the shared `validated_transactions` parameter binding list.
+fn execute_private_record(
     tx: &WriteTx<'_>,
+    sql: &'static str,
     record: &StoredPrivateRecord,
 ) -> Result<usize, DatabaseError> {
     let context = record.context();
@@ -52,7 +52,7 @@ pub fn insert_validated_private_transaction(
     let encrypted_record_key = record.encrypted_record_key().to_vec();
 
     tx.execute(
-        SQL_INSERT_RECORD,
+        sql,
         &[
             &transaction_id,
             &validator_id,
@@ -67,13 +67,24 @@ pub fn insert_validated_private_transaction(
     )
 }
 
-/// Persists a validated transaction's encrypted private record (if new) and upserts its
-/// block-validation metadata variant against the writer's current chain snapshot.
+/// Inserts a validated transaction without block-validation metadata. Only tests use this helper to
+/// model rows created before migration 010.
+#[cfg(test)]
+pub fn insert_validated_private_transaction(
+    tx: &WriteTx<'_>,
+    record: &StoredPrivateRecord,
+) -> Result<usize, DatabaseError> {
+    execute_private_record(tx, SQL_INSERT_RECORD, record)
+}
+
+/// Persists a validated transaction's encrypted private record and upserts its block-validation
+/// metadata variant against the writer's current chain snapshot.
 ///
-/// The encrypted forensic record in `validated_transactions` is immutable once written: renewals
-/// never overwrite an existing ciphertext. Distinct `(ref_block_num, ref_block_commitment)`
-/// variants coexist in `validated_transaction_metadata`, while duplicate variants keep the
-/// greatest `expiration_block_num`.
+/// Any encrypted forensic record already linked in `block_transactions` (pending or confirmed) is
+/// preserved unchanged. Unlinked records are updated when a renewal strictly extends the maximum
+/// known expiration height so that the forensic record matches the eligible variant. Distinct
+/// `(ref_block_num, ref_block_commitment)` variants coexist in `validated_transaction_metadata`,
+/// while duplicate variants keep the greatest `expiration_block_num`.
 pub fn insert_validated_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
@@ -98,7 +109,21 @@ pub fn insert_validated_transaction(
         return Ok(InsertValidatedTransactionResult::Expired);
     }
 
-    let inserted_count = insert_validated_private_transaction(tx, record)?;
+    let existing = queries::load_validated_transactions(tx, std::slice::from_ref(&transaction_id))?;
+    let existing_variants = existing.get(&transaction_id);
+    let inserted_count = usize::from(existing_variants.is_none());
+    let should_write_record = match existing_variants {
+        None => true,
+        Some(variants) => variants
+            .iter()
+            .map(|variant| variant.expiration_block_num)
+            .max()
+            .is_none_or(|max_exp| metadata.expiration_block_num > max_exp),
+    };
+    if should_write_record {
+        execute_private_record(tx, SQL_UPSERT_UNLINKED_RECORD, record)?;
+    }
+
     tx.execute(
         SQL_UPSERT_METADATA,
         &[
@@ -112,6 +137,25 @@ pub fn insert_validated_transaction(
 
     let variants = queries::load_validated_transactions(tx, std::slice::from_ref(&transaction_id))?
         .remove(&transaction_id)
-        .unwrap_or_default();
+        .filter(|variants| {
+            variants.iter().any(|stored| {
+                stored.account_id == metadata.account_id
+                    && stored.ref_block_num == metadata.ref_block_num
+                    && stored.ref_block_commitment == metadata.ref_block_commitment
+                    && stored.expiration_block_num >= metadata.expiration_block_num
+            })
+        })
+        .ok_or_else(|| {
+            DatabaseError::deserialization(
+                "ValidatedTransactionMetadata",
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "persisted transaction {transaction_id} is missing its upserted metadata \
+                         variant"
+                    ),
+                ),
+            )
+        })?;
     Ok(InsertValidatedTransactionResult::Stored { inserted_count, variants })
 }

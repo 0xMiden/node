@@ -22,11 +22,8 @@ use crate::{StorageKeyEpoch, StoredPrivateRecord};
 mod migrations;
 mod queries;
 mod transaction;
-pub(crate) use queries::{
-    InsertValidatedTransactionResult,
-    ListTransactionsParams,
-    ListedTransaction,
-};
+pub use queries::InsertValidatedTransactionResult;
+pub(crate) use queries::{ListTransactionsParams, ListedTransaction};
 #[cfg(test)]
 pub(crate) use tests::block_with_header;
 pub(crate) use transaction::{ReadTransaction, WriteTransaction};
@@ -347,7 +344,8 @@ impl ValidatorDbWriter {
     }
 
     /// Inserts a validated transaction and its encrypted private record without block-validation
-    /// metadata.
+    /// metadata. Only tests use this helper to model rows created before migration 010.
+    #[cfg(test)]
     #[instrument()]
     pub async fn insert_validated_private_transaction(
         &self,
@@ -360,10 +358,10 @@ impl ValidatorDbWriter {
             .await
     }
 
-    /// Persists a validated transaction's encrypted private record (if new) and upserts its
-    /// block-validation metadata variant against the writer's current chain snapshot.
+    /// Persists a validated transaction's encrypted private record and upserts its block-validation
+    /// metadata variant against the writer's current chain snapshot.
     #[instrument()]
-    pub(crate) async fn insert_validated_transaction(
+    pub async fn insert_validated_transaction(
         &self,
         record: StoredPrivateRecord,
         metadata: ValidatedTransactionMetadata,
@@ -958,10 +956,135 @@ mod tests {
         match err {
             DatabaseError::ConversionSqlToRust { inner: Some(inner), to } => {
                 assert_eq!(to, "ChainState");
-                assert!(inner.to_string().contains(&target_id.to_string()));
+                assert_eq!(
+                    inner.to_string(),
+                    format!("chain state is missing while persisting transaction {target_id}"),
+                );
             },
             other => panic!("expected ConversionSqlToRust for missing chain state, got {other:?}"),
         }
+    }
+
+    /// If a metadata upsert is suppressed, `insert_validated_transaction` returns a database error
+    /// and rolls back the entire transaction so no metadata-free row is left behind.
+    #[tokio::test]
+    async fn insert_validated_transaction_rolls_back_when_metadata_upsert_is_suppressed() {
+        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let config = test_protocol_config();
+        let genesis = genesis_block(&config);
+        db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config))
+            .await
+            .unwrap();
+
+        db.execute_raw_sql(
+            "CREATE TRIGGER suppress_meta_insert
+             BEFORE INSERT ON validated_transaction_metadata
+             BEGIN
+                 SELECT RAISE(IGNORE);
+             END;",
+        )
+        .await
+        .unwrap();
+
+        let target_id = TransactionId::from_raw(Word::from([43_u32, 1, 2, 3]));
+        let meta = ValidatedTransactionMetadata {
+            account_id: AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: genesis.header().commitment(),
+            expiration_block_num: BlockNumber::from(25),
+        };
+        let err = db
+            .insert_validated_transaction(private_record(target_id, 1), meta)
+            .await
+            .unwrap_err();
+        match err {
+            DatabaseError::ConversionSqlToRust { inner: Some(inner), to } => {
+                assert_eq!(to, "ValidatedTransactionMetadata");
+                assert_eq!(
+                    inner.to_string(),
+                    format!(
+                        "persisted transaction {target_id} is missing its upserted metadata \
+                         variant"
+                    ),
+                );
+            },
+            other => panic!("expected ConversionSqlToRust for missing metadata, got {other:?}"),
+        }
+        assert!(db.load_validated_transactions(vec![target_id]).await.unwrap().is_empty());
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 0);
+    }
+
+    /// Write-time expiration checks reject transactions at or below the confirmed tip while
+    /// accepting the adjacent `tip + 1` boundary.
+    #[tokio::test]
+    async fn insert_validated_transaction_enforces_write_time_expiration_boundary() {
+        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let config = test_protocol_config();
+        let genesis = genesis_block(&config);
+        db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config.clone()))
+            .await
+            .unwrap();
+        // Advance confirmed tip to block 2 (pending = block 3).
+        for height in 1..=3 {
+            db.upsert_block_header_with_protocol_config(
+                BlockHeader::mock(height, None, None, &[]),
+                Some(config.clone()),
+            )
+            .await
+            .unwrap();
+        }
+
+        let account_id =
+            AccountId::try_from(miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER)
+                .unwrap();
+        let expired_new_id = TransactionId::from_raw(Word::from([50_u32, 1, 2, 3]));
+        let expired_meta = ValidatedTransactionMetadata {
+            account_id,
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: genesis.header().commitment(),
+            expiration_block_num: BlockNumber::from(2),
+        };
+        assert_eq!(
+            db.insert_validated_transaction(private_record(expired_new_id, 1), expired_meta)
+                .await
+                .unwrap(),
+            InsertValidatedTransactionResult::Expired,
+        );
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 0);
+
+        // Adjacent still-valid boundary (`tip + 1 == 3`) succeeds.
+        let valid_id = TransactionId::from_raw(Word::from([51_u32, 1, 2, 3]));
+        let valid_meta = ValidatedTransactionMetadata {
+            expiration_block_num: BlockNumber::from(3),
+            ..expired_meta
+        };
+        let valid_record = private_record(valid_id, 2);
+        assert_eq!(
+            db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored {
+                inserted_count: 1,
+                variants: vec![valid_meta],
+            },
+        );
+
+        // An expired renewal for an existing transaction returns `Expired` without mutating it.
+        assert_eq!(
+            db.insert_validated_transaction(private_record(valid_id, 3), expired_meta)
+                .await
+                .unwrap(),
+            InsertValidatedTransactionResult::Expired,
+        );
+        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
+        assert_eq!(
+            db.load_validated_transactions(vec![valid_id]).await.unwrap().get(&valid_id),
+            Some(&vec![valid_meta]),
+        );
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
     }
 
     #[tokio::test]

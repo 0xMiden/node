@@ -193,6 +193,13 @@ pub(crate) struct ValidatorService {
     /// and has invalidated any stale cached metadata for the transaction.
     #[cfg(test)]
     tx_commit_started: Arc<tokio::sync::Notify>,
+    /// Test-only signal notified after `insert_validated_transaction` commits in SQLite and before
+    /// the detached task publishes the updated variants into `index`.
+    #[cfg(test)]
+    tx_commit_db_committed: Arc<tokio::sync::Notify>,
+    /// Test-only gate held to pause cache publication after SQLite commit.
+    #[cfg(test)]
+    tx_commit_publish_lock: Arc<Mutex<()>>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
     signing_pause: watch::Sender<Option<SigningPause>>,
     /// Bounds concurrently executing transaction validations. Proof verification and re-execution
@@ -294,6 +301,10 @@ impl ValidatorService {
             tx_commit_waiting: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             tx_commit_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            tx_commit_db_committed: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            tx_commit_publish_lock: Arc::new(Mutex::new(())),
             tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),
             validated_transactions_count: Arc::new(AtomicU64::new(
                 initial_metrics.validated_transactions,

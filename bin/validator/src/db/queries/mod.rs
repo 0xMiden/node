@@ -28,9 +28,10 @@ mod insert_block_notes;
 pub use insert_block_notes::insert_block_notes;
 
 mod insert_validated_private_transaction;
+#[cfg(test)]
+pub use insert_validated_private_transaction::insert_validated_private_transaction;
 pub use insert_validated_private_transaction::{
     InsertValidatedTransactionResult,
-    insert_validated_private_transaction,
     insert_validated_transaction,
 };
 

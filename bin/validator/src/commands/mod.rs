@@ -601,11 +601,54 @@ mod tests {
         fs_err::read(output).unwrap()
     }
 
+    async fn setup_bootstrapped_db(
+        directory: &Path,
+    ) -> (miden_validator::db::ValidatorDbWriter, Word) {
+        let db_path = directory.join("validator.sqlite3");
+        let protocol_config = miden_node_utils::fee::test_protocol_config();
+        let genesis = miden_protocol::block::SignedBlock::new_unchecked(
+            miden_protocol::block::BlockHeader::mock(0, None, None, &[]),
+            miden_protocol::block::BlockBody::new_unchecked(
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                miden_protocol::transaction::PublicTransactionLogs::default(),
+            ),
+            miden_protocol::block::BlockSignatures::new(vec![]).unwrap(),
+        );
+        let genesis_commitment = genesis.header().commitment();
+        miden_validator::db::bootstrap(
+            db_path.clone(),
+            std::num::NonZeroUsize::new(2).unwrap(),
+            genesis,
+            protocol_config,
+        )
+        .await
+        .unwrap();
+        let writer = miden_validator::db::load(db_path).await.unwrap();
+        (writer, genesis_commitment)
+    }
+
     async fn store_private_record(
         writer: &miden_validator::db::ValidatorDbWriter,
+        genesis_commitment: Word,
         record: miden_validator::StoredPrivateRecord,
     ) {
-        writer.insert_validated_private_transaction(record).await.unwrap();
+        let metadata = miden_validator::db::ValidatedTransactionMetadata {
+            account_id: miden_protocol::account::AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: miden_protocol::block::BlockNumber::GENESIS,
+            ref_block_commitment: genesis_commitment,
+            expiration_block_num: miden_protocol::block::BlockNumber::from(100),
+        };
+        let result = writer.insert_validated_transaction(record, metadata).await.unwrap();
+        assert!(
+            matches!(result, miden_validator::db::InsertValidatedTransactionResult::Stored { .. }),
+            "expected Stored, got {result:?}",
+        );
     }
 
     async fn export_record_file(
@@ -986,9 +1029,7 @@ mod tests {
     #[tokio::test]
     async fn two_validators_issue_shares_for_third_validator_record() {
         let directory = tempfile::tempdir().unwrap();
-        let writer = miden_validator::db::setup(directory.path().join("validator.sqlite3"))
-            .await
-            .unwrap();
+        let (writer, genesis_commitment) = setup_bootstrapped_db(directory.path()).await;
         let operator_keys = test_operator_keys(9, 3);
         let validator_signers = [7u8, 8, 9].map(|seed| {
             SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key should decode")
@@ -1017,7 +1058,7 @@ mod tests {
         assert_ne!(records[1].encrypted_record_key(), records[2].encrypted_record_key());
 
         let target = records.remove(2);
-        store_private_record(&writer, target.clone()).await;
+        store_private_record(&writer, genesis_commitment, target.clone()).await;
         let target_file = directory.path().join("target-record.bin");
         let encoded_transaction_id = hex::encode(transaction_id.as_word().to_bytes());
         let encoded_validator_id = format!("0x{}", hex::encode(target.record_id().validator_id()));

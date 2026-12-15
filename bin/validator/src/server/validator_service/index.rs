@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use miden_node_db::DatabaseError;
 use miden_protocol::Word;
@@ -88,14 +88,14 @@ impl ValidatorIndex {
             .tx_metadata
             .write()
             .expect("tx metadata cache lock poisoned")
-            .insert(tx_id, variants);
+            .insert(tx_id, Arc::from(variants));
     }
 
-    /// Looks up cached metadata variants for `tx_id`.
+    /// Looks up cached metadata variants for `tx_id` without copying the slice.
     pub(super) fn get_tx_metadata(
         &self,
         tx_id: &TransactionId,
-    ) -> Option<Vec<ValidatedTransactionMetadata>> {
+    ) -> Option<Arc<[ValidatedTransactionMetadata]>> {
         self.tx_metadata.read().expect("tx metadata cache lock poisoned").get(tx_id)
     }
 
@@ -238,8 +238,8 @@ impl ChainIndex {
 ///
 /// Aged-out generations are returned so callers can drop them outside the write lock.
 struct TxMetadataCache {
-    current: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>,
-    previous: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>,
+    current: HashMap<TransactionId, Arc<[ValidatedTransactionMetadata]>>,
+    previous: HashMap<TransactionId, Arc<[ValidatedTransactionMetadata]>>,
     generation_capacity: usize,
 }
 
@@ -256,8 +256,8 @@ impl TxMetadataCache {
     fn insert(
         &mut self,
         tx_id: TransactionId,
-        variants: Vec<ValidatedTransactionMetadata>,
-    ) -> Option<HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>> {
+        variants: Arc<[ValidatedTransactionMetadata]>,
+    ) -> Option<HashMap<TransactionId, Arc<[ValidatedTransactionMetadata]>>> {
         let aged_out = if self.current.len() >= self.generation_capacity {
             let full = std::mem::replace(
                 &mut self.current,
@@ -271,7 +271,7 @@ impl TxMetadataCache {
         aged_out
     }
 
-    fn get(&self, tx_id: &TransactionId) -> Option<Vec<ValidatedTransactionMetadata>> {
+    fn get(&self, tx_id: &TransactionId) -> Option<Arc<[ValidatedTransactionMetadata]>> {
         self.current.get(tx_id).or_else(|| self.previous.get(tx_id)).cloned()
     }
 
