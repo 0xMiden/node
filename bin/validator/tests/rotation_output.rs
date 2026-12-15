@@ -20,7 +20,7 @@ fn validator(root: &Path) -> Command {
 fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut keys = [SigningKey::new(), SigningKey::new()];
-    // The command order now matches the one-based participant indices assigned by the roster.
+    // Process order follows the canonical roster. Each operator lists itself first on the CLI.
     keys.sort_by_key(|key| key.public_key().to_bytes());
     let validators = keys.each_ref().map(|k| k.public_key().to_string());
     let endpoints = [SecretKey::generate(), SecretKey::generate()];
@@ -41,9 +41,9 @@ fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
                 "--old-validator",
                 &validators[0],
                 "--new-validator",
-                &validators[0],
+                &validators[i],
                 "--new-validator",
-                &validators[1],
+                &validators[peer],
                 "--endpoint-secret",
                 &secret,
                 "--signing-key.hex",
@@ -92,12 +92,12 @@ fn recipients_print_a_common_fingerprint_only_after_success(
 ) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let outputs = rotate(root.path(), conflict)?;
+    assert_eq!(outputs.len(), 2);
     if conflict {
         let bytes = Zeroizing::new(fs_err::read(root.path().join("shared.bundle"))?);
         let publisher =
             EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?.participant().get() as usize;
         assert!((1..=2).contains(&publisher));
-        assert_eq!(outputs.len(), 2);
         for (i, output) in outputs.into_iter().enumerate() {
             let stderr = String::from_utf8(output.stderr)?;
             assert_eq!(output.status.code(), Some(1), "{stderr}");
@@ -116,6 +116,9 @@ fn recipients_print_a_common_fingerprint_only_after_success(
     let mut states = Vec::new();
     for (i, output) in outputs.into_iter().enumerate() {
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let bytes = Zeroizing::new(fs_err::read(root.path().join(format!("{i}.bundle")))?);
+        let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
+        assert_eq!(key.participant().get() as usize, i + 1);
         let file = format!("{i}.public");
         let mut export_command = validator(root.path());
         export_command.args([
