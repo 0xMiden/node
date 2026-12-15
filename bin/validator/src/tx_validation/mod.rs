@@ -1,10 +1,12 @@
 use std::sync::Arc;
+
 mod data_store;
 
 #[cfg(test)]
 mod tests;
 
 pub use data_store::TransactionInputsDataStore;
+use miden_node_code_registry::CodeRegistry;
 use miden_node_tracing::spawn::{spawn_blocking_in_current_span, spawn_blocking_in_span};
 use miden_node_tracing::{Instrument, info_span, instrument};
 use miden_protocol::block::BlockNumber;
@@ -19,7 +21,7 @@ use miden_protocol::transaction::{
 };
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, MastForest, Word};
 use miden_tx::auth::UnreachableAuth;
-use miden_tx::{TransactionExecutor, TransactionExecutorError, TransactionMastStore};
+use miden_tx::{TransactionExecutor, TransactionExecutorError};
 
 // TRANSACTION VALIDATION ERROR
 // ================================================================================================
@@ -60,7 +62,7 @@ pub enum TransactionValidationError {
 pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
     tx_inputs: TransactionInputs,
-    confirmed: Arc<TransactionMastStore>,
+    confirmed: Arc<CodeRegistry>,
     pending: Option<Arc<MastForest>>,
 ) -> Result<TransactionEffects, TransactionValidationError> {
     if tx_inputs.block_header().block_num() != proven_tx.ref_block_num() {

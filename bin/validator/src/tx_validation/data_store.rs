@@ -2,11 +2,12 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use miden_node_code_registry::CodeRegistry;
 use miden_protocol::account::{AccountId, PartialAccount, StorageMapKey, StorageMapWitness};
 use miden_protocol::asset::{AssetId, AssetWitness};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
-use miden_protocol::code::ProcedureRoot;
+use miden_protocol::code::{CodeRegistry as PendingCode, ProcedureRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
@@ -31,27 +32,32 @@ use miden_tx::{
 pub struct TransactionInputsDataStore {
     tx_inputs: TransactionInputs,
     mast_store: TransactionMastStore,
-    confirmed: Arc<TransactionMastStore>,
+    pending: Option<PendingCode>,
+    confirmed: Arc<CodeRegistry>,
     patch: TransactionCodePatch,
 }
 
 impl TransactionInputsDataStore {
     pub fn new(
         tx_inputs: TransactionInputs,
-        confirmed: Arc<TransactionMastStore>,
+        confirmed: Arc<CodeRegistry>,
         pending: Option<Arc<MastForest>>,
         patch: TransactionCodePatch,
     ) -> Self {
         let mast_store = TransactionMastStore::new();
-        if let Some(pending) = pending {
-            mast_store.insert(pending);
-        }
+        let pending = pending.map(PendingCode::new);
         mast_store.insert(Arc::clone(patch.mast()));
         mast_store.load_account_code(tx_inputs.account().code());
         for account in tx_inputs.foreign_accounts().values() {
             mast_store.load_account_code(account.code());
         }
-        Self { tx_inputs, mast_store, confirmed, patch }
+        Self {
+            tx_inputs,
+            mast_store,
+            pending,
+            confirmed,
+            patch,
+        }
     }
 
     fn account(&self, id: AccountId) -> Result<&PartialAccount, DataStoreError> {
@@ -203,6 +209,11 @@ impl MastForestStore for TransactionInputsDataStore {
     fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
         self.mast_store
             .get(procedure_hash)
-            .or_else(|| self.confirmed.get(procedure_hash))
+            .or_else(|| self.pending.as_ref()?.get(procedure_hash))
+            .or_else(|| {
+                self.confirmed
+                    .resolve(&ProcedureRoot::from_raw(*procedure_hash))
+                    .map(LoadedMastForest::new)
+            })
     }
 }

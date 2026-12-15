@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{error, instrument, warn};
+use miden_node_tracing::{error, info, instrument, warn};
 use miden_protocol::block::code_tree::CodeTreeRoot;
 use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
 
@@ -72,51 +72,47 @@ impl CodeRegistry {
     /// MAST forest, and replays patches after the matching block. If it cannot load or locate the
     /// checkpoint, it rebuilds from genesis. After verifying the tip, it refreshes the checkpoint
     /// if needed and logs any save failure.
-    #[instrument(
-        name = "code_registry.sync",
-        level = "info",
-        fields(path = path, block.number = tip.block_num())
-    )]
     pub async fn restore<R: CodePatchReader>(
         path: &Path,
         reader: &R,
         tip: &BlockHeader,
     ) -> Result<Arc<Self>, CodeRegistryRestoreError<R::Error>> {
-        let checkpoint = Self::load_checkpoint(path, reader).await.inspect_err(|err| {
-            error!(
-                err,
-                "Failed to restore code registry checkpoint, rebuilding from genesis",
-                path = path
-            );
-        });
-        let rebuild_from_genesis = checkpoint.is_err();
-        let (mut registry, mut next_block) = checkpoint.unwrap_or_default();
+        Self::restore_with_history(path, reader, tip, Self::DEFAULT_HISTORY_DEPTH).await
+    }
+
+    /// Restores the registry with the requested witness retention. Consumers that only resolve
+    /// executable code can use zero to avoid retaining historical tree changes.
+    #[instrument(
+        name = "code_registry.sync",
+        level = "info",
+        fields(path = path, block.number = tip.block_num())
+    )]
+    pub async fn restore_with_history<R: CodePatchReader>(
+        path: &Path,
+        reader: &R,
+        tip: &BlockHeader,
+        history_depth: u32,
+    ) -> Result<Arc<Self>, CodeRegistryRestoreError<R::Error>> {
+        let (registry, next_block, rebuilt) =
+            match Self::load_checkpoint(path, reader, history_depth).await {
+                Ok((registry, next)) => (registry, next, false),
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::NotFound {
+                        info!("Building the code registry from genesis", path = path);
+                    } else {
+                        error!(
+                            err,
+                            "Failed to restore code registry checkpoint, rebuilding from genesis",
+                            path = path
+                        );
+                    }
+                    (Arc::new(Self::with_history(history_depth)), 0, true)
+                },
+            };
         let checkpoint_root = registry.root();
 
-        loop {
-            let rows = reader
-                .next_patch_chunk(next_block, PAGE_SIZE)
-                .await
-                .map_err(CodeRegistryRestoreError::Read)?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in rows {
-                registry.apply_patch(row.block_num, &row.patch, row.root).map_err(|source| {
-                    CodeRegistryRestoreError::Replay { block_num: row.block_num, source }
-                })?;
-                next_block = row.block_num.as_u64() + 1;
-            }
-        }
-
-        let block_num = tip.block_num();
-        let expected = tip.code_tree_root();
-        let actual = registry.root();
-        if actual != expected {
-            return Err(CodeRegistryRestoreError::RootMismatch { block_num, expected, actual });
-        }
-
-        if rebuild_from_genesis || actual != checkpoint_root {
+        let registry = registry.replay(reader, next_block, tip).await?;
+        if rebuilt || registry.root() != checkpoint_root {
             let checkpoint = registry.checkpoint();
             let destination = path.to_path_buf();
             if let Err(err) =
@@ -129,11 +125,53 @@ impl CodeRegistry {
         Ok(registry)
     }
 
+    /// Applies committed patches from `next_block` through the reader's fixed tip and verifies the
+    /// resulting root before the caller publishes the registry.
+    pub async fn replay<R: CodePatchReader>(
+        self: Arc<Self>,
+        reader: &R,
+        mut next_block: u64,
+        tip: &BlockHeader,
+    ) -> Result<Arc<Self>, CodeRegistryRestoreError<R::Error>> {
+        let mut registry = self;
+        loop {
+            let rows = reader
+                .next_patch_chunk(next_block, PAGE_SIZE)
+                .await
+                .map_err(CodeRegistryRestoreError::Read)?;
+            let Some(last) = rows.last() else { break };
+            next_block = last.block_num.as_u64() + 1;
+            registry = spawn_blocking_in_current_span(move || {
+                for row in rows {
+                    registry.apply_patch(row.block_num, &row.patch, row.root).map_err(
+                        |source| CodeRegistryRestoreError::Replay {
+                            block_num: row.block_num,
+                            source,
+                        },
+                    )?;
+                }
+                Ok::<_, CodeRegistryRestoreError<R::Error>>(registry)
+            })
+            .await
+            .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()))?;
+        }
+
+        let block_num = tip.block_num();
+        let expected = tip.code_tree_root();
+        let actual = registry.root();
+        if actual != expected {
+            return Err(CodeRegistryRestoreError::RootMismatch { block_num, expected, actual });
+        }
+
+        Ok(registry)
+    }
+
     async fn load_checkpoint<R: CodePatchReader>(
         path: &Path,
         reader: &R,
+        history_depth: u32,
     ) -> io::Result<(Arc<Self>, u64)> {
-        let checkpoint = Self::from_checkpoint(path, Self::DEFAULT_HISTORY_DEPTH)?;
+        let checkpoint = Self::from_checkpoint(path, history_depth)?;
         let root = checkpoint.root();
         let next_block = reader
             .find_code_patch_height(root)

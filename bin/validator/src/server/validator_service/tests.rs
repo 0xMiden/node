@@ -1,5 +1,6 @@
 mod proving_inputs;
 mod recovery;
+mod replay_code;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -163,8 +164,7 @@ impl TestValidator {
             .add_existing_wallet(Auth::BasicAuth { auth_scheme: AuthScheme::Falcon512Eidos })
             .unwrap();
         let chain = builder.build().unwrap();
-        self.server.confirmed_code.insert(Arc::clone(chain.code_registry().mast()));
-        *self.server.code_tip.lock().await = Some(inputs.block_header().clone());
+        self.server.code.seed_mock_genesis(chain.code_registry().mast());
         self.server
             .db
             .upsert_block_header_with_protocol_config(
@@ -385,50 +385,6 @@ async fn setup_db_with_validators(
     .unwrap();
 
     (dir, db, genesis_header, protocol_config)
-}
-
-#[tokio::test]
-async fn replay_uses_pending_code_only_for_its_reference_block() {
-    use miden_protocol::block::BlockCodePatch;
-    use miden_protocol::block::code_tree::CodeTree;
-    use miden_protocol::testing::assembler::assemble_test_package;
-    use miden_tx::MastForestStore;
-
-    let tv = TestValidator::new().await;
-    let package = assemble_test_package(
-        "replay-code",
-        "test::replay_code",
-        "pub proc entry push.42 drop end",
-    );
-    let patch = BlockCodePatch::new(Arc::clone(package.mast_forest())).unwrap();
-    let procedure = patch.created_procedures().into_iter().next().unwrap();
-    let tree = CodeTree::with_entries([procedure]).unwrap();
-    let (header, body) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let block = SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![]).unwrap());
-    let mut wire = proto::blockchain::SignedBlock::from(block);
-    wire.header.as_mut().unwrap().code_tree_root = Some(tree.root().as_word().into());
-    wire.body.as_mut().unwrap().code_patch = Some((&patch).into());
-    let block: SignedBlock = wire.decode_and_build_unchecked().unwrap();
-    let child = block.header().clone();
-    tv.server
-        .db
-        .insert_legacy_signed_block(block, tv.protocol_config.clone(), vec![])
-        .await
-        .unwrap();
-
-    let pending = tv.server.load_replay_code(tv.chain_tip.clone(), &child).await.unwrap().unwrap();
-    assert!(pending.local_procedure_digests().any(|digest| digest == procedure.as_word()));
-    assert!(
-        tv.server
-            .load_replay_code(tv.chain_tip.clone(), &tv.chain_tip)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(tv.server.confirmed_code.get(&procedure.as_word()).is_none());
-
-    assert!(tv.server.load_replay_code(child.clone(), &child).await.unwrap().is_none());
-    assert!(tv.server.confirmed_code.get(&procedure.as_word()).is_some());
 }
 
 /// Builds an empty [`ProposedBlock`] that extends the given parent block header using the provided
