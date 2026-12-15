@@ -117,6 +117,30 @@ fn user_batch_is_not_selected_for_proving() {
 }
 
 #[test]
+fn duplicate_pass_through_within_a_batch_is_not_pending() {
+    let (mut mempool, _) = Mempool::for_tests();
+    let tx = super::pass_through_tx();
+    assert_matches!(
+        add_user_batch(&mut mempool, &[tx.clone(), tx.clone()], BatchParameters::for_tests()),
+        Err(MempoolSubmissionError::StateConflict(StateConflict::NullifiersAlreadyExist(_)))
+    );
+    mempool.add_transaction(tx).unwrap();
+}
+
+#[test]
+fn user_batch_reports_a_pending_pass_through_and_rolls_back_earlier_transactions() {
+    let (mut mempool, _) = Mempool::for_tests();
+    let pending = super::pass_through_tx();
+    mempool.add_transaction(pending.clone()).unwrap();
+    let first = tx_with_nullifiers(10, 5..6);
+    assert_matches!(
+        add_user_batch(&mut mempool, &[first.clone(), pending], BatchParameters::for_tests()),
+        Err(MempoolSubmissionError::StateConflict(StateConflict::TransactionAlreadyPending))
+    );
+    mempool.add_transaction(first).unwrap();
+}
+
+#[test]
 fn user_batch_with_internal_state_conflicts_are_rejected() {
     let (mut uut, reference) = Mempool::for_tests();
 

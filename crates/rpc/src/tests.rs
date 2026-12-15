@@ -867,6 +867,91 @@ async fn sequencer_authenticated_rpc_rejects_transactions_without_native_fees(
     );
 }
 
+async fn start_test_sequencer(store: &TestStore) -> (SequencerClient, TestServerGuard) {
+    let block_producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        CancellationToken::new(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let guard = TestServerGuard(CancellationToken::new());
+    let sequencer = crate::SequencerInternal {
+        listener,
+        state: Arc::clone(&store.state),
+        block_producer,
+        account_admission: AccountAdmission::enabled(store.bootstrap_allowlist()),
+        grpc_options: GrpcOptions::test(),
+    };
+    task::spawn(sequencer.serve(guard.0.clone()));
+    (connect_rpc::<SequencerClient>(address).await, guard)
+}
+
+#[tokio::test]
+async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
+    use miden_node_proto::generated::miden::sequencer::{v1, v2};
+    use miden_protocol::note::Nullifier;
+    use miden_protocol::transaction::{
+        InputNoteCommitment,
+        TransactionLogDetails,
+        TransactionLogs,
+    };
+
+    let store = TestStore::start_with_base_fee(0).await;
+    let (mut client, _guard) = start_test_sequencer(&store).await;
+    let account_id = AccountId::dummy(
+        [0; 15],
+        AccountIdVersion::Version1,
+        AccountType::Private,
+        AssetCallbackFlag::Disabled,
+    );
+    let current = Word::from([1_u32, 2, 3, 4]);
+    let update = TxAccountUpdate::new(
+        account_id,
+        current,
+        current,
+        Word::empty(),
+        AccountUpdateDetails::Private,
+    )
+    .unwrap();
+    let nullifier = Nullifier::from_raw(Word::from([5_u32, 6, 7, 8]));
+    let tx = ProvenTransaction::new(
+        update,
+        [InputNoteCommitment::from(nullifier)],
+        Vec::<OutputNote>::new(),
+        BlockNumber::GENESIS,
+        store.genesis_commitment(),
+        u32::MAX.into(),
+        miden_protocol::testing::dummy_execution_proof(),
+        TransactionLogDetails::Private(TransactionLogs::default().commitment()),
+        CodePatch::default(),
+    )
+    .unwrap();
+    let inputs = TransactionInputs {
+        account_id,
+        account_commitment: Some(current),
+        nullifiers: HashMap::from([(nullifier, None)]),
+        found_unauthenticated_notes: HashSet::default(),
+        current_block_height: BlockNumber::GENESIS,
+    };
+    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+    let request = v2::SubmitAuthenticatedTxRequest { transaction: Some(tx.into()) };
+    client.v2().submit_authenticated_tx(request.clone()).await.unwrap();
+    let status = client.v2().submit_authenticated_tx(request.clone()).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted);
+    assert!(error_info(&status, "TRANSACTION_ALREADY_PENDING").metadata.is_empty());
+
+    let status = client
+        .submit_authenticated_tx(v1::SubmitAuthenticatedTxRequest {
+            transaction: request.transaction,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.details(), [2]);
+}
+
 #[rstest::rstest]
 #[case::matching_commitment(false)]
 #[case::mismatched_commitment(true)]
@@ -893,24 +978,7 @@ async fn sequencer_authenticated_rpc_checks_account_commitment_without_fees(
         current_block_height: 0.into(),
     };
     let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
-    let block_producer = BlockProducerApi::new(
-        Arc::clone(&store.state),
-        store.state.committed_tip(),
-        BlockProducerApiConfig::default(),
-        CancellationToken::new(),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let guard = TestServerGuard(CancellationToken::new());
-    let sequencer = crate::SequencerInternal {
-        listener,
-        state: Arc::clone(&store.state),
-        block_producer,
-        account_admission: AccountAdmission::enabled(store.bootstrap_allowlist()),
-        grpc_options: GrpcOptions::test(),
-    };
-    task::spawn(sequencer.serve(guard.0.clone()));
-    let mut client = connect_rpc::<SequencerClient>(address).await;
+    let (mut client, _guard) = start_test_sequencer(&store).await;
     let transaction = Some(tx.into());
     let result = if use_v2 {
         client
@@ -1982,7 +2050,7 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
         state: Arc::clone(&store.state),
         mode: RpcMode::sequencer(
             block_producer,
-            ValidatorClients::new(validators).unwrap(),
+            validator_clients(validators),
             AccountAdmission::enabled(store.bootstrap_allowlist()),
         ),
         ntx_builder: None,
@@ -5355,7 +5423,7 @@ async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_ver
         Arc::clone(&store.state),
         RpcBackend::full_node(
             dummy_client(),
-            Some(PreAuthSubmission::new(validators, connect_rpc(address).await).unwrap()),
+            Some(pre_auth_submission(validators, connect_rpc(address).await)),
         ),
         None,
         NonZeroUsize::MIN,

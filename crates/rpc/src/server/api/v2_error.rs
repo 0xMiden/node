@@ -306,6 +306,9 @@ fn mempool_v2(err: &MempoolSubmissionError) -> Status {
             current,
             ..
         }) => return account_commitment_mismatch(*account, *current),
+        Rejection::StateConflict(StateConflict::TransactionAlreadyPending) => {
+            (Code::Aborted, ErrorReason::TransactionAlreadyPending)
+        },
         Rejection::StateConflict(_) => (Code::Aborted, ErrorReason::TransactionStateConflict),
         Rejection::CapacityExceeded => {
             (Code::ResourceExhausted, ErrorReason::MempoolCapacityExceeded)
@@ -345,6 +348,9 @@ fn stale_key() -> Status {
 
 fn submission_reason(code: Code, reason: ErrorReason) -> Status {
     let message = match reason {
+        ErrorReason::TransactionAlreadyPending => {
+            "A submitted transaction is already pending. Check for inclusion before retrying."
+        },
         ErrorReason::TransactionStateConflict | ErrorReason::TransactionAuthenticationFailed => {
             "The submission conflicts with current state. Refresh state before building a new submission."
         },

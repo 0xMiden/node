@@ -56,6 +56,7 @@ unrecognized domain or reason. Infrastructure errors, including connection failu
 | `FAILED_PRECONDITION` | `TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE`                          |                                      | Fetch the current key with `GetTransactionEncryptionKey` and seal the inputs again.         |
 | `FAILED_PRECONDITION` | `TRANSACTION_EXPIRED`                                             | `expirationBlock`, `expirationLimit` | Build a new submission with a later expiration.                                             |
 | `ABORTED`             | `TRANSACTION_STATE_CONFLICT`, `TRANSACTION_AUTHENTICATION_FAILED` |                                      | Refresh state before building a new submission.                                             |
+| `ABORTED`             | `TRANSACTION_ALREADY_PENDING`                                     |                                      | Check for inclusion before retrying.                                                        |
 | `ABORTED`             | `ACCOUNT_COMMITMENT_MISMATCH`                                     | `accountId`, `currentCommitment`     | Compare the current commitment against the account states expected from recent submissions. |
 | `RESOURCE_EXHAUSTED`  | `MEMPOOL_CAPACITY_EXCEEDED`                                       |                                      | Retry after a delay.                                                                        |
 | `INVALID_ARGUMENT`    | `MISSING_FEE`, `INVALID_FEE_ASSET`, `INFLIGHT_FEE_NOTE`           |                                      | Correct the fee note or its asset. Use committed fee notes.                                 |
@@ -64,6 +65,11 @@ unrecognized domain or reason. Infrastructure errors, including connection failu
 
 For `ACCOUNT_COMMITMENT_MISMATCH`, both metadata values are hexadecimal. The commitment can include pending
 transactions. After a submission timeout, compare it with the commitments you expected after your recent transactions.
+
+A pass-through transaction leaves the commitment unchanged. If its ID is already pending, the sequencer can return
+`TRANSACTION_ALREADY_PENDING`. For a batch, this means at least one submitted transaction is pending. The batch itself
+was rejected. Pending transactions can still be evicted.
+
 Use `GetTransactionsById` to confirm inclusion.
 
 Validators can return the same rejection code for invalid sealed inputs and other validation failures. The public API
