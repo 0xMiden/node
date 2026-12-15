@@ -68,26 +68,19 @@ impl ReshareHistory {
             recipients += u64::from(*count);
         }
         if initial != 1 {
-            return Err(GoldenOperatorKeyError::InvalidHistory {
-                field: "initial DKG epochs",
-                expected: "1".into(),
-                actual: initial.to_string(),
-            });
+            return Err(StorageKeyHistoryError::InitialEpochs { actual: initial }.into());
         }
-        if recipients * 2 != self.recipient_keys.len() as u64 {
-            return Err(GoldenOperatorKeyError::InvalidHistory {
-                field: "recipient keys",
-                expected: (recipients * 2).to_string(),
-                actual: self.recipient_keys.len().to_string(),
-            });
+        let actual = self.recipient_keys.len() as u64;
+        if recipients * 2 != actual {
+            return Err(
+                StorageKeyHistoryError::RecipientKeys { expected: recipients * 2, actual }.into()
+            );
         }
         let expected = self.commitment_for(setup);
         if self.commitment != expected {
-            return Err(GoldenOperatorKeyError::InvalidHistory {
-                field: "commitment",
-                expected: hex::encode(expected),
-                actual: hex::encode(self.commitment),
-            });
+            return Err(
+                StorageKeyHistoryError::Commitment { expected, actual: self.commitment }.into()
+            );
         }
         Ok(())
     }
@@ -526,16 +519,30 @@ impl GoldenOperatorKey {
     }
 }
 
+/// A discrepancy between the saved rotation history and the current storage setup.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StorageKeyHistoryError {
+    /// Only the initial DKG epoch lacks VESS recipients.
+    #[error("invalid storage key history initial DKG epochs, expected 1, got {actual}")]
+    InitialEpochs { actual: usize },
+    /// Each recipient needs two distinct encryption keys.
+    #[error("invalid storage key history recipient keys, expected {expected}, got {actual}")]
+    RecipientKeys { expected: u64, actual: u64 },
+    /// The persisted commitment differs from the digest of the loaded setup and history.
+    #[error(
+        "invalid storage key history commitment, expected {}, got {}",
+        hex::encode(expected),
+        hex::encode(actual)
+    )]
+    Commitment { expected: [u8; 32], actual: [u8; 32] },
+}
+
 /// Error raised while loading a Golden operator key.
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenOperatorKeyError {
     /// The persisted history disagrees with the accepted storage setup.
-    #[error("invalid storage key history {field}, expected {expected}, got {actual}")]
-    InvalidHistory {
-        field: &'static str,
-        expected: String,
-        actual: String,
-    },
+    #[error(transparent)]
+    InvalidHistory(#[from] StorageKeyHistoryError),
     /// A canonical Golden value could not be decoded.
     #[error("invalid Golden {field}")]
     InvalidWireValue {

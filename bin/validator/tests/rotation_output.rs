@@ -90,10 +90,27 @@ fn recipients_print_a_common_fingerprint_only_after_success(
     let outputs = rotate(root.path(), conflict)?;
     if conflict {
         assert!(root.path().join("shared.bundle").is_file());
+        let mut diagnostics = Vec::new();
         for output in outputs {
-            assert!(!output.status.success());
+            let stderr = String::from_utf8(output.stderr)?;
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert_eq!(String::from_utf8(output.stdout)?, "");
+            diagnostics.push(
+                stderr
+                    .lines()
+                    .find(|line| line.starts_with("Error: "))
+                    .unwrap_or(&stderr)
+                    .to_owned(),
+            );
         }
+        diagnostics.sort();
+        assert_eq!(
+            diagnostics,
+            [
+                "Error: resharing completion unconfirmed, discard any new bundle",
+                "Error: storage key output already exists: shared.bundle",
+            ]
+        );
         return Ok(());
     }
 
@@ -111,14 +128,21 @@ fn recipients_print_a_common_fingerprint_only_after_success(
         ]);
         let export = export_command.output()?;
         assert!(export.status.success(), "{}", String::from_utf8_lossy(&export.stderr));
-        let state = fs_err::read(root.path().join(file))?;
+        let state = fs_err::read(root.path().join(&file))?;
         let digest = hex::encode(Hasher::hash(&state).as_bytes());
         let expected = format!("Storage public state fingerprint: {digest}\n");
         assert_eq!(String::from_utf8(output.stdout)?, expected);
         assert_eq!(String::from_utf8(export.stdout)?, expected);
         let repeated = export_command.output()?;
-        assert!(!repeated.status.success());
+        let stderr = String::from_utf8(repeated.stderr)?;
+        assert_eq!(repeated.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(&format!("failed to export public state to {file}")), "{stderr}");
+        assert!(
+            stderr.contains(&format!("storage key output already exists: {file}")),
+            "{stderr}"
+        );
         assert_eq!(String::from_utf8(repeated.stdout)?, "");
+        assert_eq!(fs_err::read(root.path().join(&file))?, state);
         states.push(state);
     }
     assert_eq!(states[0], states[1]);

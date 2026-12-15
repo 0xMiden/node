@@ -65,9 +65,14 @@ impl Ceremony {
             .context("failed to create temporary storage key bundle")?;
         temporary.write_all(bytes).context("failed to write storage key bundle")?;
         temporary.as_file().sync_all().context("failed to sync storage key bundle")?;
-        temporary
-            .persist_noclobber(output_file)
-            .context("failed to move storage key bundle into place")?;
+        if let Err(error) = temporary.persist_noclobber(output_file) {
+            let context = if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                "storage key output already exists"
+            } else {
+                "failed to publish storage key output"
+            };
+            return Err(error).with_context(|| format!("{context}: {}", output_file.display()));
+        }
         #[cfg(unix)]
         fs_err::File::open(parent)?
             .sync_all()

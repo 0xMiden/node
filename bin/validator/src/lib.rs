@@ -45,5 +45,6 @@ pub use storage_key::{
     GoldenOperatorKey,
     GoldenOperatorKeyError,
     StorageKeyEpoch,
+    StorageKeyHistoryError,
     StorageKeyPredecessor,
 };

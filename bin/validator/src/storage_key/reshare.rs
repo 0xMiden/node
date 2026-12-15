@@ -224,8 +224,8 @@ pub(crate) mod tests {
     use miden_protocol::utils::serde::{ByteWriter, DeserializationError};
 
     use super::*;
-    use crate::EncodedGoldenOperatorKey;
     use crate::storage_key::tests::operator_keys;
+    use crate::{EncodedGoldenOperatorKey, GoldenOperatorKeyError, StorageKeyHistoryError};
 
     // Public test key only. ChaCha20 seed [17; 32] drove three Golden 0.5.0 rotations from
     // operator_keys() to committees of three, two and one, each with threshold one.
@@ -248,6 +248,26 @@ pub(crate) mod tests {
             "81e7f84a384a7c0081e51ed97d7edd23bb13d6dc676ee85458ba3ed6ded11570"
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_incomplete_or_extended_rotation_files() {
+        for end in 0..BUNDLE.len() {
+            assert!(
+                EncodedGoldenOperatorKey::from_bytes(&BUNDLE[..end]).is_err(),
+                "accepted {end} bundle bytes"
+            );
+        }
+        for end in 0..PUBLIC.len() {
+            assert!(
+                StorageKeyPredecessor::from_bytes(&PUBLIC[..end]).is_err(),
+                "accepted {end} public bytes"
+            );
+        }
+        for extra in [&[0][..], &[1, 2, 3]] {
+            assert!(EncodedGoldenOperatorKey::from_bytes(&[BUNDLE, extra].concat()).is_err());
+            assert!(StorageKeyPredecessor::from_bytes(&[PUBLIC, extra].concat()).is_err());
+        }
     }
 
     enum Change {
@@ -291,7 +311,12 @@ pub(crate) mod tests {
             hex::encode(key.previous.commitment)
         );
         let private = EncodedGoldenOperatorKey::from_bytes(&key.encode().to_bytes())?;
-        assert_eq!(private.decode().unwrap_err().to_string(), expected);
+        let error = private.decode().unwrap_err();
+        assert!(matches!(
+            error,
+            GoldenOperatorKeyError::InvalidHistory(StorageKeyHistoryError::Commitment { .. })
+        ));
+        assert_eq!(error.to_string(), expected);
         let public = StorageKeyPredecessor::from_bytes(&key.predecessor().to_bytes());
         assert_eq!(public.unwrap_err().to_string(), expected);
         Ok(())
@@ -389,12 +414,23 @@ pub(crate) mod tests {
         let error =
             EncodedGoldenOperatorKey::from_bytes(&encoded.to_bytes())?.decode().unwrap_err();
         let expected = if adjust {
+            assert!(matches!(
+                error,
+                GoldenOperatorKeyError::InvalidHistory(StorageKeyHistoryError::Commitment { .. })
+            ));
             format!(
                 "invalid storage key history commitment, expected {}, got {}",
                 hex::encode(public.previous.commitment_for(&public.setup)),
                 hex::encode(next.previous.commitment)
             )
         } else {
+            assert!(matches!(
+                error,
+                GoldenOperatorKeyError::InvalidHistory(StorageKeyHistoryError::RecipientKeys {
+                    expected: 8,
+                    ..
+                })
+            ));
             format!(
                 "invalid storage key history recipient keys, expected 8, got {}",
                 if extra { 10 } else { 6 }
@@ -453,7 +489,14 @@ pub(crate) mod tests {
                 "invalid storage key history initial DKG epochs, expected 1, got {}",
                 sizes.iter().filter(|&&count| count == 0).count()
             );
-            assert_eq!(private_result?.decode().unwrap_err().to_string(), expected);
+            let error = private_result?.decode().unwrap_err();
+            assert!(matches!(
+                error,
+                GoldenOperatorKeyError::InvalidHistory(
+                    StorageKeyHistoryError::InitialEpochs { .. }
+                )
+            ));
+            assert_eq!(error.to_string(), expected);
             assert_eq!(public_result.unwrap_err().to_string(), expected);
         }
         Ok(())

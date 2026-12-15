@@ -102,7 +102,7 @@ async fn rotate_storage_key_over_direct_connections(
             assert_eq!(
                 errors
                     .iter()
-                    .filter(|e| e.contains("failed to move storage key bundle into place"))
+                    .filter(|e| e.contains("storage key output already exists"))
                     .count(),
                 1,
                 "{errors:?}"
