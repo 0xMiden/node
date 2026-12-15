@@ -20,7 +20,7 @@ doctest = false
 [features]
 # Enables test-only utilities.
 testing        = ["miden-protocol/testing"]
-testing-prover = ["dep:miden-processor", "dep:miden-testing", "dep:miden-tx", "testing"]
+testing-prover = ["dep:miden-testing", "dep:miden-tx", "testing"]
 
 [dependencies]
 anyhow                 = { workspace = true }
@@ -34,7 +34,6 @@ jiff                   = { default-features = false, features = ["std"], version
 lru                    = { workspace = true }
 miden-node-persistence = { workspace = true }
 miden-node-tracing     = { workspace = true }
-miden-processor        = { optional = true, workspace = true }
 miden-protocol         = { workspace = true }
 miden-standards        = { workspace = true }
 miden-testing          = { optional = true, workspace = true }

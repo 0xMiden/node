@@ -24,14 +24,14 @@ use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::merkle::smt::SmtProofError;
 use miden_protocol::errors::{AccountError, AssetError, TransactionInputError};
-use miden_protocol::note::{Note, NoteId, NoteScript, NoteScriptRoot};
+use miden_protocol::note::{Note, NoteId, NoteScript};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
-    ExecutedTransaction,
     InputNote,
     InputNotes,
     PartialBlockchain,
+    ProvableTransaction,
     ProvenTransaction,
     TransactionId,
     TransactionInputs,
@@ -370,14 +370,14 @@ impl NtxContext {
 
                 // The committed account state is derived from the block that lands this
                 // transaction, so the patch the execution produced is not needed here.
+                let tx_inputs = executed_tx.executed_transaction().tx_inputs().clone();
                 let witness = miden_protocol::transaction::TransactionWitness::from(executed_tx);
-                let tx_inputs = witness.tx_inputs();
 
                 // Prove transaction.
                 let proven_tx = Box::pin(self.prove(&witness)).await?;
 
                 // Submit transaction through the RPC service.
-                self.submit(&proven_tx, tx_inputs).await?;
+                self.submit(&proven_tx, &tx_inputs).await?;
 
                 Ok(NtxExecutionResult {
                     tx_id: proven_tx.id(),
@@ -565,10 +565,10 @@ impl NtxContext {
         data_store: &NtxDataStore,
         notes: InputNotes<InputNote>,
         tx_args: &NetworkTxArgs,
-    ) -> NtxResult<ExecutedTransaction> {
+    ) -> NtxResult<ProvableTransaction> {
         let executor = self.create_executor(data_store);
 
-        Box::pin(executor.execute_transaction(
+        Box::pin(executor.execute_provable_transaction(
             data_store.account.id(),
             data_store.reference_block.block_num(),
             notes,
@@ -974,16 +974,19 @@ impl DataStore for NtxDataStore {
         async move { Ok(Vec::new()) }
     }
 
-    /// Retrieves a note script from the in-memory cache, SQLite, or the remote RPC.
-    fn get_note_script(
+    /// Resolves registered code locally before looking up a note script by its root.
+    fn get_mast_forest(
         &self,
-        script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
         async move {
-            let script_root = Word::from(script_root);
+            let script_root = procedure_root.as_word();
+            if let Some(forest) = self.get(&script_root) {
+                return Ok(Some(forest));
+            }
             // 1. In-memory LRU cache.
             if let Some(cached_script) = self.script_cache.get(&script_root) {
-                return Ok(Some(cached_script));
+                return Ok(Some(LoadedMastForest::new(cached_script.mast())));
             }
 
             // 2. Local DB.
@@ -991,7 +994,7 @@ impl DataStore for NtxDataStore {
                 DataStoreError::other_with_source("failed to look up note script in local DB", err)
             })? {
                 self.script_cache.put(script_root, script.clone());
-                return Ok(Some(script));
+                return Ok(Some(LoadedMastForest::new(script.mast())));
             }
 
             // 3. Remote RPC, retrying on transient gRPC failures.
@@ -1016,7 +1019,7 @@ impl DataStore for NtxDataStore {
                     .expect("fetched scripts lock poisoned")
                     .push((script_root, script.clone()));
                 self.script_cache.put(script_root, script.clone());
-                Ok(Some(script))
+                Ok(Some(LoadedMastForest::new(script.mast())))
             } else {
                 Ok(None)
             }
@@ -1104,7 +1107,8 @@ mod tests {
     #[tokio::test]
     async fn data_store_reads_registered_code_at_its_reference_block() {
         use miden_node_code_registry::CodeRegistry;
-        use miden_protocol::block::code_tree::{CodePatch, CodeTree};
+        use miden_protocol::block::BlockCodePatch;
+        use miden_protocol::block::code_tree::CodeTree;
         use miden_protocol::crypto::merkle::mmr::PartialMmr;
         use miden_protocol::testing::assembler::assemble_test_package;
         use miden_tx::MastForestStore;
@@ -1116,8 +1120,8 @@ mod tests {
             "test::registered_code",
             "pub proc entry push.1 drop end",
         );
-        let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
-        let procedure = patch.created_procedures().next().unwrap();
+        let patch = BlockCodePatch::new(package.mast_forest().clone()).unwrap();
+        let procedure = patch.created_procedures().into_iter().next().unwrap();
         let tree = CodeTree::with_entries([procedure]).unwrap();
         let mut registry = Arc::new(CodeRegistry::default());
         let header = crate::test_utils::mock_block_header_with_code_root(

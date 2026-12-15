@@ -109,7 +109,7 @@ struct VerifyArgs {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Seed(args) => seed(&args),
-        Command::Verify(args) => verify(&args).await,
+        Command::Verify(args) => Box::pin(verify(&args)).await,
     }
 }
 

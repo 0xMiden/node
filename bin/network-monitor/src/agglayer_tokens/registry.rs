@@ -545,7 +545,7 @@ mod tests {
 
     #[tokio::test]
     async fn decodes_the_faucets_registered_in_the_bridge() -> anyhow::Result<()> {
-        let scenario = scenario().await?;
+        let scenario = Box::pin(scenario()).await?;
 
         let tokens = decode(
             map_entries(&scenario.bridge, AggLayerBridge::faucet_registry_map_slot_name()),
@@ -560,7 +560,7 @@ mod tests {
     /// order.
     #[tokio::test]
     async fn a_copy_built_from_the_storage_map_updates_matches_the_bridge() -> anyhow::Result<()> {
-        let scenario = scenario().await?;
+        let scenario = Box::pin(scenario()).await?;
         let (mut first_page, mut second_page): (Vec<_>, Vec<_>) =
             scenario.updates.into_iter().partition(|update| update.block_num <= 2);
         first_page.reverse();
@@ -577,7 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_copy_that_misses_an_update_differs_from_the_bridge() -> anyhow::Result<()> {
-        let scenario = scenario().await?;
+        let scenario = Box::pin(scenario()).await?;
         let deregistration = scenario.deregistration_block.as_u32();
         let updates =
             scenario.updates.into_iter().filter(|update| update.block_num != deregistration);

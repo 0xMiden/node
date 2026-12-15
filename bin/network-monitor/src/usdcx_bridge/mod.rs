@@ -297,12 +297,12 @@ fn bridge_problems(
 mod tests {
     use alloy_primitives::address;
     use miden_protocol::account::{Account, AccountStorage, StorageSlot};
-    use miden_protocol::asset::{AssetAmount, AssetId};
-    use miden_protocol::block::FeeParameters;
+    use miden_protocol::asset::AssetAmount;
     use miden_protocol::testing::account_id::{
         ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
     };
+    use miden_standards::account::fees::BasicConstantFeePolicy;
     use miden_usdcx::account::xreserve::XReserveStablecoinBuilder;
     use miden_usdcx::xreserve::encoding::CircleDomain;
 
@@ -322,8 +322,8 @@ mod tests {
             .pauser_holders(Vec::new())
             .unpauser_holders(Vec::new())
             .blocklist_manager_holders(Vec::new())
-            .fee_parameters(FeeParameters::new(0))
-            .fee_asset_id(AssetId::new_fungible(fee_faucet))
+            .fee_faucet_id(fee_faucet)
+            .fee_policy(BasicConstantFeePolicy::new())
             .domain(CircleDomain::MIDEN)
             .build()
             .unwrap()

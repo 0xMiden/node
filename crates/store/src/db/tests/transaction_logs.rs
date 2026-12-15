@@ -1,11 +1,11 @@
 use miden_node_db::DatabaseError as SqliteDatabaseError;
 use miden_node_persistence::{decode, encode};
 use miden_node_proto::domain::transaction_logs::GetTransactionLogsResponse;
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockBody, SignedBlock};
+use miden_protocol::block::{BlockBody, BlockCodePatch, SignedBlock};
 use miden_protocol::transaction::{
     LogTopic,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionLog,
     TransactionLogs,
 };
@@ -42,7 +42,7 @@ fn log_block() -> SignedBlock {
                 InputNotes::default(),
                 vec![],
                 if i == 1 { logs.commitment() } else { Word::empty() },
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap()
         })
@@ -61,6 +61,7 @@ fn log_block() -> SignedBlock {
             OrderedTransactionHeaders::new_unchecked(headers[2..].to_vec()),
         ],
         public,
+        BlockCodePatch::default(),
     )
     .unwrap();
     let (template, signatures) = mock_block(BlockNumber::ONE);

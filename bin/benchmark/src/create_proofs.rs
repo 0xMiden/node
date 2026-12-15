@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use miden_node_proto::DecodeMessageExt;
+use miden_node_proto::clients::RpcClient;
 use miden_protocol::account::auth::{AuthScheme, AuthSecretKey};
 use miden_protocol::account::{
     Account,
@@ -29,14 +30,14 @@ use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::dsa::falcon512_eidos::{PublicKey, SecretKey};
 use miden_protocol::crypto::rand::EidosRandomCoin;
-use miden_protocol::note::{Note, NoteScript, NoteScriptRoot, PartialNote};
+use miden_protocol::note::{Note, PartialNote};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
-    ExecutedTransaction,
     InputNote,
     InputNotes,
     PartialBlockchain,
+    ProvableTransaction,
     ProvenTransaction,
     TransactionArgs,
     TransactionInputs,
@@ -109,7 +110,7 @@ impl ProofCollector {
     ///
     /// The remote prover uses a concurrent task and returns immediately. The local prover blocks
     /// until it completes the proof.
-    async fn submit(&mut self, prover: &Arc<BenchmarkProver>, executed_tx: ExecutedTransaction) {
+    async fn submit(&mut self, prover: &Arc<BenchmarkProver>, executed_tx: ProvableTransaction) {
         match self {
             Self::Concurrent(tasks) => {
                 let prover = Arc::clone(prover);
@@ -217,8 +218,12 @@ pub(crate) async fn run(
         .map(|index| create_wallet(&wallet_public_key, index))
         .collect();
 
-    let mut data_store =
-        BenchmarkDataStore::new(ref_block_header.clone(), protocol_config, partial_blockchain);
+    let mut data_store = BenchmarkDataStore::new(
+        rpc_client,
+        ref_block_header.clone(),
+        protocol_config,
+        partial_blockchain,
+    );
     data_store.add_account(faucet.clone());
     for wallet in &wallets {
         data_store.add_account(wallet.clone());
@@ -288,7 +293,7 @@ pub(crate) async fn run(
         let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
 
         let exec_t0 = Instant::now();
-        let executed_tx = Box::pin(executor.execute_transaction(
+        let executed_tx = Box::pin(executor.execute_provable_transaction(
             faucet_id,
             ref_block_num,
             InputNotes::default(),
@@ -298,8 +303,8 @@ pub(crate) async fn run(
         .expect("failed to execute mint transaction");
         mint_exec_total += exec_t0.elapsed();
 
-        let tx_inputs = executed_tx.tx_inputs().clone();
-        let patch = executed_tx.account_patch().clone();
+        let tx_inputs = executed_tx.executed_transaction().tx_inputs().clone();
+        let patch = executed_tx.executed_transaction().account_patch().clone();
 
         // Evolve the faucet state for the next iteration before we hand the executed tx off for
         // proving. The first mint tx also creates the faucet on-chain.
@@ -347,7 +352,7 @@ pub(crate) async fn run(
         let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
 
         let exec_t0 = Instant::now();
-        let executed_tx = Box::pin(executor.execute_transaction(
+        let executed_tx = Box::pin(executor.execute_provable_transaction(
             wallet_id,
             ref_block_num,
             input_notes,
@@ -357,7 +362,7 @@ pub(crate) async fn run(
         .expect("failed to execute consume transaction");
         consume_exec_total += exec_t0.elapsed();
 
-        let tx_inputs = executed_tx.tx_inputs().clone();
+        let tx_inputs = executed_tx.executed_transaction().tx_inputs().clone();
 
         consume_proofs.submit(&prover, executed_tx).await;
         consume_tx_inputs.push(tx_inputs);
@@ -448,6 +453,7 @@ fn create_wallet(public_key: &PublicKey, index: u64) -> Account {
 /// In-memory `DataStore` impl used to feed the [`TransactionExecutor`] when generating real proofs
 /// locally. Modelled on the network-monitor's `MonitorDataStore`.
 struct BenchmarkDataStore {
+    rpc_client: RpcClient,
     accounts: HashMap<AccountId, Account>,
     block_header: BlockHeader,
     protocol_config: ProtocolConfig,
@@ -457,11 +463,13 @@ struct BenchmarkDataStore {
 
 impl BenchmarkDataStore {
     fn new(
+        rpc_client: RpcClient,
         block_header: BlockHeader,
         protocol_config: ProtocolConfig,
         partial_block_chain: PartialBlockchain,
     ) -> Self {
         Self {
+            rpc_client,
             accounts: HashMap::new(),
             block_header,
             protocol_config,
@@ -569,10 +577,18 @@ impl DataStore for BenchmarkDataStore {
 
     fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { Err(DataStoreError::other("code witnesses are unavailable in this data store")) }
+        async move {
+            self.rpc_client
+                .fetch_code_witnesses(code_tree_root, &procedure_roots)
+                .await
+                .map_err(|err| DataStoreError::Other {
+                    error_msg: "failed to fetch code witnesses".into(),
+                    source: Some(err.into()),
+                })
+        }
     }
 
     /// This store has no code designated for publication in the code registry.
@@ -583,11 +599,11 @@ impl DataStore for BenchmarkDataStore {
         async move { Ok(Vec::new()) }
     }
 
-    fn get_note_script(
+    fn get_mast_forest(
         &self,
-        _script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        async move { Ok(None) }
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        async move { Ok(self.get(&procedure_root.as_word())) }
     }
 }
 

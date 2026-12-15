@@ -9,7 +9,7 @@ use miden_node_proto::generated::miden::remote_prover::v1::{DecodedProveResponse
 use miden_node_proto::{BuildUnchecked, DecodeMessage};
 use miden_node_tracing::instrument;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_protocol::transaction::{ExecutedTransaction, ProvenTransaction};
+use miden_protocol::transaction::{ProvableTransaction, ProvenTransaction};
 use miden_tx::LocalTransactionProver;
 use url::Url;
 
@@ -44,15 +44,15 @@ impl Prover {
     #[instrument(
         name = "prove",
         fields(
-            transaction.id = executed_tx.id(),
+            transaction.id = executed_tx.executed_transaction().id(),
             prover.kind = if matches!(self, Self::Local(_)) { "local" } else { "remote" },
         ),
         err,
     )]
-    pub async fn prove(&self, executed_tx: ExecutedTransaction) -> Result<ProvenTransaction> {
+    pub async fn prove(&self, executed_tx: ProvableTransaction) -> Result<ProvenTransaction> {
         match self {
             Self::Local(prover) => prover.prove(executed_tx).await,
-            Self::Remote(prover) => prover.prove(&executed_tx).await,
+            Self::Remote(prover) => prover.prove(executed_tx).await,
         }
     }
 }
@@ -69,11 +69,11 @@ impl LocalProver {
     #[instrument(
         name = "prove_local",
         fields(
-            transaction.id = executed_tx.id(),
+            transaction.id = executed_tx.executed_transaction().id(),
         ),
         err,
     )]
-    pub async fn prove(&self, executed_tx: ExecutedTransaction) -> Result<ProvenTransaction> {
+    pub async fn prove(&self, executed_tx: ProvableTransaction) -> Result<ProvenTransaction> {
         // Proving is CPU bound and would block the runtime's worker thread.
         spawn_blocking_in_current_span(move || {
             LocalTransactionProver::default()
@@ -115,14 +115,14 @@ impl RemoteProver {
     #[instrument(
         name = "prove_remote",
         fields(
-            transaction.id = executed_tx.id(),
+            transaction.id = executed_tx.executed_transaction().id(),
         ),
         err,
     )]
-    pub async fn prove(&self, executed_tx: &ExecutedTransaction) -> Result<ProvenTransaction> {
+    pub async fn prove(&self, executed_tx: ProvableTransaction) -> Result<ProvenTransaction> {
         let request = tonic::Request::new(ProveRequest {
             request: Some(ProofRequestVariant::Transaction(
-                miden_protocol::transaction::TransactionWitness::from(executed_tx.clone()).into(),
+                miden_protocol::transaction::TransactionWitness::from(executed_tx).into(),
             )),
         });
 

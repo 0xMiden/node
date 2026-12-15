@@ -20,7 +20,7 @@ use miden_protocol::note::Note;
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
-    ExecutedTransaction,
+    ProvableTransaction,
     ProvenTransaction,
     TransactionId,
 };
@@ -330,7 +330,7 @@ impl BatchJob {
         inputs: &ChainInputs,
         protocol_config: ProtocolConfig,
         fee_faucet_inputs: AccountInputs,
-    ) -> Result<ExecutedTransaction, BuildBatchError> {
+    ) -> Result<ProvableTransaction, BuildBatchError> {
         self.fee_collector
             .execute(
                 fee_notes,
@@ -347,11 +347,11 @@ impl BatchJob {
     /// Proves the fee collection transaction and submits the proof to the validator.
     async fn prove_fee_collection(
         &self,
-        executed: ExecutedTransaction,
+        executed: ProvableTransaction,
         genesis: miden_protocol::Word,
         header: &BlockHeader,
     ) -> Result<ProvenTransaction, BuildBatchError> {
-        let inputs = executed.tx_inputs().clone();
+        let inputs = executed.executed_transaction().tx_inputs().clone();
         let fee_collection_tx =
             spawn_blocking_in_current_span(move || FeeCollectorTransactionBuilder::prove(executed))
                 .await
@@ -478,7 +478,7 @@ mod tests {
         chain.add_account(collector.account().clone())?;
         let wallet = chain.add_existing_wallet(Auth::basic_ecdsa())?;
         let chain = chain.build()?;
-        let executed = chain.build_transaction(wallet.id()).build()?.execute().await?;
+        let executed = chain.build_transaction(wallet.id()).build()?.execute_provable().await?;
         let transaction = LocalTransactionProver::default().prove(executed)?;
         assert_eq!(transaction.output_notes().num_notes(), 0);
 
@@ -492,7 +492,7 @@ mod tests {
             )?,
             chain.protocol_config().clone(),
         )?;
-        State::bootstrap_mock_genesis(genesis, directory.path()).await?;
+        State::bootstrap_mock_genesis(genesis, directory.path(), chain.code_registry()).await?;
         let (state, ..) = State::for_tests(directory.path()).await;
         let inputs = get_tx_inputs(&state, &transaction).await?;
         let transaction =

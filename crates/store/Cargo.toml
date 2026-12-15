@@ -38,6 +38,7 @@ miden-node-tracing       = { workspace = true }
 miden-node-utils         = { workspace = true }
 miden-objects            = { workspace = true }
 miden-standards          = { workspace = true }
+miden-usdcx              = { workspace = true }
 # `BlockProof::new_dummy` requires the `testing` feature.
 miden-protocol    = { features = ["std", "testing"], workspace = true }
 pretty_assertions = { workspace = true }

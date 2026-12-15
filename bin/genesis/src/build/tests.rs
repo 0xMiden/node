@@ -76,6 +76,23 @@ fn build_rejects_an_out_of_range_quorum(#[case] quorum: u16) -> anyhow::Result<(
 }
 
 #[test]
+fn genesis_publishes_the_native_faucet_code() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let command = command(root.path(), vec![SigningKey::new().public_key()])?;
+    let faucet = crate::test_utils::genesis_faucet();
+    AccountFile::new(faucet.clone(), vec![]).write(&command.native_faucet)?;
+    command.execute()?;
+
+    let genesis = read_genesis_block(&genesis_file(root.path()))?;
+    let patch = genesis.inner().body().code_patch();
+    for root in faucet.code().procedure_roots() {
+        assert!(patch.mast().local_procedure_digests().any(|digest| digest == root));
+    }
+    assert!(patch.dependencies().is_empty());
+    Ok(())
+}
+
+#[test]
 fn build_imports_required_accounts_and_exports_additional_wallets() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let key = SigningKey::new().public_key();

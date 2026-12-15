@@ -3,8 +3,8 @@
 use miden_node_code_registry::{CodePatchReader, CommittedCodePatch};
 use miden_node_db::sqlite::WriteTx;
 use miden_protocol::Word;
-use miden_protocol::block::BlockNumber;
-use miden_protocol::block::code_tree::{CodePatch, CodeTreeRoot};
+use miden_protocol::block::code_tree::CodeTreeRoot;
+use miden_protocol::block::{BlockCodePatch, BlockNumber};
 
 use crate::db::Db;
 use crate::errors::DatabaseError;
@@ -16,7 +16,7 @@ pub(crate) fn insert_block_code_patch(
     tx: &WriteTx<'_>,
     height: BlockNumber,
     root: CodeTreeRoot,
-    patch: &CodePatch,
+    patch: &BlockCodePatch,
 ) -> Result<(), DatabaseError> {
     tx.execute(include_str!("insert.sql"), &[&height, &root.as_word(), patch])?;
     Ok(())

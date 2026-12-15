@@ -4,10 +4,11 @@ use std::sync::atomic::AtomicU64;
 use miden_node_db::DatabaseError;
 use miden_node_proto::domain::encryption::TransactionEncryptionKeyInfo;
 use miden_protocol::Word;
-use miden_protocol::block::BlockNumber;
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::crypto::utils::Serializable;
 use miden_protocol::transaction::TransactionId;
+use miden_tx::TransactionMastStore;
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, watch};
 
 use crate::db::ValidatorDbWriter;
@@ -130,6 +131,10 @@ pub(crate) struct ValidatorService {
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
+    /// Published procedures from confirmed blocks, shared by concurrent replays.
+    confirmed_code: Arc<TransactionMastStore>,
+    /// Last confirmed header whose code has been loaded.
+    code_tip: Mutex<Option<BlockHeader>>,
     /// Decrypter for transaction inputs sealed against the shared encryption key.
     decrypter: Arc<dyn TransactionInputDecrypter>,
     /// Commitment of the genesis block, loaded once at construction.
@@ -222,6 +227,8 @@ impl ValidatorService {
             .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
         Ok(Self {
             recovery: None,
+            confirmed_code: Arc::new(TransactionMastStore::new()),
+            code_tip: Mutex::new(None),
             signer,
             decrypter,
             genesis_commitment,

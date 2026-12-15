@@ -237,6 +237,10 @@ impl BlockBuilder {
     ) -> Result<BlockBatchesAndInputs, BuildBlockError> {
         let SelectedBlock { block_number, batches } = selected_block;
 
+        let procedures = batches
+            .iter()
+            .flat_map(|batch| batch.code_patch().created_procedures())
+            .collect();
         let batch_iter = batches.iter();
 
         let unauthenticated_notes_iter = batch_iter.clone().flat_map(|batch| {
@@ -279,12 +283,14 @@ impl BlockBuilder {
                     .into_iter()
                     .map(|nullifier| (nullifier, view.nullifier_tree().open(&nullifier)))
                     .collect();
+                let partial_code_tree = view.code_registry().partial_tree(&procedures)?;
                 Ok::<_, StoreError>(BlockInputs::new(
                     chain.reference_block_header,
                     chain.partial_blockchain,
                     account_witnesses,
                     nullifier_witnesses,
                     chain.note_inclusion_proofs,
+                    partial_code_tree,
                 ))
             })
             .await

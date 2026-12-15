@@ -16,11 +16,11 @@ use miden_protocol::account::{
 };
 use miden_protocol::asset::{Asset, AssetVault, FungibleAsset};
 use miden_protocol::block::account_tree::AccountTree;
-use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{
     BlockAccountUpdate,
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockNumber,
     BlockSignatures,
@@ -40,6 +40,7 @@ use miden_protocol::transaction::{
     OutputNote,
     PrivateOutputNote,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
 };
@@ -98,6 +99,30 @@ async fn reads_header_and_configuration_from_the_snapshot() {
             assert_eq!(view.blockchain().as_mmr().get(0).unwrap(), header.commitment());
             let config = view.select_protocol_config(header.protocol_config_commitment())?.unwrap();
             assert_eq!(config, test_protocol_config());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn public_account_code_is_executable_after_bootstrap() {
+    let code = AccountCode::mock();
+    let account = Account::new_existing(
+        ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap(),
+        AssetVault::default(),
+        AccountStorage::default(),
+        code.clone(),
+        Felt::ONE,
+    );
+    let (_directory, state, _writer, _task) = state_with_writer_task(2, vec![account]).await;
+    state
+        .read(move |view| -> Result<(), DatabaseError> {
+            let loaded = view.executable_account_code(code.commitment())?.unwrap();
+            assert_eq!(loaded.commitment(), code.commitment());
+            for root in code.procedure_roots() {
+                assert!(loaded.mast().local_procedure_digests().any(|digest| digest == root));
+            }
             Ok(())
         })
         .await
@@ -179,9 +204,15 @@ pub(crate) async fn next_block(state: &State) -> miden_protocol::block::SignedBl
     state
         .read(|view| -> Result<_, DatabaseError> {
             let parent = view.select_block_header(view.block_num())?.unwrap();
-            let body =
-                BlockBody::new(vec![], vec![], vec![], vec![], PublicTransactionLogs::default())
-                    .unwrap();
+            let body = BlockBody::new(
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                PublicTransactionLogs::default(),
+                BlockCodePatch::default(),
+            )
+            .unwrap();
             let header = BlockHeader::new(
                 parent.commitment(),
                 parent.block_num().child(),
@@ -217,7 +248,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 InputNotes::new_unchecked(vec![note.nullifier().into()]),
                 vec![*note.header()],
                 TransactionLogs::default().commitment(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap();
             let body = BlockBody::new(
@@ -233,6 +264,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 nullifiers.entries().map(|(nullifier, _)| nullifier).collect(),
                 vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
                 PublicTransactionLogs::default(),
+                BlockCodePatch::default(),
             )
             .unwrap();
             let header = BlockHeader::new(

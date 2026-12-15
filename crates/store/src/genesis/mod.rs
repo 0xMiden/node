@@ -1,10 +1,14 @@
-use miden_protocol::Word;
+use std::sync::Arc;
+
+use anyhow::ensure;
 use miden_protocol::account::{Account, AccountPatch, AccountUpdateDetails};
+use miden_protocol::assembly::mast::SparseMastForest;
 use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
 use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::block::{
     BlockAccountUpdate,
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockNoteTree,
     BlockNumber,
@@ -17,7 +21,9 @@ use miden_protocol::crypto::merkle::mmr::{Forest, MmrPeaks};
 use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::Nullifier;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::PublicTransactionLogs;
+use miden_protocol::transaction::{PublicTransactionLogs, TransactionKernel};
+use miden_protocol::{CoreLibrary, MastForest, ProtocolLib, Word};
+use miden_standards::StandardsLib;
 
 pub mod config;
 
@@ -96,12 +102,15 @@ impl GenesisState {
         let empty_output_notes = Vec::new();
         let empty_block_note_tree = BlockNoteTree::empty();
 
+        let code_patch = genesis_code_patch(&self.accounts)?;
+        let code_tree = CodeTree::with_entries(code_patch.created_procedures())?;
         let body = BlockBody::new_unchecked(
             accounts,
             empty_output_notes,
             empty_nullifiers,
             Vec::new(),
             PublicTransactionLogs::default(),
+            code_patch,
         );
 
         let validator_config = self.validator_config;
@@ -112,7 +121,7 @@ impl GenesisState {
             MmrPeaks::new(Forest::empty(), Vec::new()).unwrap().hash_peaks(),
             account_smt.root(),
             empty_nullifier_tree.root(),
-            CodeTree::<Smt>::default().root(),
+            code_tree.root(),
             empty_block_note_tree.root(),
             body.compute_transactions_commitment(),
             validator_config,
@@ -129,11 +138,57 @@ impl GenesisState {
     }
 }
 
+/// Publishes the executable procedures of public and network accounts alongside the default libraries.
+///
+/// Account creation patches carry only procedure references. Genesis has no parent registry,
+/// so its code patch must resolve every external reference.
+fn genesis_code_patch(accounts: &[Account]) -> anyhow::Result<BlockCodePatch> {
+    let public = accounts.iter().filter(|account| !account.id().is_private());
+    let forests: Vec<_> = public.clone().map(|account| account.code().mast()).collect();
+    if forests.is_empty() {
+        return Ok(BlockCodePatch::default());
+    }
+
+    let libraries = [
+        TransactionKernel::package(),
+        CoreLibrary::default().package(),
+        ProtocolLib::default().package(),
+        StandardsLib::default().package(),
+        miden_usdcx::UsdcxLibrary::default().package(),
+    ];
+    let (forest, _) = MastForest::merge(
+        libraries
+            .iter()
+            .map(|library| library.mast_forest().as_ref())
+            .chain(forests.iter().map(Arc::as_ref)),
+    )?;
+    let roots = forest
+        .procedure_roots()
+        .iter()
+        .copied()
+        .filter(|id| !forest[*id].is_external())
+        .collect::<Vec<_>>();
+    let selected =
+        SparseMastForest::from_procedure_roots_with_externals(&forest, &roots, |_| false)?;
+    let (forest, _) = selected.to_mast_forest_with_externals()?;
+    let patch = BlockCodePatch::new(Arc::new(forest))?;
+    ensure!(patch.dependencies().is_empty(), "unresolved genesis code dependencies");
+    let created = patch.created_procedures();
+    for root in public.flat_map(|account| account.code().procedure_roots()) {
+        ensure!(
+            created.contains(&miden_protocol::code::ProcedureRoot::from_raw(root)),
+            "missing genesis account procedure {root}"
+        );
+    }
+    Ok(patch)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use miden_node_utils::fee::{test_fee_params, test_protocol_config};
+    use miden_protocol::block::code_tree::PartialCodeTree;
     use miden_protocol::block::{BlockInputs, ProposedBlock};
     use miden_protocol::crypto::merkle::smt::Smt;
     use miden_protocol::testing::random_secret_key::random_secret_key;
@@ -161,6 +216,7 @@ mod tests {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                PartialCodeTree::default(),
             ),
             vec![],
         )

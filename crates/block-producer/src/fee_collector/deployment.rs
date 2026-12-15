@@ -55,7 +55,7 @@ pub async fn deploy_fee_collector(
         .map(|url| ValidatorClient::new(url, validator_timeouts.total, max_decoding_message_size))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let deployment = DeploymentTransaction::create(state, account_file).await?;
+    let deployment = Box::pin(DeploymentTransaction::create(state, account_file)).await?;
     miden_span_record!(transaction.id = deployment.transaction.id());
     deployment.validate(&validators, validator_timeouts.transaction_request).await?;
     let batch = deployment.prove_batch().await?;
@@ -115,7 +115,7 @@ impl DeploymentTransaction {
                 state,
             )
             .await?;
-        let inputs = executed.tx_inputs().clone();
+        let inputs = executed.executed_transaction().tx_inputs().clone();
         let transaction =
             spawn_blocking_in_current_span(move || FeeCollectorTransactionBuilder::prove(executed))
                 .await??;

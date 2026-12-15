@@ -7,11 +7,11 @@ use miden_node_utils::limiter::{QueryParamLimiter, QueryParamNoteCommitmentLimit
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::block::code_tree::CodePatchCommitment;
 use miden_protocol::note::{NoteHeader, NoteId, Nullifier};
 use miden_protocol::transaction::{
     InputNoteCommitment,
     InputNotes,
+    TransactionCodePatchCommitment,
     TransactionHeader,
     TransactionId,
 };
@@ -30,7 +30,7 @@ pub(crate) struct TransactionRow {
     output_notes: Vec<u8>,
     pub(crate) size_in_bytes: i64,
     logs_commitment: Word,
-    code_patch_commitment: CodePatchCommitment,
+    code_patch_commitment: TransactionCodePatchCommitment,
     transaction_index: u32,
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn transaction_row_from_row(
         output_notes: row.get::<Vec<u8>>(6)?,
         size_in_bytes: row.get::<i64>(7)?,
         logs_commitment: row.get(8)?,
-        code_patch_commitment: CodePatchCommitment::from_raw(row.get(9)?),
+        code_patch_commitment: TransactionCodePatchCommitment::from_raw(row.get(9)?),
         transaction_index: row.get(10)?,
     })
 }

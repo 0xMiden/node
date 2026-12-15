@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use miden_node_code_registry::CodeRegistry;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
-use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot};
-use miden_protocol::block::{BlockHeader, BlockSignatures, ValidatorConfig};
+use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockSignatures, ValidatorConfig};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::testing::assembler::assemble_test_package;
 use rstest::rstest;
@@ -15,10 +15,10 @@ use crate::genesis::GenesisState;
 const FIRST_PATCH_HEIGHT: u32 = 2;
 const LAST_PATCH_HEIGHT: u32 = 10;
 
-fn patch(body: &str) -> CodePatch {
+fn patch(body: &str) -> BlockCodePatch {
     let source = format!("pub proc entry {body} end");
     let package = assemble_test_package("store-code-registry", "test::registry", &source);
-    CodePatch::new(package.mast_forest().clone()).unwrap()
+    BlockCodePatch::new(package.mast_forest().clone()).unwrap()
 }
 
 fn child_header(parent: &BlockHeader, root: CodeTreeRoot) -> BlockHeader {
@@ -76,9 +76,9 @@ async fn restores_committed_code(#[case] checkpoint: CheckpointState) {
     assert!(genesis_patch.patch.is_empty());
 
     let first = patch("push.1 drop");
-    let dependency = first.created_procedures().next().unwrap();
+    let dependency = first.created_procedures().into_iter().next().unwrap();
     let second = patch(&format!("call.{dependency}"));
-    let caller = second.created_procedures().next().unwrap();
+    let caller = second.created_procedures().into_iter().next().unwrap();
     let first_root = CodeTree::with_entries([dependency]).unwrap().root();
     let final_root = CodeTree::with_entries([dependency, caller]).unwrap().root();
     let mut expected = Arc::new(CodeRegistry::default());
