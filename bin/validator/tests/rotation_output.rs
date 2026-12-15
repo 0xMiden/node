@@ -8,6 +8,8 @@ use iroh::SecretKey;
 use miden_protocol::Hasher;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::utils::serde::Serializable;
+use miden_validator::EncodedGoldenOperatorKey;
+use zeroize::Zeroizing;
 
 fn validator(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_miden-validator"));
@@ -17,7 +19,9 @@ fn validator(root: &Path) -> Command {
 
 fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let keys = [SigningKey::new(), SigningKey::new()];
+    let mut keys = [SigningKey::new(), SigningKey::new()];
+    // The command order now matches the one-based participant indices assigned by the roster.
+    keys.sort_by_key(|key| key.public_key().to_bytes());
     let validators = keys.each_ref().map(|k| k.public_key().to_string());
     let endpoints = [SecretKey::generate(), SecretKey::generate()];
     let sockets = [
@@ -89,28 +93,23 @@ fn recipients_print_a_common_fingerprint_only_after_success(
     let root = tempfile::tempdir()?;
     let outputs = rotate(root.path(), conflict)?;
     if conflict {
-        assert!(root.path().join("shared.bundle").is_file());
-        let mut diagnostics = Vec::new();
-        for output in outputs {
+        let bytes = Zeroizing::new(fs_err::read(root.path().join("shared.bundle"))?);
+        let publisher =
+            EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?.participant().get() as usize;
+        assert!((1..=2).contains(&publisher));
+        assert_eq!(outputs.len(), 2);
+        for (i, output) in outputs.into_iter().enumerate() {
             let stderr = String::from_utf8(output.stderr)?;
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert_eq!(String::from_utf8(output.stdout)?, "");
-            diagnostics.push(
-                stderr
-                    .lines()
-                    .find(|line| line.starts_with("Error: "))
-                    .unwrap_or(&stderr)
-                    .to_owned(),
-            );
+            let expected = if i + 1 == publisher {
+                "Error: resharing completion unconfirmed, discard any new bundle"
+            } else {
+                "Error: storage key output already exists: shared.bundle"
+            };
+            let diagnostic = stderr.lines().find(|line| line.starts_with("Error: "));
+            assert_eq!(diagnostic, Some(expected), "{stderr}");
         }
-        diagnostics.sort();
-        assert_eq!(
-            diagnostics,
-            [
-                "Error: resharing completion unconfirmed, discard any new bundle",
-                "Error: storage key output already exists: shared.bundle",
-            ]
-        );
         return Ok(());
     }
 
@@ -133,16 +132,28 @@ fn recipients_print_a_common_fingerprint_only_after_success(
         let expected = format!("Storage public state fingerprint: {digest}\n");
         assert_eq!(String::from_utf8(output.stdout)?, expected);
         assert_eq!(String::from_utf8(export.stdout)?, expected);
+        let sentinel = b"previous export must survive";
+        fs_err::write(root.path().join(&file), sentinel)?;
         let repeated = export_command.output()?;
         let stderr = String::from_utf8(repeated.stderr)?;
         assert_eq!(repeated.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains(&format!("failed to export public state to {file}")), "{stderr}");
-        assert!(
-            stderr.contains(&format!("storage key output already exists: {file}")),
+        assert_eq!(String::from_utf8(repeated.stdout)?, "");
+        let diagnostic = stderr
+            .lines()
+            .skip_while(|line| !line.starts_with("Error: "))
+            .take(4)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostic,
+            [
+                &format!("Error: failed to export public state to {file}"),
+                "",
+                "Caused by:",
+                &format!("    0: storage key output already exists: {file}"),
+            ],
             "{stderr}"
         );
-        assert_eq!(String::from_utf8(repeated.stdout)?, "");
-        assert_eq!(fs_err::read(root.path().join(&file))?, state);
+        assert_eq!(fs_err::read(root.path().join(&file))?, sentinel);
         states.push(state);
     }
     assert_eq!(states[0], states[1]);

@@ -80,3 +80,21 @@ impl Ceremony {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn publication_reports_an_overlong_destination_and_cleans_up() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    // Only the final filename is overlong. Creating and syncing the temporary file can succeed.
+    let output = root.path().join("x".repeat(4096));
+    let error = Ceremony::persist_bytes(&output, b"test").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("failed to publish storage key output: {}", output.display())
+    );
+    let cause = error.downcast::<tempfile::PersistError>()?;
+    assert_eq!(cause.error.kind(), std::io::ErrorKind::InvalidFilename);
+    drop(cause);
+    assert_eq!(fs_err::read_dir(root.path())?.count(), 0);
+    Ok(())
+}
