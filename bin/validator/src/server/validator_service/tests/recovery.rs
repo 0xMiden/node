@@ -30,6 +30,7 @@ async fn import_one(
     apply_stream(
         tokio_stream::iter([Ok(event)]),
         db,
+        None,
         parent.clone(),
         &CancellationToken::new(),
         Duration::from_secs(1),
@@ -84,7 +85,7 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     let wait = Duration::from_secs(1);
     let transition = block;
     let stream = tokio_stream::iter([event(transition.clone(), 2), event(child(2), 3)]);
-    assert!(apply_stream(stream, &db, genesis.clone(), &stop, wait).await.is_err());
+    assert!(apply_stream(stream, &db, None, genesis.clone(), &stop, wait).await.is_err());
     assert_eq!(db.load_chain_tip().await.unwrap(), Some(first.clone()));
 
     let pending_quorum = || db.read("pending quorum", |tx| tx.select_pending_validator_quorum());
@@ -97,7 +98,7 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     let block = SignedBlock::new_unchecked(third.clone(), body, signatures(third.commitment(), 3));
     // At height two the full node advertises a third block to import before resuming signing.
     let stream = tokio_stream::iter([event(transition, 2), event(child(3), 3), event(block, 3)]);
-    apply_stream(stream, &db, genesis, &stop, wait).await.unwrap();
+    apply_stream(stream, &db, None, genesis, &stop, wait).await.unwrap();
     let state = db.read("chain state", |tx| tx.select_chain_state()).await.unwrap().unwrap();
     assert_eq!(state.tip, second);
     assert_eq!(state.pending, Some(third));

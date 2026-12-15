@@ -14,6 +14,7 @@ use miden_node_tracing::{info, warn};
 use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::BlockHeader;
+use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
 use tokio::time::timeout;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::task::TaskTracker;
@@ -78,11 +79,8 @@ impl Recovery {
         let timeout = self.timeout;
         self.tasks.spawn(async move {
             let _guard = guard;
-            if let Err(error) = catch_up(client, db.clone(), parent, stop, timeout).await {
+            if let Err(error) = catch_up(client, db, index, parent, stop, timeout).await {
                 warn!(error, "Validator catch-up interrupted");
-            }
-            if let Err(error) = index.refresh_chain(&db).await {
-                warn!(error, "Failed to refresh validator chain index after catch-up");
             }
         });
     }
@@ -91,6 +89,7 @@ impl Recovery {
 async fn catch_up(
     mut client: RpcClient,
     db: ValidatorDbWriter,
+    index: Arc<ValidatorIndex>,
     parent: BlockHeader,
     stop: CancellationToken,
     wait: Duration,
@@ -104,13 +103,14 @@ async fn catch_up(
             response.context("timed out opening the committed block stream")??.into_inner()
         }
     };
-    apply_stream(stream, &db, parent, &stop, wait).await
+    apply_stream(stream, &db, Some(index.as_ref()), parent, &stop, wait).await
 }
 
 /// Persists verified blocks until a block reaches the tip advertised in its response.
 pub(super) async fn apply_stream(
     mut stream: impl Stream<Item = tonic::Result<BlockSubscriptionResponse>> + Unpin,
     db: &ValidatorDbWriter,
+    index: Option<&ValidatorIndex>,
     mut parent: BlockHeader,
     stop: &CancellationToken,
     wait: Duration,
@@ -133,10 +133,20 @@ pub(super) async fn apply_stream(
         );
         previous_tip = tip;
         let expected_parent = parent.commitment();
+        let tx_ids = block
+            .body()
+            .transactions()
+            .iter()
+            .flat_map(OrderedTransactionHeaders::as_slice)
+            .map(TransactionHeader::id)
+            .collect();
         parent = block.header().clone();
         db.store_verified_block(expected_parent, block, config)
             .await
             .with_context(|| format!("storing recovered block {height}"))?;
+        if let Some(index) = index {
+            index.record_signed_block(parent.clone(), tx_ids);
+        }
         if height == tip {
             info!(
                 "Validator catch-up complete",

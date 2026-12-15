@@ -3,7 +3,7 @@
 //! `SignBlock::handle` runs under `signing_lock`, so frequent lookups during block validation read
 //! from these indexes first and fall back to SQLite only on a cold miss.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
 use miden_node_db::DatabaseError;
@@ -39,7 +39,15 @@ pub(super) struct ValidatorIndex {
 impl ValidatorIndex {
     /// Seeds the chain index from one consistent database snapshot.
     pub(super) async fn load(db: &ValidatorDbReader) -> Result<Option<Self>, DatabaseError> {
-        let Some(chain) = load_chain_index(db).await? else {
+        Self::load_with_window(db, RECENT_BLOCK_WINDOW).await
+    }
+
+    /// Seeds the chain index with a custom confirmed-commitment window size.
+    pub(super) async fn load_with_window(
+        db: &ValidatorDbReader,
+        window: u32,
+    ) -> Result<Option<Self>, DatabaseError> {
+        let Some(chain) = load_chain_index(db, window).await? else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -87,12 +95,19 @@ impl ValidatorIndex {
         &self,
         tx_id: &TransactionId,
     ) -> Option<ValidatedTransactionMetadata> {
-        self.tx_metadata.read().expect("tx metadata cache lock poisoned").get(tx_id)
+        self.tx_metadata
+            .read()
+            .expect("tx metadata cache lock poisoned")
+            .get(tx_id)
     }
 
-    /// Advances the chain index after `upsert_signed_block` commits and evicts transactions from
-    /// any block that was just confirmed.
-    pub(super) fn record_signed_block(&self, header: BlockHeader, tx_ids: Vec<TransactionId>) {
+    /// Advances the chain index after a signed or recovered block commits and evicts transactions
+    /// from any block that was just confirmed.
+    pub(super) fn record_signed_block(
+        &self,
+        header: BlockHeader,
+        tx_ids: Vec<TransactionId>,
+    ) {
         let confirmed_tx_ids = self
             .chain
             .write()
@@ -106,9 +121,12 @@ impl ValidatorIndex {
         }
     }
 
-    /// Refreshes the chain index from SQLite after catch-up recovery completes.
+    /// Refreshes the chain index from SQLite after direct test database mutations.
+    #[cfg(test)]
     pub(super) async fn refresh_chain(&self, db: &ValidatorDbReader) -> Result<(), DatabaseError> {
-        if let Some(fresh) = load_chain_index(db).await? {
+        let window = u32::try_from(self.chain.read().expect("chain index lock poisoned").window)
+            .expect("window fits in u32");
+        if let Some(fresh) = load_chain_index(db, window).await? {
             *self.chain.write().expect("chain index lock poisoned") = fresh;
         }
         Ok(())
@@ -116,13 +134,16 @@ impl ValidatorIndex {
 }
 
 /// Loads `ChainState` and the recent confirmed commitment window from one read snapshot.
-async fn load_chain_index(db: &ValidatorDbReader) -> Result<Option<ChainIndex>, DatabaseError> {
-    db.read("load_chain_index", |tx| {
+async fn load_chain_index(
+    db: &ValidatorDbReader,
+    window: u32,
+) -> Result<Option<ChainIndex>, DatabaseError> {
+    db.read("load_chain_index", move |tx| {
         let Some(state) = tx.select_chain_state()? else {
             return Ok(None);
         };
-        let recent = tx.select_recent_block_headers(state.tip.block_num(), RECENT_BLOCK_WINDOW)?;
-        Ok(Some(ChainIndex::from_parts(state, recent)))
+        let recent = tx.select_recent_block_headers(state.tip.block_num(), window)?;
+        Ok(Some(ChainIndex::from_parts(state, &recent, window)))
     })
     .await
 }
@@ -131,22 +152,22 @@ struct ChainIndex {
     tip: BlockHeader,
     pending: Option<BlockHeader>,
     pending_tx_ids: Vec<TransactionId>,
-    base_block_num: BlockNumber,
-    confirmed_commitments: VecDeque<Word>,
+    confirmed_commitments: BTreeMap<BlockNumber, Word>,
+    window: usize,
 }
 
 impl ChainIndex {
-    fn from_parts(state: ChainState, recent_confirmed: Vec<BlockHeader>) -> Self {
-        let base_block_num =
-            recent_confirmed.first().map_or(state.tip.block_num(), BlockHeader::block_num);
-        let confirmed_commitments =
-            recent_confirmed.into_iter().map(|header| header.commitment()).collect();
+    fn from_parts(state: ChainState, recent_confirmed: &[BlockHeader], window: u32) -> Self {
+        let confirmed_commitments = recent_confirmed
+            .iter()
+            .map(|header| (header.block_num(), header.commitment()))
+            .collect();
         Self {
             tip: state.tip,
             pending: state.pending,
             pending_tx_ids: Vec::new(),
-            base_block_num,
             confirmed_commitments,
+            window: usize::try_from(window.max(1)).expect("window fits in usize"),
         }
     }
 
@@ -163,11 +184,7 @@ impl ChainIndex {
         {
             return CommitmentLookup::Found(pending.commitment());
         }
-        if block_num < self.base_block_num || block_num > self.tip.block_num() {
-            return CommitmentLookup::ColdMiss;
-        }
-        let offset = (block_num.as_u32() - self.base_block_num.as_u32()) as usize;
-        match self.confirmed_commitments.get(offset) {
+        match self.confirmed_commitments.get(&block_num) {
             Some(commitment) => CommitmentLookup::Found(*commitment),
             None => CommitmentLookup::ColdMiss,
         }
@@ -188,12 +205,12 @@ impl ChainIndex {
             }
             // Extending past the pending block confirms the previous pending block.
             let confirmed = pending.clone();
+            let confirmed_height = confirmed.block_num();
             let confirmed_commitment = confirmed.commitment();
             self.tip = confirmed;
-            self.confirmed_commitments.push_back(confirmed_commitment);
-            if self.confirmed_commitments.len() > RECENT_BLOCK_WINDOW as usize {
-                self.confirmed_commitments.pop_front();
-                self.base_block_num = self.base_block_num.child();
+            self.confirmed_commitments.insert(confirmed_height, confirmed_commitment);
+            while self.confirmed_commitments.len() > self.window {
+                self.confirmed_commitments.pop_first();
             }
             confirmed_tx_ids = std::mem::take(&mut self.pending_tx_ids);
         }
@@ -241,11 +258,84 @@ impl TxMetadataCache {
     }
 
     fn get(&self, tx_id: &TransactionId) -> Option<ValidatedTransactionMetadata> {
-        self.current.get(tx_id).or_else(|| self.previous.get(tx_id)).copied()
+        self.current
+            .get(tx_id)
+            .or_else(|| self.previous.get(tx_id))
+            .copied()
     }
 
     fn remove(&mut self, tx_id: &TransactionId) {
         self.current.remove(tx_id);
         self.previous.remove(tx_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_index_handles_missing_intermediate_height_without_misattribution() {
+        let h0 = BlockHeader::mock(0, None, None, &[]);
+        let h2 = BlockHeader::mock(2, None, None, &[]);
+        let h3 = BlockHeader::mock(3, None, None, &[]);
+        let state = ChainState { tip: h3.clone(), pending: None };
+
+        let index = ChainIndex::from_parts(state, &[h0.clone(), h2.clone(), h3.clone()], 10);
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::GENESIS, BlockNumber::from(3)),
+            CommitmentLookup::Found(h0.commitment()),
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(1), BlockNumber::from(3)),
+            CommitmentLookup::ColdMiss,
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(2), BlockNumber::from(3)),
+            CommitmentLookup::Found(h2.commitment()),
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(3), BlockNumber::from(3)),
+            CommitmentLookup::Found(h3.commitment()),
+        );
+    }
+
+    #[test]
+    fn chain_index_window_rollover_reports_cold_miss_for_evicted_heights() {
+        let h0 = BlockHeader::mock(0, None, None, &[]);
+        let h1 = BlockHeader::mock(1, None, None, &[]);
+        let h2 = BlockHeader::mock(2, None, None, &[]);
+        let h3 = BlockHeader::mock(3, None, None, &[]);
+        let mut index = ChainIndex::from_parts(
+            ChainState { tip: h0.clone(), pending: None },
+            std::slice::from_ref(&h0),
+            2,
+        );
+
+        index.record_signed_block(h1.clone(), vec![]);
+        index.record_signed_block(h2.clone(), vec![]);
+        index.record_signed_block(h3.clone(), vec![]);
+
+        // Window of size 2 now covers confirmed heights [1, 2], with pending = 3.
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::GENESIS, BlockNumber::from(3)),
+            CommitmentLookup::ColdMiss,
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(1), BlockNumber::from(3)),
+            CommitmentLookup::Found(h1.commitment()),
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(2), BlockNumber::from(3)),
+            CommitmentLookup::Found(h2.commitment()),
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(3), BlockNumber::from(3)),
+            CommitmentLookup::Found(h3.commitment()),
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(3), BlockNumber::from(2)),
+            CommitmentLookup::AboveMax,
+        );
     }
 }

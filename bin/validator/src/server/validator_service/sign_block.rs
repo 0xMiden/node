@@ -150,22 +150,33 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             .collect();
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
-        let _guard_until_commit = self
-            .db
-            .write("upsert_signed_block", move |tx| {
-                tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
-                if confirms_validator_quorum {
-                    tx.delete_pending_validator_quorum()?;
-                }
-                // SQLite can finish the write after the RPC is cancelled. Returning the guard keeps
-                // the signing lock held through commit in that case too.
-                Ok::<_, DatabaseError>(signing_guard)
-            })
-            .instrument(info_span!("upsert_signed_block"))
+        // Commit the block and publish it to the in-memory index inside a detached task that owns
+        // `signing_guard` until both complete. If the RPC future is cancelled mid-commit, the
+        // index still reflects the persisted block before the next signing request acquires the
+        // lock.
+        let db = self.db.clone();
+        let index = Arc::clone(&self.index);
+        let commit_task = tokio::spawn(
+            async move {
+                let _guard_until_indexed = signing_guard;
+                db.write("upsert_signed_block", move |tx| {
+                    tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
+                    if confirms_validator_quorum {
+                        tx.delete_pending_validator_quorum()?;
+                    }
+                    Ok::<_, DatabaseError>(())
+                })
+                .instrument(info_span!("upsert_signed_block"))
+                .await?;
+                index.record_signed_block(header_for_index, tx_ids_for_index);
+                Ok::<_, DatabaseError>(())
+            }
+            .in_current_span(),
+        );
+        commit_task
             .await
+            .map_err(|err| tonic::Status::internal(format!("block commit task failed: {err}")))?
             .or_internal("Failed to persist signed block")?;
-
-        self.index.record_signed_block(header_for_index, tx_ids_for_index);
 
         Ok((signature, block_commitment, self.signer.public_key()))
     }

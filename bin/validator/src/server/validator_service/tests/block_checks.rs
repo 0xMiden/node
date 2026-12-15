@@ -328,3 +328,153 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         .unwrap_err();
     assert!(matches!(err, ValidatorError::UnknownPromotedInputNote { .. }));
 }
+
+#[tokio::test]
+async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
+    let mut tv = TestValidator::new().await;
+    let genesis = tv.chain_tip.clone();
+    // Replace the default 10,000-block index with a 2-block window so genesis is evicted once we
+    // reach height 3 (confirmed tip 2, window [1, 2], pending 3).
+    tv.server.index = std::sync::Arc::new(
+        super::super::index::ValidatorIndex::load_with_window(&tv.server.db, 2)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    tv.apply_empty_block().await; // height 1
+    tv.apply_empty_block().await; // height 2
+    tv.apply_empty_block().await; // height 3
+
+    assert_eq!(
+        tv.server.index.lookup_commitment(BlockNumber::GENESIS, BlockNumber::from(3)),
+        super::super::index::CommitmentLookup::ColdMiss,
+    );
+
+    let account_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    let valid_tx = tx_header_for(account_id, 70);
+    let valid_meta = ValidatedTransactionMetadata {
+        account_id,
+        ref_block_num: genesis.block_num(),
+        ref_block_commitment: genesis.commitment(),
+        expiration_block_num: BlockNumber::from(10),
+    };
+    let valid_record = private_record_for(&tv, valid_tx.id());
+    tv.server.db.insert_validated_transaction(valid_record, valid_meta).await.unwrap();
+    tv.server.index.insert_tx_metadata(valid_tx.id(), valid_meta);
+
+    let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
+    let chain = tv.server.index.chain_state();
+    tv.server
+        .validate_block(&proposed_header, &body_with_tx(valid_tx), &[], &chain)
+        .await
+        .expect("evicted valid reference block should succeed via SQLite cold fallback");
+
+    let bad_tx = tx_header_for(account_id, 71);
+    let bad_meta = ValidatedTransactionMetadata {
+        account_id,
+        ref_block_num: genesis.block_num(),
+        ref_block_commitment: Word::from([123_u32, 0, 0, 0]),
+        expiration_block_num: BlockNumber::from(10),
+    };
+    let bad_record = private_record_for(&tv, bad_tx.id());
+    tv.server.db.insert_validated_transaction(bad_record, bad_meta).await.unwrap();
+    tv.server.index.insert_tx_metadata(bad_tx.id(), bad_meta);
+
+    let err = tv
+        .server
+        .validate_block(&proposed_header, &body_with_tx(bad_tx), &[], &chain)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ValidatorError::InvalidTransactionReferenceBlock { .. }),
+        "expected InvalidTransactionReferenceBlock via SQLite cold fallback, got {err:?}",
+    );
+}
+
+#[tokio::test]
+async fn apply_stream_updates_validator_index_between_recovered_blocks() {
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let key = random_secret_key();
+    let config = ValidatorConfig::new(vec![key.public_key()], 1).unwrap();
+    let tv = TestValidator::with_validators(key.clone(), config).await;
+    let genesis = tv.chain_tip.clone();
+    let mut chain = PartialBlockchain::default();
+
+    let (header_1, body_1) = empty_block_at(&genesis, &chain, genesis.timestamp() + 1)
+        .into_header_and_body()
+        .unwrap();
+    let sig_1 = BlockSignatures::new(vec![ValidatorSignature::new(
+        key.public_key(),
+        key.sign(header_1.commitment()),
+    )])
+    .unwrap();
+    let block_1 = SignedBlock::new_unchecked(header_1.clone(), body_1, sig_1);
+
+    chain.add_block(&genesis, false);
+    let (header_2, body_2) = empty_block_at(&header_1, &chain, header_1.timestamp() + 1)
+        .into_header_and_body()
+        .unwrap();
+    let sig_2 = BlockSignatures::new(vec![ValidatorSignature::new(
+        key.public_key(),
+        key.sign(header_2.commitment()),
+    )])
+    .unwrap();
+    let block_2 = SignedBlock::new_unchecked(header_2.clone(), body_2, sig_2);
+
+    let (tx, rx) = mpsc::channel(2);
+    tx.send(Ok(proto::miden::node::v1::BlockSubscriptionResponse {
+        committed_chain_tip: 2,
+        block: Some(block_1.into()),
+        protocol_config: None,
+    }))
+    .await
+    .unwrap();
+
+    let db = tv.server.db.clone();
+    let index = std::sync::Arc::clone(&tv.server.index);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let stop_clone = stop.clone();
+    let handle = tokio::spawn(async move {
+        super::super::recovery::apply_stream(
+            ReceiverStream::new(rx),
+            &db,
+            Some(index.as_ref()),
+            genesis,
+            &stop_clone,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+    });
+
+    // Wait until block 1 is reflected in the index while block 2 has not yet been sent.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if tv.server.index.chain_state().pending.as_ref() == Some(&header_1) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("index must reflect recovered block 1 before stream completes");
+
+    assert_eq!(
+        tv.server.index.lookup_commitment(BlockNumber::from(1), BlockNumber::from(1)),
+        super::super::index::CommitmentLookup::Found(header_1.commitment()),
+    );
+
+    tx.send(Ok(proto::miden::node::v1::BlockSubscriptionResponse {
+        committed_chain_tip: 2,
+        block: Some(block_2.into()),
+        protocol_config: None,
+    }))
+    .await
+    .unwrap();
+    handle.await.unwrap().unwrap();
+
+    let final_state = tv.server.index.chain_state();
+    assert_eq!(final_state.tip, header_1);
+    assert_eq!(final_state.pending, Some(header_2));
+}
