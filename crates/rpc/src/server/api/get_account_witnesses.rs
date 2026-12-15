@@ -13,7 +13,7 @@ use tonic::Status;
 
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
-use super::get_account_infos::{account_id, account_read_error_to_status, required_height};
+use super::get_account_infos::{account_id, account_read_error_to_status};
 use super::{RpcService, check};
 
 /// Maps failures of a historical witness read to its status and account-read detail code.
@@ -44,7 +44,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
     type Output = v2::GetAccountWitnessesResponse;
 
     fn decode(request: v2::GetAccountWitnessesRequest) -> tonic::Result<Self::Input> {
-        let target = required_height(request.block_num)?;
+        let target = request.block_num.into();
         check::<QueryParamAccountIdLimit>(request.account_ids.len())?;
         let ids = request
             .account_ids

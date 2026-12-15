@@ -266,8 +266,7 @@ async fn v2_account_witnesses() {
         }))
     };
     for (height, root) in [(0, genesis.header().account_root()), (1, latest.account_root())] {
-        let response =
-            call(Some(height), vec![same_prefix, private, id]).await.unwrap().into_inner();
+        let response = call(height, vec![same_prefix, private, id]).await.unwrap().into_inner();
         assert_eq!(response.block_num, height);
         let tree = response.account_tree.unwrap().decode_fields().unwrap().verify().unwrap();
         assert_eq!(tree.root(), root);
@@ -283,15 +282,10 @@ async fn v2_account_witnesses() {
         }
     }
     // Each rejected request carries its account-read detail code.
-    for (height, ids, detail) in [
-        (None, vec![id], 2),
-        (Some(0), vec![], 1),
-        (Some(0), vec![id, id], 1),
-        (Some(2), vec![id], 3),
-    ] {
+    for (height, ids, detail) in [(0, vec![], 1), (0, vec![id, id], 1), (2, vec![id], 3)] {
         let status = call(height, ids).await.unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.details(), [detail]);
     }
-    assert_eq!(call(Some(0), vec![id; 1001]).await.unwrap_err().code(), tonic::Code::OutOfRange);
+    assert_eq!(call(0, vec![id; 1001]).await.unwrap_err().code(), tonic::Code::OutOfRange);
 }
