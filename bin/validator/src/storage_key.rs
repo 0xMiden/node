@@ -107,6 +107,16 @@ impl fmt::Display for DkgOutputCommitment {
     }
 }
 
+/// A bundle-derived value for diagnostics. Only a trusted ceremony can supply the expected value.
+#[derive(Debug)]
+pub struct UnverifiedBundleCommitment(DkgOutputCommitment);
+
+impl fmt::Display for UnverifiedBundleCommitment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Public setup and key set in Golden wire format.
 pub struct EncodedGoldenSealingBundle {
     key_epoch: StorageKeyEpoch,
@@ -152,7 +162,10 @@ impl EncodedGoldenSealingBundle {
     ) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
         let actual = self.output_commitment();
         if actual != expected {
-            return Err(GoldenOperatorKeyError::OutputCommitmentMismatch { expected, actual });
+            return Err(GoldenOperatorKeyError::OutputCommitmentMismatch {
+                expected,
+                actual: UnverifiedBundleCommitment(actual),
+            });
         }
         self.decode_material()
     }
@@ -525,7 +538,7 @@ pub enum GoldenOperatorKeyError {
     #[error("sealing bundle DKG output commitment mismatch: expected {expected}, got {actual}")]
     OutputCommitmentMismatch {
         expected: DkgOutputCommitment,
-        actual: DkgOutputCommitment,
+        actual: UnverifiedBundleCommitment,
     },
     /// A canonical Golden value could not be decoded.
     #[error("invalid Golden {field}")]
