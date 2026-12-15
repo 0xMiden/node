@@ -112,6 +112,14 @@ async fn v2_account_infos() {
             }],
             1,
         ),
+        (
+            0,
+            vec![AccountQuery {
+                account_id: Some(initial.id().into()),
+                known_commitment: Some(proto::primitives::Word::default()),
+            }],
+            1,
+        ),
         (0, vec![existing.clone(), existing.clone()], 1),
         (0, vec![existing, private], 6),
         (2, vec![absent], 3),

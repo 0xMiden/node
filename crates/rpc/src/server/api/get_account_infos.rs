@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use miden_node_proto::{DecodeMessage, DecodeMessageExt, generated as proto};
+use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountInfoLimit;
@@ -13,12 +13,6 @@ use proto::miden::node::v2::{self};
 
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::{RpcService, check, database_error_to_status};
-
-pub(super) fn account_id(raw: Option<proto::account::AccountId>) -> tonic::Result<AccountId> {
-    raw.ok_or_else(|| ErrorCode::DeserializationFailed.invalid_argument("account_id is required"))?
-        .decode_and_verify()
-        .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
-}
 
 /// Maps database failures of a historical account read to its status and detail code.
 pub(super) fn account_read_error_to_status(err: &DatabaseError) -> tonic::Status {
@@ -45,7 +39,13 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
             .accounts
             .into_iter()
             .map(|query| {
-                let id = account_id(query.account_id)?;
+                let query = query
+                    .decode_fields()
+                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+                let id = query
+                    .account_id
+                    .verify()
+                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
                 if !id.is_public() {
                     return Err(ErrorCode::AccountNotPublic
                         .invalid_argument(format!("account {id} is not public")));
@@ -54,12 +54,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
                     return Err(ErrorCode::DeserializationFailed
                         .invalid_argument(format!("account {id} is requested more than once")));
                 }
-                let known = query
-                    .known_commitment
-                    .map(DecodeMessage::decode_fields)
-                    .transpose()
-                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
-                Ok((id, known))
+                Ok((id, query.known_commitment.into_inner()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok((target, accounts))
