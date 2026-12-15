@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use miden_node_proto::domain::account::AccountVaultDetails;
-use miden_node_proto::{DecodeMessageExt, generated as proto};
+use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamVaultAssetLimit;
 use miden_protocol::account::AccountId;
@@ -11,7 +11,7 @@ use proto::miden::node::v2;
 
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
-use super::get_account_infos::{account_id, required_height};
+use super::get_account_infos::required_height;
 use super::get_account_witnesses::account_witness_error_to_status;
 use super::{RpcService, check};
 
@@ -22,21 +22,22 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
 
     fn decode(request: v2::GetAccountVaultWitnessesRequest) -> tonic::Result<Self::Input> {
         let target = required_height(request.block_num)?;
-        let account = account_id(request.account_id)?;
+        check::<QueryParamVaultAssetLimit>(request.asset_ids.len())?;
+        let request = request
+            .decode_fields()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+        let account = request
+            .account_id
+            .verify()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
         if !account.is_public() {
             return Err(ErrorCode::AccountNotPublic
                 .invalid_argument(format!("account {account} is not public")));
         }
-        check::<QueryParamVaultAssetLimit>(request.asset_ids.len())?;
         let entries = request
             .asset_ids
-            .into_iter()
-            .map(|asset| {
-                asset
-                    .decode_and_verify()
-                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            .verify()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
         if entries.iter().collect::<BTreeSet<_>>().len() != entries.len() {
             return Err(
                 ErrorCode::DeserializationFailed.invalid_argument("asset IDs must be distinct")
