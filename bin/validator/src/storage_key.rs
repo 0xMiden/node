@@ -65,14 +65,46 @@ impl Deserializable for StorageKeyEpoch {
     }
 }
 
-/// Commits to the two public Golden wire values confirmed by every participant at DKG completion.
-pub fn golden_output_commitment(setup_context: &[u8], public_key_set: &[u8]) -> [u8; 32] {
-    let mut transcript = b"miden-validator-dkg-p2p-public-output-v1".to_vec();
-    for bytes in [setup_context, public_key_set] {
-        transcript.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-        transcript.extend_from_slice(bytes);
+/// Commitment to the public Golden output confirmed by the DKG participants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DkgOutputCommitment([u8; 32]);
+
+impl DkgOutputCommitment {
+    /// Commits to the setup context and public key set in Golden wire format.
+    pub fn new(setup_context: &[u8], public_key_set: &[u8]) -> Self {
+        let mut transcript = b"miden-validator-dkg-p2p-public-output-v1".to_vec();
+        for bytes in [setup_context, public_key_set] {
+            transcript.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            transcript.extend_from_slice(bytes);
+        }
+        Self(Hasher::hash(&transcript).as_bytes())
     }
-    Hasher::hash(&transcript).as_bytes()
+
+    /// Reads the commitment from a DKG completion message.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the commitment bytes for the DKG completion message and public bundle.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for DkgOutputCommitment {
+    type Err = hex::FromHexError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(value, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl fmt::Display for DkgOutputCommitment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
 }
 
 /// Public setup and key set in Golden wire format.
@@ -88,23 +120,23 @@ impl EncodedGoldenSealingBundle {
     /// Encodes the public bundle. The joint public key determines the sealing key.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = self.encode_with_header(Self::BUNDLE_HEADER);
-        bytes.extend_from_slice(&self.output_commitment());
+        bytes.extend_from_slice(self.output_commitment().as_bytes());
         bytes
     }
 
     /// Returns the commitment to compare with a trusted DKG completion.
-    pub fn output_commitment(&self) -> [u8; 32] {
-        golden_output_commitment(&self.setup_context, &self.public_key_set)
+    pub fn output_commitment(&self) -> DkgOutputCommitment {
+        DkgOutputCommitment::new(&self.setup_context, &self.public_key_set)
     }
 
     /// Checks framing and the embedded commitment. Call [`Self::decode`] to validate the setup.
     ///
-    /// The embedded commitment detects mixed or damaged fields. Authenticate the file or compare
-    /// [`Self::output_commitment`] with the value confirmed by the ceremony before using it.
+    /// The embedded commitment detects damaged fields. Only the independently supplied commitment
+    /// in [`Self::decode`] ties the bundle to the intended ceremony.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeserializationError> {
         let mut source = Cursor::new(bytes);
         let bundle = Self::read_public(&mut source, Self::BUNDLE_HEADER)?;
-        let commitment = source.read_array::<32>()?;
+        let commitment = DkgOutputCommitment::from_bytes(source.read_array()?);
         ensure_end(&mut source)?;
         if bundle.output_commitment() != commitment {
             return Err(DeserializationError::InvalidValue(
@@ -114,8 +146,18 @@ impl EncodedGoldenSealingBundle {
         Ok(bundle)
     }
 
-    /// Checks the public setup and derives the sealing key.
-    pub fn decode(self) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
+    /// Checks the public output against the commitment from a trusted DKG completion.
+    pub fn decode(
+        self,
+        expected: DkgOutputCommitment,
+    ) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
+        if self.output_commitment() != expected {
+            return Err(GoldenOperatorKeyError::OutputCommitmentMismatch);
+        }
+        self.decode_material()
+    }
+
+    fn decode_material(self) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
         let setup_context = from_wire_bytes(&self.setup_context).map_err(|source| {
             GoldenOperatorKeyError::InvalidWireValue { field: "setup context", source }
         })?;
@@ -230,7 +272,7 @@ impl EncodedGoldenOperatorKey {
 
     /// Decodes and validates the operator key.
     pub fn decode(self) -> Result<GoldenOperatorKey, GoldenOperatorKeyError> {
-        let bundle = self.bundle.decode()?;
+        let bundle = self.bundle.decode_material()?;
         let secret_share = from_wire_bytes(&self.secret_share).map_err(|source| {
             GoldenOperatorKeyError::InvalidWireValue { field: "secret share", source }
         })?;
@@ -472,6 +514,9 @@ impl GoldenOperatorKey {
 /// Error raised while loading public or private Golden key material.
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenOperatorKeyError {
+    /// The public bundle differs from the output confirmed by the intended ceremony.
+    #[error("sealing bundle does not match the trusted DKG output commitment")]
+    OutputCommitmentMismatch,
     /// A canonical Golden value could not be decoded.
     #[error("invalid Golden {field}")]
     InvalidWireValue {
@@ -641,7 +686,11 @@ pub(crate) mod tests {
         let keys = operator_keys();
         let bytes = keys[0].sealing_bundle().encode().to_bytes();
         assert_eq!(bytes, keys[1].sealing_bundle().encode().to_bytes());
-        let bundle = EncodedGoldenSealingBundle::from_bytes(&bytes).unwrap().decode().unwrap();
+        let expected = keys[1].sealing_bundle().encode().output_commitment();
+        let bundle = EncodedGoldenSealingBundle::from_bytes(&bytes)
+            .unwrap()
+            .decode(expected)
+            .unwrap();
         assert_eq!(bundle.key_epoch(), EPOCH);
         assert_eq!(bundle.setup_context(), keys[0].setup_context());
         assert_eq!(bundle.public_key_set(), keys[0].public_key_set());
@@ -674,8 +723,15 @@ pub(crate) mod tests {
         let commitment = mixed.output_commitment();
         mixed.public_key_set = second.sealing_bundle().encode().public_key_set;
         let mut bytes = mixed.encode_with_header(EncodedGoldenSealingBundle::BUNDLE_HEADER);
-        bytes.extend_from_slice(&commitment);
+        bytes.extend_from_slice(commitment.as_bytes());
         assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
+
+        // Recomputing the embedded commitment cannot change the one confirmed by the ceremony.
+        let rehashed = EncodedGoldenSealingBundle::from_bytes(&mixed.to_bytes()).unwrap();
+        assert!(matches!(
+            rehashed.decode(commitment),
+            Err(GoldenOperatorKeyError::OutputCommitmentMismatch)
+        ));
     }
 
     #[test]
@@ -683,14 +739,16 @@ pub(crate) mod tests {
         let key = operator_key();
         let mut encoded = key.sealing_bundle().encode();
         encoded.public_key_set.pop();
+        let expected = encoded.output_commitment();
         assert!(matches!(
-            encoded.decode(),
+            encoded.decode(expected),
             Err(GoldenOperatorKeyError::InvalidWireValue { field: "public key set", .. })
         ));
 
         let mut encoded = key.sealing_bundle().encode();
         encoded.key_epoch = StorageKeyEpoch::new([10; 32]);
-        assert!(matches!(encoded.decode(), Err(GoldenOperatorKeyError::EpochMismatch)));
+        let expected = encoded.output_commitment();
+        assert!(matches!(encoded.decode(expected), Err(GoldenOperatorKeyError::EpochMismatch)));
     }
 
     #[test]

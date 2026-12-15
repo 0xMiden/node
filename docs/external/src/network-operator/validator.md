@@ -175,10 +175,10 @@ The export command prints the DKG output commitment and refuses to replace an ex
 with `dkg.output_commitment` in the successful ceremony log. If they differ, stop and check which operator bundle you
 exported. Copy only `sealing-key.bundle` to the validator. Keep the private bundle safe for issuing decryption shares.
 
-Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting with the public bundle. Pass the
-commitment from the trusted ceremony log with `--sealing-key-commitment` to reject a substituted bundle. Without this
-option, startup checks the file for internal consistency only. Use an authenticated channel and verify the bundle's
-origin and epoch before deploying it.
+Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting with the public bundle. Supply the 64
+hexadecimal digits from the trusted ceremony log through `--sealing-key-commitment` or
+`MIDEN_VALIDATOR_SEALING_KEY_COMMITMENT`. Provision this value independently of the file. Startup rejects a missing or
+mismatched commitment. If that happens, verify the ceremony and epoch before retrying.
 
 ```bash
 miden-validator start \

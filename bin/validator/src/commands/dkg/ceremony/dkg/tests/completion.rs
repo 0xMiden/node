@@ -3,6 +3,54 @@ use miden_protocol::Hasher;
 use super::*;
 use crate::commands::dkg::ceremony::session::{CeremonyNonce, SessionId};
 
+#[tokio::test]
+async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::Result<()> {
+    use miden_node_utils::shutdown::CancellationToken;
+
+    use crate::commands::privacy::{PrivacyCommand, PrivacyOptions};
+    use crate::commands::{ValidatorStorageKey, load_storage_keys};
+
+    async fn persist_ceremony(path: &std::path::Path) -> anyhow::Result<Completion> {
+        let mut network = TestCeremony::create_dealings(1, 1).await?;
+        let mut local = network.complete_dkg().await?.pop().unwrap();
+        local.ceremony.persist(path, local.output)?;
+        local
+            .ceremony
+            .confirm_completion(&mut local.participants, local.completion)
+            .await?;
+        for endpoint in network.endpoints {
+            endpoint.close().await;
+        }
+        Ok(local.completion)
+    }
+
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("operator.bundle");
+    let public = root.path().join("sealing.bundle");
+    let original = persist_ceremony(&file).await?;
+    let other = persist_ceremony(&root.path().join("other.bundle")).await?;
+    PrivacyOptions {
+        command: PrivacyCommand::ExportSealingKey {
+            storage_key: ValidatorStorageKey { file },
+            output: public.clone(),
+        },
+    }
+    .handle(CancellationToken::new())
+    .await?;
+
+    let load = |completion: Completion| {
+        load_storage_keys(None, Some(public.clone()), Some(completion.output_commitment()), None)
+    };
+    let (_, admin) = load(original)?;
+    assert!(admin.is_none());
+    let error = load(other).expect_err("an unrelated ceremony must be rejected");
+    assert_eq!(
+        error.root_cause().to_string(),
+        "sealing bundle does not match the trusted DKG output commitment"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Mismatch {
     Session,

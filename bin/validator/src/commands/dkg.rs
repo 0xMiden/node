@@ -261,7 +261,7 @@ impl ParticipateOptions {
                 .context("local bundle was written, but peer completion was not confirmed")?;
             info!(
                 "Every validator confirmed storage key bundle persistence",
-                dkg.output_commitment = hex::encode(completion.output_commitment) #[nonstandard]
+                dkg.output_commitment = completion.output_commitment().to_string() #[nonstandard]
             );
             Ok::<_, anyhow::Error>(())
         });
