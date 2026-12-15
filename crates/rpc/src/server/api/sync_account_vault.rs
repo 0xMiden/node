@@ -9,6 +9,7 @@ use super::{RpcService, database_error_to_status, invalid_block_range_to_status}
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SyncAccountVault for RpcService {
+    type Error = tonic::Status;
     type Input = proto::miden::node::v1::DecodedSyncAccountVaultRequest;
     type Output = proto::miden::node::v1::SyncAccountVaultResponse;
 

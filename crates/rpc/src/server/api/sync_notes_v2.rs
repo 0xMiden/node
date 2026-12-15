@@ -9,29 +9,31 @@ use miden_node_utils::limiter::QueryParamNoteTagLimit;
 use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2::sync_notes_response::Item;
 use proto::miden::node::v2::{NoteBlockStart, SyncNotesResponse};
-use tonic::Status;
 
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
 use super::sync_notes::note_sync_record_to_proto;
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, v2_error};
+use super::{RpcService, SyncError};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncNotes for RpcService {
+    type Error = SyncError;
     type Input = (SyncRange, Vec<u32>);
     type Item = SyncNotesResponse;
     type ItemStream = SyncResponseStream<Self::Item>;
 
-    fn decode(request: proto::miden::node::v2::SyncNotesRequest) -> tonic::Result<Self::Input> {
-        v2_error::check::<QueryParamNoteTagLimit>("note_tags", request.note_tags.len())?;
-        let range = v2_error::sync_range(request.range)?;
+    fn decode(
+        request: proto::miden::node::v2::SyncNotesRequest,
+    ) -> Result<Self::Input, Self::Error> {
+        super::check_limit::<QueryParamNoteTagLimit>("note_tags", request.note_tags.len())?;
+        let range = super::sync_range(request.range)?;
         let mut tags = request.note_tags;
         tags.sort_unstable();
         tags.dedup();
         Ok((range, tags))
     }
 
-    fn encode(item: Self::Item) -> tonic::Result<SyncNotesResponse> {
+    fn encode(item: Self::Item) -> Result<SyncNotesResponse, Self::Error> {
         Ok(item)
     }
 
@@ -41,7 +43,7 @@ impl proto::server::miden_node_v2_node_service::SyncNotes for RpcService {
         (range, tags): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::ItemStream> {
+    ) -> Result<Self::ItemStream, Self::Error> {
         miden_span_record!(
             block_range.from = range.from_exclusive,
             block_range.to = range.target,
@@ -77,7 +79,7 @@ impl PageSource for NotePageSource {
     async fn fetch_page(
         &self,
         cursor: Option<Self::Cursor>,
-    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+    ) -> Result<Page<Self::Item, Self::Cursor>, SyncError> {
         let (cursor, mut last_block) =
             cursor.map_or((None, None), |cursor| (Some(cursor.position), cursor.last_block));
         let range = self.block_range.database_range();
@@ -123,47 +125,34 @@ impl PageSource for NotePageSource {
                 })
             })
             .await
-            .map_err(note_stream_error_to_status)
-    }
-}
-
-/// Maps a note page failure to the status the client receives.
-///
-/// Notes are never pruned, so a missing block header or MMR opening for a block at or below the
-/// target is a fault in the node and not something the client can correct.
-fn note_stream_error_to_status(err: NoteSyncError) -> Status {
-    match err {
-        NoteSyncError::RangeBeyondTip(err) => v2_error::future_target(&err),
-        NoteSyncError::TargetOverflow => v2_error::invalid_request("range.to_block_inclusive"),
-        NoteSyncError::DatabaseError(err) => v2_error::database(&err),
-        _ => v2_error::log_internal(&err),
+            .map_err(Into::into)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use miden_node_proto::errors::IntoV2Status;
     use miden_node_store::{DatabaseError, NoteSyncError};
     use miden_protocol::crypto::merkle::mmr::MmrError;
 
-    use super::note_stream_error_to_status;
+    use super::SyncError;
 
     /// A block header missing from the store is a node fault, so the client must not be told to
     /// change its request.
     #[test]
     fn missing_block_header_is_an_internal_error() {
-        let status = note_stream_error_to_status(NoteSyncError::DatabaseError(
-            DatabaseError::DataCorrupted("block header 1 is missing for a stored note".into()),
+        let err = NoteSyncError::DatabaseError(DatabaseError::DataCorrupted(
+            "block header 1 is missing for a stored note".into(),
         ));
-
+        let status = SyncError::from(err).into_v2_status();
         assert_eq!(status.code(), tonic::Code::Internal);
         crate::tests::error_info(&status, "INTERNAL_ERROR");
     }
 
     #[test]
     fn mmr_opening_failure_is_an_internal_error() {
-        let status =
-            note_stream_error_to_status(NoteSyncError::MmrError(MmrError::PositionNotFound(1)));
-
+        let err = NoteSyncError::MmrError(MmrError::PositionNotFound(1));
+        let status = SyncError::from(err).into_v2_status();
         assert_eq!(status.code(), tonic::Code::Internal);
         crate::tests::error_info(&status, "INTERNAL_ERROR");
     }

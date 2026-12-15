@@ -1,3 +1,4 @@
+use miden_node_proto::errors::IntoV2Status;
 use miden_node_proto::generated::miden::node::v2;
 use miden_node_proto::generated::server::miden_node_v2_node_service;
 use miden_node_tracing::instrument;
@@ -10,12 +11,24 @@ use tonic::Status;
 
 use super::{RpcService, check};
 
+/// Carries the existing code witness status through the generated dispatcher.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct CodeWitnessError(#[from] Status);
+
+impl IntoV2Status for CodeWitnessError {
+    fn into_v2_status(self) -> Status {
+        self.0
+    }
+}
+
 #[tonic::async_trait]
 impl miden_node_v2_node_service::GetCodeWitnesses for RpcService {
+    type Error = CodeWitnessError;
     type Input = (CodeTreeRoot, Vec<ProcedureRoot>);
     type Output = PartialSmt;
 
-    fn decode(request: v2::GetCodeWitnessesRequest) -> tonic::Result<Self::Input> {
+    fn decode(request: v2::GetCodeWitnessesRequest) -> Result<Self::Input, Self::Error> {
         check::<QueryParamProcedureRootLimit>(request.procedure_roots.len())?;
         let root = request
             .code_tree_root
@@ -32,7 +45,7 @@ impl miden_node_v2_node_service::GetCodeWitnesses for RpcService {
         Ok((CodeTreeRoot::from_raw(root), procedures))
     }
 
-    fn encode(partial_smt: Self::Output) -> tonic::Result<v2::GetCodeWitnessesResponse> {
+    fn encode(partial_smt: Self::Output) -> Result<v2::GetCodeWitnessesResponse, Self::Error> {
         Ok(v2::GetCodeWitnessesResponse { partial_smt: Some(partial_smt.into()) })
     }
 
@@ -42,7 +55,7 @@ impl miden_node_v2_node_service::GetCodeWitnesses for RpcService {
         (root, procedures): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         let witnesses = self
             .state
             .code_witnesses(root, &procedures)

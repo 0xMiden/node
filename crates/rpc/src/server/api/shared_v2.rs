@@ -6,20 +6,27 @@ use miden_node_proto::generated::server::{
 };
 use miden_node_tracing::instrument;
 
-use super::RpcService;
-use super::v2_error::Version;
+use super::{RpcService, SubmissionApi};
 
 macro_rules! unary {
-    ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident, $decode:expr, $handle:expr $(, $($fields:tt)+)?) => {
+    ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident $(, $($fields:tt)+)?) => {
+        unary!(@impl $name, $request, $response, $span, $input,
+            <RpcService as legacy::$name>::decode,
+            <RpcService as legacy::$name>::handle
+            $(, $($fields)+)?
+        );
+    };
+    (@impl $name:ident, $request:ident, $response:ident, $span:literal, $input:ident, $decode:expr, $handle:expr $(, $($fields:tt)+)?) => {
         #[tonic::async_trait]
         impl current::$name for RpcService {
             type Input = <Self as legacy::$name>::Input;
+            type Error = <Self as legacy::$name>::Error;
             type Output = <Self as legacy::$name>::Output;
 
-            fn decode(request: v2::$request) -> tonic::Result<Self::Input> {
+            fn decode(request: v2::$request) -> Result<Self::Input, Self::Error> {
                 ($decode)(request.into())
             }
-            fn encode(output: Self::Output) -> tonic::Result<v2::$response> {
+            fn encode(output: Self::Output) -> Result<v2::$response, Self::Error> {
                 <Self as legacy::$name>::encode(output).map(Into::into)
             }
             #[instrument(name = $span $(, fields($($fields)+))?)]
@@ -28,31 +35,19 @@ macro_rules! unary {
                 $input: Self::Input,
                 metadata: &tonic::metadata::MetadataMap,
                 extensions: &tonic::codegen::http::Extensions,
-            ) -> tonic::Result<Self::Output> {
+            ) -> Result<Self::Output, Self::Error> {
                 ($handle)(self, $input, metadata, extensions).await
             }
         }
     };
 }
-unary!(
-    Status,
-    StatusRequest,
-    StatusResponse,
-    "status_v2",
-    input,
-    <RpcService as legacy::Status>::decode,
-    <RpcService as legacy::Status>::handle
-);
+unary!(Status, StatusRequest, StatusResponse, "status_v2", input);
 unary!(
     GetNetworkNoteStatus,
     GetNetworkNoteStatusRequest,
     GetNetworkNoteStatusResponse,
     "get_network_note_status_v2",
     input,
-    |request| RpcService::decode_get_network_note_status(request, Version::V2),
-    async |service: &RpcService, input, metadata, _| service
-        .handle_get_network_note_status(input, metadata, Version::V2)
-        .await,
     note.id = input
 );
 unary!(
@@ -61,10 +56,6 @@ unary!(
     GetBlockByNumberResponse,
     "get_block_by_number_v2",
     input,
-    <RpcService as legacy::GetBlockByNumber>::decode,
-    async |service: &RpcService, input, metadata, _| service
-        .handle_get_block_by_number(input, metadata, Version::V2)
-        .await,
     block.number = input.block_num,
     request.include_proof = input.include_proof
 );
@@ -74,10 +65,6 @@ unary!(
     GetBlockHeaderByNumberResponse,
     "get_block_header_by_number_v2",
     input,
-    <RpcService as legacy::GetBlockHeaderByNumber>::decode,
-    async |service: &RpcService, input, metadata, _| service
-        .handle_get_block_header_by_number(input, metadata, Version::V2)
-        .await,
     block.number = input.block_num,
     request.include_mmr_proof = input.include_mmr_proof,
     request.include_protocol_config = input.include_protocol_config
@@ -88,10 +75,6 @@ unary!(
     GetNotesByIdResponse,
     "get_notes_by_id_v2",
     input,
-    |request| RpcService::decode_get_notes_by_id(request, Version::V2),
-    async |service: &RpcService, input, metadata, _| service
-        .handle_get_notes_by_id(input, metadata, Version::V2)
-        .await,
     note.count = input.note_ids.as_slice().len()
 );
 unary!(
@@ -100,10 +83,6 @@ unary!(
     GetNoteScriptByRootResponse,
     "get_note_script_by_root_v2",
     input,
-    |request| RpcService::decode_get_note_script_by_root(request, Version::V2),
-    async |service: &RpcService, input, metadata, _| service
-        .handle_get_note_script_by_root(input, metadata, Version::V2)
-        .await,
     script.root = input
 );
 unary!(
@@ -111,50 +90,47 @@ unary!(
     GetTransactionEncryptionKeyRequest,
     GetTransactionEncryptionKeyResponse,
     "get_transaction_encryption_key_v2",
-    input,
-    <RpcService as legacy::GetTransactionEncryptionKey>::decode,
-    async |service: &RpcService, input, metadata, _| service
-        .handle_get_transaction_encryption_key(input, metadata, Version::V2)
-        .await
+    input
 );
 unary!(
-    SubmitProvenTx,
+    @impl SubmitProvenTx,
     SubmitProvenTxRequest,
     SubmitProvenTxResponse,
     "submit_proven_tx_v2",
     input,
-    |request| RpcService::decode_submit_proven_tx(request, Version::V2),
+    |request| RpcService::decode_submit_proven_tx(request, SubmissionApi::V2),
     async |service: &RpcService, input, metadata, _| service
-        .handle_submit_proven_tx(input, metadata, Version::V2)
+        .handle_submit_proven_tx(input, metadata, SubmissionApi::V2)
         .await,
     transaction.id = input.transaction.id()
 );
 unary!(
-    SubmitProvenTxBatch,
+    @impl SubmitProvenTxBatch,
     SubmitProvenTxBatchRequest,
     SubmitProvenTxBatchResponse,
     "submit_proven_tx_batch_v2",
     input,
-    |request| RpcService::decode_submit_proven_tx_batch(request, Version::V2),
+    |request| RpcService::decode_submit_proven_tx_batch(request, SubmissionApi::V2),
     async |service: &RpcService, input, metadata, _| service
-        .handle_submit_proven_tx_batch(input, metadata, Version::V2)
+        .handle_submit_proven_tx_batch(input, metadata, SubmissionApi::V2)
         .await,
     batch.size = input.sealed_transaction_inputs.len()
 );
 
 macro_rules! stream {
-    ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident, $encode:expr, $handle:expr $(, $($fields:tt)+)?) => {
+    ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident $(, $($fields:tt)+)?) => {
         #[tonic::async_trait]
         impl current::$name for RpcService {
             type Input = <Self as legacy::$name>::Input;
+            type Error = <Self as legacy::$name>::Error;
             type Item = <Self as legacy::$name>::Item;
             type ItemStream = <Self as legacy::$name>::ItemStream;
 
-            fn decode(request: v2::$request) -> tonic::Result<Self::Input> {
+            fn decode(request: v2::$request) -> Result<Self::Input, Self::Error> {
                 <Self as legacy::$name>::decode(request.into())
             }
-            fn encode(output: Self::Item) -> tonic::Result<v2::$response> {
-                ($encode)(output).map(Into::into)
+            fn encode(output: Self::Item) -> Result<v2::$response, Self::Error> {
+                <Self as legacy::$name>::encode(output).map(Into::into)
             }
             #[instrument(name = $span $(, fields($($fields)+))?)]
             async fn handle(
@@ -162,8 +138,8 @@ macro_rules! stream {
                 $input: Self::Input,
                 metadata: &tonic::metadata::MetadataMap,
                 extensions: &tonic::codegen::http::Extensions,
-            ) -> tonic::Result<Self::ItemStream> {
-                ($handle)(self, $input, metadata, extensions).await
+            ) -> Result<Self::ItemStream, Self::Error> {
+                <Self as legacy::$name>::handle(self, $input, metadata, extensions).await
             }
         }
     };
@@ -174,10 +150,6 @@ stream!(
     BlockSubscriptionResponse,
     "block_subscription_v2",
     input,
-    <RpcService as legacy::BlockSubscription>::encode,
-    |service: &RpcService, input, _, _| std::future::ready(
-        service.subscribe_blocks(input, Version::V2)
-    ),
     block.from = input
 );
 stream!(
@@ -186,9 +158,5 @@ stream!(
     ProofSubscriptionResponse,
     "proof_subscription_v2",
     input,
-    |item| RpcService::encode_subscription_proof(&item, Version::V2),
-    |service: &RpcService, input, _, _| std::future::ready(
-        service.subscribe_proofs(input, Version::V2)
-    ),
     block.from = input
 );

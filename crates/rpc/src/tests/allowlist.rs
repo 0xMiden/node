@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use miden_node_proto::errors::IntoV1Status;
 use miden_protocol::batch::ProposedBatch;
 use miden_protocol::transaction::TransactionCodePatch;
 use miden_standards::account::auth::NetworkAccount;
@@ -420,7 +421,7 @@ async fn account_admission_only_restricts_new_non_network_accounts() {
         let creation = store.account_transaction(&account, true);
         let existing = store.account_transaction(&account, false);
 
-        let error = admission.check(creation.account_update()).await.unwrap_err();
+        let error = admission.check(creation.account_update()).await.unwrap_err().into_v1_status();
         assert_eq!(error.code(), tonic::Code::PermissionDenied);
         admission.check(existing.account_update()).await.unwrap();
         disabled.check(creation.account_update()).await.unwrap();

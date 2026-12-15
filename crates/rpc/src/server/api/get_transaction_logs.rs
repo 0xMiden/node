@@ -22,6 +22,7 @@ pub(super) const MAX_ACTIVE_REQUESTS: usize = 32;
 
 #[tonic::async_trait]
 impl GetTransactionLogs for RpcService {
+    type Error = tonic::Status;
     type Input = GetTransactionLogsRequest;
     type Output = GetTransactionLogsResponse;
 

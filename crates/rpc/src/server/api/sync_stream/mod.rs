@@ -1,15 +1,13 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::read::Page;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::Code;
 use tracing::Instrument;
 
-use super::v2_error;
+use super::SyncError;
 
 #[cfg(test)]
 mod tests;
@@ -22,10 +20,10 @@ pub(super) trait PageSource: Sized + Send + Sync + 'static {
     fn fetch_page(
         &self,
         cursor: Option<Self::Cursor>,
-    ) -> impl Future<Output = tonic::Result<Page<Self::Item, Self::Cursor>>> + Send;
+    ) -> impl Future<Output = Result<Page<Self::Item, Self::Cursor>, SyncError>> + Send;
 }
 
-pub type SyncResponseStream<T> = ReceiverStream<tonic::Result<T>>;
+pub type SyncResponseStream<T> = ReceiverStream<Result<T, SyncError>>;
 
 /// Streams items from a paginated synchronization source.
 pub(super) struct SyncStream<T: PageSource> {
@@ -44,12 +42,12 @@ impl<T: PageSource> SyncStream<T> {
     ///
     /// Each page load must release its database view before yielding. A reserved channel slot lets
     /// the producer report a terminal error even when the data buffer is full.
-    pub(super) async fn start(self) -> tonic::Result<SyncResponseStream<T::Item>> {
+    pub(super) async fn start(self) -> Result<SyncResponseStream<T::Item>, SyncError> {
         let capacity = self
             .buffer_capacity
             .get()
             .checked_add(1)
-            .expect("synchronization stream capacity has room for a terminal status");
+            .expect("synchronization stream capacity has room for a terminal error");
 
         let first = self.fetch_page(None).await?;
         let (tx, rx) = mpsc::channel(capacity);
@@ -57,8 +55,8 @@ impl<T: PageSource> SyncStream<T> {
             let terminal = tx.clone().try_reserve_owned().expect("new stream has capacity");
             tokio::spawn(
                 async move {
-                    if let Err(status) = self.send_pages(first, tx).await {
-                        terminal.send(Err(status));
+                    if let Err(error) = self.send_pages(first, tx).await {
+                        terminal.send(Err(error));
                     }
                 }
                 .instrument(tracing::Span::current()),
@@ -74,13 +72,11 @@ impl<T: PageSource> SyncStream<T> {
     async fn fetch_page(
         &self,
         cursor: Option<T::Cursor>,
-    ) -> tonic::Result<Page<T::Item, T::Cursor>> {
+    ) -> Result<Page<T::Item, T::Cursor>, SyncError> {
         let is_continuation = cursor.is_some();
         let page = self.source.fetch_page(cursor).await?;
         if page.items.is_empty() && (is_continuation || page.next.is_some()) {
-            return Err(v2_error::internal(
-                "The node could not continue the synchronization stream.",
-            ));
+            return Err(SyncError::UnexpectedEmptyPage);
         }
         Ok(page)
     }
@@ -89,19 +85,15 @@ impl<T: PageSource> SyncStream<T> {
     async fn send_pages(
         &self,
         mut page: Page<T::Item, T::Cursor>,
-        tx: mpsc::Sender<tonic::Result<T::Item>>,
-    ) -> tonic::Result<()> {
+        tx: mpsc::Sender<Result<T::Item, SyncError>>,
+    ) -> Result<(), SyncError> {
         loop {
             for item in page.items {
                 match tx.send_timeout(Ok(item), self.send_timeout).await {
                     Ok(()) => {},
                     Err(SendTimeoutError::Closed(_)) => return Ok(()),
                     Err(SendTimeoutError::Timeout(_)) => {
-                        return Err(v2_error::simple(
-                            Code::DeadlineExceeded,
-                            ErrorReason::StreamSendTimeout,
-                            "The client stopped consuming updates. Resume synchronization when ready.",
-                        ));
+                        return Err(SyncError::SendTimeout);
                     },
                 }
             }

@@ -9,40 +9,38 @@ use miden_node_proto::{DecodeExecution, DecodeMessage, generated as proto};
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 
-use super::SequencerInternalService;
-use super::v2_error::Version;
+use super::{SequencerInternalService, SubmissionError};
 
 macro_rules! impl_submit_authenticated_tx_batch {
-    ($service:ident, $api:ident, $version:expr) => {
+    ($service:ident, $api:ident) => {
         #[tonic::async_trait]
         impl $service::SubmitAuthenticatedTxBatch for SequencerInternalService {
             const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
+            type Error = SubmissionError;
             type Input = (ProvenBatch, ProposedBatch, Vec<TransactionInputs>);
             type Output = proto::blockchain::BlockNumber;
 
             fn decode(
                 request: $api::SubmitAuthenticatedTxBatchRequest,
-            ) -> tonic::Result<Self::Input> {
+            ) -> Result<Self::Input, Self::Error> {
                 let request = request
                     .decode_fields()
-                    .map_err(|err| $version.invalid("batch", || err.into_status()))?;
+                    .map_err(|err| SubmissionError::Decode { field: "batch", source: err })?;
                 request
                     .batch
                     .verify_submission(MIN_PROOF_SECURITY_LEVEL)
                     .map_err(|err| match err {
-                        BatchSubmissionError::InvalidRequest(err) => {
-                            $version.invalid("batch", || err.into_status())
+                        BatchSubmissionError::InvalidRequest(source) => {
+                            SubmissionError::Decode { field: "batch", source }
                         },
-                        BatchSubmissionError::InvalidProof(err) => {
-                            $version.invalid_proof(|| err.into_status())
-                        },
+                        BatchSubmissionError::InvalidProof(err) => SubmissionError::ProofDecode(err),
                     })
             }
 
             fn encode(
                 output: Self::Output,
-            ) -> tonic::Result<$api::SubmitAuthenticatedTxBatchResponse> {
+            ) -> Result<$api::SubmitAuthenticatedTxBatchResponse, Self::Error> {
                 Ok($api::SubmitAuthenticatedTxBatchResponse { block_num: output.block_num })
             }
 
@@ -51,20 +49,20 @@ macro_rules! impl_submit_authenticated_tx_batch {
                 (proof, batch, inputs): Self::Input,
                 _metadata: &tonic::metadata::MetadataMap,
                 _extensions: &tonic::codegen::http::Extensions,
-            ) -> tonic::Result<Self::Output> {
+            ) -> Result<Self::Output, Self::Error> {
                 for tx in batch.transactions() {
-                    self.account_admission.check_for_version(tx.account_update(), $version).await?;
+                    self.account_admission.check(tx.account_update()).await?;
                 }
 
                 self.block_producer
                     .submit_authenticated_tx_batch(proof, batch, inputs)
                     .await
                     .map(Into::into)
-                    .map_err(|err| $version.mempool(err))
+                    .map_err(SubmissionError::from)
             }
         }
     };
 }
 
-impl_submit_authenticated_tx_batch!(v1_service, v1, Version::V1);
-impl_submit_authenticated_tx_batch!(v2_service, v2, Version::V2);
+impl_submit_authenticated_tx_batch!(v1_service, v1);
+impl_submit_authenticated_tx_batch!(v2_service, v2);

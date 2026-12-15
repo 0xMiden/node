@@ -10,35 +10,35 @@ use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2;
 
 use super::get_account::GetAccountError;
-use super::get_account_witnesses::account_witness_error_to_status;
-use super::{RpcService, v2_error};
+use super::{RpcService, SyncError};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for RpcService {
+    type Error = SyncError;
     type Input = (AccountId, BlockNumber, Vec<AssetId>);
     type Output = v2::GetAccountVaultWitnessesResponse;
 
-    fn decode(request: v2::GetAccountVaultWitnessesRequest) -> tonic::Result<Self::Input> {
+    fn decode(request: v2::GetAccountVaultWitnessesRequest) -> Result<Self::Input, Self::Error> {
         let target = request.block_num.into();
-        v2_error::check::<QueryParamVaultAssetLimit>("asset_ids", request.asset_ids.len())?;
-        let request = request.decode_fields().map_err(|_| v2_error::invalid_request("request"))?;
+        super::check_limit::<QueryParamVaultAssetLimit>("asset_ids", request.asset_ids.len())?;
+        let request = request.decode_fields().map_err(|_| SyncError::InvalidRequest("request"))?;
         let account = request
             .account_id
             .verify()
-            .map_err(|_| v2_error::invalid_request("account_id"))?;
+            .map_err(|_| SyncError::InvalidRequest("account_id"))?;
         if !account.is_public() {
-            return Err(v2_error::account_not_public(account));
+            return Err(SyncError::AccountNotPublic(account));
         }
         let entries =
-            request.asset_ids.verify().map_err(|_| v2_error::invalid_request("asset_ids"))?;
+            request.asset_ids.verify().map_err(|_| SyncError::InvalidRequest("asset_ids"))?;
         if entries.iter().collect::<BTreeSet<_>>().len() != entries.len() {
-            return Err(v2_error::invalid_request("asset_ids"));
+            return Err(SyncError::InvalidRequest("asset_ids"));
         }
 
         Ok((account, target, entries))
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::GetAccountVaultWitnessesResponse> {
+    fn encode(output: Self::Output) -> Result<v2::GetAccountVaultWitnessesResponse, Self::Error> {
         Ok(output)
     }
 
@@ -48,7 +48,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
         (account, target, entries): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         miden_span_record!(
             block.number = target,
             account.id = account,
@@ -64,10 +64,9 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
                     .vault_witness(account, target, entries)
                     .map_err(GetAccountError::from)
             })
-            .await
-            .map_err(account_witness_error_to_status)?;
+            .await?;
         let AccountVaultDetails::Partial { vault, .. } = details else {
-            return Err(v2_error::internal("missing requested vault proof"));
+            return Err(SyncError::MissingVaultProof);
         };
         Ok(v2::GetAccountVaultWitnessesResponse {
             block_num: target.as_u32(),

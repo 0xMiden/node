@@ -80,14 +80,15 @@ impl RpcLimits {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetLimits for RpcService {
+    type Error = std::convert::Infallible;
     type Input = ();
     type Output = v1::GetLimitsResponse;
 
-    fn decode(_request: v1::GetLimitsRequest) -> tonic::Result<Self::Input> {
+    fn decode(_request: v1::GetLimitsRequest) -> Result<Self::Input, Self::Error> {
         Ok(())
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v1::GetLimitsResponse> {
+    fn encode(output: Self::Output) -> Result<v1::GetLimitsResponse, Self::Error> {
         Ok(output)
     }
 
@@ -97,7 +98,7 @@ impl proto::server::miden_node_v1_node_service::GetLimits for RpcService {
         _input: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!("Getting limits");
 
         Ok(self.limits.v1.clone())
@@ -106,14 +107,15 @@ impl proto::server::miden_node_v1_node_service::GetLimits for RpcService {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetLimits for RpcService {
+    type Error = std::convert::Infallible;
     type Input = ();
     type Output = v2::GetLimitsResponse;
 
-    fn decode(_request: v2::GetLimitsRequest) -> tonic::Result<Self::Input> {
+    fn decode(_request: v2::GetLimitsRequest) -> Result<Self::Input, Self::Error> {
         Ok(())
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::GetLimitsResponse> {
+    fn encode(output: Self::Output) -> Result<v2::GetLimitsResponse, Self::Error> {
         Ok(output)
     }
 
@@ -123,7 +125,7 @@ impl proto::server::miden_node_v2_node_service::GetLimits for RpcService {
         _input: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!("Getting limits");
 
         Ok(self.limits.v2.clone())

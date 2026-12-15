@@ -1,6 +1,5 @@
 use std::collections::HashSet;
 
-use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadView;
@@ -11,55 +10,9 @@ use miden_protocol::block::BlockNumber;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::crypto::merkle::smt::PartialSmt;
 use proto::miden::node::v2;
-use tonic::Status;
 
 use super::get_account::GetAccountError;
-use super::{RpcService, v2_error};
-
-/// Maps failures of a historical account witness read to the public v2 status.
-pub(super) fn account_witness_error_to_status(err: GetAccountError) -> Status {
-    use tonic::Code;
-    match err {
-        GetAccountError::DatabaseError(err) => v2_error::database(&err),
-        GetAccountError::DeserializationFailed(_) => v2_error::invalid_request("account_ids"),
-        GetAccountError::AccountNotFound(account, block) => v2_error::status(
-            Code::NotFound,
-            ErrorReason::AccountNotFound,
-            "The public account was not found at the requested height.",
-            [("accountId", account.to_string()), ("targetBlock", block.to_string())],
-            None,
-        ),
-        GetAccountError::StorageSlotNotFound { account_id, ref slot_name, block_num }
-        | GetAccountError::StorageSlotNotMap { account_id, ref slot_name, block_num } => {
-            let (code, reason, message) =
-                if matches!(err, GetAccountError::StorageSlotNotFound { .. }) {
-                    (
-                        Code::NotFound,
-                        ErrorReason::StorageSlotNotFound,
-                        "The requested storage slot was not found.",
-                    )
-                } else {
-                    (
-                        Code::InvalidArgument,
-                        ErrorReason::StorageSlotNotMap,
-                        "Specify a storage map slot.",
-                    )
-                };
-            v2_error::status(
-                code,
-                reason,
-                message,
-                [
-                    ("accountId", account_id.to_string()),
-                    ("slotName", slot_name.to_string()),
-                    ("targetBlock", block_num.to_string()),
-                ],
-                None,
-            )
-        },
-        other => v2_error::log_internal(&other),
-    }
-}
+use super::{RpcService, SyncError};
 
 fn check_witness_target(view: &ReadView<'_>, target: BlockNumber) -> Result<(), DatabaseError> {
     view.snapshot().check_range_within_tip(&(target..=target))?;
@@ -74,25 +27,26 @@ fn check_witness_target(view: &ReadView<'_>, target: BlockNumber) -> Result<(), 
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcService {
+    type Error = SyncError;
     type Input = (BlockNumber, Vec<AccountId>);
     type Output = v2::GetAccountWitnessesResponse;
 
-    fn decode(request: v2::GetAccountWitnessesRequest) -> tonic::Result<Self::Input> {
+    fn decode(request: v2::GetAccountWitnessesRequest) -> Result<Self::Input, Self::Error> {
         let target = request.block_num.into();
-        v2_error::check::<QueryParamAccountIdLimit>("account_ids", request.account_ids.len())?;
+        super::check_limit::<QueryParamAccountIdLimit>("account_ids", request.account_ids.len())?;
         let request =
-            request.decode_fields().map_err(|_| v2_error::invalid_request("account_ids"))?;
+            request.decode_fields().map_err(|_| SyncError::InvalidRequest("account_ids"))?;
         let ids = request
             .account_ids
             .verify()
-            .map_err(|_| v2_error::invalid_request("account_ids"))?;
+            .map_err(|_| SyncError::InvalidRequest("account_ids"))?;
         if ids.is_empty() || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
-            return Err(v2_error::invalid_request("account_ids"));
+            return Err(SyncError::InvalidRequest("account_ids"));
         }
         Ok((target, ids))
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::GetAccountWitnessesResponse> {
+    fn encode(output: Self::Output) -> Result<v2::GetAccountWitnessesResponse, Self::Error> {
         Ok(output)
     }
 
@@ -102,7 +56,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
         (target, ids): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         miden_span_record!(
             block.number = target,
             account.count = ids.len(),
@@ -126,11 +80,9 @@ impl proto::server::miden_node_v2_node_service::GetAccountWitnesses for RpcServi
                             })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                PartialSmt::from_proofs(proofs)
-                    .map_err(|err| DatabaseError::MerkleError(err).into())
+                PartialSmt::from_proofs(proofs).map_err(DatabaseError::MerkleError)
             })
-            .await
-            .map_err(account_witness_error_to_status)?;
+            .await?;
         Ok(v2::GetAccountWitnessesResponse {
             block_num: target.as_u32(),
             account_tree: Some(proof.into()),
@@ -156,6 +108,7 @@ pub(super) fn witness_headers(
 
 #[cfg(test)]
 mod tests {
+    use miden_node_proto::errors::IntoV2Status;
     use miden_protocol::account::StorageSlotName;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET;
 
@@ -189,8 +142,7 @@ mod tests {
         #[case] code: tonic::Code,
         #[case] reason: &str,
     ) {
-        let status = account_witness_error_to_status(err);
-
+        let status = SyncError::from(err).into_v2_status();
         assert_eq!(status.code(), code);
         crate::tests::error_info(&status, reason);
     }

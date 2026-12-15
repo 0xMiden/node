@@ -7,6 +7,8 @@ use miden_node_utils::limiter::MAX_RESPONSE_PAYLOAD_BYTES;
 use miden_protocol::note::NoteAttachments;
 use miden_protocol::{BLOCK_NOTE_TREE_DEPTH, MAX_INPUT_NOTES_PER_TX, MAX_OUTPUT_NOTES_PER_TX};
 
+use super::SyncError;
+
 // Includes six bytes per nested field (tag plus worst-case u32 length), 34-byte Words, 40-byte
 // account IDs, metadata with four packed schemes, and sparse paths with 16 siblings. An input
 // commitment plus its optional consumed-note reference fits 320 bytes. An output header plus its
@@ -19,7 +21,7 @@ const _: () = assert!(ENCODED_UPPER_BOUND < MAX_RESPONSE_PAYLOAD_BYTES);
 
 pub(super) fn encode(
     record: TransactionRecord,
-) -> tonic::Result<proto::miden::node::v2::TransactionRecord> {
+) -> Result<proto::miden::node::v2::TransactionRecord, SyncError> {
     if record.header.input_notes().iter().count() > MAX_INPUT_NOTES_PER_TX
         || record.header.output_notes().len() > MAX_OUTPUT_NOTES_PER_TX
         || record.output_note_proofs.len() > MAX_OUTPUT_NOTES_PER_TX
@@ -29,14 +31,12 @@ pub(super) fn encode(
             .iter()
             .any(|proof| proof.inclusion_path.depth() > BLOCK_NOTE_TREE_DEPTH)
     {
-        return Err(super::v2_error::internal("stored transaction exceeds protocol record limits"));
+        return Err(SyncError::InvalidTransactionRecord);
     }
     let transaction_index = record.transaction_index;
     let record = super::sync_transactions::transaction_record_to_proto(record);
     if record.encoded_len().saturating_add(6) > MAX_RESPONSE_PAYLOAD_BYTES {
-        return Err(super::v2_error::internal(
-            "stored transaction exceeds the stream message limit",
-        ));
+        return Err(SyncError::TransactionTooLarge);
     }
     Ok(proto::miden::node::v2::TransactionRecord {
         block_num: record.block_num,
@@ -56,6 +56,7 @@ pub(super) fn encode(
 
 #[cfg(test)]
 mod tests {
+    use miden_node_proto::errors::IntoV2Status;
     use miden_node_proto::prost::Message;
     use miden_protocol::account::{AccountId, AccountIdVersion, AccountType, AssetCallbackFlag};
     use miden_protocol::block::{BlockNoteIndex, BlockNumber};
@@ -195,10 +196,10 @@ mod tests {
     fn out_of_protocol_records_fail_instead_of_exceeding_the_message_contract() {
         let mut record = maximum_record(true);
         record.consumed_note_refs.push(record.consumed_note_refs[0]);
-        assert_eq!(encode(record).unwrap_err().code(), tonic::Code::Internal);
+        assert_eq!(encode(record).unwrap_err().into_v2_status().code(), tonic::Code::Internal);
         let mut record = maximum_record(false);
         record.output_note_proofs[0].inclusion_path =
             SparseMerklePath::from_parts(0, vec![Word::empty(); 17]).unwrap();
-        assert_eq!(encode(record).unwrap_err().code(), tonic::Code::Internal);
+        assert_eq!(encode(record).unwrap_err().into_v2_status().code(), tonic::Code::Internal);
     }
 }

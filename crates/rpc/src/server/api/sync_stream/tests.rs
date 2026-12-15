@@ -2,13 +2,16 @@ use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use futures::StreamExt;
+use miden_node_proto::errors::IntoV2Status;
 use miden_node_store::read::Page;
 use tokio::sync::mpsc;
-use tonic::{Code, Status};
+use tonic::Code;
 
-use super::{PageSource, SyncStream};
+use super::{PageSource, SyncError, SyncStream};
 
-struct TestPages<const N: usize>([tonic::Result<Vec<u32>>; N]);
+type TestPage = Result<Vec<u32>, fn() -> SyncError>;
+
+struct TestPages<const N: usize>([TestPage; N]);
 
 impl<const N: usize> PageSource for TestPages<N> {
     type Item = u32;
@@ -17,17 +20,17 @@ impl<const N: usize> PageSource for TestPages<N> {
     fn fetch_page(
         &self,
         cursor: Option<usize>,
-    ) -> impl Future<Output = tonic::Result<Page<u32, usize>>> {
+    ) -> impl Future<Output = Result<Page<u32, usize>, SyncError>> {
         let index = cursor.unwrap_or(0);
         let items = self.0.get(index).cloned().unwrap_or_else(|| Ok(Vec::new()));
-        std::future::ready(items.map(|items| Page {
+        std::future::ready(items.map_err(|err| err()).map(|items| Page {
             items,
             next: (index + 1 < N).then_some(index + 1),
         }))
     }
 }
 
-fn pages<const N: usize>(values: [tonic::Result<Vec<u32>>; N]) -> SyncStream<TestPages<N>> {
+fn pages<const N: usize>(values: [TestPage; N]) -> SyncStream<TestPages<N>> {
     SyncStream::new(TestPages(values), NonZeroUsize::MIN, Duration::from_secs(1))
 }
 
@@ -52,19 +55,24 @@ async fn pages_preserve_every_item_in_order() {
 /// Initial validation must fail before any stream data is exposed.
 #[tokio::test]
 async fn first_page_error_is_initial_status() {
-    let result = pages([Err(Status::invalid_argument("unavailable target"))]).start().await;
-    assert_eq!(result.unwrap_err().code(), Code::InvalidArgument);
+    let result = pages([Err(|| SyncError::InvalidRequest("range"))]).start().await;
+    assert_eq!(result.unwrap_err().into_v2_status().code(), Code::InvalidArgument);
 }
 
 /// A page failure after valid data must terminate the stream with a failure.
 #[tokio::test]
 async fn later_page_error_follows_delivered_items() {
-    let mut stream = pages([Ok(vec![1]), Err(Status::internal("database unavailable"))])
-        .start()
-        .await
-        .unwrap();
+    let mut stream = pages([
+        Ok(vec![1]),
+        Err(|| miden_node_store::DatabaseError::ReadSnapshotUnavailable.into()),
+    ])
+    .start()
+    .await
+    .unwrap();
     assert_eq!(stream.next().await.unwrap().unwrap(), 1);
-    assert_eq!(stream.next().await.unwrap().unwrap_err().code(), Code::Internal);
+    let status = stream.next().await.unwrap().unwrap_err().into_v2_status();
+    assert_eq!(status.code(), Code::Unavailable);
+    crate::tests::error_info(&status, "BACKEND_UNAVAILABLE");
     assert!(stream.next().await.is_none());
 }
 
@@ -76,7 +84,7 @@ async fn stalled_reader_receives_terminal_error_even_when_buffer_is_full() {
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     assert_eq!(stream.next().await.unwrap().unwrap(), 1);
-    let status = stream.next().await.unwrap().unwrap_err();
+    let status = stream.next().await.unwrap().unwrap_err().into_v2_status();
     assert_eq!(status.code(), Code::DeadlineExceeded);
     crate::tests::error_info(&status, "STREAM_SEND_TIMEOUT");
     assert!(stream.next().await.is_none());
@@ -91,7 +99,7 @@ impl PageSource for BlockingPages {
     type Item = u32;
     type Cursor = ();
 
-    async fn fetch_page(&self, cursor: Option<()>) -> tonic::Result<Page<u32, ()>> {
+    async fn fetch_page(&self, cursor: Option<()>) -> Result<Page<u32, ()>, SyncError> {
         if cursor.is_some() {
             self.loads.send(()).unwrap();
             std::future::pending().await
@@ -122,7 +130,7 @@ async fn disconnect_prevents_next_page() {
 #[tokio::test]
 async fn empty_first_page_is_an_initial_error() {
     let result = pages([Ok(vec![]), Ok(vec![1])]).start().await;
-    assert_eq!(result.unwrap_err().code(), Code::Internal);
+    assert_eq!(result.unwrap_err().into_v2_status().code(), Code::Internal);
 }
 
 /// An invalid empty continuation page must terminate the stream after any delivered items.
@@ -130,7 +138,10 @@ async fn empty_first_page_is_an_initial_error() {
 async fn empty_continuation_page_is_a_terminal_error() {
     let mut stream = pages([Ok(vec![1]), Ok(vec![]), Ok(vec![2])]).start().await.unwrap();
     assert_eq!(stream.next().await.unwrap().unwrap(), 1);
-    assert_eq!(stream.next().await.unwrap().unwrap_err().code(), Code::Internal);
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().into_v2_status().code(),
+        Code::Internal
+    );
     assert!(stream.next().await.is_none());
 }
 
@@ -139,7 +150,10 @@ async fn empty_continuation_page_is_a_terminal_error() {
 async fn empty_final_page_after_cursor_is_a_terminal_error() {
     let mut stream = pages([Ok(vec![1]), Ok(vec![])]).start().await.unwrap();
     assert_eq!(stream.next().await.unwrap().unwrap(), 1);
-    assert_eq!(stream.next().await.unwrap().unwrap_err().code(), Code::Internal);
+    assert_eq!(
+        stream.next().await.unwrap().unwrap_err().into_v2_status().code(),
+        Code::Internal
+    );
     assert!(stream.next().await.is_none());
 }
 

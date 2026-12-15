@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use miden_node_proto::{DecodeMessage, DecodeMessageExt, Verify, generated as proto};
+use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountInfoLimit;
@@ -11,41 +11,33 @@ use proto::miden::node::v2::get_account_infos_response::AccountInfo;
 use proto::miden::node::v2::get_account_infos_response::account_info::Result as Info;
 use proto::miden::node::v2::{self};
 
-use super::{RpcService, v2_error};
-
-pub(super) fn account_id(
-    raw: Option<proto::account::AccountId>,
-    field: &'static str,
-) -> tonic::Result<AccountId> {
-    raw.ok_or_else(|| v2_error::invalid_request(field))?
-        .decode_and_verify()
-        .map_err(|_| v2_error::invalid_request(field))
-}
+use super::{RpcService, SyncError};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
+    type Error = SyncError;
     type Input = (BlockNumber, Vec<(AccountId, Option<Word>)>);
     type Output = v2::GetAccountInfosResponse;
 
-    fn decode(request: v2::GetAccountInfosRequest) -> tonic::Result<Self::Input> {
+    fn decode(request: v2::GetAccountInfosRequest) -> Result<Self::Input, Self::Error> {
         let target = request.block_num.into();
-        v2_error::check::<QueryParamAccountInfoLimit>("accounts", request.accounts.len())?;
+        super::check_limit::<QueryParamAccountInfoLimit>("accounts", request.accounts.len())?;
         let mut seen = HashSet::new();
         let accounts = request
             .accounts
             .into_iter()
             .map(|query| {
                 let query =
-                    query.decode_fields().map_err(|_| v2_error::invalid_request("accounts"))?;
+                    query.decode_fields().map_err(|_| SyncError::InvalidRequest("accounts"))?;
                 let id = query
                     .account_id
                     .verify()
-                    .map_err(|_| v2_error::invalid_request("accounts.account_id"))?;
+                    .map_err(|_| SyncError::InvalidRequest("accounts.account_id"))?;
                 if !id.is_public() {
-                    return Err(v2_error::account_not_public(id));
+                    return Err(SyncError::AccountNotPublic(id));
                 }
                 if !seen.insert(id) {
-                    return Err(v2_error::invalid_request("accounts"));
+                    return Err(SyncError::InvalidRequest("accounts"));
                 }
                 Ok((id, query.known_commitment.into_inner()))
             })
@@ -53,7 +45,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
         Ok((target, accounts))
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::GetAccountInfosResponse> {
+    fn encode(output: Self::Output) -> Result<v2::GetAccountInfosResponse, Self::Error> {
         Ok(output)
     }
 
@@ -63,7 +55,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
         (target, accounts): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         if miden_node_tracing::enabled!(tracing::Level::INFO) {
             miden_span_record!(
                 block.number = target,
@@ -97,8 +89,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
                     })
                     .collect::<Result<Vec<_>, DatabaseError>>()
             })
-            .await
-            .map_err(|err| v2_error::database(&err))?;
+            .await?;
 
         Ok(v2::GetAccountInfosResponse { block_num: target.as_u32(), accounts })
     }
@@ -106,6 +97,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
 
 #[cfg(test)]
 mod tests {
+    use miden_node_proto::errors::IntoV2Status;
     use miden_node_proto::prost::Message;
     use miden_node_utils::limiter::{
         MAX_RESPONSE_PAYLOAD_BYTES,
@@ -189,8 +181,7 @@ mod tests {
         #[case] key: &str,
         #[case] value: &str,
     ) {
-        let status = v2_error::database(&err);
-
+        let status = SyncError::from(err).into_v2_status();
         assert_eq!(status.code(), tonic::Code::OutOfRange);
         let info = crate::tests::error_info(&status, reason);
         assert_eq!(info.metadata[key], value);
@@ -203,8 +194,7 @@ mod tests {
             accounts: vec![AccountQuery::default(); QueryParamAccountInfoLimit::LIMIT + 1],
         };
 
-        let status = <RpcService as GetAccountInfos>::decode(request).unwrap_err();
-
+        let status = <RpcService as GetAccountInfos>::decode(request).unwrap_err().into_v2_status();
         assert_eq!(status.code(), tonic::Code::OutOfRange);
         let info = crate::tests::error_info(&status, "REQUEST_LIMIT_EXCEEDED");
         assert_eq!(info.metadata["field"], "accounts");

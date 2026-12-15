@@ -375,6 +375,7 @@ fn build_test_proven_tx_with_fee(
 fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
     use std::fmt::Write;
 
+    use miden_node_proto::errors::IntoV1Status;
     use miden_node_proto::generated::server::miden_node_v1_node_service::SubmitProvenTxBatch;
     use miden_protocol::testing::assembler::assemble_test_package;
 
@@ -400,7 +401,9 @@ fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
             ..Default::default()
         }),
     };
-    let error = <RpcService as SubmitProvenTxBatch>::decode(request).unwrap_err();
+    let error = <RpcService as SubmitProvenTxBatch>::decode(request)
+        .unwrap_err()
+        .into_v1_status();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert!(error.message().contains("exceeding the 32768 byte limit"));
 }
@@ -5189,6 +5192,30 @@ pub(crate) fn error_info(status: &tonic::Status, reason: &str) -> tonic_types::p
     assert_eq!(info.domain, "miden.node.v2.NodeService");
     assert_eq!(info.reason, reason);
     info
+}
+
+/// The same subscription failure has a plain v1 status and a structured v2 status.
+#[tokio::test]
+async fn subscription_start_error_uses_the_requested_api_version() {
+    let (mut legacy, address, _store, _guard) = start_rpc().await;
+    let mut current = connect_rpc::<RpcV2Client>(address).await;
+    let block_from = u32::MAX;
+
+    let error = legacy
+        .block_subscription(BlockSubscriptionRequest { block_from })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert_eq!(error.details(), b"");
+
+    let error = current
+        .block_subscription(v2::BlockSubscriptionRequest { block_from })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange);
+    let info = error_info(&error, "SUBSCRIPTION_START_TOO_FAR_AHEAD");
+    assert_eq!(info.metadata["startBlock"], block_from.to_string());
+    assert_eq!(info.metadata["chainTip"], "0");
 }
 
 #[tokio::test]
