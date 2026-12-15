@@ -22,6 +22,7 @@ enum Scenario {
     Success,
     Conflict,
     MixedCommands,
+    Retirement,
 }
 
 fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<Output>)> {
@@ -48,39 +49,42 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<O
             command
                 .args(["reshare", "--previous-public"])
                 .arg(fixture.join("rotation-v3.public"))
-                .args([
-                    "--old-validator",
-                    &validators[0],
+                .args(["--old-validator", &validators[0]]);
+            if scenario == Scenario::Retirement {
+                command.args(["--new-validator", &validators[1]]);
+            } else {
+                command.args([
                     "--new-validator",
                     &validators[i],
                     "--new-validator",
                     &validators[peer],
                 ]);
+            }
         }
-        command
-            .args([
-                "--endpoint-secret",
-                &secret,
-                "--signing-key.hex",
-                &hex::encode(keys[i].to_bytes()),
-                "--bind-address",
-                &sockets[i].local_addr()?.to_string(),
-                "--peer",
-                &validators[peer],
-                &format!("{}@{}", endpoints[peer].public(), sockets[peer].local_addr()?),
-                "--epoch",
-                &"0d".repeat(32),
-                "--threshold",
-                "2",
-                "--timeout",
-                "1m",
-                "--output-file",
-            ])
-            .arg(if scenario == Scenario::Conflict {
+        command.args([
+            "--endpoint-secret",
+            &secret,
+            "--signing-key.hex",
+            &hex::encode(keys[i].to_bytes()),
+            "--bind-address",
+            &sockets[i].local_addr()?.to_string(),
+            "--peer",
+            &validators[peer],
+            &format!("{}@{}", endpoints[peer].public(), sockets[peer].local_addr()?),
+            "--epoch",
+            &"0d".repeat(32),
+            "--threshold",
+            if scenario == Scenario::Retirement { "1" } else { "2" },
+            "--timeout",
+            "1m",
+        ]);
+        if scenario != Scenario::Retirement || i == 1 {
+            command.arg("--output-file").arg(if scenario == Scenario::Conflict {
                 "shared.bundle".to_string()
             } else {
                 format!("{i}.bundle")
             });
+        }
         if i == 0 {
             command.arg("--old-bundle").arg(fixture.join("rotation-v4.bundle"));
         }
@@ -100,31 +104,56 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<O
     Ok((validators, outputs))
 }
 
-fn assert_rotation_progress(stderr: &str, published: Option<&str>, confirmed: bool) {
+fn assert_rotation_progress(
+    stderr: &str,
+    recipients: usize,
+    published: Option<&str>,
+    confirmed: bool,
+) {
+    let registry =
+        format!(r#""VESS recipient registries confirmed" | dkg.recipients: {recipients}"#);
     let mut expected = vec![
-        ("VESS recipient registries confirmed", "dkg.recipients: 2"),
-        ("VESS key dealing board confirmed", "dkg.dealings: 1"),
-        ("VESS zero dealing board confirmed", "dkg.dealings: 1"),
+        registry.as_str(),
+        r#""VESS key dealing board confirmed" | dkg.dealings: 1"#,
+        r#""VESS zero dealing board confirmed" | dkg.dealings: 1"#,
     ];
     let file;
     if let Some(path) = published {
-        file = format!("dkg.storage_key_file: {path}");
-        expected.push(("Local storage key bundle written", &file));
+        file = format!(r#""Local storage key bundle written" | dkg.storage_key_file: {path}"#);
+        expected.push(&file);
     }
     if confirmed {
-        expected.push(("Every incoming validator confirmed storage key bundle persistence", ""));
+        expected.push(r#""Every incoming validator confirmed storage key bundle persistence""#);
     }
     let events = stderr
         .lines()
-        .filter(|line| line.contains("VESS ") || line.contains("storage key bundle"))
+        .filter_map(|line| line.split_once("[info]: ").map(|(_, message)| message))
+        .filter(|message| message.contains("VESS ") || message.contains("storage key bundle"))
         .collect::<Vec<_>>();
-    assert_eq!(events.len(), expected.len(), "{stderr}");
-    for (event, (message, field)) in events.into_iter().zip(expected) {
-        assert!(
-            event.contains(message) && event.ends_with(field),
-            "{event} lacks {message} {field}"
-        );
+    assert_eq!(events, expected, "{stderr}");
+}
+
+#[test]
+fn retiring_validator_confirms_handover_without_publishing() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (_, outputs) = rotate(root.path(), Scenario::Retirement)?;
+    let [retiring, incoming]: [Output; 2] = outputs.try_into().unwrap();
+    for output in [&retiring, &incoming] {
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     }
+    assert_rotation_progress(&String::from_utf8(retiring.stderr)?, 1, None, true);
+    assert_eq!(String::from_utf8(retiring.stdout)?, "");
+    assert!(!root.path().join("0.bundle").exists());
+    assert_rotation_progress(&String::from_utf8(incoming.stderr)?, 1, Some("1.bundle"), true);
+    let bytes = Zeroizing::new(fs_err::read(root.path().join("1.bundle"))?);
+    let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
+    assert_eq!(key.participant().get(), 1);
+    let fingerprint = key.predecessor().fingerprint();
+    assert_eq!(
+        String::from_utf8(incoming.stdout)?,
+        format!("Storage public state fingerprint: {fingerprint}\n")
+    );
+    Ok(())
 }
 
 #[rstest::rstest]
@@ -146,7 +175,7 @@ fn recipients_print_a_common_fingerprint_only_after_success(
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert_eq!(String::from_utf8(output.stdout)?, "");
             let published = (i + 1 == publisher).then_some("shared.bundle");
-            assert_rotation_progress(&stderr, published, false);
+            assert_rotation_progress(&stderr, 2, published, false);
             let expected = if i + 1 == publisher {
                 "Error: resharing completion unconfirmed, discard any new bundle"
             } else {
@@ -162,7 +191,7 @@ fn recipients_print_a_common_fingerprint_only_after_success(
     for (i, output) in outputs.into_iter().enumerate() {
         let stderr = String::from_utf8(output.stderr)?;
         assert!(output.status.success(), "{stderr}");
-        assert_rotation_progress(&stderr, Some(&format!("{i}.bundle")), true);
+        assert_rotation_progress(&stderr, 2, Some(&format!("{i}.bundle")), true);
         let bytes = Zeroizing::new(fs_err::read(root.path().join(format!("{i}.bundle")))?);
         let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
         assert_eq!(key.participant().get() as usize, i + 1);
@@ -288,7 +317,7 @@ fn export_reports_a_missing_destination_directory() -> anyhow::Result<()> {
             "Error: failed to export public state to missing/state.public",
             "",
             "Caused by:",
-            "    0: failed to create temporary storage key output",
+            "    0: failed to create temporary storage key output: missing/state.public",
         ],
         "{stderr}"
     );

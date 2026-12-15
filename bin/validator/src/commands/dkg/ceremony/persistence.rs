@@ -63,25 +63,46 @@ impl Ceremony {
             use std::os::unix::fs::PermissionsExt;
             temporary.permissions(std::fs::Permissions::from_mode(0o600));
         }
+        let failure = |message: &str| format!("{message}: {}", output_file.display());
         let mut temporary = temporary
             .tempfile_in(parent)
-            .context("failed to create temporary storage key output")?;
-        temporary.write_all(bytes).context("failed to write storage key output")?;
-        temporary.as_file().sync_all().context("failed to sync storage key output")?;
+            .with_context(|| failure("failed to create temporary storage key output"))?;
+        temporary
+            .write_all(bytes)
+            .with_context(|| failure("failed to write storage key output"))?;
+        temporary
+            .as_file()
+            .sync_all()
+            .with_context(|| failure("failed to sync storage key output"))?;
         if let Err(error) = temporary.persist_noclobber(output_file) {
             let context = if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 "storage key output already exists"
             } else {
                 "failed to publish storage key output"
             };
-            return Err(error).with_context(|| format!("{context}: {}", output_file.display()));
+            return Err(error).with_context(|| failure(context));
         }
         #[cfg(unix)]
-        fs_err::File::open(parent)?
-            .sync_all()
-            .context("failed to sync storage key output directory")?;
+        fs_err::File::open(parent)?.sync_all().with_context(|| {
+            format!("failed to sync storage key output directory: {}", parent.display())
+        })?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn missing_output_directory_preserves_the_io_error() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("missing").join("state.public");
+    let error = Ceremony::persist_bytes(&output, b"test").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("failed to create temporary storage key output: {}", output.display())
+    );
+    assert_eq!(error.downcast::<std::io::Error>()?.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(fs_err::read_dir(root.path())?.count(), 0);
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
