@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use miden_node_proto::domain::account::StorageMapEntries;
-use miden_node_proto::{DecodeMessage, generated as proto};
+use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::{QueryParamStorageMapKeyTotalLimit, QueryParamStorageMapSlotLimit};
 use miden_protocol::account::{AccountId, StorageMapKey, StorageSlotName};
@@ -11,7 +11,7 @@ use tonic::Status;
 
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
-use super::get_account_infos::{account_id, required_height};
+use super::get_account_infos::required_height;
 use super::get_account_witnesses::account_witness_error_to_status;
 use super::{RpcService, check};
 
@@ -22,18 +22,25 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
 
     fn decode(request: v2::GetAccountStorageWitnessesRequest) -> tonic::Result<Self::Input> {
         let target = required_height(request.block_num)?;
-        let account = account_id(request.account_id)?;
-        if !account.is_public() {
-            return Err(ErrorCode::AccountNotPublic
-                .invalid_argument(format!("account {account} is not public")));
-        }
         check::<QueryParamStorageMapSlotLimit>(request.maps.len())?;
         check::<QueryParamStorageMapKeyTotalLimit>(
             request.maps.iter().map(|query| query.keys.len()).sum(),
         )?;
+        let request = request
+            .decode_fields()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+        let account = request
+            .account_id
+            .verify()
+            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+        if !account.is_public() {
+            return Err(ErrorCode::AccountNotPublic
+                .invalid_argument(format!("account {account} is not public")));
+        }
         let mut names = HashSet::new();
         let entries = request
             .maps
+            .into_inner()
             .into_iter()
             .map(|query| {
                 let slot_name = StorageSlotName::new(query.slot_name)
@@ -42,15 +49,8 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
                     return Err(ErrorCode::DeserializationFailed
                         .invalid_argument(format!("storage map slot {slot_name} is repeated")));
                 }
-                let keys = query
-                    .keys
-                    .into_iter()
-                    .map(|word| {
-                        word.decode_fields()
-                            .map(StorageMapKey::new)
-                            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                let keys =
+                    query.keys.into_inner().into_iter().map(StorageMapKey::new).collect::<Vec<_>>();
                 if keys.iter().collect::<HashSet<_>>().len() != keys.len() {
                     return Err(ErrorCode::DeserializationFailed.invalid_argument(format!(
                         "keys for storage map slot {slot_name} must be distinct"
