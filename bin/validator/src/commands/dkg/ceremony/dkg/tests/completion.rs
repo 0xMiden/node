@@ -219,7 +219,10 @@ async fn completion_waits_for_stream_end(#[case] trailing: bool) -> anyhow::Resu
         send.finish()?;
         if trailing {
             let error = confirmation.await.unwrap_err();
-            assert!(format!("{error:#}").contains("trailing bytes on wire stream"), "{error:#}");
+            assert_eq!(
+                format!("{error:#}"),
+                "invalid end of peer ceremony completion: trailing bytes on wire stream"
+            );
         } else {
             confirmation.await?;
             assert_eq!(send.stopped().await?, None);

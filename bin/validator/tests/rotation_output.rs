@@ -203,22 +203,29 @@ fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
         if diagnostic == Some(expected.as_str()) {
             reported = true;
         } else {
+            // The peer must have received our config to reject it. A disconnect can only interrupt
+            // our read of its config.
+            assert_eq!(diagnostic, Some("Error: failed to read ceremony config"), "{stderr}");
+            let causes = stderr
+                .lines()
+                .skip_while(|line| *line != "Caused by:")
+                .skip(1)
+                .take_while(|line| line.starts_with("    "))
+                .map(str::trim)
+                .collect::<Vec<_>>();
             assert!(
                 matches!(
-                    diagnostic,
-                    Some(
-                        "Error: failed to read ceremony config"
-                            | "Error: failed to send ceremony config"
-                    )
+                    causes.as_slice(),
+                    [
+                        "0: failed to read wire message",
+                        "1: connection lost",
+                        "2: closed by peer: 0"
+                    ] | [
+                        "0: failed to read wire message",
+                        "1: stream reset by peer: error 0"
+                            | "1: stream finished early (0 bytes read)"
+                    ]
                 ),
-                "{stderr}"
-            );
-            let causes = stderr.split_once("Caused by:").expect("missing transport error").1;
-            assert!(
-                causes.contains("connection lost")
-                    || causes.contains("stream reset by peer")
-                    || causes.contains("stream finished early")
-                    || causes.contains("stopped by peer"),
                 "{stderr}"
             );
         }
