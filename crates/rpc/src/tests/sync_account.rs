@@ -408,7 +408,11 @@ async fn v2_entry_witnesses() {
                 .await
                 .is_ok()
         );
-        assert!(vault(vec![present; 65]).await.is_err());
+        assert_eq!(vault(vec![present; 65]).await.unwrap_err().code(), tonic::Code::OutOfRange);
+        assert_eq!(
+            vault(vec![present, present]).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
 
         // Each rejected request carries its account-read detail code.
         let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();

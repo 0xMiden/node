@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use miden_node_proto::domain::account::AccountVaultDetails;
 use miden_node_proto::{DecodeMessageExt, generated as proto};
 use miden_node_tracing::{instrument, miden_span_record};
@@ -35,6 +37,11 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
                     .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if entries.iter().collect::<BTreeSet<_>>().len() != entries.len() {
+            return Err(
+                ErrorCode::DeserializationFailed.invalid_argument("asset IDs must be distinct")
+            );
+        }
 
         Ok((account, target, entries))
     }
