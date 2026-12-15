@@ -24,8 +24,8 @@ use miden_protocol::utils::serde::Serializable;
 use miden_validator::{GoldenOperatorKey, StorageKeyPredecessor};
 use rand_core_06::OsRng;
 
-use super::super::ValidatorStorageKey;
 use super::super::wire::WireCodec;
+use super::super::{ValidatorStorageKey, check_output_file};
 use super::completion::Completion;
 use super::{Ceremony, Session, StorageGroup};
 
@@ -51,7 +51,7 @@ pub(in crate::commands::dkg) struct RotationOptions {
 
     /// New private bundle. Required only for members of the new set.
     #[arg(long, value_name = "FILE")]
-    pub(in crate::commands::dkg) output_file: Option<PathBuf>,
+    output_file: Option<PathBuf>,
 }
 
 /// The old and new rosters assign indices independently, in the same order as initial DKG.
@@ -158,7 +158,10 @@ impl Rotation {
             },
         };
         let recipient = match (new.index(&local), options.output_file) {
-            (Some(index), Some(file)) => Some((index, file)),
+            (Some(index), Some(file)) => {
+                check_output_file(&file)?;
+                Some((index, file))
+            },
             (None, None) => None,
             _ => anyhow::bail!("supply --output-file exactly when receiving a new share"),
         };

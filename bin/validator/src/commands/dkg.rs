@@ -19,6 +19,7 @@ use miden_node_utils::clap::HumanDuration;
 use miden_node_utils::shutdown::CancellationToken;
 use zeroize::Zeroizing;
 
+use self::ceremony::CeremonyKind;
 use self::ceremony::completion::Completion;
 use self::ceremony::reshare::{Rotation, RotationOptions};
 use super::{ValidatorSigningKey, ValidatorStorageKey};
@@ -173,8 +174,7 @@ impl DkgOptions {
                 Ok(())
             },
             DkgCommand::Reshare { ceremony, rotation } => {
-                Box::pin(ceremony.run(shutdown, rotation.output_file.clone(), Some(*rotation)))
-                    .await
+                Box::pin(ceremony.run(shutdown, None, Some(*rotation))).await
             },
             DkgCommand::ValidateFixture { bundle_file, expected_participant } => {
                 let expected_participant = ParticipantIndex::new(expected_participant)?;
@@ -197,6 +197,7 @@ impl DkgOptions {
 
 impl ParticipateOptions {
     async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        check_output_file(&self.output_file)?;
         self.ceremony.run(shutdown, Some(self.output_file), None).await
     }
 }
@@ -228,31 +229,20 @@ impl CeremonyOptions {
     async fn run(
         self,
         shutdown: CancellationToken,
-        output_file: Option<PathBuf>,
+        initial_output: Option<PathBuf>,
         rotation: Option<RotationOptions>,
     ) -> anyhow::Result<()> {
         let timeout = self.timeout;
-        if let Some(output_file) = &output_file {
-            let parent = output_file
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            ensure!(
-                fs_err::metadata(parent)?.is_dir(),
-                "storage key output parent is not a directory: {}",
-                parent.display(),
-            );
-            ensure!(
-                !output_file.fs_err_try_exists()?,
-                "storage key bundle already exists: {}",
-                output_file.display(),
-            );
-        }
+        let kind = if rotation.is_some() {
+            CeremonyKind::Reshare
+        } else {
+            CeremonyKind::Participate
+        };
         let (ceremony, rotation, endpoint) = tokio::select! {
             biased;
             () = shutdown.cancelled() => anyhow::bail!("DKG ceremony cancelled"),
             result = async {
-                let ceremony = self.validate().await?;
+                let ceremony = self.validate(kind).await?;
                 let rotation = rotation.map(|opts| Rotation::new(&ceremony, opts)).transpose()?;
                 let endpoint = ceremony.bind_endpoint().await?;
                 Ok::<_, anyhow::Error>((ceremony, rotation, endpoint))
@@ -270,7 +260,7 @@ impl CeremonyOptions {
             if let Some(rotation) = rotation {
                 return rotation.run(&ceremony, session).await;
             }
-            let output_file = output_file.context("missing storage key output path")?;
+            let output_file = initial_output.context("missing storage key output path")?;
             let participants = ceremony.exchange_dkg_public_keys(session).await?;
             let mut participants = ceremony.confirm_dkg_registry(participants).await?;
             info!(
@@ -330,4 +320,22 @@ impl CeremonyOptions {
         endpoint.close().await;
         result
     }
+}
+
+fn check_output_file(output_file: &Path) -> anyhow::Result<()> {
+    let parent = output_file
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure!(
+        fs_err::metadata(parent)?.is_dir(),
+        "storage key output parent is not a directory: {}",
+        parent.display(),
+    );
+    ensure!(
+        !output_file.fs_err_try_exists()?,
+        "storage key bundle already exists: {}",
+        output_file.display(),
+    );
+    Ok(())
 }

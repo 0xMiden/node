@@ -153,6 +153,13 @@ impl AuthenticatedPeer {
             .await
             .context("failed to read ceremony config")?;
         ensure!(
+            peer_config.kind == local.kind,
+            "ceremony mode mismatch with {}: local {:?}, peer {:?}",
+            self.validator_public_key(),
+            local.kind,
+            peer_config.kind,
+        );
+        ensure!(
             &peer_config == local,
             "peer ceremony config does not match: local {local:?}, peer {peer_config:?}",
         );
@@ -251,6 +258,10 @@ impl AuthenticatedPeer {
             .read_exact::<Completion>(Completion::BYTES)
             .await
             .context("failed to read peer ceremony completion")?;
+        self.receive
+            .expect_eof()
+            .await
+            .context("invalid end of peer ceremony completion")?;
         self.send.wait_for_delivery().await.with_context(|| {
             format!("failed to deliver ceremony completion to {}", self.connection.endpoint_id())
         })?;

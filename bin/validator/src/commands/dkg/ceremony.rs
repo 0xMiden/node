@@ -20,6 +20,7 @@ use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
 use self::ceremony_config::CeremonyConfig;
+pub(super) use self::ceremony_config::CeremonyKind;
 use self::dkg::{DkgRegistryRoot, DkgSecretKey, StorageGroup};
 use self::peer::{AuthenticatedPeer, ConnectedPeer};
 use self::session::{CeremonyNonce, SessionId};
@@ -83,6 +84,7 @@ pub struct DkgParticipants {
 /// [`Ceremony::authenticate_peers`] must bind endpoints to their configured validator keys before the
 /// ceremony exchanges configuration or DKG messages.
 pub(super) struct Ceremony {
+    kind: CeremonyKind,
     validator_set: Vec<PublicKey>,
     endpoint_secret: IrohSecretKey,
     enable_public_relay: bool,
@@ -94,7 +96,7 @@ pub(super) struct Ceremony {
 }
 
 impl Ceremony {
-    const ALPN: &'static [u8] = b"/miden/validator-dkg-p2p/3";
+    const ALPN: &'static [u8] = b"/miden/validator-dkg-p2p/4";
     const MAX_PENDING_CONNECTIONS: usize = 16;
 
     /// Binds the persistent endpoint identity, opting into public infrastructure only when requested.
@@ -212,8 +214,8 @@ impl Ceremony {
         Ok(AuthenticatedPeers { authenticated_peers })
     }
 
-    /// Requires each authenticated peer to use the same validator set, threshold, and epoch before
-    /// exchanging attempt-specific values.
+    /// Requires each authenticated peer to use the same mode, validator set, threshold, and epoch
+    /// before exchanging attempt-specific values.
     pub async fn exchange_configs(
         &self,
         mut peers: AuthenticatedPeers,
@@ -374,7 +376,7 @@ impl Ceremony {
     fn config(&self) -> anyhow::Result<CeremonyConfig> {
         let threshold = u32::try_from(self.threshold.get())
             .context("threshold does not fit in the ceremony config format")?;
-        Ok(CeremonyConfig::new(&self.validator_set, threshold, self.epoch))
+        Ok(CeremonyConfig::new(&self.validator_set, threshold, self.epoch, self.kind))
     }
 }
 
@@ -397,7 +399,7 @@ impl DkgParticipants {
 impl CeremonyOptions {
     /// Loads trusted peer keys and local key material and checks participation inputs before any
     /// peer connections are opened.
-    pub(super) async fn validate(self) -> anyhow::Result<Ceremony> {
+    pub(super) async fn validate(self, kind: CeremonyKind) -> anyhow::Result<Ceremony> {
         let epoch =
             StorageKeyEpoch::from_hex(self.epoch).context("failed to decode storage key epoch")?;
 
@@ -448,6 +450,7 @@ impl CeremonyOptions {
         }
 
         Ok(Ceremony {
+            kind,
             validator_set,
             endpoint_secret,
             enable_public_relay: self.enable_public_relay,

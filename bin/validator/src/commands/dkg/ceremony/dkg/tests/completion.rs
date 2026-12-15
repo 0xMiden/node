@@ -149,10 +149,14 @@ async fn completion_fails_when_peer_cannot_persist() -> anyhow::Result<()> {
 }
 
 #[rstest::rstest]
-#[case::disconnect(true)]
-#[case::truncated_message(false)]
+#[case::disconnect(None, "failed to read peer ceremony completion")]
+#[case::truncated_message(Some(Completion::BYTES - 1), "failed to read peer ceremony completion")]
+#[case::trailing_byte(Some(Completion::BYTES + 1), "trailing bytes on wire stream")]
 #[tokio::test]
-async fn completion_rejects_interrupted_message(#[case] disconnect: bool) -> anyhow::Result<()> {
+async fn completion_rejects_invalid_stream(
+    #[case] length: Option<usize>,
+    #[case] expected: &str,
+) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let mut network = TestCeremony::create_dealings(2, 2).await?;
     let mut validators = network.complete_dkg().await?;
@@ -166,12 +170,13 @@ async fn completion_rejects_interrupted_message(#[case] disconnect: bool) -> any
             local.ceremony.confirm_completion(&mut local.participants, local.completion),
             async {
                 receive.read_exact(&mut [0; Completion::BYTES]).await?;
-                if disconnect {
-                    connection.close(0u8.into(), b"completion interrupted");
-                } else {
-                    let bytes = peer.completion.encode();
-                    send.write_all(&bytes[..bytes.len() - 1]).await?;
+                if let Some(length) = length {
+                    let mut bytes = peer.completion.encode();
+                    bytes.resize(length, 0);
+                    send.write_all(&bytes).await?;
                     send.finish()?;
+                } else {
+                    connection.close(0u8.into(), b"completion interrupted");
                 }
                 Ok::<_, anyhow::Error>(())
             },
@@ -179,8 +184,8 @@ async fn completion_rejects_interrupted_message(#[case] disconnect: bool) -> any
     })
     .await?;
     interrupted?;
-    let error = result.expect_err("an incomplete completion message must not report success");
-    assert!(format!("{error:#}").contains("failed to read peer ceremony completion"));
+    let error = result.expect_err("invalid completion stream must not report success");
+    assert!(format!("{error:#}").contains(expected), "{error:#}");
     for endpoint in network.endpoints {
         endpoint.close().await;
     }

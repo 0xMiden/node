@@ -12,7 +12,7 @@ use rand_core_06::OsRng;
 use super::super::wire::WireCodec;
 use super::ceremony_config::CeremonyConfig;
 use super::session::{CeremonyNonce, SessionId};
-use super::{Ceremony, ParticipantRegistry};
+use super::{Ceremony, CeremonyKind, ParticipantRegistry};
 
 mod authentication;
 mod configuration;
@@ -25,14 +25,31 @@ fn test_signing_key(seed: u8) -> SigningKey {
     SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key must decode")
 }
 
-#[test]
-fn ceremony_config_codec_roundtrip() {
-    let expected =
-        CeremonyConfig::new(&[SigningKey::new().public_key()], 1, StorageKeyEpoch::new([9; 32]));
-    let encoded = expected.encode();
+#[rstest::rstest]
+#[case::participate(CeremonyKind::Participate, 0)]
+#[case::reshare(CeremonyKind::Reshare, 1)]
+fn ceremony_config_codec_roundtrip(#[case] kind: CeremonyKind, #[case] tag: u8) {
+    let expected = CeremonyConfig::new(
+        &[SigningKey::new().public_key()],
+        1,
+        StorageKeyEpoch::new([9; 32]),
+        kind,
+    );
+    let mut encoded = expected.encode();
     let decoded = CeremonyConfig::decode(&encoded).unwrap();
 
     assert_eq!(decoded, expected);
+    let last = encoded.len() - 1;
+    assert_eq!(encoded[last], tag);
+    assert!(CeremonyConfig::decode(&encoded[..last]).is_err());
+    encoded.push(0);
+    assert!(CeremonyConfig::decode(&encoded).is_err());
+    encoded.pop();
+    encoded[last] = 2;
+    assert_eq!(
+        CeremonyConfig::decode(&encoded).unwrap_err().to_string(),
+        "unknown ceremony mode 2"
+    );
 }
 
 fn test_ceremony(
@@ -43,6 +60,7 @@ fn test_ceremony(
     let mut validator_set = vec![signing_key.public_key()];
     validator_set.extend(peers.iter().map(|(_, key)| key.clone()));
     Ceremony {
+        kind: CeremonyKind::Participate,
         validator_set,
         endpoint_secret,
         enable_public_relay: false,

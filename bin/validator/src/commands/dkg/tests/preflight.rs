@@ -11,7 +11,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, SigningKey};
 use miden_protocol::utils::serde::Serializable;
 
 use super::super::super::{ValidatorCommand, ValidatorSigningKey, ValidatorStorageKey};
-use super::super::{CeremonyOptions, DkgCommand, DkgOptions, ParticipateOptions};
+use super::super::{CeremonyKind, CeremonyOptions, DkgCommand, DkgOptions, ParticipateOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type TestResultWith<T> = Result<T, Box<dyn std::error::Error>>;
@@ -165,7 +165,7 @@ async fn peer_socket_is_required_without_public_relay(
         IrohSecretKey::generate().public().to_string(),
     ];
 
-    let result = options.ceremony.validate().await;
+    let result = options.ceremony.validate(CeremonyKind::Participate).await;
     if enable_public_relay {
         result?;
     } else {
@@ -235,7 +235,7 @@ async fn direct_acceptors_require_a_fixed_listening_port(
     options.ceremony.enable_public_relay = enable_public_relay;
     options.ceremony.bind_address = port.map(|port| (Ipv4Addr::LOCALHOST, port).into());
 
-    let result = options.ceremony.validate().await;
+    let result = options.ceremony.validate(CeremonyKind::Participate).await;
     if valid {
         result?;
     } else {
@@ -399,7 +399,7 @@ async fn participate_rejects_repeated_validator_keys(#[case] local_key: bool) ->
         2,
     )
     .ceremony
-    .validate()
+    .validate(CeremonyKind::Participate)
     .await
     .err()
     .expect("validation should fail");
@@ -441,7 +441,12 @@ async fn participate_rejects_an_invalid_peer_endpoint_set() -> TestResult {
             let id = CeremonyOptions::parse_peer_endpoint(&pair[1])?.id;
             pair[1] = format!("{id}@127.0.0.1:{}", 9000 + index);
         }
-        let error = options.ceremony.validate().await.err().expect("validation should fail");
+        let error = options
+            .ceremony
+            .validate(CeremonyKind::Participate)
+            .await
+            .err()
+            .expect("validation should fail");
         let error = format!("{error:#}");
         assert!(error.contains(expected), "expected {expected:?} in {error:?}");
     }
@@ -467,7 +472,7 @@ async fn participate_rejects_a_threshold_exceeding_the_validator_set() -> TestRe
         4,
     )
     .ceremony
-    .validate()
+    .validate(CeremonyKind::Participate)
     .await
     .err()
     .expect("validation should fail");

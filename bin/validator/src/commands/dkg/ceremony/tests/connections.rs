@@ -47,7 +47,7 @@ async fn relay_enabled_endpoints_authenticate_using_discovered_addresses() -> Te
 }
 
 #[rstest::rstest]
-#[case::previous_ceremony_protocol(b"/miden/validator-dkg-p2p/2")]
+#[case::previous_ceremony_protocol(b"/miden/validator-dkg-p2p/3")]
 #[case::unconfigured_endpoint(Ceremony::ALPN)]
 #[tokio::test]
 async fn unrelated_connection_does_not_abort_authentication(#[case] alpn: &[u8]) -> TestResult {
@@ -70,7 +70,7 @@ async fn unrelated_connection_does_not_abort_authentication(#[case] alpn: &[u8])
     let (peers, _remote_peer) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::try_join!(ceremony.authenticate_peers(&endpoint), async {
             let connection = unrelated.connect(endpoint.addr(), alpn).await;
-            if alpn == b"/miden/validator-dkg-p2p/2" {
+            if alpn == b"/miden/validator-dkg-p2p/3" {
                 assert!(connection.is_err(), "the previous protocol must fail establishment");
             } else if let Ok(connection) = connection {
                 connection.closed().await;

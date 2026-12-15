@@ -79,17 +79,25 @@ fn session_id_is_independent_of_peer_arrival_order() {
         CeremonyNonce::decode(&[1; 32]).unwrap(),
         CeremonyNonce::decode(&[2; 32]).unwrap(),
     ];
-    let config = CeremonyConfig::new(&keys, 2, StorageKeyEpoch::new([9; 32]));
+    let mut config =
+        CeremonyConfig::new(&keys, 2, StorageKeyEpoch::new([9; 32]), CeremonyKind::Participate);
     let contributions = vec![(keys[0].clone(), nonces[0]), (keys[1].clone(), nonces[1])];
     let expected = SessionId::derive(&config, contributions.clone());
     let mut reversed = contributions.clone();
     reversed.reverse();
-    let reversed_config =
-        CeremonyConfig::new(&[keys[1].clone(), keys[0].clone()], 2, StorageKeyEpoch::new([9; 32]));
+    let reversed_config = CeremonyConfig::new(
+        &[keys[1].clone(), keys[0].clone()],
+        2,
+        StorageKeyEpoch::new([9; 32]),
+        CeremonyKind::Participate,
+    );
     assert_eq!(SessionId::derive(&reversed_config, reversed), expected);
     let mut changed = contributions.clone();
     changed[0].1 = CeremonyNonce::decode(&[3; 32]).unwrap();
     assert_ne!(SessionId::derive(&config, changed), expected);
-    let changed_config = CeremonyConfig::new(&keys, 1, StorageKeyEpoch::new([9; 32]));
+    config.kind = CeremonyKind::Reshare;
+    assert_ne!(SessionId::derive(&config, contributions.clone()), expected);
+    let changed_config =
+        CeremonyConfig::new(&keys, 1, StorageKeyEpoch::new([9; 32]), CeremonyKind::Participate);
     assert_ne!(SessionId::derive(&changed_config, contributions), expected);
 }

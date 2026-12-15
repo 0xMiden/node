@@ -77,6 +77,7 @@ impl TestCeremony {
             let mut peers = configured_peers.clone();
             peers.remove(&endpoint.id());
             let ceremony = Ceremony {
+                kind: super::super::CeremonyKind::Participate,
                 validator_set: validator_set.clone(),
                 endpoint_secret,
                 enable_public_relay: false,

@@ -17,7 +17,14 @@ fn validator(root: &Path) -> Command {
     command
 }
 
-fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scenario {
+    Success,
+    Conflict,
+    MixedCommands,
+}
+
+fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<Vec<Output>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut keys = [SigningKey::new(), SigningKey::new()];
     // Process order follows the canonical roster. Each operator lists itself first on the CLI.
@@ -34,16 +41,24 @@ fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
         let secret = format!("endpoint-{i}");
         fs_err::write(root.join(&secret), endpoints[i].to_bytes())?;
         let mut command = validator(root);
+        command.env("MIDEN_STDOUT_FILTER", "info");
+        if i == 1 && scenario == Scenario::MixedCommands {
+            command.arg("participate");
+        } else {
+            command
+                .args(["reshare", "--previous-public"])
+                .arg(fixture.join("rotation-v3.public"))
+                .args([
+                    "--old-validator",
+                    &validators[0],
+                    "--new-validator",
+                    &validators[i],
+                    "--new-validator",
+                    &validators[peer],
+                ]);
+        }
         command
-            .args(["reshare", "--previous-public"])
-            .arg(fixture.join("rotation-v3.public"))
             .args([
-                "--old-validator",
-                &validators[0],
-                "--new-validator",
-                &validators[i],
-                "--new-validator",
-                &validators[peer],
                 "--endpoint-secret",
                 &secret,
                 "--signing-key.hex",
@@ -61,7 +76,7 @@ fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
                 "1m",
                 "--output-file",
             ])
-            .arg(if conflict {
+            .arg(if scenario == Scenario::Conflict {
                 "shared.bundle".to_string()
             } else {
                 format!("{i}.bundle")
@@ -85,15 +100,15 @@ fn rotate(root: &Path, conflict: bool) -> anyhow::Result<Vec<Output>> {
 }
 
 #[rstest::rstest]
-#[case::successful_handover(false)]
-#[case::failed_publication(true)]
+#[case::successful_handover(Scenario::Success)]
+#[case::failed_publication(Scenario::Conflict)]
 fn recipients_print_a_common_fingerprint_only_after_success(
-    #[case] conflict: bool,
+    #[case] scenario: Scenario,
 ) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let outputs = rotate(root.path(), conflict)?;
+    let outputs = rotate(root.path(), scenario)?;
     assert_eq!(outputs.len(), 2);
-    if conflict {
+    if scenario == Scenario::Conflict {
         let bytes = Zeroizing::new(fs_err::read(root.path().join("shared.bundle"))?);
         let publisher =
             EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?.participant().get() as usize;
@@ -160,5 +175,28 @@ fn recipients_print_a_common_fingerprint_only_after_success(
         states.push(state);
     }
     assert_eq!(states[0], states[1]);
+    Ok(())
+}
+
+#[test]
+fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let outputs = rotate(root.path(), Scenario::MixedCommands)?;
+    let mut reported = false;
+    for (i, output) in outputs.into_iter().enumerate() {
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert_eq!(String::from_utf8(output.stdout)?, "");
+        assert!(!root.path().join(format!("{i}.bundle")).exists());
+        assert!(!stderr.contains("DKG peer session established"), "{stderr}");
+        // The first peer to abort can disconnect the other before it compares configurations.
+        let expected = if i == 0 {
+            "local Reshare, peer Participate"
+        } else {
+            "local Participate, peer Reshare"
+        };
+        reported |= stderr.contains("ceremony mode mismatch") && stderr.contains(expected);
+    }
+    assert!(reported, "neither operator reported the mismatched commands");
     Ok(())
 }

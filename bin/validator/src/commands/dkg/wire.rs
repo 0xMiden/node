@@ -74,6 +74,13 @@ impl RecvStream {
         Ok(bytes)
     }
 
+    /// Consume the peer's FIN so dropping the stream cannot signal `STOP_SENDING` to the peer while
+    /// it is waiting for delivery of its final message.
+    pub async fn expect_eof(&mut self) -> anyhow::Result<()> {
+        ensure!(self.inner.read(&mut [0]).await?.is_none(), "trailing bytes on wire stream");
+        Ok(())
+    }
+
     /// Reads and decodes exactly the byte count selected by the current protocol step.
     ///
     /// The count must come from local configuration or a fixed message size, not an unchecked

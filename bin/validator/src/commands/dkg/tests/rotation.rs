@@ -99,19 +99,16 @@ async fn rotate_storage_key_over_direct_connections(
             assert!(results.iter().all(Result::is_err), "{results:?}");
             let errors =
                 results.into_iter().map(|r| format!("{:#}", r.unwrap_err())).collect::<Vec<_>>();
-            assert_eq!(
-                errors
-                    .iter()
-                    .filter(|e| e.contains("storage key output already exists"))
-                    .count(),
-                1,
-                "{errors:?}"
-            );
-            assert_eq!(
-                errors.iter().filter(|e| e.contains("resharing completion unconfirmed")).count(),
-                3,
-                "{errors:?}"
-            );
+            for (message, expected) in [
+                ("storage key output already exists", 1),
+                ("resharing completion unconfirmed", 3),
+            ] {
+                assert_eq!(
+                    errors.iter().filter(|error| error.contains(message)).count(),
+                    expected,
+                    "{message}: {errors:?}"
+                );
+            }
             return Ok(());
         },
     }
@@ -203,6 +200,18 @@ async fn run_rotation(
                 ]);
             }
         }
+        if member == 4 && matches!(scenario, Scenario::Success) {
+            let mut wrong = args.clone();
+            wrong.extend(["--output-file".into(), public.display().to_string()]);
+            let error = ValidatorCommand::try_parse_from(wrong)?
+                .handle(CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("storage key bundle already exists: {}", public.display())
+            );
+        }
         if member >= 2 {
             // Both recipients pass preflight before either can publish to the shared path.
             let destination = if matches!(scenario, Scenario::BlockPublication) && member == 4 {
@@ -216,7 +225,7 @@ async fn run_rotation(
             ]);
         }
         if member == 0 && matches!(scenario, Scenario::Success) {
-            reject_mismatched_bundles(&args, root, fixture, public, &keys[0]).await?;
+            check_retiring_validator_inputs(&args, root, fixture, public, &keys[0]).await?;
         }
         if member < 3 {
             args.extend([
@@ -236,16 +245,19 @@ async fn run_rotation(
     .await)
 }
 
-async fn reject_mismatched_bundles(
+async fn check_retiring_validator_inputs(
     args: &[String],
     root: &Path,
     fixture: &Path,
     public: &Path,
     signer: &SigningKey,
 ) -> anyhow::Result<()> {
-    let rejection = async |bundle: &Path| -> anyhow::Result<String> {
+    let rejection = async |bundle: &Path, output: Option<&Path>| -> anyhow::Result<String> {
         let mut wrong = args.to_vec();
         wrong.extend(["--old-bundle".into(), bundle.display().to_string()]);
+        if let Some(output) = output {
+            wrong.extend(["--output-file".into(), output.display().to_string()]);
+        }
         let error = ValidatorCommand::try_parse_from(wrong)?
             .handle(CancellationToken::new())
             .await
@@ -253,7 +265,14 @@ async fn reject_mismatched_bundles(
         Ok(format!("{error:#}"))
     };
 
-    let error = rejection(&fixture.join("validator-2/storage-key.bundle")).await?;
+    let error = rejection(
+        &fixture.join("validator-1/storage-key.bundle"),
+        Some(&root.join("missing/out.bundle")),
+    )
+    .await?;
+    assert_eq!(error, "supply --output-file exactly when receiving a new share");
+
+    let error = rejection(&fixture.join("validator-2/storage-key.bundle"), None).await?;
     assert!(
         error.contains(&format!("old bundle does not match validator {}", signer.public_key()))
     );
@@ -262,7 +281,7 @@ async fn reject_mismatched_bundles(
     let different = root.join("different.bundle");
     let other = crate::commands::tests::test_operator_keys(9, 8).remove(0);
     fs_err::write(&different, other.encode().to_bytes())?;
-    let error = rejection(&different).await?;
+    let error = rejection(&different, None).await?;
     let expected = hex::encode(miden_protocol::Hasher::hash(&fs_err::read(public)?).as_bytes());
     let actual =
         hex::encode(miden_protocol::Hasher::hash(&other.predecessor().to_bytes()).as_bytes());
