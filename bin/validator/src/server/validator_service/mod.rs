@@ -183,6 +183,12 @@ pub(crate) struct ValidatorService {
     /// Serializes transaction metadata persistence and in-memory publication so commit order
     /// matches cache order across concurrent submissions for the same transaction ID.
     tx_commit_lock: Arc<Mutex<()>>,
+    /// Test-only signal notified once the detached block commit task owns `signing_guard`.
+    #[cfg(test)]
+    block_commit_started: Arc<tokio::sync::Notify>,
+    /// Test-only signal notified once the detached transaction commit task owns `tx_commit_lock`.
+    #[cfg(test)]
+    tx_commit_started: Arc<tokio::sync::Notify>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
     signing_pause: watch::Sender<Option<SigningPause>>,
     /// Bounds concurrently executing transaction validations. Proof verification and re-execution
@@ -278,6 +284,10 @@ impl ValidatorService {
             index,
             signing_lock,
             tx_commit_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            block_commit_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            tx_commit_started: Arc::new(tokio::sync::Notify::new()),
             tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),
             validated_transactions_count: Arc::new(AtomicU64::new(
                 initial_metrics.validated_transactions,

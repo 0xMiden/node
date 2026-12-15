@@ -517,7 +517,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         .await
         .unwrap();
     assert_eq!(inserted, 1);
-    assert_eq!(authoritative, expired_meta);
+    assert_eq!(authoritative, Some(expired_meta));
 
     // Re-inserting the same TransactionId with a later expiration updates both the encrypted record
     // and persisted metadata without double-counting the row.
@@ -533,21 +533,29 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         .await
         .unwrap();
     assert_eq!(inserted_again, 0);
-    assert_eq!(authoritative, extended_meta);
+    assert_eq!(authoritative, Some(extended_meta));
     assert_eq!(
         tv.server.db.load_private_record(tx_id).await.unwrap(),
         Some(renewed_record.clone())
     );
 
-    // Replaying the shorter-expiration variant must not regress the renewed expiration or record.
+    // Replaying a shorter-expiration variant (even with a different valid reference block) must not
+    // regress the renewed expiration or encrypted record.
+    let header_1 = tv.chain_tip.clone();
+    let other_ref_shorter_meta = ValidatedTransactionMetadata {
+        ref_block_num: header_1.block_num(),
+        ref_block_commitment: header_1.commitment(),
+        expiration_block_num: BlockNumber::from(3),
+        ..expired_meta
+    };
     let (replayed_count, authoritative) = tv
         .server
         .db
-        .insert_validated_transaction(initial_record, expired_meta)
+        .insert_validated_transaction(initial_record, other_ref_shorter_meta)
         .await
         .unwrap();
     assert_eq!(replayed_count, 0);
-    assert_eq!(authoritative, extended_meta);
+    assert_eq!(authoritative, Some(extended_meta));
     assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(renewed_record));
 
     // Validate against a fresh index (no manual cache seeding) so the DB state itself is tested.
@@ -592,9 +600,21 @@ async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
     });
     write_entered_rx.await.unwrap();
 
-    let sign_future = tv.call_sign_block(&block_2);
-    // Cancel the RPC future while the detached commit task is blocked on the SQLite writer.
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), sign_future).await;
+    let cancelled = {
+        let commit_started = tv.server.block_commit_started.notified();
+        tokio::pin!(commit_started);
+        let sign_future = tv.call_sign_block(&block_2);
+        tokio::pin!(sign_future);
+
+        // Wait deterministically until the detached commit task owns `signing_guard`, then drop the
+        // RPC future when this block exits to simulate client cancellation mid-commit.
+        tokio::select! {
+            biased;
+            () = &mut commit_started => true,
+            _ = &mut sign_future => false,
+        }
+    };
+    assert!(cancelled, "RPC future must still be pending when detached commit starts");
 
     // Release the SQLite writer and wait for the detached commit task to finish and release
     // `signing_lock`.
@@ -614,4 +634,121 @@ async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
         empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 2);
     let err = tv.call_sign_block(&replacement_1).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn confirmed_transaction_record_is_not_overwritten_by_renewal() {
+    let tv = TestValidator::new().await;
+    let genesis = tv.chain_tip.clone();
+    let account_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    let tx = tx_header_for(account_id, 91);
+    let tx_id = tx.id();
+    let initial_meta = ValidatedTransactionMetadata {
+        account_id,
+        ref_block_num: genesis.block_num(),
+        ref_block_commitment: genesis.commitment(),
+        expiration_block_num: BlockNumber::from(5),
+    };
+    let original_record = private_record_for(&tv, tx_id);
+    tv.server
+        .db
+        .insert_validated_transaction(original_record.clone(), initial_meta)
+        .await
+        .unwrap();
+
+    // Link the transaction into block 1 and then confirm block 1 by advancing to block 2.
+    let header_1 = mock_child_header(&genesis, 1);
+    let signed_1 = SignedBlock::new_unchecked(
+        header_1.clone(),
+        body_with_tx(tx),
+        BlockSignatures::new(vec![]).unwrap(),
+    );
+    tv.server
+        .db
+        .insert_legacy_signed_block(signed_1, tv.protocol_config.clone(), vec![tx_id])
+        .await
+        .unwrap();
+    let header_2 = mock_child_header(&header_1, 2);
+    let signed_2 = SignedBlock::new_unchecked(
+        header_2,
+        BlockBody::new_unchecked(vec![], vec![], vec![], vec![], PublicTransactionLogs::default()),
+        BlockSignatures::new(vec![]).unwrap(),
+    );
+    tv.server
+        .db
+        .insert_legacy_signed_block(signed_2, tv.protocol_config.clone(), vec![])
+        .await
+        .unwrap();
+
+    // Attempting to renew after block 1 is confirmed must preserve the original forensic record and
+    // metadata unchanged.
+    let renewal_meta = ValidatedTransactionMetadata {
+        expiration_block_num: BlockNumber::from(20),
+        ..initial_meta
+    };
+    let renewal_record = private_record_for(&tv, tx_id);
+    let (count, authoritative) = tv
+        .server
+        .db
+        .insert_validated_transaction(renewal_record, renewal_meta)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(authoritative, Some(initial_meta));
+    assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(original_record));
+}
+
+#[tokio::test]
+async fn cancelled_submit_proven_transaction_still_publishes_to_index() {
+    let fixture = proven_transaction_fixture().await;
+    let tv = TestValidator::new().await;
+    tv.seed_reference_header(&fixture.inputs).await;
+    let tx = &fixture.transaction;
+    let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
+
+    // Stall SQLite's writer so `SubmitProvenTransaction::handle` reaches its detached commit task
+    // and blocks on the writer while we cancel the RPC future.
+    let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+    let (release_write_tx, release_write_rx) = std::sync::mpsc::channel();
+    let blocker_db = tv.server.db.clone();
+    let blocker = tokio::spawn(async move {
+        blocker_db
+            .write("stall sqlite writer for tx submit", move |_tx| {
+                let _ = write_entered_tx.send(());
+                let _ = release_write_rx.recv();
+                Ok::<_, miden_node_db::DatabaseError>(())
+            })
+            .await
+            .unwrap();
+    });
+    write_entered_rx.await.unwrap();
+
+    let cancelled = {
+        let commit_started = tv.server.tx_commit_started.notified();
+        tokio::pin!(commit_started);
+        let submit_future = tv.call_submit_proven_transaction(tx, sealed);
+        tokio::pin!(submit_future);
+
+        tokio::select! {
+            biased;
+            () = &mut commit_started => true,
+            _ = &mut submit_future => false,
+        }
+    };
+    assert!(cancelled, "submit RPC future must still be pending when detached commit starts");
+
+    release_write_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    let guard = tv.server.tx_commit_lock.lock().await;
+    drop(guard);
+
+    let expected_meta = ValidatedTransactionMetadata {
+        account_id: tx.account_id(),
+        ref_block_num: tx.ref_block_num(),
+        ref_block_commitment: tx.ref_block_commitment(),
+        expiration_block_num: tx.expiration_block_num(),
+    };
+    assert_eq!(tv.server.index.get_tx_metadata(&tx.id()), Some(expected_meta));
+    assert_eq!(tv.validated_transaction_count().await, 1);
+    assert_eq!(tv.call_status().await.validated_transactions_count, 1);
 }

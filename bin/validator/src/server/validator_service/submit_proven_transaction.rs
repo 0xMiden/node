@@ -110,16 +110,22 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
         .or_internal("Failed to protect transaction effects")?;
 
-        // Persist the transaction and publish the authoritative metadata to the in-memory index
-        // inside a detached task holding `tx_commit_lock`, so commit order matches cache order and
-        // RPC cancellation mid-commit cannot leave the cache stale.
-        let tx_commit_lock = Arc::clone(&self.tx_commit_lock);
+        // Acquire `tx_commit_lock` before spawning so waiting submissions stay cancellable and
+        // bounded by `tx_validation_semaphore`. Once acquired, invalidate any stale cached entry
+        // before writing so concurrent readers fall back to SQLite while reconciliation commits,
+        // then publish the authoritative metadata before releasing the guard.
+        let commit_guard = Arc::clone(&self.tx_commit_lock).lock_owned().await;
         let db = self.db.clone();
         let index = Arc::clone(&self.index);
         let validated_count = Arc::clone(&self.validated_transactions_count);
+        #[cfg(test)]
+        let tx_commit_started = Arc::clone(&self.tx_commit_started);
         let commit_task = tokio::spawn(
             async move {
-                let _guard = tx_commit_lock.lock_owned().await;
+                let _guard = commit_guard;
+                #[cfg(test)]
+                tx_commit_started.notify_waiters();
+                index.remove_tx_metadata(&tx_id);
                 let (count, authoritative) =
                     match db.insert_validated_transaction(private_record, tx_metadata).await {
                         Ok(result) => result,
@@ -132,7 +138,9 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
                             return Err(error);
                         },
                     };
-                index.insert_tx_metadata(tx_id, authoritative);
+                if let Some(meta) = authoritative {
+                    index.insert_tx_metadata(tx_id, meta);
+                }
                 validated_count.fetch_add(count as u64, Ordering::Relaxed);
                 Ok(())
             }

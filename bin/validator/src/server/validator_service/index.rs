@@ -99,6 +99,12 @@ impl ValidatorIndex {
         self.tx_metadata.read().expect("tx metadata cache lock poisoned").get(tx_id)
     }
 
+    /// Removes `tx_id` from the in-memory metadata cache so concurrent readers fall back to SQLite
+    /// while a reconciliation write is in flight.
+    pub(super) fn remove_tx_metadata(&self, tx_id: &TransactionId) {
+        self.tx_metadata.write().expect("tx metadata cache lock poisoned").remove(tx_id);
+    }
+
     /// Advances the chain index after a signed or recovered block commits and evicts transactions
     /// from any block that was just confirmed.
     pub(super) fn record_signed_block(&self, header: BlockHeader, tx_ids: Vec<TransactionId>) {
@@ -183,25 +189,29 @@ impl ChainIndex {
         }
     }
 
+    fn confirm_header(&mut self, header: BlockHeader) {
+        let height = header.block_num();
+        let commitment = header.commitment();
+        self.tip = header;
+        self.confirmed_commitments.insert(height, commitment);
+        let max_len = self.window.get() as usize;
+        while self.confirmed_commitments.len() > max_len {
+            self.confirmed_commitments.pop_first();
+        }
+    }
+
     fn record_signed_block(
         &mut self,
         header: BlockHeader,
         tx_ids: Vec<TransactionId>,
     ) -> Vec<TransactionId> {
         let mut confirmed_tx_ids = Vec::new();
-        let max_len = self.window.get() as usize;
         if let Some(pending) = &self.pending {
             match header.block_num().cmp(&pending.block_num()) {
                 std::cmp::Ordering::Less => {
                     // Recovery filled a gap below an existing pending block: advance the confirmed
                     // tip while preserving the higher pending block and its transaction ids.
-                    let height = header.block_num();
-                    let commitment = header.commitment();
-                    self.tip = header;
-                    self.confirmed_commitments.insert(height, commitment);
-                    while self.confirmed_commitments.len() > max_len {
-                        self.confirmed_commitments.pop_first();
-                    }
+                    self.confirm_header(header);
                     return tx_ids;
                 },
                 std::cmp::Ordering::Equal => {
@@ -213,13 +223,7 @@ impl ChainIndex {
                 std::cmp::Ordering::Greater => {
                     // Extending past the pending block confirms the previous pending block.
                     let confirmed = pending.clone();
-                    let confirmed_height = confirmed.block_num();
-                    let confirmed_commitment = confirmed.commitment();
-                    self.tip = confirmed;
-                    self.confirmed_commitments.insert(confirmed_height, confirmed_commitment);
-                    while self.confirmed_commitments.len() > max_len {
-                        self.confirmed_commitments.pop_first();
-                    }
+                    self.confirm_header(confirmed);
                     confirmed_tx_ids = std::mem::take(&mut self.pending_tx_ids);
                 },
             }

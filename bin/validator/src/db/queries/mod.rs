@@ -28,7 +28,9 @@ mod insert_block_notes;
 pub use insert_block_notes::insert_block_notes;
 
 mod insert_validated_private_transaction;
+#[cfg(test)]
 pub use insert_validated_private_transaction::insert_validated_private_transaction;
+pub use insert_validated_private_transaction::insert_validated_transaction;
 
 mod link_block_transactions;
 pub use link_block_transactions::link_block_transactions;
@@ -65,7 +67,9 @@ pub use load_recent_block_headers::load_recent_block_headers;
 mod load_validated_transactions;
 pub use load_validated_transactions::load_validated_transactions;
 
+#[cfg(test)]
 mod transaction_exists;
+#[cfg(test)]
 pub use transaction_exists::transaction_exists;
 
 mod load_block;

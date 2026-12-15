@@ -110,10 +110,18 @@ async fn migration_rolls_back_on_corrupt_block_data() {
     drop(legacy);
 
     let err = migrate(&db_path).expect_err("corrupt block_data must fail migration 010");
-    assert!(matches!(err, DatabaseError::Migration(_)), "unexpected error: {err:?}");
+    let DatabaseError::Migration(migration_err) = err else {
+        panic!("expected DatabaseError::Migration, got {err:?}");
+    };
+    let mut chain = Vec::new();
+    let mut current: Option<&dyn std::error::Error> = Some(migration_err.as_ref());
+    while let Some(source) = current {
+        chain.push(source.to_string());
+        current = source.source();
+    }
     assert!(
-        format!("{err:?}").contains("failed to decode block 0"),
-        "migration error should identify corrupt block 0, got: {err:?}",
+        chain.iter().any(|msg| msg == "failed to decode block 0"),
+        "expected exact decode context in migration error chain, got {chain:?}",
     );
 
     // Reopening at version 9 must verify the exact v009 schema hash, proving rollback left no new

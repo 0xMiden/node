@@ -346,25 +346,25 @@ impl ValidatorDbWriter {
     ) -> Result<usize, DatabaseError> {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
-                queries::insert_validated_private_transaction(tx, &record, None)
-                    .map(|(count, _)| count)
+                queries::insert_validated_private_transaction(tx, &record)
             })
             .await
     }
 
-    /// Inserts a validated transaction, its encrypted private record, and its block-validation
-    /// metadata, returning `(inserted_count, authoritative_metadata)`.
+    /// Inserts or reconciles a validated transaction, its encrypted private record, and its
+    /// block-validation metadata, returning `(inserted_count, authoritative_metadata)`.
+    ///
+    /// `authoritative_metadata` is `None` only if the transaction was already linked to a
+    /// confirmed block as a legacy pre-migration row with `NULL` metadata.
     #[instrument()]
     pub async fn insert_validated_transaction(
         &self,
         record: StoredPrivateRecord,
         metadata: ValidatedTransactionMetadata,
-    ) -> Result<(usize, ValidatedTransactionMetadata), DatabaseError> {
+    ) -> Result<(usize, Option<ValidatedTransactionMetadata>), DatabaseError> {
         self.writer
             .write("insert_validated_transaction", move |tx| {
-                let (count, authoritative) =
-                    queries::insert_validated_private_transaction(tx, &record, Some(metadata))?;
-                Ok((count, authoritative.unwrap_or(metadata)))
+                queries::insert_validated_transaction(tx, &record, metadata)
             })
             .await
     }

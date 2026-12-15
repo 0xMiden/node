@@ -155,9 +155,13 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         // still reflects the persisted block before the next signing request acquires the lock.
         let db = self.db.clone();
         let index = Arc::clone(&self.index);
+        #[cfg(test)]
+        let block_commit_started = Arc::clone(&self.block_commit_started);
         let commit_task = tokio::spawn(
             async move {
                 let _guard_until_indexed = signing_guard;
+                #[cfg(test)]
+                block_commit_started.notify_waiters();
                 let block_num = header_for_index.block_num();
                 if let Err(error) = db
                     .write("upsert_signed_block", move |tx| {
