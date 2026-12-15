@@ -11,6 +11,7 @@ use golden_core::{
     DkgDealing,
     GoldenGroup,
     GoldenScalar,
+    IdentityKeyProof,
     ParticipantIndex,
     ParticipantRegistry,
     SessionId as GoldenSessionId,
@@ -342,36 +343,45 @@ impl DkgSecretKey {
         }
     }
 
-    pub fn public_key(&self) -> DkgPublicKey {
-        DkgPublicKey(StorageGroup::mul_generator(&self.0))
+    pub fn public_key(&self) -> anyhow::Result<DkgPublicKey> {
+        Ok(DkgPublicKey(
+            StorageGroup::mul_generator(&self.0),
+            IdentityKeyProof::prove(&self.0)?,
+        ))
     }
 }
 
 /// The non-identity public key registered for a participant's attempt-specific DKG secret.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DkgPublicKey(StorageElement);
+pub struct DkgPublicKey(StorageElement, IdentityKeyProof<StorageGroup>);
 
 impl DkgPublicKey {
-    pub const BYTES: usize = StorageGroup::ELEMENT_REPR_BYTES;
-
-    pub fn into_element(self) -> StorageElement {
-        self.0
+    pub fn into_entry(
+        self,
+        index: ParticipantIndex,
+    ) -> (ParticipantIndex, StorageElement, IdentityKeyProof<StorageGroup>) {
+        (index, self.0, self.1)
     }
 }
 
 impl WireCodec for DkgPublicKey {
     fn encode(&self) -> Vec<u8> {
-        StorageGroup::encode_element(&self.0).as_ref().to_vec()
+        let mut bytes = StorageGroup::encode_element(&self.0).as_ref().to_vec();
+        bytes.extend(to_wire_bytes(&self.1));
+        bytes
     }
 
     fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
-        let encoded = bytes.try_into().context("DKG public key must contain exactly 33 bytes")?;
+        let (element, proof) = bytes
+            .split_at_checked(StorageGroup::ELEMENT_REPR_BYTES)
+            .context("truncated DKG public key")?;
+        let encoded = element.try_into()?;
         let public_key =
             StorageGroup::decode_element(&encoded).context("failed to decode DKG public key")?;
         ensure!(
             !bool::from(StorageGroup::is_identity(&public_key)),
             "DKG public key must not be the group identity",
         );
-        Ok(Self(public_key))
+        Ok(Self(public_key, from_wire_bytes(proof)?))
     }
 }

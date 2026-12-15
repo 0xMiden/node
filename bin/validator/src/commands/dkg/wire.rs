@@ -23,6 +23,12 @@ impl SendStream {
         Ok(bytes_written)
     }
 
+    pub async fn write_frame(&mut self, bytes: &[u8]) -> anyhow::Result<()> {
+        self.inner.write_all(&u32::try_from(bytes.len())?.to_be_bytes()).await?;
+        self.inner.write_all(bytes).await?;
+        Ok(())
+    }
+
     pub fn finish(&mut self) -> anyhow::Result<()> {
         self.inner.finish().context("failed to finish wire stream")
     }
@@ -56,6 +62,16 @@ impl RecvStream {
     #[cfg(test)]
     pub fn into_inner(self) -> IrohRecvStream {
         self.inner
+    }
+
+    pub async fn read_frame(&mut self, limit: usize) -> anyhow::Result<Vec<u8>> {
+        let mut length = [0; 4];
+        self.inner.read_exact(&mut length).await?;
+        let length = u32::from_be_bytes(length) as usize;
+        ensure!(length <= limit, "ceremony frame exceeds {limit} bytes");
+        let mut bytes = vec![0; length];
+        self.inner.read_exact(&mut bytes).await?;
+        Ok(bytes)
     }
 
     /// Reads and decodes exactly the byte count selected by the current protocol step.

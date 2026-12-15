@@ -1,0 +1,240 @@
+//! Public predecessor state and local share operations for a storage-key transition.
+
+use std::io::Cursor;
+
+use anyhow::ensure;
+use golden_core::{GoldenGroup, Share};
+use golden_ehtdh1::wire::{from_wire_bytes, to_wire_bytes};
+use golden_ehtdh1::{Combiner, PublicKeySet, SetupContext, material_from_vess_outputs};
+use golden_vess::{
+    CorruptionBounds,
+    OldEpochState,
+    ReshareConfig,
+    ReshareDealing,
+    ReshareOutput,
+    SharingKind,
+    VessSetup,
+    create_reshare_dealing,
+};
+use miden_protocol::utils::serde::{ByteReader, Deserializable, Serializable};
+use rand_core_06::OsRng;
+use zeroize::Zeroizing;
+
+use super::{GoldenOperatorKey, ReshareHistory, StorageGroup, StorageKeyEpoch};
+
+/// Accepted public state shared with incoming validators over a trusted channel.
+///
+/// The history binds earlier records to their original setups and prevents reuse of recipient
+/// keys. Decryption always uses the current sharing.
+#[derive(Debug, Eq, PartialEq)]
+pub struct StorageKeyPredecessor {
+    setup: SetupContext,
+    public: PublicKeySet<StorageGroup>,
+    previous: ReshareHistory,
+}
+
+impl GoldenOperatorKey {
+    /// Exports the common public portion of a bundle, excluding all local secret material.
+    pub fn predecessor(&self) -> StorageKeyPredecessor {
+        StorageKeyPredecessor {
+            setup: self.setup_context.clone(),
+            public: self.public_key_set.clone(),
+            previous: self.previous.clone(),
+        }
+    }
+
+    /// Encrypts this validator's contribution for one of the two VESS runs.
+    pub fn reshare_dealing(
+        &self,
+        config: &ReshareConfig<StorageGroup>,
+    ) -> anyhow::Result<ReshareDealing<StorageGroup>> {
+        let participant = self.participant();
+        let value = match config.predecessor().kind() {
+            SharingKind::Key => self.secret_share.decryption,
+            SharingKind::Zero => self.secret_share.context,
+        };
+        let share = Zeroizing::new(Share { participant, value });
+        Ok(create_reshare_dealing(participant, &share, config, &mut OsRng)?)
+    }
+}
+
+impl StorageKeyPredecessor {
+    const HEADER: &[u8] = b"miden-validator-storage-public\x01";
+
+    /// Encodes public material for comparison with the old validators' local bundles.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Self::HEADER.to_vec();
+        to_wire_bytes(&self.setup).write_into(&mut bytes);
+        to_wire_bytes(&self.public).write_into(&mut bytes);
+        self.previous.write_into(&mut bytes);
+        bytes
+    }
+
+    /// Checks the public setup and canonical framing. The caller authenticates its provenance.
+    pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let mut source = Cursor::new(bytes);
+        ensure!(
+            source.read_slice(Self::HEADER.len())? == Self::HEADER,
+            "invalid storage public header"
+        );
+        let setup: SetupContext = from_wire_bytes(&Vec::<u8>::read_from(&mut source)?)?;
+        let public = from_wire_bytes(&Vec::<u8>::read_from(&mut source)?)?;
+        let previous = ReshareHistory::read_from(&mut source)?;
+        ensure!(
+            !previous.setups.contains_key(&StorageKeyEpoch::new(setup.epoch)),
+            "repeated storage epoch"
+        );
+        let state = Self { setup, public, previous };
+        ensure!(bytes == state.to_bytes(), "noncanonical storage public state");
+        Combiner::new(state.public.clone(), state.setup.clone())?;
+        Ok(state)
+    }
+
+    /// Returns the accepted participant indices, threshold and transcript roots.
+    pub fn setup(&self) -> &SetupContext {
+        &self.setup
+    }
+
+    /// Rejects epoch reuse even across several consecutive rotations.
+    pub fn check_epoch(&self, epoch: StorageKeyEpoch) -> anyhow::Result<()> {
+        ensure!(
+            *epoch.as_bytes() != self.setup.epoch && !self.previous.setups.contains_key(&epoch),
+            "storage epoch already used by this key"
+        );
+        Ok(())
+    }
+
+    /// Binds the appropriate public polynomial and its completion root to the new committee.
+    pub fn config(
+        &self,
+        kind: SharingKind,
+        transition: [u8; 32],
+        epoch: StorageKeyEpoch,
+        recipients: VessSetup<StorageGroup>,
+    ) -> anyhow::Result<ReshareConfig<StorageGroup>> {
+        self.check_epoch(epoch)?;
+        for key in recipients.recipients().values() {
+            ensure!(
+                !self.previous.recipient_keys.contains(&StorageGroup::encode_element(key)),
+                "VESS recipient key reused from an earlier rotation"
+            );
+        }
+        let (joint, root) = match kind {
+            SharingKind::Key => {
+                (self.public.joint_public_key, self.setup.decryption_transcript_root)
+            },
+            SharingKind::Zero => (StorageGroup::identity(), self.setup.context_transcript_root),
+        };
+        let shares = self
+            .public
+            .public_shares
+            .iter()
+            .map(|(&index, share)| {
+                let point = match kind {
+                    SharingKind::Key => share.decryption,
+                    SharingKind::Zero => share.context,
+                };
+                (index, point)
+            })
+            .collect();
+        let old = OldEpochState::new(self.public.threshold, joint, shares, root, kind)?;
+        // Largest f satisfying both secrecy (f < t) and availability (t <= n - f).
+        let bound = |n: usize, t: usize| (t - 1).min(n - t);
+        let bounds = CorruptionBounds {
+            old: bound(self.setup.participants.len(), self.setup.threshold),
+            new: bound(recipients.recipients().len(), recipients.threshold()),
+        };
+        Ok(ReshareConfig::new(
+            transition,
+            self.setup.epoch,
+            *epoch.as_bytes(),
+            old,
+            recipients,
+            bounds,
+        )?)
+    }
+
+    /// Validates both completed runs and retains the original sealing metadata for old records.
+    pub fn complete(
+        &self,
+        key_config: &ReshareConfig<StorageGroup>,
+        key: &ReshareOutput<StorageGroup>,
+        zero_config: &ReshareConfig<StorageGroup>,
+        zero: &ReshareOutput<StorageGroup>,
+    ) -> anyhow::Result<GoldenOperatorKey> {
+        let material = material_from_vess_outputs(key_config, key, zero_config, zero)?;
+        ensure!(
+            key_config.old_epoch() == self.setup.epoch
+                && material.public_key_set.joint_public_key == self.public.joint_public_key,
+            "resharing changed the storage key or predecessor"
+        );
+        let epoch = StorageKeyEpoch::new(material.setup_context.epoch);
+        self.check_epoch(epoch)?;
+        let mut operator = GoldenOperatorKey::new(
+            epoch,
+            material.setup_context.clone(),
+            material.public_key_set.clone(),
+            material.secret_share.clone(),
+        )?;
+        operator.previous.clone_from(&self.previous);
+        for config in [key_config, zero_config] {
+            for key in config.recipients().recipients().values() {
+                ensure!(
+                    operator.previous.recipient_keys.insert(StorageGroup::encode_element(key)),
+                    "repeated VESS recipient key"
+                );
+            }
+        }
+        operator
+            .previous
+            .setups
+            .insert(StorageKeyEpoch::new(self.setup.epoch), self.setup.root());
+        Ok(operator)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use golden_core::ParticipantIndex;
+    use golden_ehtdh1::derive_vess_context_transition_id;
+    use golden_vess::{RecipientKey, VessParams, select_accepted_dealers};
+
+    use super::*;
+    use crate::EncodedGoldenOperatorKey;
+    use crate::storage_key::tests::operator_keys;
+
+    #[test]
+    fn reshared_bundle_rejects_reuse_of_either_recipient_key() -> anyhow::Result<()> {
+        let old = operator_keys();
+        let previous = old[0].predecessor();
+        let index = ParticipantIndex::new(1)?;
+        let epoch = StorageKeyEpoch::new([10; 32]);
+        let complete = |kind, run| -> anyhow::Result<_> {
+            let recipient = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+            let setup = VessSetup::new(VessParams::Compact, 1, [(index, recipient.public_key())])?;
+            let config = previous.config(kind, run, epoch, setup)?;
+            let board = [old[0].reshare_dealing(&config)?, old[2].reshare_dealing(&config)?];
+            let accepted = select_accepted_dealers(&config, &board)?;
+            let output = recipient.complete_reshare(&accepted, index)?;
+            Ok((config, output))
+        };
+        let (key_config, key) = complete(SharingKind::Key, [3; 32])?;
+        let (zero_config, zero) =
+            complete(SharingKind::Zero, derive_vess_context_transition_id(&key_config))?;
+        let next = previous.complete(&key_config, &key, &zero_config, &zero)?;
+        let bytes = next.encode().to_bytes();
+        let loaded = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
+        assert_eq!(loaded.sealing_key(), old[0].sealing_key());
+        let state = StorageKeyPredecessor::from_bytes(&loaded.predecessor().to_bytes())?;
+        for config in [key_config, zero_config] {
+            let result = state.config(
+                SharingKind::Key,
+                [4; 32],
+                StorageKeyEpoch::new([11; 32]),
+                config.recipients().clone(),
+            );
+            assert!(result.unwrap_err().to_string().contains("reused"));
+        }
+        Ok(())
+    }
+}

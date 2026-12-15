@@ -23,7 +23,7 @@ use self::ceremony_config::CeremonyConfig;
 use self::dkg::{DkgRegistryRoot, DkgSecretKey, StorageGroup};
 use self::peer::{AuthenticatedPeer, ConnectedPeer};
 use self::session::{CeremonyNonce, SessionId};
-use super::ParticipateOptions;
+use super::CeremonyOptions;
 
 mod ceremony_config;
 mod challenge;
@@ -31,6 +31,7 @@ pub mod completion;
 mod dkg;
 mod peer;
 mod persistence;
+pub(super) mod reshare;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -93,7 +94,7 @@ pub(super) struct Ceremony {
 }
 
 impl Ceremony {
-    const ALPN: &'static [u8] = b"/miden/validator-dkg-p2p/1";
+    const ALPN: &'static [u8] = b"/miden/validator-dkg-p2p/2";
     const MAX_PENDING_CONNECTIONS: usize = 16;
 
     /// Binds the persistent endpoint identity, opting into public infrastructure only when requested.
@@ -293,7 +294,7 @@ impl Ceremony {
         mut session: Session,
     ) -> anyhow::Result<UnconfirmedDkgParticipants> {
         let secret_key = DkgSecretKey::random(&mut OsRng);
-        let local_dkg_public_key = secret_key.public_key();
+        let local_dkg_public_key = secret_key.public_key()?;
         let mut dkg_public_keys =
             try_join_all(session.authenticated_peers.iter_mut().map(|peer| {
                 let local_dkg_public_key = &local_dkg_public_key;
@@ -321,7 +322,7 @@ impl Ceremony {
             if validator_key == local_validator_key {
                 local_index = Some(index);
             }
-            registry_entries.push((index, dkg_public_key.into_element()));
+            registry_entries.push(dkg_public_key.into_entry(index));
         }
         let local_index =
             local_index.context("local validator is missing from DKG participants")?;
@@ -393,7 +394,7 @@ impl DkgParticipants {
     }
 }
 
-impl ParticipateOptions {
+impl CeremonyOptions {
     /// Loads trusted peer keys and local key material and checks participation inputs before any
     /// peer connections are opened.
     pub(super) async fn validate(self) -> anyhow::Result<Ceremony> {

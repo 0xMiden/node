@@ -474,8 +474,7 @@ async fn get_transaction_returns_the_full_record() {
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
 
-/// A share from this validator's key opens only records sealed under the same key epoch, so the
-/// share endpoint refuses a context that names another epoch.
+/// The share endpoint rejects epochs outside the storage key's history.
 #[tokio::test]
 async fn share_refused_for_another_key_epoch() {
     let mut keys = operator_keys();

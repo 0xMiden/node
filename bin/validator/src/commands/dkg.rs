@@ -1,7 +1,7 @@
 //! Runs live storage-key ceremonies over a direct mesh of authenticated validators.
 //!
 //! Validators compare transcript commitments and abort on conflicting views of the ceremony.
-//! Completion requires every configured validator to persist its bundle and confirm with peers.
+//! Completion requires every recipient to persist its bundle and every peer to confirm.
 //! Any participant can prevent completion by withholding messages. The ceremony cannot exclude a
 //! faulty participant and continue with a smaller set.
 
@@ -20,6 +20,7 @@ use miden_node_utils::shutdown::CancellationToken;
 use zeroize::Zeroizing;
 
 use self::ceremony::completion::Completion;
+use self::ceremony::reshare::{Rotation, RotationOptions};
 use super::{ValidatorSigningKey, ValidatorStorageKey};
 
 mod ceremony;
@@ -48,6 +49,25 @@ enum DkgCommand {
     /// Runs a live peer-to-peer DKG ceremony and writes this validator's storage-key bundle.
     Participate(Box<ParticipateOptions>),
 
+    /// Exports the public state for a rotation. Distribute this file through a trusted channel.
+    ExportPublic {
+        /// This validator's accepted private bundle.
+        #[arg(long, value_name = "FILE")]
+        bundle_file: PathBuf,
+
+        /// New file to receive the common public state.
+        #[arg(long, value_name = "FILE")]
+        output_file: PathBuf,
+    },
+
+    /// Reshares the storage key from an old threshold to all incoming validators.
+    Reshare {
+        #[command(flatten)]
+        ceremony: Box<CeremonyOptions>,
+        #[command(flatten)]
+        rotation: Box<RotationOptions>,
+    },
+
     /// Checks a local-development fixture against its expected participant index.
     ///
     /// This check does not authenticate the fixture against genesis or a ceremony transcript.
@@ -70,6 +90,13 @@ struct ParticipateOptions {
     #[arg(long, value_name = "FILE")]
     output_file: PathBuf,
 
+    #[command(flatten)]
+    ceremony: CeremonyOptions,
+}
+
+/// Mesh participants and target storage-key settings shared by both ceremonies.
+#[derive(clap::Args)]
+struct CeremonyOptions {
     /// File containing this validator's persistent peer-to-peer endpoint secret.
     ///
     /// Reusing this secret keeps the advertised endpoint ID stable across ceremonies.
@@ -136,6 +163,18 @@ impl DkgOptions {
                 Ok(())
             },
             DkgCommand::Participate(options) => Box::pin(options.handle(shutdown)).await,
+            DkgCommand::ExportPublic { bundle_file, output_file } => {
+                let operator = ValidatorStorageKey { file: bundle_file }.load()?;
+                let mut file =
+                    fs_err::OpenOptions::new().write(true).create_new(true).open(output_file)?;
+                file.write_all(&operator.predecessor().to_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            },
+            DkgCommand::Reshare { ceremony, rotation } => {
+                Box::pin(ceremony.run(shutdown, rotation.output_file.clone(), Some(*rotation)))
+                    .await
+            },
             DkgCommand::ValidateFixture { bundle_file, expected_participant } => {
                 let expected_participant = ParticipantIndex::new(expected_participant)?;
                 let operator_key = ValidatorStorageKey { file: bundle_file }.load()?;
@@ -156,6 +195,12 @@ impl DkgOptions {
 }
 
 impl ParticipateOptions {
+    async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        self.ceremony.run(shutdown, Some(self.output_file), None).await
+    }
+}
+
+impl CeremonyOptions {
     /// Parses a peer identity and its optional direct UDP address.
     fn parse_peer_endpoint(value: &str) -> anyhow::Result<EndpointAddr> {
         let (id, socket) = match value.split_once('@') {
@@ -179,30 +224,37 @@ impl ParticipateOptions {
     ///
     /// Attempt state is not saved for resumption. A single validator follows the same steps with
     /// no peer exchanges, so it still generates and persists a one-of-one storage key.
-    async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+    async fn run(
+        self,
+        shutdown: CancellationToken,
+        output_file: Option<PathBuf>,
+        rotation: Option<RotationOptions>,
+    ) -> anyhow::Result<()> {
         let timeout = self.timeout;
-        let output_file = self.output_file.clone();
-        let parent = output_file
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure!(
-            fs_err::metadata(parent)?.is_dir(),
-            "storage key output parent is not a directory: {}",
-            parent.display(),
-        );
-        ensure!(
-            !output_file.fs_err_try_exists()?,
-            "storage key bundle already exists: {}",
-            output_file.display(),
-        );
-        let (ceremony, endpoint) = tokio::select! {
+        if let Some(output_file) = &output_file {
+            let parent = output_file
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            ensure!(
+                fs_err::metadata(parent)?.is_dir(),
+                "storage key output parent is not a directory: {}",
+                parent.display(),
+            );
+            ensure!(
+                !output_file.fs_err_try_exists()?,
+                "storage key bundle already exists: {}",
+                output_file.display(),
+            );
+        }
+        let (ceremony, rotation, endpoint) = tokio::select! {
             biased;
             () = shutdown.cancelled() => anyhow::bail!("DKG ceremony cancelled"),
             result = async {
                 let ceremony = self.validate().await?;
+                let rotation = rotation.map(|opts| Rotation::new(&ceremony, opts)).transpose()?;
                 let endpoint = ceremony.bind_endpoint().await?;
-                Ok::<_, anyhow::Error>((ceremony, endpoint))
+                Ok::<_, anyhow::Error>((ceremony, rotation, endpoint))
             } => result?,
         };
         let attempt = tokio::time::timeout(timeout.into(), async {
@@ -214,6 +266,10 @@ impl ParticipateOptions {
                 "DKG peer session established",
                 dkg.session_id = session.id().to_string() #[nonstandard]
             );
+            if let Some(rotation) = rotation {
+                return rotation.run(&ceremony, session).await;
+            }
+            let output_file = output_file.context("missing storage key output path")?;
             let participants = ceremony.exchange_dkg_public_keys(session).await?;
             let mut participants = ceremony.confirm_dkg_registry(participants).await?;
             info!(

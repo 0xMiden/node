@@ -112,12 +112,12 @@ async fn registry_confirmation_rejects_different_registry_roots() -> TestResult 
 
     let mut entries = participants_b
         .registry
-        .entries()
-        .map(|(index, public_key)| (index, *public_key))
+        .entries_with_proofs()
+        .map(|(index, public_key, proof)| (index, *public_key, proof.clone()))
         .collect::<Vec<_>>();
-    let first_public_key = entries[0].1;
-    entries[0].1 = entries[1].1;
-    entries[1].1 = first_public_key;
+    let first_index = entries[0].0;
+    entries[0].0 = entries[1].0;
+    entries[1].0 = first_index;
     participants_b.registry = ParticipantRegistry::new(entries)?;
 
     let (result_a, result_b) = tokio::join!(

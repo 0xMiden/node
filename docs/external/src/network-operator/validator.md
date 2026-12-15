@@ -45,6 +45,9 @@ For storage compatibility and migration procedures, see
 You can change how many validator signatures are required per block. Operators can register the change at different
 times. The transition block needs enough signatures to satisfy the quorum in its parent header.
 
+Changing the signature count leaves the storage key alone. If validators are joining or leaving,
+[reshare the storage key](#reshare-the-storage-key) while the old threshold is still available.
+
 Set `VALIDATOR_ADMIN_URL` to your running validator's [private admin URL](#administration-api), or pass `--admin-url` to
 the command. Save its quorum settings to `change.json`.
 
@@ -107,8 +110,9 @@ participant and continue with a smaller set.
 The threshold determines how many validators must cooperate to decrypt stored data, not how many must join the ceremony.
 A threshold of `t` lets any `t` validators decrypt a stored record; fewer validators cannot.
 
-This procedure supports initial storage-key setup only. Storage-key rotation and validator-set changes are not yet
-supported. Keep each validator's bundle for as long as stored records may need to be decrypted.
+Use this procedure once to generate a new storage key. To keep access to existing records when membership changes,
+[reshare the storage key](#reshare-the-storage-key) instead. Run the same validator release on all participants. Older
+ceremony clients cannot exchange the proofs required by Golden 0.5.
 
 Before starting, all operators must agree on the participating validators, threshold, and storage-key epoch. Exchange
 validator public keys through a trusted channel. The ceremony uses these keys to authenticate peers and does not require
@@ -153,6 +157,56 @@ use. Each bundle belongs to one validator and must remain private.
 
 A failed or timed-out ceremony cannot resume. Do not use any bundles from that attempt. Restart the ceremony with all
 participants and new output paths, reusing the endpoint secrets.
+
+## Reshare the storage key
+
+Run `privacy dkg reshare` before retiring validators. It gives the incoming set fresh shares of the same joint key. The
+new threshold applies to recovery of both earlier and future records. Resharing does not copy records between databases.
+Arrange to retain or export any records held only by departing validators.
+
+Coordinate the storage ceremony separately from the signing quorum change. Verify both lists of signing public keys
+through a trusted channel against the accepted storage ceremony and the intended validator change. The command
+authenticates the configured peers but does not read the chain or activate a quorum. Choose a fresh 32-byte epoch and
+agree on the new decryption threshold.
+
+One current operator exports the public state from the accepted bundle and distributes `previous.public` over the
+trusted channel. Never send a private bundle to another operator.
+
+```bash
+miden-validator privacy dkg export-public --bundle-file storage-key.bundle --output-file previous.public
+```
+
+Include every old validator in `--old-validator`, even those who will be offline. At least the old threshold must
+participate. Every member of `--new-validator` must participate, including continuing validators. Give each operator the
+same rosters and a `--peer` entry for each other online participant. New operators first
+[generate an endpoint identity](#storage-key-setup).
+
+Suppose A, B and C hold a two-of-three key. B is offline and the incoming set is C, D and E. With the public keys in `A`
+through `E` and direct endpoint addresses in `A_ENDPOINT` and its counterparts, C runs the following command.
+
+```bash
+miden-validator privacy dkg reshare \
+  --previous-public previous.public \
+  --old-validator "$A" --old-validator "$B" --old-validator "$C" \
+  --new-validator "$C" --new-validator "$D" --new-validator "$E" \
+  --threshold 2 --epoch "$NEW_EPOCH_HEX" \
+  --endpoint-secret endpoint.secret --bind-address "$LOCAL_UDP_ADDRESS" \
+  --peer "$A" "$A_ENDPOINT" --peer "$D" "$D_ENDPOINT" --peer "$E" "$E_ENDPOINT" \
+  --signing-key.kms-id "$VALIDATOR_KMS_KEY_ID" \
+  --old-bundle storage-key.bundle --output-file next.bundle
+```
+
+A, D and E use their own local settings and replace their own peer entry with C's. A contributes its old bundle locally
+and omits `--output-file`. D and E omit `--old-bundle`. Each old participant checks the public state and its assigned
+share against its local bundle.
+
+Wait for every operator to report success. If anyone fails or times out, keep the old bundles and discard all new
+outputs. Retry with fresh paths. A file alone does not prove completion.
+
+At the agreed handover, start each incoming validator with its own `--storage-key.file next.bundle`. Check recovery of
+an earlier record with shares from the new set. Once the transition is final and recovery is verified, securely retire
+all old shares, including backups and offline copies. The command never deletes them. Anyone who retains an old
+threshold of shares can still recover the joint secret.
 
 ## Start
 
@@ -305,8 +359,8 @@ Read the stored record from one validator. Send its `encrypted_record_key` as `c
 every request because each share is bound to its ciphertext. Validators that missed the transaction can contribute
 shares.
 
-The endpoint returns `400` for a malformed context, a key epoch different from the validator's `--storage-key.epoch`, or
-a ciphertext that does not match the supplied context.
+After resharing, keep the record's original context and collect all shares from the new setup. The endpoint returns
+`400` for a malformed context, an epoch outside the bundle's history, or a ciphertext that does not match the context.
 
 ### Decrypt a Stored Record
 
@@ -314,8 +368,10 @@ Decryption recovers the authenticated bytes stored for a validated transaction. 
 configured threshold number of distinct validators, all for the same record's `encrypted_record_key` and
 `decryption_context`. Do not combine shares requested for different validators' copies of the transaction.
 
-Send the collected shares to the validator from which you retrieved the record. Its active storage-key bundle must match
-the record's epoch and setup. Create `decrypt-request.json` with the hexadecimal shares:
+Send the collected shares to the validator from which you retrieved the record. Its active bundle must match the share
+issuers' setup and recognize the record's original epoch and setup. If the owner has left, use
+[offline recovery](#recover-a-record-offline) with an exported record. Create `decrypt-request.json` with the
+hexadecimal shares:
 
 ```json
 { "decryption_shares": ["<first-share-hex>", "<second-share-hex>"] }

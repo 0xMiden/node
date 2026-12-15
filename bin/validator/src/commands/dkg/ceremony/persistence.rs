@@ -31,6 +31,13 @@ impl Ceremony {
             output.secret_share,
         )
         .context("generated invalid storage key material")?;
+        Self::persist_key(output_file, &operator_key)
+    }
+
+    pub(super) fn persist_key(
+        output_file: &Path,
+        operator_key: &GoldenOperatorKey,
+    ) -> anyhow::Result<()> {
         let bytes = operator_key.encode().to_bytes();
 
         // Write and sync a temporary bundle in the destination directory.
