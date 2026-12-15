@@ -220,6 +220,25 @@ async fn validate_block_rejects_account_id_mismatch() {
     );
 }
 
+fn mock_child_header(parent: &BlockHeader, block_num: u32) -> BlockHeader {
+    let mock = BlockHeader::mock(block_num, None, None, &[]);
+    BlockHeader::new(
+        parent.commitment(),
+        BlockNumber::from(block_num),
+        mock.chain_commitment(),
+        mock.account_root(),
+        mock.nullifier_root(),
+        parent.code_tree_root(),
+        mock.note_root(),
+        Word::empty(),
+        parent.validator_config().clone(),
+        parent.fee_parameters().clone(),
+        parent.protocol_config_commitment(),
+        None,
+        parent.timestamp() + 1,
+    )
+}
+
 #[tokio::test]
 async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
     let tv = TestValidator::new().await;
@@ -228,22 +247,7 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
     let output_note = RawOutputNote::Full(note.clone()).into_output_note().unwrap();
 
     // Persist a block at height 1 containing `note` in its output notes.
-    let block_1_header = BlockHeader::mock(1, None, None, &[]);
-    let mut header_1 = BlockHeader::new(
-        genesis_header.commitment(),
-        BlockNumber::from(1),
-        block_1_header.chain_commitment(),
-        block_1_header.account_root(),
-        block_1_header.nullifier_root(),
-        genesis_header.code_tree_root(),
-        block_1_header.note_root(),
-        Word::empty(),
-        genesis_header.validator_config().clone(),
-        genesis_header.fee_parameters().clone(),
-        genesis_header.protocol_config_commitment(),
-        None,
-        genesis_header.timestamp() + 1,
-    );
+    let header_1 = mock_child_header(&genesis_header, 1);
     let body_1 = BlockBody::new_unchecked(
         vec![],
         vec![vec![(0_usize, output_note)]],
@@ -261,22 +265,8 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
     tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
 
     // Propose block 2 extending block 1.
-    header_1 = tv.server.index.chain_state().pending.unwrap();
-    let header_2 = BlockHeader::new(
-        header_1.commitment(),
-        BlockNumber::from(2),
-        header_1.chain_commitment(),
-        header_1.account_root(),
-        header_1.nullifier_root(),
-        header_1.code_tree_root(),
-        header_1.note_root(),
-        Word::empty(),
-        header_1.validator_config().clone(),
-        header_1.fee_parameters().clone(),
-        header_1.protocol_config_commitment(),
-        None,
-        header_1.timestamp() + 1,
-    );
+    let header_1 = tv.server.index.chain_state().pending.unwrap();
+    let header_2 = mock_child_header(&header_1, 2);
     let empty_body =
         BlockBody::new_unchecked(vec![], vec![], vec![], vec![], PublicTransactionLogs::default());
     let chain = tv.server.index.chain_state();
@@ -295,7 +285,8 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         .await
         .expect("promoted note created at or before batch_ref_block_num should succeed");
 
-    // Promoted note created in block 1 but claimed against batch ref block 0 is rejected.
+    // Promoted note created in block 1 but claimed against batch ref block 0 is rejected with
+    // distinct creation-height diagnostics.
     let err = tv
         .server
         .validate_block(
@@ -309,7 +300,17 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, ValidatorError::UnknownPromotedInputNote { .. }));
+    assert!(
+        matches!(
+            err,
+            ValidatorError::PromotedInputNoteCreatedAfterReferenceBlock {
+                created_at,
+                batch_ref_block_num,
+                ..
+            } if created_at == BlockNumber::from(1) && batch_ref_block_num == BlockNumber::GENESIS
+        ),
+        "expected PromotedInputNoteCreatedAfterReferenceBlock, got {err:?}",
+    );
 
     // Promoted note that does not exist on chain is rejected.
     let unknown_note = Note::mock_noop(Word::from([99_u32, 0, 0, 0]));
@@ -477,4 +478,51 @@ async fn apply_stream_updates_validator_index_between_recovered_blocks() {
     let final_state = tv.server.index.chain_state();
     assert_eq!(final_state.tip, header_1);
     assert_eq!(final_state.pending, Some(header_2));
+}
+
+#[tokio::test]
+async fn duplicate_transaction_metadata_reconciles_on_upsert() {
+    let mut tv = TestValidator::new().await;
+    let genesis = tv.chain_tip.clone();
+    tv.apply_empty_block().await; // height 1
+
+    let account_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
+    let tx = tx_header_for(account_id, 88);
+    let expired_meta = ValidatedTransactionMetadata {
+        account_id,
+        ref_block_num: genesis.block_num(),
+        ref_block_commitment: genesis.commitment(),
+        expiration_block_num: BlockNumber::from(1),
+    };
+    let record = private_record_for(&tv, tx.id());
+    let inserted = tv
+        .server
+        .db
+        .insert_validated_transaction(record.clone(), expired_meta)
+        .await
+        .unwrap();
+    assert_eq!(inserted, 1);
+    tv.server.index.insert_tx_metadata(tx.id(), expired_meta);
+
+    // Re-inserting the same TransactionId with a later expiration updates metadata without
+    // double-counting the row.
+    let extended_meta = ValidatedTransactionMetadata {
+        expiration_block_num: BlockNumber::from(5),
+        ..expired_meta
+    };
+    let inserted_again = tv
+        .server
+        .db
+        .insert_validated_transaction(record, extended_meta)
+        .await
+        .unwrap();
+    assert_eq!(inserted_again, 0);
+    tv.server.index.insert_tx_metadata(tx.id(), extended_meta);
+
+    let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
+    let chain = tv.server.index.chain_state();
+    tv.server
+        .validate_block(&proposed_header, &body_with_tx(tx), &[], &chain)
+        .await
+        .expect("reconciled expiration metadata should allow inclusion in block 2");
 }

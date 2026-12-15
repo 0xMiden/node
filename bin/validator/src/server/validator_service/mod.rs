@@ -66,6 +66,14 @@ pub enum ValidatorError {
     },
     #[error("batch promoted unauthenticated input note {note_id} that does not exist on chain")]
     UnknownPromotedInputNote { note_id: NoteId },
+    #[error(
+        "batch promoted unauthenticated input note {note_id} created at block {created_at}, after batch reference block {batch_ref_block_num}"
+    )]
+    PromotedInputNoteCreatedAfterReferenceBlock {
+        note_id: NoteId,
+        created_at: BlockNumber,
+        batch_ref_block_num: BlockNumber,
+    },
     #[error("failed to sign block: {0}")]
     BlockSigningFailed(String),
     #[error("validator database read failed")]

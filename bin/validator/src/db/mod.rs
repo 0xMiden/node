@@ -104,6 +104,7 @@ impl ValidatorDbReader {
     }
 
     /// Returns whether a transaction with the given id has already been validated.
+    #[cfg(test)]
     pub(crate) async fn transaction_exists(
         &self,
         tx_id: TransactionId,

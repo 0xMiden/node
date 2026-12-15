@@ -56,18 +56,20 @@ fn validate_single_batch(
     let batch_id = batch.id();
     let mut expected_inputs = BTreeMap::<Nullifier, InputNoteCommitment>::new();
     let mut expected_outputs = BTreeMap::<NoteId, NoteHeader>::new();
+    let mut seen_outputs = BTreeSet::<NoteId>::new();
     let mut seen_nullifiers = BTreeSet::<Nullifier>::new();
 
     for tx in batch.transactions().as_slice() {
         let mut created_in_this_tx = BTreeSet::<NoteId>::new();
         for note_header in tx.output_notes() {
             let note_id = note_header.id();
-            if expected_outputs.insert(note_id, *note_header).is_some() {
+            if !seen_outputs.insert(note_id) {
                 return Err(BatchNoteAggregationError::DuplicateTransactionOutputNote {
                     batch_id,
                     note_id,
                 });
             }
+            expected_outputs.insert(note_id, *note_header);
             created_in_this_tx.insert(note_id);
         }
 
@@ -342,5 +344,30 @@ mod tests {
 
         let err = validate_batch_note_aggregation(&[batch]).unwrap_err();
         assert!(matches!(err, BatchNoteAggregationError::InputNotesMismatch { .. }));
+    }
+
+    #[test]
+    fn rejects_create_consume_recreate_of_same_note_id() {
+        let note = test_note(10);
+        let tx1 = tx_header(1, 2, vec![], vec![*note.header()]);
+        let tx2 = tx_header(
+            2,
+            3,
+            vec![InputNoteCommitment::from_parts_unchecked(
+                note.nullifier(),
+                Some(*note.header()),
+            )],
+            vec![],
+        );
+        let tx3 = tx_header(3, 4, vec![], vec![*note.header()]);
+        let batch = build_batch(
+            vec![tx1, tx2, tx3],
+            vec![],
+            vec![RawOutputNote::Full(note).into_output_note().unwrap()],
+            5,
+        );
+
+        let err = validate_batch_note_aggregation(&[batch]).unwrap_err();
+        assert!(matches!(err, BatchNoteAggregationError::DuplicateTransactionOutputNote { .. }));
     }
 }

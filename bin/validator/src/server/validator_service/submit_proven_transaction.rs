@@ -46,23 +46,32 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             ));
         }
 
-        // Short-circuit transactions that have already been validated.
-        let already_validated = self
-            .db
-            .transaction_exists(tx_id)
-            .await
-            .or_internal("Failed to query transaction")?;
-        if already_validated {
-            return Ok(());
-        }
-
-        self.authenticate_transaction_chain_state(&tx).await?;
         let tx_metadata = ValidatedTransactionMetadata {
             account_id: tx.account_id(),
             ref_block_num: tx.ref_block_num(),
             ref_block_commitment: tx.ref_block_commitment(),
             expiration_block_num: tx.expiration_block_num(),
         };
+
+        // Short-circuit retries whose validation metadata matches what is already stored.
+        // Re-submissions with a new reference block or expiration (same TransactionId) fall
+        // through to revalidation so stored metadata stays current.
+        if self.index.get_tx_metadata(&tx_id) == Some(tx_metadata) {
+            return Ok(());
+        }
+        let existing = self
+            .db
+            .load_validated_transactions(vec![tx_id])
+            .await
+            .or_internal("Failed to query transaction")?;
+        if let Some(Some(stored)) = existing.get(&tx_id)
+            && *stored == tx_metadata
+        {
+            self.index.insert_tx_metadata(tx_id, *stored);
+            return Ok(());
+        }
+
+        self.authenticate_transaction_chain_state(&tx).await?;
         let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
 
         // Bound concurrent validations; see `tx_validation_semaphore`. Acquired after the
@@ -108,9 +117,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .await
             .or_internal("Failed to insert transaction")?;
 
-        if count > 0 {
-            self.index.insert_tx_metadata(tx_id, tx_metadata);
-        }
+        self.index.insert_tx_metadata(tx_id, tx_metadata);
         self.validated_transactions_count.fetch_add(count as u64, Ordering::Relaxed);
         Ok(())
     }

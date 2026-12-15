@@ -261,7 +261,11 @@ impl ValidatorService {
                 return Err(ValidatorError::UnknownPromotedInputNote { note_id: promoted.note_id });
             };
             if created_at > promoted.batch_ref_block_num || created_at > max_block_num {
-                return Err(ValidatorError::UnknownPromotedInputNote { note_id: promoted.note_id });
+                return Err(ValidatorError::PromotedInputNoteCreatedAfterReferenceBlock {
+                    note_id: promoted.note_id,
+                    created_at,
+                    batch_ref_block_num: promoted.batch_ref_block_num,
+                });
             }
         }
         Ok(())
@@ -277,6 +281,7 @@ impl ValidatorError {
             | Self::InvalidTransactionReferenceBlock { .. }
             | Self::TransactionAccountIdMismatch { .. }
             | Self::UnknownPromotedInputNote { .. }
+            | Self::PromotedInputNoteCreatedAfterReferenceBlock { .. }
             | Self::BlockTimestampTooFarInFuture { .. }
             | Self::BlockNumberMismatch { .. }
             | Self::UnregisteredValidatorQuorum

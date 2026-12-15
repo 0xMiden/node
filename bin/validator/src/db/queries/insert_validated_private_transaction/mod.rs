@@ -30,24 +30,28 @@ pub fn insert_validated_private_transaction(
     let encrypted_record_key = record.encrypted_record_key().to_vec();
 
     match metadata {
-        Some(meta) => tx.execute(
-            SQL_WITH_METADATA,
-            &[
-                &transaction_id,
-                &validator_id,
-                &chain_id,
-                &key_epoch,
-                &setup_context_id,
-                &format_version,
-                &nonce,
-                &encrypted_record,
-                &encrypted_record_key,
-                &meta.account_id,
-                &meta.ref_block_num,
-                &meta.ref_block_commitment,
-                &meta.expiration_block_num,
-            ],
-        ),
+        Some(meta) => {
+            let existed = crate::db::queries::transaction_exists(tx, transaction_id)?;
+            tx.execute(
+                SQL_WITH_METADATA,
+                &[
+                    &transaction_id,
+                    &validator_id,
+                    &chain_id,
+                    &key_epoch,
+                    &setup_context_id,
+                    &format_version,
+                    &nonce,
+                    &encrypted_record,
+                    &encrypted_record_key,
+                    &meta.account_id,
+                    &meta.ref_block_num,
+                    &meta.ref_block_commitment,
+                    &meta.expiration_block_num,
+                ],
+            )?;
+            Ok(usize::from(!existed))
+        },
         None => tx.execute(
             SQL_WITHOUT_METADATA,
             &[
