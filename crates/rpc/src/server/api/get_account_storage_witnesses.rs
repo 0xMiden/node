@@ -51,6 +51,11 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
                             .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+                if keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+                    return Err(ErrorCode::DeserializationFailed.invalid_argument(format!(
+                        "keys for storage map slot {slot_name} must be distinct"
+                    )));
+                }
                 Ok((slot_name, keys))
             })
             .collect::<Result<Vec<_>, Status>>()?;

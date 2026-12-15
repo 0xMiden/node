@@ -704,6 +704,7 @@ message GetAccountVaultWitnessesResponse {
 message GetAccountStorageWitnessesRequest {
     message MapQuery {
         string slot_name = 1;
+        // Distinct keys within this slot. Duplicate keys fail the request with INVALID_ARGUMENT.
         repeated primitives.Word keys = 2;
     }
     account.AccountId account_id = 1;

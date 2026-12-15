@@ -513,6 +513,10 @@ async fn v2_entry_witness_rejections() {
             .code(),
         tonic::Code::OutOfRange
     );
+    assert_eq!(
+        maps(vec![query(&map, vec![key(0), key(0)])]).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
     for (queries, detail) in [
         (vec![query(&map, vec![]), query(&map, vec![])], 1),
         (vec![query(&StorageSlotName::mock(31), vec![key(0)])], 8),
