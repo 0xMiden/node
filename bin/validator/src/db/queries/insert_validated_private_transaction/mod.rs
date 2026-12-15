@@ -12,12 +12,14 @@ const SQL_WITH_METADATA: &str = include_str!("insert_validated_transaction_with_
 
 /// Inserts a validated transaction and its encrypted private record.
 ///
-/// Returns the number of inserted rows, which is zero if the transaction was already recorded.
+/// Returns `(inserted_count, stored_metadata)` where `inserted_count` is `1` when a new row was
+/// created and `0` when an existing row was kept or updated, and `stored_metadata` is the
+/// authoritative metadata persisted after the upsert.
 pub fn insert_validated_private_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
     metadata: Option<ValidatedTransactionMetadata>,
-) -> Result<usize, DatabaseError> {
+) -> Result<(usize, Option<ValidatedTransactionMetadata>), DatabaseError> {
     let context = record.context();
     let transaction_id = context.transaction_id();
     let validator_id = record.record_id().validator_id().to_vec();
@@ -50,21 +52,31 @@ pub fn insert_validated_private_transaction(
                     &meta.expiration_block_num,
                 ],
             )?;
-            Ok(usize::from(!existed))
+            let authoritative = crate::db::queries::load_validated_transactions(
+                tx,
+                std::slice::from_ref(&transaction_id),
+            )?
+            .remove(&transaction_id)
+            .flatten()
+            .unwrap_or(meta);
+            Ok((usize::from(!existed), Some(authoritative)))
         },
-        None => tx.execute(
-            SQL_WITHOUT_METADATA,
-            &[
-                &transaction_id,
-                &validator_id,
-                &chain_id,
-                &key_epoch,
-                &setup_context_id,
-                &format_version,
-                &nonce,
-                &encrypted_record,
-                &encrypted_record_key,
-            ],
-        ),
+        None => {
+            let inserted = tx.execute(
+                SQL_WITHOUT_METADATA,
+                &[
+                    &transaction_id,
+                    &validator_id,
+                    &chain_id,
+                    &key_epoch,
+                    &setup_context_id,
+                    &format_version,
+                    &nonce,
+                    &encrypted_record,
+                    &encrypted_record_key,
+                ],
+            )?;
+            Ok((inserted, None))
+        },
     }
 }

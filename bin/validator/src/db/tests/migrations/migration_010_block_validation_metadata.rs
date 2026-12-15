@@ -110,6 +110,37 @@ async fn migration_rolls_back_on_corrupt_block_data() {
 
     let err = migrate(&db_path).expect_err("corrupt block_data must fail migration 010");
     assert!(matches!(err, DatabaseError::Migration(_)), "unexpected error: {err:?}");
-    // Because migration 010 rolled back, the database is still at version 9 and fails `load`.
-    assert!(load(db_path).await.is_err());
+    assert!(
+        format!("{err:?}").contains("failed to decode block 0"),
+        "migration error should identify corrupt block 0, got: {err:?}",
+    );
+
+    // Reopening at version 9 must verify the exact v009 schema hash, proving rollback left no
+    // new columns or tables behind.
+    crate::db::migrations::migrator()
+        .unwrap()
+        .open_database(&db_path)
+        .unwrap()
+        .migrate_to(9)
+        .expect("database must remain cleanly at schema version 9 after rollback");
+
+    // Repairing the corrupt block allows migration 010 to succeed on retry.
+    let repaired = open_with_pool_size(&db_path, NonZeroUsize::new(2).unwrap()).unwrap();
+    let genesis_clone = genesis.clone();
+    repaired
+        .writer
+        .write("repair corrupt block", move |tx| {
+            tx.execute(
+                "UPDATE blocks SET block_data = ?1 WHERE block_num = ?2",
+                &[&genesis_clone, &genesis_clone.header().block_num()],
+            )?;
+            Ok::<_, DatabaseError>(())
+        })
+        .await
+        .unwrap();
+    drop(repaired);
+
+    migrate(&db_path).expect("migration 010 should succeed once corrupt block is repaired");
+    let db = load(db_path).await.unwrap();
+    assert_eq!(db.load_chain_tip().await.unwrap(), Some(genesis.header().clone()));
 }

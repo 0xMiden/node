@@ -304,10 +304,12 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         matches!(
             err,
             ValidatorError::PromotedInputNoteCreatedAfterReferenceBlock {
+                note_id,
                 created_at,
                 batch_ref_block_num,
-                ..
-            } if created_at == BlockNumber::from(1) && batch_ref_block_num == BlockNumber::GENESIS
+            } if note_id == note.id()
+                && created_at == BlockNumber::from(1)
+                && batch_ref_block_num == BlockNumber::GENESIS
         ),
         "expected PromotedInputNoteCreatedAfterReferenceBlock, got {err:?}",
     );
@@ -337,10 +339,13 @@ async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
     // Replace the default 10,000-block index with a 2-block window so genesis is evicted once we
     // reach height 3 (confirmed tip 2, window [1, 2], pending 3).
     tv.server.index = std::sync::Arc::new(
-        super::super::index::ValidatorIndex::load_with_window(&tv.server.db, 2)
-            .await
-            .unwrap()
-            .unwrap(),
+        super::super::index::ValidatorIndex::load_with_window(
+            &tv.server.db,
+            std::num::NonZeroU32::new(2).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
     );
     tv.apply_empty_block().await; // height 1
     tv.apply_empty_block().await; // height 2
@@ -371,15 +376,16 @@ async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
         .expect("evicted valid reference block should succeed via SQLite cold fallback");
 
     let bad_tx = tx_header_for(account_id, 71);
+    let bad_tx_id = bad_tx.id();
     let bad_meta = ValidatedTransactionMetadata {
         account_id,
         ref_block_num: genesis.block_num(),
         ref_block_commitment: Word::from([123_u32, 0, 0, 0]),
         expiration_block_num: BlockNumber::from(10),
     };
-    let bad_record = private_record_for(&tv, bad_tx.id());
+    let bad_record = private_record_for(&tv, bad_tx_id);
     tv.server.db.insert_validated_transaction(bad_record, bad_meta).await.unwrap();
-    tv.server.index.insert_tx_metadata(bad_tx.id(), bad_meta);
+    tv.server.index.insert_tx_metadata(bad_tx_id, bad_meta);
 
     let err = tv
         .server
@@ -387,8 +393,12 @@ async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, ValidatorError::InvalidTransactionReferenceBlock { .. }),
-        "expected InvalidTransactionReferenceBlock via SQLite cold fallback, got {err:?}",
+        matches!(
+            err,
+            ValidatorError::InvalidTransactionReferenceBlock { transaction_id, ref_block_num }
+                if transaction_id == bad_tx_id && ref_block_num == BlockNumber::GENESIS
+        ),
+        "expected InvalidTransactionReferenceBlock for ({bad_tx_id}, 0), got {err:?}",
     );
 }
 
@@ -441,7 +451,7 @@ async fn apply_stream_updates_validator_index_between_recovered_blocks() {
         super::super::recovery::apply_stream(
             ReceiverStream::new(rx),
             &db,
-            Some(index.as_ref()),
+            index.as_ref(),
             genesis,
             &stop_clone,
             std::time::Duration::from_secs(5),
@@ -481,48 +491,122 @@ async fn apply_stream_updates_validator_index_between_recovered_blocks() {
 }
 
 #[tokio::test]
-async fn duplicate_transaction_metadata_reconciles_on_upsert() {
+async fn duplicate_transaction_metadata_reconciles_without_regression() {
     let mut tv = TestValidator::new().await;
     let genesis = tv.chain_tip.clone();
     tv.apply_empty_block().await; // height 1
 
     let account_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
     let tx = tx_header_for(account_id, 88);
+    let tx_id = tx.id();
     let expired_meta = ValidatedTransactionMetadata {
         account_id,
         ref_block_num: genesis.block_num(),
         ref_block_commitment: genesis.commitment(),
         expiration_block_num: BlockNumber::from(1),
     };
-    let record = private_record_for(&tv, tx.id());
-    let inserted = tv
+    let initial_record = private_record_for(&tv, tx_id);
+    let (inserted, authoritative) = tv
         .server
         .db
-        .insert_validated_transaction(record.clone(), expired_meta)
+        .insert_validated_transaction(initial_record.clone(), expired_meta)
         .await
         .unwrap();
     assert_eq!(inserted, 1);
-    tv.server.index.insert_tx_metadata(tx.id(), expired_meta);
+    assert_eq!(authoritative, expired_meta);
 
-    // Re-inserting the same TransactionId with a later expiration updates metadata without
-    // double-counting the row.
+    // Re-inserting the same TransactionId with a later expiration updates both the encrypted
+    // record and persisted metadata without double-counting the row.
     let extended_meta = ValidatedTransactionMetadata {
         expiration_block_num: BlockNumber::from(5),
         ..expired_meta
     };
-    let inserted_again = tv
+    let renewed_record = private_record_for(&tv, tx_id);
+    let (inserted_again, authoritative) = tv
         .server
         .db
-        .insert_validated_transaction(record, extended_meta)
+        .insert_validated_transaction(renewed_record.clone(), extended_meta)
         .await
         .unwrap();
     assert_eq!(inserted_again, 0);
-    tv.server.index.insert_tx_metadata(tx.id(), extended_meta);
+    assert_eq!(authoritative, extended_meta);
+    assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(renewed_record.clone()));
 
+    // Replaying the shorter-expiration variant must not regress the renewed expiration or record.
+    let (replayed_count, authoritative) = tv
+        .server
+        .db
+        .insert_validated_transaction(initial_record, expired_meta)
+        .await
+        .unwrap();
+    assert_eq!(replayed_count, 0);
+    assert_eq!(authoritative, extended_meta);
+    assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(renewed_record));
+
+    // Validate against a fresh index (no manual cache seeding) so the DB state itself is tested.
+    tv.server.index = std::sync::Arc::new(
+        super::super::index::ValidatorIndex::load(&tv.server.db)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
     let chain = tv.server.index.chain_state();
     tv.server
         .validate_block(&proposed_header, &body_with_tx(tx), &[], &chain)
         .await
-        .expect("reconciled expiration metadata should allow inclusion in block 2");
+        .expect("reconciled expiration metadata in SQLite should allow inclusion in block 2");
+}
+
+#[tokio::test]
+async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
+    let mut tv = TestValidator::new().await;
+    let genesis_header = tv.chain_tip.clone();
+    let chain_at_genesis = tv.chain.clone();
+    let block_1 = empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 1);
+    tv.apply_block(block_1).await;
+    let header_1 = tv.chain_tip.clone();
+
+    let block_2 = tv.propose_empty_block();
+    let (header_2, _) = block_2.clone().into_header_and_body().unwrap();
+
+    // Hold SQLite's single writer connection so `SignBlock::handle` reaches `upsert_signed_block`
+    // and blocks on the writer while we cancel the RPC future.
+    let (write_entered_tx, write_entered_rx) = tokio::sync::oneshot::channel();
+    let (release_write_tx, release_write_rx) = std::sync::mpsc::channel();
+    let blocker_db = tv.server.db.clone();
+    let blocker = tokio::spawn(async move {
+        blocker_db
+            .write("stall sqlite writer", move |_tx| {
+                let _ = write_entered_tx.send(());
+                let _ = release_write_rx.recv();
+                Ok::<_, miden_node_db::DatabaseError>(())
+            })
+            .await
+            .unwrap();
+    });
+    write_entered_rx.await.unwrap();
+
+    let sign_future = tv.call_sign_block(&block_2);
+    // Cancel the RPC future while the detached commit task is blocked on the SQLite writer.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), sign_future).await;
+
+    // Release the SQLite writer and wait for the detached commit task to finish and release
+    // `signing_lock`.
+    release_write_tx.send(()).unwrap();
+    blocker.await.unwrap();
+    let _guard = tv.server.signing_lock.lock().await;
+    drop(_guard);
+
+    // Both SQLite and the in-memory index must reflect block 2 as pending and block 1 as confirmed.
+    assert_eq!(tv.load_chain_tip().await, header_2);
+    let state = tv.server.index.chain_state();
+    assert_eq!(state.tip, header_1);
+    assert_eq!(state.pending, Some(header_2));
+
+    // Replacing the now-confirmed block 1 must be rejected.
+    let replacement_1 =
+        empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 2);
+    let err = tv.call_sign_block(&replacement_1).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 }

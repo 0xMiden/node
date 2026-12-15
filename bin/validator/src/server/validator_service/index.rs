@@ -4,6 +4,7 @@
 //! from these indexes first and fall back to SQLite only on a cold miss.
 
 use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU32;
 use std::sync::RwLock;
 
 use miden_node_db::DatabaseError;
@@ -14,7 +15,7 @@ use miden_protocol::transaction::TransactionId;
 use crate::db::{ChainState, ValidatedTransactionMetadata, ValidatorDbReader};
 
 /// Number of recent confirmed block commitments kept in memory for O(1) reference-block lookups.
-const RECENT_BLOCK_WINDOW: u32 = 10_000;
+const RECENT_BLOCK_WINDOW: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
 /// Target maximum number of validated transaction metadata entries kept in memory.
 const TX_METADATA_CACHE_CAPACITY: usize = 100_000;
@@ -45,7 +46,7 @@ impl ValidatorIndex {
     /// Seeds the chain index with a custom confirmed-commitment window size.
     pub(super) async fn load_with_window(
         db: &ValidatorDbReader,
-        window: u32,
+        window: NonZeroU32,
     ) -> Result<Option<Self>, DatabaseError> {
         let Some(chain) = load_chain_index(db, window).await? else {
             return Ok(None);
@@ -124,8 +125,7 @@ impl ValidatorIndex {
     /// Refreshes the chain index from SQLite after direct test database mutations.
     #[cfg(test)]
     pub(super) async fn refresh_chain(&self, db: &ValidatorDbReader) -> Result<(), DatabaseError> {
-        let window = u32::try_from(self.chain.read().expect("chain index lock poisoned").window)
-            .expect("window fits in u32");
+        let window = self.chain.read().expect("chain index lock poisoned").window;
         if let Some(fresh) = load_chain_index(db, window).await? {
             *self.chain.write().expect("chain index lock poisoned") = fresh;
         }
@@ -136,13 +136,13 @@ impl ValidatorIndex {
 /// Loads `ChainState` and the recent confirmed commitment window from one read snapshot.
 async fn load_chain_index(
     db: &ValidatorDbReader,
-    window: u32,
+    window: NonZeroU32,
 ) -> Result<Option<ChainIndex>, DatabaseError> {
     db.read("load_chain_index", move |tx| {
         let Some(state) = tx.select_chain_state()? else {
             return Ok(None);
         };
-        let recent = tx.select_recent_block_headers(state.tip.block_num(), window)?;
+        let recent = tx.select_recent_block_headers(state.tip.block_num(), window.get())?;
         Ok(Some(ChainIndex::from_parts(state, &recent, window)))
     })
     .await
@@ -153,11 +153,11 @@ struct ChainIndex {
     pending: Option<BlockHeader>,
     pending_tx_ids: Vec<TransactionId>,
     confirmed_commitments: BTreeMap<BlockNumber, Word>,
-    window: usize,
+    window: NonZeroU32,
 }
 
 impl ChainIndex {
-    fn from_parts(state: ChainState, recent_confirmed: &[BlockHeader], window: u32) -> Self {
+    fn from_parts(state: ChainState, recent_confirmed: &[BlockHeader], window: NonZeroU32) -> Self {
         let confirmed_commitments = recent_confirmed
             .iter()
             .map(|header| (header.block_num(), header.commitment()))
@@ -167,7 +167,7 @@ impl ChainIndex {
             pending: state.pending,
             pending_tx_ids: Vec::new(),
             confirmed_commitments,
-            window: usize::try_from(window.max(1)).expect("window fits in usize"),
+            window,
         }
     }
 
@@ -196,23 +196,40 @@ impl ChainIndex {
         tx_ids: Vec<TransactionId>,
     ) -> Vec<TransactionId> {
         let mut confirmed_tx_ids = Vec::new();
+        let max_len = self.window.get() as usize;
         if let Some(pending) = &self.pending {
-            if header.block_num() == pending.block_num() {
-                // Pending block replacement: swap the overlay in O(1).
-                self.pending = Some(header);
-                self.pending_tx_ids = tx_ids;
-                return confirmed_tx_ids;
+            match header.block_num().cmp(&pending.block_num()) {
+                std::cmp::Ordering::Less => {
+                    // Recovery filled a gap below an existing pending block: advance the confirmed
+                    // tip while preserving the higher pending block and its transaction ids.
+                    let height = header.block_num();
+                    let commitment = header.commitment();
+                    self.tip = header;
+                    self.confirmed_commitments.insert(height, commitment);
+                    while self.confirmed_commitments.len() > max_len {
+                        self.confirmed_commitments.pop_first();
+                    }
+                    return tx_ids;
+                },
+                std::cmp::Ordering::Equal => {
+                    // Pending block replacement: swap the overlay in O(1).
+                    self.pending = Some(header);
+                    self.pending_tx_ids = tx_ids;
+                    return confirmed_tx_ids;
+                },
+                std::cmp::Ordering::Greater => {
+                    // Extending past the pending block confirms the previous pending block.
+                    let confirmed = pending.clone();
+                    let confirmed_height = confirmed.block_num();
+                    let confirmed_commitment = confirmed.commitment();
+                    self.tip = confirmed;
+                    self.confirmed_commitments.insert(confirmed_height, confirmed_commitment);
+                    while self.confirmed_commitments.len() > max_len {
+                        self.confirmed_commitments.pop_first();
+                    }
+                    confirmed_tx_ids = std::mem::take(&mut self.pending_tx_ids);
+                },
             }
-            // Extending past the pending block confirms the previous pending block.
-            let confirmed = pending.clone();
-            let confirmed_height = confirmed.block_num();
-            let confirmed_commitment = confirmed.commitment();
-            self.tip = confirmed;
-            self.confirmed_commitments.insert(confirmed_height, confirmed_commitment);
-            while self.confirmed_commitments.len() > self.window {
-                self.confirmed_commitments.pop_first();
-            }
-            confirmed_tx_ids = std::mem::take(&mut self.pending_tx_ids);
         }
         self.pending = Some(header);
         self.pending_tx_ids = tx_ids;
@@ -281,7 +298,11 @@ mod tests {
         let h3 = BlockHeader::mock(3, None, None, &[]);
         let state = ChainState { tip: h3.clone(), pending: None };
 
-        let index = ChainIndex::from_parts(state, &[h0.clone(), h2.clone(), h3.clone()], 10);
+        let index = ChainIndex::from_parts(
+            state,
+            &[h0.clone(), h2.clone(), h3.clone()],
+            NonZeroU32::new(10).unwrap(),
+        );
         assert_eq!(
             index.lookup_commitment(BlockNumber::GENESIS, BlockNumber::from(3)),
             CommitmentLookup::Found(h0.commitment()),
@@ -309,7 +330,7 @@ mod tests {
         let mut index = ChainIndex::from_parts(
             ChainState { tip: h0.clone(), pending: None },
             std::slice::from_ref(&h0),
-            2,
+            NonZeroU32::new(2).unwrap(),
         );
 
         index.record_signed_block(h1.clone(), vec![]);
@@ -336,6 +357,36 @@ mod tests {
         assert_eq!(
             index.lookup_commitment(BlockNumber::from(3), BlockNumber::from(2)),
             CommitmentLookup::AboveMax,
+        );
+    }
+
+    #[test]
+    fn chain_index_preserves_higher_pending_when_filling_gap_below() {
+        let h0 = BlockHeader::mock(0, None, None, &[]);
+        let h1 = BlockHeader::mock(1, None, None, &[]);
+        let h2 = BlockHeader::mock(2, None, None, &[]);
+        let tx_pending = TransactionId::from_raw(Word::from([9_u32, 0, 0, 0]));
+        let tx_gap = TransactionId::from_raw(Word::from([8_u32, 0, 0, 0]));
+
+        let mut index = ChainIndex::from_parts(
+            ChainState { tip: h0.clone(), pending: Some(h2.clone()) },
+            std::slice::from_ref(&h0),
+            NonZeroU32::new(10).unwrap(),
+        );
+        index.pending_tx_ids = vec![tx_pending];
+
+        let confirmed = index.record_signed_block(h1.clone(), vec![tx_gap]);
+        assert_eq!(confirmed, vec![tx_gap]);
+        assert_eq!(index.tip, h1);
+        assert_eq!(index.pending, Some(h2.clone()));
+        assert_eq!(index.pending_tx_ids, vec![tx_pending]);
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(1), BlockNumber::from(2)),
+            CommitmentLookup::Found(h1.commitment()),
+        );
+        assert_eq!(
+            index.lookup_commitment(BlockNumber::from(2), BlockNumber::from(2)),
+            CommitmentLookup::Found(h2.commitment()),
         );
     }
 }

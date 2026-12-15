@@ -180,6 +180,9 @@ pub(crate) struct ValidatorService {
     encryption_key_attestation: Signature,
     /// Serializes block signing, catch-up, backup streams, and admin quorum updates.
     signing_lock: Arc<Mutex<()>>,
+    /// Serializes transaction metadata persistence and in-memory publication so commit order
+    /// matches cache order across concurrent submissions for the same transaction ID.
+    tx_commit_lock: Arc<Mutex<()>>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
     signing_pause: watch::Sender<Option<SigningPause>>,
     /// Bounds concurrently executing transaction validations. Proof verification and re-execution
@@ -191,7 +194,7 @@ pub(crate) struct ValidatorService {
     /// validation. Validation is therefore capped below the core count to keep signing headroom.
     tx_validation_semaphore: Semaphore,
     /// In-memory count of validated transactions, incremented after each new insert.
-    validated_transactions_count: AtomicU64,
+    validated_transactions_count: Arc<AtomicU64>,
 }
 
 impl ValidatorService {
@@ -274,8 +277,11 @@ impl ValidatorService {
             db,
             index,
             signing_lock,
+            tx_commit_lock: Arc::new(Mutex::new(())),
             tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),
-            validated_transactions_count: AtomicU64::new(initial_metrics.validated_transactions),
+            validated_transactions_count: Arc::new(AtomicU64::new(
+                initial_metrics.validated_transactions,
+            )),
         })
     }
 }

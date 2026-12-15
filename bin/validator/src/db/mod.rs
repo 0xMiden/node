@@ -347,21 +347,24 @@ impl ValidatorDbWriter {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
                 queries::insert_validated_private_transaction(tx, &record, None)
+                    .map(|(count, _)| count)
             })
             .await
     }
 
     /// Inserts a validated transaction, its encrypted private record, and its block-validation
-    /// metadata, returning the number of inserted rows.
+    /// metadata, returning `(inserted_count, authoritative_metadata)`.
     #[instrument()]
     pub async fn insert_validated_transaction(
         &self,
         record: StoredPrivateRecord,
         metadata: ValidatedTransactionMetadata,
-    ) -> Result<usize, DatabaseError> {
+    ) -> Result<(usize, ValidatedTransactionMetadata), DatabaseError> {
         self.writer
             .write("insert_validated_transaction", move |tx| {
-                queries::insert_validated_private_transaction(tx, &record, Some(metadata))
+                let (count, authoritative) =
+                    queries::insert_validated_private_transaction(tx, &record, Some(metadata))?;
+                Ok((count, authoritative.unwrap_or(metadata)))
             })
             .await
     }
@@ -880,9 +883,9 @@ mod tests {
     }
 
     /// The `rarray`-based metadata lookup returns only present ids (with legacy `None` or
-    /// populated `Some` metadata), handles empty inputs, and rejects malformed partial rows.
+    /// populated `Some` metadata) and handles empty inputs.
     #[tokio::test]
-    async fn load_validated_transactions_returns_metadata_and_rejects_partial_rows() {
+    async fn load_validated_transactions_returns_metadata_and_handles_empty_input() {
         let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
         let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
 
@@ -917,26 +920,88 @@ mod tests {
 
         // An empty request must not error and must return an empty map.
         assert!(db.load_validated_transactions(vec![]).await.unwrap().is_empty());
+    }
 
-        // Corrupt id[3] so one metadata column is NULL while the others remain populated.
-        let target_id = ids[3];
+    #[rstest::rstest]
+    #[case(0b0001)]
+    #[case(0b0010)]
+    #[case(0b0011)]
+    #[case(0b0100)]
+    #[case(0b0101)]
+    #[case(0b0110)]
+    #[case(0b0111)]
+    #[case(0b1000)]
+    #[case(0b1001)]
+    #[case(0b1010)]
+    #[case(0b1011)]
+    #[case(0b1100)]
+    #[case(0b1101)]
+    #[case(0b1110)]
+    #[tokio::test]
+    async fn load_validated_transactions_rejects_every_partial_metadata_tuple(#[case] mask: u8) {
+        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let target_id = TransactionId::from_raw(Word::from([42_u32, 1, 2, 3]));
+        let meta = ValidatedTransactionMetadata {
+            account_id: AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: Word::from([7_u32, 8, 9, 10]),
+            expiration_block_num: BlockNumber::from(25),
+        };
+        db.insert_validated_transaction(private_record(target_id, 1), meta)
+            .await
+            .unwrap();
+
+        let clear_account = (mask & 0b0001) != 0;
+        let clear_ref_num = (mask & 0b0010) != 0;
+        let clear_ref_comm = (mask & 0b0100) != 0;
+        let clear_expiration = (mask & 0b1000) != 0;
+
+        let mut expected_missing = Vec::new();
+        if clear_account {
+            expected_missing.push("account_id");
+        }
+        if clear_ref_num {
+            expected_missing.push("ref_block_num");
+        }
+        if clear_ref_comm {
+            expected_missing.push("ref_block_commitment");
+        }
+        if clear_expiration {
+            expected_missing.push("expiration_block_num");
+        }
+
         db.writer
             .write("corrupt partial metadata", move |tx| {
                 tx.execute(
-                    "UPDATE validated_transactions SET expiration_block_num = NULL WHERE id = ?1",
-                    &[&target_id],
+                    "UPDATE validated_transactions
+                     SET account_id = CASE WHEN ?1 THEN NULL ELSE account_id END,
+                         ref_block_num = CASE WHEN ?2 THEN NULL ELSE ref_block_num END,
+                         ref_block_commitment = CASE WHEN ?3 THEN NULL ELSE ref_block_commitment END,
+                         expiration_block_num = CASE WHEN ?4 THEN NULL ELSE expiration_block_num END
+                     WHERE id = ?5",
+                    &[&clear_account, &clear_ref_num, &clear_ref_comm, &clear_expiration, &target_id],
                 )?;
                 Ok::<_, DatabaseError>(())
             })
             .await
             .unwrap();
 
-        let err = db.load_validated_transactions(vec![ids[3]]).await.unwrap_err();
-        let debug = format!("{err:?}");
-        assert!(
-            debug.contains("expiration_block_num"),
-            "error should identify missing field, got {debug}",
+        let err = db.load_validated_transactions(vec![target_id]).await.unwrap_err();
+        let expected_inner = format!(
+            "validated transaction {target_id} has partially populated metadata; missing {}",
+            expected_missing.join(", ")
         );
+        match err {
+            DatabaseError::ConversionSqlToRust { inner: Some(inner), to } => {
+                assert_eq!(to, "ValidatedTransactionMetadata");
+                assert_eq!(inner.to_string(), expected_inner);
+            },
+            other => panic!("expected ConversionSqlToRust for mask {mask:#06b}, got {other:?}"),
+        }
     }
 
     #[tokio::test]

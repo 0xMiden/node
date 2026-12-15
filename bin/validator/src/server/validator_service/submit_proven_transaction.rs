@@ -1,10 +1,11 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use miden_node_proto::domain::encryption::transaction_inputs_associated_data;
 use miden_node_proto::prost::Message;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as grpc};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record};
+use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, warn};
 use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
 use rand_core_06::OsRng;
 use tonic::Status;
@@ -67,7 +68,6 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         if let Some(Some(stored)) = existing.get(&tx_id)
             && *stored == tx_metadata
         {
-            self.index.insert_tx_metadata(tx_id, *stored);
             return Ok(());
         }
 
@@ -110,15 +110,43 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
         .or_internal("Failed to protect transaction effects")?;
 
-        // Store the validated transaction, metadata, and private record atomically.
-        let count = self
-            .db
-            .insert_validated_transaction(private_record, tx_metadata)
+        // Persist the transaction and publish the authoritative metadata to the in-memory index
+        // inside a detached task holding `tx_commit_lock`, so commit order matches cache order and
+        // RPC cancellation mid-commit cannot leave the cache stale.
+        let tx_commit_lock = Arc::clone(&self.tx_commit_lock);
+        let db = self.db.clone();
+        let index = Arc::clone(&self.index);
+        let validated_count = Arc::clone(&self.validated_transactions_count);
+        let commit_task = tokio::spawn(
+            async move {
+                let _guard = tx_commit_lock.lock_owned().await;
+                let (count, authoritative) = match db
+                    .insert_validated_transaction(private_record, tx_metadata)
+                    .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        warn!(
+                            error,
+                            "Failed to persist validated transaction",
+                            transaction.id = tx_id
+                        );
+                        return Err(error);
+                    },
+                };
+                index.insert_tx_metadata(tx_id, authoritative);
+                validated_count.fetch_add(count as u64, Ordering::Relaxed);
+                Ok(())
+            }
+            .in_current_span(),
+        );
+        commit_task
             .await
+            .map_err(|err| {
+                Status::internal(format!("transaction commit task failed: {err}"))
+            })?
             .or_internal("Failed to insert transaction")?;
 
-        self.index.insert_tx_metadata(tx_id, tx_metadata);
-        self.validated_transactions_count.fetch_add(count as u64, Ordering::Relaxed);
         Ok(())
     }
 

@@ -103,14 +103,14 @@ async fn catch_up(
             response.context("timed out opening the committed block stream")??.into_inner()
         }
     };
-    apply_stream(stream, &db, Some(index.as_ref()), parent, &stop, wait).await
+    apply_stream(stream, &db, index.as_ref(), parent, &stop, wait).await
 }
 
 /// Persists verified blocks until a block reaches the tip advertised in its response.
 pub(super) async fn apply_stream(
     mut stream: impl Stream<Item = tonic::Result<BlockSubscriptionResponse>> + Unpin,
     db: &ValidatorDbWriter,
-    index: Option<&ValidatorIndex>,
+    index: &ValidatorIndex,
     mut parent: BlockHeader,
     stop: &CancellationToken,
     wait: Duration,
@@ -144,9 +144,7 @@ pub(super) async fn apply_stream(
         db.store_verified_block(expected_parent, block, config)
             .await
             .with_context(|| format!("storing recovered block {height}"))?;
-        if let Some(index) = index {
-            index.record_signed_block(parent.clone(), tx_ids);
-        }
+        index.record_signed_block(parent.clone(), tx_ids);
         if height == tip {
             info!(
                 "Validator catch-up complete",

@@ -19,6 +19,7 @@ use crate::server::validator_service::recovery::apply_stream;
 
 async fn import_one(
     db: &ValidatorDbWriter,
+    index: &super::super::index::ValidatorIndex,
     parent: &BlockHeader,
     block: SignedBlock,
 ) -> anyhow::Result<()> {
@@ -30,7 +31,7 @@ async fn import_one(
     apply_stream(
         tokio_stream::iter([Ok(event)]),
         db,
-        None,
+        index,
         parent.clone(),
         &CancellationToken::new(),
         Duration::from_secs(1),
@@ -84,9 +85,11 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     let stop = CancellationToken::new();
     let wait = Duration::from_secs(1);
     let transition = block;
+    let index = super::super::index::ValidatorIndex::load(&db).await.unwrap().unwrap();
     let stream = tokio_stream::iter([event(transition.clone(), 2), event(child(2), 3)]);
-    assert!(apply_stream(stream, &db, None, genesis.clone(), &stop, wait).await.is_err());
+    assert!(apply_stream(stream, &db, &index, genesis.clone(), &stop, wait).await.is_err());
     assert_eq!(db.load_chain_tip().await.unwrap(), Some(first.clone()));
+    assert_eq!(index.chain_state().pending, Some(first.clone()));
 
     let pending_quorum = || db.read("pending quorum", |tx| tx.select_pending_validator_quorum());
     assert_eq!(pending_quorum().await.unwrap(), Some(1));
@@ -98,10 +101,13 @@ async fn catch_up_keeps_verified_prefix_and_resumes_across_quorum_change() {
     let block = SignedBlock::new_unchecked(third.clone(), body, signatures(third.commitment(), 3));
     // At height two the full node advertises a third block to import before resuming signing.
     let stream = tokio_stream::iter([event(transition, 2), event(child(3), 3), event(block, 3)]);
-    apply_stream(stream, &db, None, genesis, &stop, wait).await.unwrap();
+    apply_stream(stream, &db, &index, genesis, &stop, wait).await.unwrap();
     let state = db.read("chain state", |tx| tx.select_chain_state()).await.unwrap().unwrap();
     assert_eq!(state.tip, second);
     assert_eq!(state.pending, Some(third));
+    let indexed = index.chain_state();
+    assert_eq!(indexed.tip, state.tip);
+    assert_eq!(indexed.pending, state.pending);
     assert_eq!(pending_quorum().await.unwrap(), None);
     assert_eq!(db.read("progress", |tx| tx.signing_progress()).await.unwrap(), Some((3, 1)));
 }
@@ -122,7 +128,7 @@ async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
         )])
         .unwrap(),
     );
-    import_one(&validator.server.db, &parent, block).await.unwrap();
+    import_one(&validator.server.db, &validator.server.index, &parent, block).await.unwrap();
     assert_eq!(validator.call_status().await.signed_blocks_count, 1);
 
     let replacement = empty_block_at(&parent, &validator.chain, parent.timestamp() + 2);
@@ -131,7 +137,7 @@ async fn signing_can_replace_a_recovered_tip_until_its_child_is_accepted() {
     let replacement_backup =
         validator.server.db.load_block_backup(1.into()).await.unwrap().unwrap();
     assert!(replacement_backup.proving_inputs.is_some());
-    import_one(&validator.server.db, &parent, replacement_backup.block)
+    import_one(&validator.server.db, &validator.server.index, &parent, replacement_backup.block)
         .await
         .unwrap();
     assert!(
@@ -180,12 +186,12 @@ async fn signing_a_confirming_child_requires_a_fresh_registration_for_the_next_t
     .unwrap();
     import_one(
         &tv.server.db,
+        &tv.server.index,
         &tv.chain_tip,
         SignedBlock::new_unchecked(header.clone(), body, signatures),
     )
     .await
     .unwrap();
-    tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
     tv.chain.add_block(&tv.chain_tip, false);
     tv.chain_tip = header;
 
@@ -243,12 +249,13 @@ async fn catch_up_rejects_a_verified_child_of_a_superseded_parent() {
     let mut chain = PartialBlockchain::default();
     let original = signed(&genesis, &chain, genesis.timestamp() + 1);
     let replacement = signed(&genesis, &chain, genesis.timestamp() + 2);
+    let index = super::super::index::ValidatorIndex::load(&db).await.unwrap().unwrap();
     for block in [&original, &replacement] {
-        import_one(&db, &genesis, block.clone()).await.unwrap();
+        import_one(&db, &index, &genesis, block.clone()).await.unwrap();
     }
     chain.add_block(&genesis, false);
     let stale_child = signed(original.header(), &chain, genesis.timestamp() + 3);
-    let error = import_one(&db, original.header(), stale_child).await.unwrap_err();
+    let error = import_one(&db, &index, original.header(), stale_child).await.unwrap_err();
     assert!(format!("{error:#}").contains("verified parent does not match"), "{error:#}");
     assert_eq!(db.load_chain_tip().await.unwrap().as_ref(), Some(replacement.header()));
 }

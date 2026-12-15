@@ -4,7 +4,7 @@ use miden_node_db::DatabaseError;
 use miden_node_proto::domain::sign_block_request::BlockSigningInputs;
 use miden_node_proto::errors::{ConversionError, ConversionResultExt};
 use miden_node_proto::{DecodeExecution, DecodeMessage, generated as grpc};
-use miden_node_tracing::{Instrument, info_span, instrument};
+use miden_node_tracing::{Instrument, info_span, instrument, warn};
 use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
@@ -159,15 +159,21 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let commit_task = tokio::spawn(
             async move {
                 let _guard_until_indexed = signing_guard;
-                db.write("upsert_signed_block", move |tx| {
-                    tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
-                    if confirms_validator_quorum {
-                        tx.delete_pending_validator_quorum()?;
-                    }
-                    Ok::<_, DatabaseError>(())
-                })
-                .instrument(info_span!("upsert_signed_block"))
-                .await?;
+                let block_num = header_for_index.block_num();
+                if let Err(error) = db
+                    .write("upsert_signed_block", move |tx| {
+                        tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
+                        if confirms_validator_quorum {
+                            tx.delete_pending_validator_quorum()?;
+                        }
+                        Ok::<_, DatabaseError>(())
+                    })
+                    .instrument(info_span!("upsert_signed_block"))
+                    .await
+                {
+                    warn!(error, "Failed to persist signed block", block.number = block_num);
+                    return Err(error);
+                }
                 index.record_signed_block(header_for_index, tx_ids_for_index);
                 Ok::<_, DatabaseError>(())
             }

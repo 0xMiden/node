@@ -349,6 +349,7 @@ mod tests {
     #[test]
     fn rejects_create_consume_recreate_of_same_note_id() {
         let note = test_note(10);
+        let expected_note_id = note.id();
         let tx1 = tx_header(1, 2, vec![], vec![*note.header()]);
         let tx2 = tx_header(
             2,
@@ -367,7 +368,15 @@ mod tests {
             5,
         );
 
+        let expected_batch_id = batch.id();
         let err = validate_batch_note_aggregation(&[batch]).unwrap_err();
-        assert!(matches!(err, BatchNoteAggregationError::DuplicateTransactionOutputNote { .. }));
+        assert!(
+            matches!(
+                err,
+                BatchNoteAggregationError::DuplicateTransactionOutputNote { batch_id, note_id }
+                    if batch_id == expected_batch_id && note_id == expected_note_id
+            ),
+            "expected DuplicateTransactionOutputNote for ({expected_batch_id}, {expected_note_id}), got {err:?}",
+        );
     }
 }
