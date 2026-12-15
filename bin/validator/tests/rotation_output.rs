@@ -42,7 +42,7 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<O
         let secret = format!("endpoint-{i}");
         fs_err::write(root.join(&secret), endpoints[i].to_bytes())?;
         let mut command = validator(root);
-        command.env("MIDEN_STDOUT_FILTER", "info");
+        command.env("MIDEN_STDOUT_FILTER", "info").env("NO_COLOR", "1");
         if i == 1 && scenario == Scenario::MixedCommands {
             command.arg("participate");
         } else {
@@ -110,27 +110,46 @@ fn assert_rotation_progress(
     published: Option<&str>,
     confirmed: bool,
 ) {
-    let registry =
-        format!(r#""VESS recipient registries confirmed" | dkg.recipients: {recipients}"#);
     let mut expected = vec![
-        registry.as_str(),
-        r#""VESS key dealing board confirmed" | dkg.dealings: 1"#,
-        r#""VESS zero dealing board confirmed" | dkg.dealings: 1"#,
+        format!("VESS recipient registries confirmed dkg.recipients={recipients}"),
+        "VESS key dealing board confirmed dkg.dealings=1".to_owned(),
+        "VESS zero dealing board confirmed dkg.dealings=1".to_owned(),
     ];
-    let file;
     if let Some(path) = published {
-        file = format!(r#""Local storage key bundle written" | dkg.storage_key_file: {path}"#);
-        expected.push(&file);
+        expected.push(format!("Local storage key bundle written dkg.storage_key_file={path}"));
     }
     if confirmed {
-        expected.push(r#""Every incoming validator confirmed storage key bundle persistence""#);
+        expected
+            .push("Every incoming validator confirmed storage key bundle persistence".to_owned());
     }
     let events = stderr
         .lines()
-        .filter_map(|line| line.split_once("[info]: ").map(|(_, message)| message))
-        .filter(|message| message.contains("VESS ") || message.contains("storage key bundle"))
+        .filter(|line| line.contains("VESS ") || line.contains("storage key bundle"))
+        .filter_map(|line| {
+            // Compare both tracing formats using compact message and field syntax.
+            if let Some((_, event)) = line.split_once("[info]: ") {
+                let (message, field) = event.split_once(" | ").unwrap_or((event, ""));
+                let message = message.trim_matches('"');
+                return Some(if field.is_empty() {
+                    message.to_owned()
+                } else {
+                    format!("{message} {}", field.replacen(": ", "=", 1))
+                });
+            }
+            line.split_once(" INFO ").map(|(_, event)| event.to_owned())
+        })
         .collect::<Vec<_>>();
     assert_eq!(events, expected, "{stderr}");
+}
+
+#[test]
+fn compact_rotation_progress_includes_fields() {
+    let stderr = "2026-01-01T00:00:00Z  INFO VESS recipient registries confirmed dkg.recipients=2
+2026-01-01T00:00:01Z  INFO VESS key dealing board confirmed dkg.dealings=1
+2026-01-01T00:00:02Z  INFO VESS zero dealing board confirmed dkg.dealings=1
+2026-01-01T00:00:03Z  INFO Local storage key bundle written dkg.storage_key_file=0.bundle
+2026-01-01T00:00:04Z  INFO Every incoming validator confirmed storage key bundle persistence";
+    assert_rotation_progress(stderr, 2, Some("0.bundle"), true);
 }
 
 #[test]

@@ -1,4 +1,5 @@
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, ensure};
@@ -51,6 +52,14 @@ impl Ceremony {
         output_file: &Path,
         bytes: &[u8],
     ) -> anyhow::Result<()> {
+        Self::publish_output(output_file, |file| file.write_all(bytes), File::sync_all)
+    }
+
+    fn publish_output(
+        output_file: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<()>,
+        sync: impl Fn(&File) -> io::Result<()>,
+    ) -> anyhow::Result<()> {
         // Keep the temporary file on the same filesystem for atomic publication.
         let parent = output_file
             .parent()
@@ -67,13 +76,9 @@ impl Ceremony {
         let mut temporary = temporary
             .tempfile_in(parent)
             .with_context(|| failure("failed to create temporary storage key output"))?;
-        temporary
-            .write_all(bytes)
+        write(temporary.as_file_mut())
             .with_context(|| failure("failed to write storage key output"))?;
-        temporary
-            .as_file()
-            .sync_all()
-            .with_context(|| failure("failed to sync storage key output"))?;
+        sync(temporary.as_file()).with_context(|| failure("failed to sync storage key output"))?;
         if let Err(error) = temporary.persist_noclobber(output_file) {
             let context = if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                 "storage key output already exists"
@@ -83,7 +88,7 @@ impl Ceremony {
             return Err(error).with_context(|| failure(context));
         }
         #[cfg(unix)]
-        fs_err::File::open(parent)?.sync_all().with_context(|| {
+        sync(fs_err::File::open(parent)?.file()).with_context(|| {
             format!("failed to sync storage key output directory: {}", parent.display())
         })?;
         Ok(())
@@ -120,5 +125,71 @@ fn publication_reports_an_overlong_destination_and_cleans_up() -> anyhow::Result
     assert_eq!(cause.error.kind(), std::io::ErrorKind::InvalidFilename);
     drop(cause);
     assert_eq!(fs_err::read_dir(root.path())?.count(), 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Write,
+    SyncFile,
+    #[cfg(unix)]
+    SyncDirectory,
+}
+
+#[cfg(test)]
+#[cfg_attr(unix, rstest::rstest, case::directory(Failure::SyncDirectory))]
+#[cfg_attr(not(unix), rstest::rstest)]
+#[case::write(Failure::Write)]
+#[case::file(Failure::SyncFile)]
+fn persistence_reports_io_failures(#[case] failure: Failure) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let output = root.path().join("state.public");
+    let error = Ceremony::publish_output(
+        &output,
+        |file| {
+            if failure == Failure::Write {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            file.write_all(b"test")
+        },
+        |file| {
+            let fail = match failure {
+                Failure::Write => unreachable!("write failed before sync"),
+                Failure::SyncFile => file.metadata()?.is_file(),
+                #[cfg(unix)]
+                Failure::SyncDirectory => file.metadata()?.is_dir(),
+            };
+            if fail {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            file.sync_all()
+        },
+    )
+    .unwrap_err();
+    let (expected, kind, published) = match failure {
+        Failure::Write => (
+            format!("failed to write storage key output: {}", output.display()),
+            io::ErrorKind::WriteZero,
+            false,
+        ),
+        Failure::SyncFile => (
+            format!("failed to sync storage key output: {}", output.display()),
+            io::ErrorKind::PermissionDenied,
+            false,
+        ),
+        #[cfg(unix)]
+        Failure::SyncDirectory => (
+            format!("failed to sync storage key output directory: {}", root.path().display()),
+            io::ErrorKind::PermissionDenied,
+            true,
+        ),
+    };
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(error.downcast::<io::Error>()?.kind(), kind);
+    assert_eq!(fs_err::read_dir(root.path())?.count(), usize::from(published));
+    if published {
+        assert_eq!(fs_err::read(output)?, b"test");
+    }
     Ok(())
 }
