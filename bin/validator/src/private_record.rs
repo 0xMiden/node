@@ -1033,12 +1033,21 @@ mod tests {
 
     #[test]
     fn two_of_three_canonical_shares_open_a_record_sealed_with_the_public_bundle() {
-        let operator_keys = operator_keys();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/testdata/insecure-storage-key");
+        let operator_keys = [1, 2, 3].map(|index| {
+            let bytes = Zeroizing::new(
+                fs_err::read(dir.join(format!("validator-{index}/storage-key.bundle"))).unwrap(),
+            );
+            crate::EncodedGoldenOperatorKey::from_bytes(&bytes).unwrap().decode().unwrap()
+        });
         let inputs = transaction_inputs();
         let plaintext = miden_node_persistence::encode(&inputs);
-        let bytes = operator_keys[0].sealing_bundle().encode().to_bytes();
+        let bytes = fs_err::read(dir.join("sealing-key-v1.bundle")).unwrap();
         let bundle =
             crate::EncodedGoldenSealingBundle::from_bytes(&bytes).unwrap().decode().unwrap();
+        assert_eq!(bundle.encode().to_bytes(), bytes);
+        assert_eq!(operator_keys[0].sealing_bundle().encode().to_bytes(), bytes);
         let context = PrivateRecordContext::new(CHAIN_ID, bundle.key_epoch(), transaction_id());
         let mut rng = ChaCha20Rng::from_seed([20; 32]);
         let original = PrivateRecordSealer::from_sealing_key(&bundle)

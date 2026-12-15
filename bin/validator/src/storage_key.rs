@@ -13,6 +13,7 @@ use golden_ehtdh1::{
     derive_context_session_id,
 };
 use golden_halo2curves::golden_group::Secp256k1GoldenGroup;
+use miden_protocol::Hasher;
 use miden_protocol::utils::serde::{
     ByteReader,
     ByteWriter,
@@ -64,6 +65,16 @@ impl Deserializable for StorageKeyEpoch {
     }
 }
 
+/// Commits to the two public Golden wire values confirmed by every participant at DKG completion.
+pub fn golden_output_commitment(setup_context: &[u8], public_key_set: &[u8]) -> [u8; 32] {
+    let mut transcript = b"miden-validator-dkg-p2p-public-output-v1".to_vec();
+    for bytes in [setup_context, public_key_set] {
+        transcript.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        transcript.extend_from_slice(bytes);
+    }
+    Hasher::hash(&transcript).as_bytes()
+}
+
 /// Public setup and key set in Golden wire format.
 pub struct EncodedGoldenSealingBundle {
     key_epoch: StorageKeyEpoch,
@@ -76,14 +87,30 @@ impl EncodedGoldenSealingBundle {
 
     /// Encodes the public bundle. The joint public key determines the sealing key.
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.encode_with_header(Self::BUNDLE_HEADER)
+        let mut bytes = self.encode_with_header(Self::BUNDLE_HEADER);
+        bytes.extend_from_slice(&self.output_commitment());
+        bytes
     }
 
-    /// Parses a complete public bundle. Call [`Self::decode`] to validate the setup.
+    /// Returns the commitment to compare with a trusted DKG completion.
+    pub fn output_commitment(&self) -> [u8; 32] {
+        golden_output_commitment(&self.setup_context, &self.public_key_set)
+    }
+
+    /// Checks framing and the embedded commitment. Call [`Self::decode`] to validate the setup.
+    ///
+    /// The embedded commitment detects mixed or damaged fields. Authenticate the file or compare
+    /// [`Self::output_commitment`] with the value confirmed by the ceremony before using it.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeserializationError> {
         let mut source = Cursor::new(bytes);
         let bundle = Self::read_public(&mut source, Self::BUNDLE_HEADER)?;
+        let commitment = source.read_array::<32>()?;
         ensure_end(&mut source)?;
+        if bundle.output_commitment() != commitment {
+            return Err(DeserializationError::InvalidValue(
+                "sealing bundle does not match its DKG output commitment".into(),
+            ));
+        }
         Ok(bundle)
     }
 
@@ -223,7 +250,7 @@ pub struct GoldenSealingBundle {
 
 impl GoldenSealingBundle {
     /// Validates the public key set against the ceremony setup and storage epoch.
-    pub fn new(
+    fn new(
         key_epoch: StorageKeyEpoch,
         setup_context: SetupContext,
         public_key_set: PublicKeySet<StorageGroup>,
@@ -514,8 +541,16 @@ pub(crate) mod tests {
     fn values_for(
         local_participant: ParticipantIndex,
     ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        ceremony_values(local_participant, 11, SessionId([2; 32]))
+    }
+
+    fn ceremony_values(
+        local_participant: ParticipantIndex,
+        secret: u64,
+        decryption_session_id: SessionId,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
         let participants = [participant(1), participant(2), participant(3)];
-        let decryption_secret = scalar(11);
+        let decryption_secret = scalar(secret);
         let decryption_coefficient = scalar(7);
         let context_coefficient = scalar(13);
         let mut public_shares = BTreeMap::new();
@@ -536,7 +571,6 @@ pub(crate) mod tests {
             }
         }
 
-        let decryption_session_id = SessionId([2; 32]);
         let setup_context = SetupContext {
             backend_id: StorageGroup::BACKEND_ID.to_owned(),
             threshold: 2,
@@ -628,6 +662,19 @@ pub(crate) mod tests {
         assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
         bytes.pop();
         bytes[EncodedGoldenSealingBundle::BUNDLE_HEADER.len() - 1] = 2;
+        assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn sealing_bundle_rejects_fields_from_another_ceremony() {
+        let first = operator_key();
+        let (setup, keys, share) = ceremony_values(participant(1), 12, SessionId([5; 32]));
+        let second = GoldenOperatorKey::new(EPOCH, setup, keys, share).unwrap();
+        let mut mixed = first.sealing_bundle().encode();
+        let commitment = mixed.output_commitment();
+        mixed.public_key_set = second.sealing_bundle().encode().public_key_set;
+        let mut bytes = mixed.encode_with_header(EncodedGoldenSealingBundle::BUNDLE_HEADER);
+        bytes.extend_from_slice(&commitment);
         assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
     }
 

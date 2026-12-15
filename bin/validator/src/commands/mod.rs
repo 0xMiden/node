@@ -231,6 +231,10 @@ pub enum ValidatorCommand {
         /// Public bundle from `privacy export-sealing-key`. Use only without the admin API.
         #[arg(long, value_name = "FILE", conflicts_with_all = ["storage_key_path", "admin_address"])]
         sealing_key_path: Option<PathBuf>,
+
+        /// Check the public bundle against the hex output commitment from a trusted DKG ceremony.
+        #[arg(long, requires = "sealing_key_path", value_name = "HEX")]
+        sealing_key_commitment: Option<String>,
     },
 }
 
@@ -283,10 +287,15 @@ impl ValidatorCommand {
                 encryption_key,
                 storage_key_path,
                 sealing_key_path,
+                sealing_key_commitment,
             } => {
                 let address = listen;
-                let (sealer, admin) =
-                    load_storage_keys(storage_key_path, sealing_key_path, admin_address)?;
+                let (sealer, admin) = load_storage_keys(
+                    storage_key_path,
+                    sealing_key_path,
+                    sealing_key_commitment.as_deref(),
+                    admin_address,
+                )?;
                 info!(
                     "Starting validator",
                     service.name = "miden-validator",
@@ -400,6 +409,7 @@ impl ValidatorEncryptionKey {
 fn load_storage_keys(
     storage_key_path: Option<PathBuf>,
     sealing_key_path: Option<PathBuf>,
+    sealing_key_commitment: Option<&str>,
     admin_address: Option<SocketAddr>,
 ) -> anyhow::Result<(PrivateRecordSealer, Option<(SocketAddr, GoldenOperatorKey)>)> {
     match (storage_key_path, sealing_key_path, admin_address) {
@@ -409,10 +419,18 @@ fn load_storage_keys(
         },
         (None, Some(file), None) => {
             let bytes = Zeroizing::new(fs_err::read(file)?);
-            let bundle = EncodedGoldenSealingBundle::from_bytes(&bytes)
-                .context("failed to decode sealing bundle")?
-                .decode()
-                .context("failed to validate sealing bundle")?;
+            let encoded = EncodedGoldenSealingBundle::from_bytes(&bytes)
+                .context("failed to decode sealing bundle")?;
+            if let Some(expected) = sealing_key_commitment {
+                let mut commitment = [0; 32];
+                hex::decode_to_slice(expected, &mut commitment)
+                    .context("invalid DKG output commitment")?;
+                anyhow::ensure!(
+                    encoded.output_commitment() == commitment,
+                    "sealing bundle does not match the trusted DKG output commitment"
+                );
+            }
+            let bundle = encoded.decode().context("failed to validate sealing bundle")?;
             Ok((PrivateRecordSealer::from_sealing_key(&bundle), None))
         },
         _ => {
@@ -726,6 +744,7 @@ mod tests {
                 admin_address: None, storage_key_path: None, sealing_key_path: Some(path), ..
             }) if path == Path::new("public.bundle")
         ));
+        assert!(parse(&[public, ["--sealing-key-commitment", &"01".repeat(32)]].concat()).is_ok());
         assert_eq!(
             parse(&[]).err().unwrap().kind(),
             clap::error::ErrorKind::MissingRequiredArgument
@@ -766,8 +785,13 @@ mod tests {
         assert!(EncodedGoldenOperatorKey::from_bytes(&bytes).is_err());
         assert!(export(&operator)?.handle(CancellationToken::new()).await.is_err());
         assert_eq!(fs_err::read(&operator)?, *key.encode().to_bytes());
+        assert_eq!(fs_err::read_dir(root.path())?.count(), 2);
         fs_err::remove_file(operator)?;
-        let (sealer, admin) = load_storage_keys(None, Some(public), None)?;
+        let expected = hex::encode(key.sealing_bundle().encode().output_commitment());
+        let (sealer, admin) = load_storage_keys(None, Some(public.clone()), Some(&expected), None)?;
+        let wrong = hex::encode([0; 32]);
+        assert!(load_storage_keys(None, Some(public.clone()), Some(&wrong), None).is_err());
+        load_storage_keys(None, Some(public), None, None)?;
         assert_eq!(sealer.key_epoch(), key.key_epoch());
         assert!(admin.is_none());
         Ok(())

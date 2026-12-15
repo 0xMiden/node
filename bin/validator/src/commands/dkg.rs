@@ -259,7 +259,10 @@ impl ParticipateOptions {
                 .confirm_completion(&mut participants, completion)
                 .await
                 .context("local bundle was written, but peer completion was not confirmed")?;
-            info!("Every validator confirmed storage key bundle persistence");
+            info!(
+                "Every validator confirmed storage key bundle persistence",
+                dkg.output_commitment = hex::encode(completion.output_commitment) #[nonstandard]
+            );
             Ok::<_, anyhow::Error>(())
         });
         let result = tokio::select! {

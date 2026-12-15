@@ -47,4 +47,5 @@ pub use storage_key::{
     GoldenOperatorKeyError,
     GoldenSealingBundle,
     StorageKeyEpoch,
+    golden_output_commitment,
 };

@@ -112,7 +112,16 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-        .map_err(|_| Status::internal("Failed to protect transaction effects"))?;
+        .map_err(|err| {
+            // Only the top-level error describes the failed operation without cryptographic
+            // details.
+            warn!(
+                "Failed to protect transaction effects",
+                transaction.id = tx_id,
+                reason = err.to_string()
+            );
+            Status::internal("Failed to protect transaction effects")
+        })?;
 
         // Acquire `tx_commit_lock` before spawning so waiting submissions stay cancellable and
         // bounded by `tx_validation_semaphore`. Once acquired, invalidate any stale cached entry

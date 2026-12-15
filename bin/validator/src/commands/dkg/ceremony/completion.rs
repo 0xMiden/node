@@ -2,7 +2,7 @@ use anyhow::{Context, ensure};
 use futures::future::try_join_all;
 use golden_ehtdh1::Ehtdh1Material;
 use golden_ehtdh1::wire::to_wire_bytes;
-use miden_protocol::Hasher;
+use miden_validator::golden_output_commitment;
 
 use super::super::wire::WireCodec;
 use super::dkg::StorageGroup;
@@ -17,27 +17,24 @@ use super::{Ceremony, DkgParticipants};
 pub struct Completion {
     session_id: SessionId,
     dealings_commitment: DkgDealingsCommitment,
-    output_commitment: [u8; 32],
+    pub output_commitment: [u8; 32],
 }
 
 impl Completion {
     pub const BYTES: usize = SessionId::BYTES + DkgDealingsCommitment::BYTES + 32;
-    const OUTPUT_DOMAIN: &'static [u8] = b"miden-validator-dkg-p2p-public-output-v1";
 
     pub fn new(
         participants: &DkgParticipants,
         dealings_commitment: DkgDealingsCommitment,
         output: &Ehtdh1Material<StorageGroup>,
     ) -> Self {
-        let mut transcript = Self::OUTPUT_DOMAIN.to_vec();
-        for bytes in [to_wire_bytes(&output.setup_context), to_wire_bytes(&output.public_key_set)] {
-            transcript.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-            transcript.extend_from_slice(&bytes);
-        }
         Self {
             session_id: participants.session.id,
             dealings_commitment,
-            output_commitment: Hasher::hash(&transcript).as_bytes(),
+            output_commitment: golden_output_commitment(
+                &to_wire_bytes(&output.setup_context),
+                &to_wire_bytes(&output.public_key_set),
+            ),
         }
     }
 }

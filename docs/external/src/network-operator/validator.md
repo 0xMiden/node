@@ -171,10 +171,14 @@ miden-validator privacy export-sealing-key \
   --output sealing-key.bundle
 ```
 
-After the command succeeds, copy only `sealing-key.bundle` to the validator over an authenticated channel. Verify the
-bundle's origin and epoch before deployment. Startup checks only its internal consistency. Keep the private bundle safe
-for issuing decryption shares. Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting the
-validator with the public bundle.
+The export command prints the DKG output commitment and refuses to replace an existing file. Compare the printed value
+with `dkg.output_commitment` in the successful ceremony log. If they differ, stop and check which operator bundle you
+exported. Copy only `sealing-key.bundle` to the validator. Keep the private bundle safe for issuing decryption shares.
+
+Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting with the public bundle. Pass the
+commitment from the trusted ceremony log with `--sealing-key-commitment` to reject a substituted bundle. Without this
+option, startup checks the file for internal consistency only. Use an authenticated channel and verify the bundle's
+origin and epoch before deploying it.
 
 ```bash
 miden-validator start \
@@ -182,6 +186,7 @@ miden-validator start \
   --listen 0.0.0.0:50101 \
   --data-directory validator-data \
   --sealing-key-path sealing-key.bundle \
+  --sealing-key-commitment <trusted-commitment-hex> \
   --signing-key.kms-id <validator-kms-key-id> \
   --encryption-key.kms-ciphertext <encryption-key-ciphertext-base64>
 ```
