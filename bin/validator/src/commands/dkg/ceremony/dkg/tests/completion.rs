@@ -48,8 +48,8 @@ async fn completion_rejects_mismatch(#[case] mismatch: Mismatch) -> anyhow::Resu
     assert_ne!(local.completion, different);
     let (local_result, peer_result) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
-            local.ceremony.confirm_completion(&mut local.participants, local.completion),
-            peer.ceremony.confirm_completion(&mut peer.participants, different),
+            local.participants.confirm_completion(local.completion),
+            peer.participants.confirm_completion(different),
         )
     })
     .await?;
@@ -73,9 +73,8 @@ async fn completion_waits_for_peer_persistence() -> anyhow::Result<()> {
     let mut peer = validators.pop().unwrap();
     local.ceremony.persist(&root.path().join("local.bundle"), local.output)?;
     ready.ceremony.persist(&root.path().join("ready.bundle"), ready.output)?;
-    let completion = local.ceremony.confirm_completion(&mut local.participants, local.completion);
-    let ready_completion =
-        ready.ceremony.confirm_completion(&mut ready.participants, ready.completion);
+    let completion = local.participants.confirm_completion(local.completion);
+    let ready_completion = ready.participants.confirm_completion(ready.completion);
     tokio::pin!(completion, ready_completion);
     let early_completion = async {
         tokio::select! {
@@ -94,7 +93,7 @@ async fn completion_waits_for_peer_persistence() -> anyhow::Result<()> {
         tokio::try_join!(
             completion,
             ready_completion,
-            peer.ceremony.confirm_completion(&mut peer.participants, peer.completion),
+            peer.participants.confirm_completion(peer.completion),
         )
     })
     .await??;
@@ -122,18 +121,15 @@ async fn completion_fails_when_peer_cannot_persist() -> anyhow::Result<()> {
         .unwrap();
 
     let (local_result, peer_result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            local.ceremony.confirm_completion(&mut local.participants, local.completion),
-            async {
-                let result = async {
-                    peer.ceremony.persist(&peer_file, peer.output)?;
-                    peer.ceremony.confirm_completion(&mut peer.participants, peer.completion).await
-                }
-                .await;
-                endpoint.close().await;
-                result
-            },
-        )
+        tokio::join!(local.participants.confirm_completion(local.completion), async {
+            let result = async {
+                peer.ceremony.persist(&peer_file, peer.output)?;
+                peer.participants.confirm_completion(peer.completion).await
+            }
+            .await;
+            endpoint.close().await;
+            result
+        },)
     })
     .await?;
     let error = peer_result.expect_err("the peer must not overwrite an existing bundle");
@@ -166,26 +162,71 @@ async fn completion_rejects_invalid_stream(
     let (connection, mut send, mut receive) =
         peer.participants.session.authenticated_peers.pop().unwrap().into_streams();
     let (result, interrupted) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            local.ceremony.confirm_completion(&mut local.participants, local.completion),
-            async {
-                receive.read_exact(&mut [0; Completion::BYTES]).await?;
-                if let Some(length) = length {
-                    let mut bytes = peer.completion.encode();
-                    bytes.resize(length, 0);
-                    send.write_all(&bytes).await?;
-                    send.finish()?;
-                } else {
-                    connection.close(0u8.into(), b"completion interrupted");
-                }
-                Ok::<_, anyhow::Error>(())
-            },
-        )
+        tokio::join!(local.participants.confirm_completion(local.completion), async {
+            receive.read_exact(&mut [0; Completion::BYTES]).await?;
+            if let Some(length) = length {
+                let mut bytes = peer.completion.encode();
+                bytes.resize(length, 0);
+                send.write_all(&bytes).await?;
+                send.finish()?;
+            } else {
+                connection.close(0u8.into(), b"completion interrupted");
+            }
+            Ok::<_, anyhow::Error>(())
+        },)
     })
     .await?;
     interrupted?;
     let error = result.expect_err("invalid completion stream must not report success");
     assert!(format!("{error:#}").contains(expected), "{error:#}");
+    for endpoint in network.endpoints {
+        endpoint.close().await;
+    }
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::clean_fin(false)]
+#[case::late_trailing_byte(true)]
+#[tokio::test]
+async fn completion_waits_for_stream_end(#[case] trailing: bool) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut network = TestCeremony::create_dealings(2, 2).await?;
+    let mut validators = network.complete_dkg().await?;
+    let mut local = validators.pop().unwrap();
+    let mut peer = validators.pop().unwrap();
+    local.ceremony.persist(&root.path().join("local.bundle"), local.output)?;
+    peer.ceremony.persist(&root.path().join("peer.bundle"), peer.output)?;
+    let (_connection, mut send, mut receive) =
+        peer.participants.session.authenticated_peers.pop().unwrap().into_streams();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let confirmation = local.participants.confirm_completion(local.completion);
+        tokio::pin!(confirmation);
+        let message = peer.completion.encode();
+        send.write_all(&message).await?;
+        tokio::select! {
+            result = &mut confirmation => panic!("completion before FIN: {result:?}"),
+            bytes = receive.read_to_end(Completion::BYTES) => assert_eq!(bytes?, message),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut confirmation)
+                .await
+                .is_err()
+        );
+        if trailing {
+            send.write_all(&[0]).await?;
+        }
+        send.finish()?;
+        if trailing {
+            let error = confirmation.await.unwrap_err();
+            assert!(format!("{error:#}").contains("trailing bytes on wire stream"), "{error:#}");
+        } else {
+            confirmation.await?;
+            assert_eq!(send.stopped().await?, None);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
     for endpoint in network.endpoints {
         endpoint.close().await;
     }

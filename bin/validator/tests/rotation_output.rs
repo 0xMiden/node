@@ -24,7 +24,7 @@ enum Scenario {
     MixedCommands,
 }
 
-fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<Vec<Output>> {
+fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<Output>)> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut keys = [SigningKey::new(), SigningKey::new()];
     // Process order follows the canonical roster. Each operator lists itself first on the CLI.
@@ -87,7 +87,7 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<Vec<Output>> {
         commands.push(command);
     }
     drop(sockets);
-    Ok(std::thread::scope(|scope| {
+    let outputs = std::thread::scope(|scope| {
         let handles = commands
             .into_iter()
             .map(|mut command| scope.spawn(move || command.output()))
@@ -96,7 +96,8 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<Vec<Output>> {
             .into_iter()
             .map(|handle| handle.join().unwrap())
             .collect::<std::io::Result<Vec<_>>>()
-    })?)
+    })?;
+    Ok((validators, outputs))
 }
 
 #[rstest::rstest]
@@ -106,7 +107,7 @@ fn recipients_print_a_common_fingerprint_only_after_success(
     #[case] scenario: Scenario,
 ) -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let outputs = rotate(root.path(), scenario)?;
+    let (_, outputs) = rotate(root.path(), scenario)?;
     assert_eq!(outputs.len(), 2);
     if scenario == Scenario::Conflict {
         let bytes = Zeroizing::new(fs_err::read(root.path().join("shared.bundle"))?);
@@ -181,7 +182,8 @@ fn recipients_print_a_common_fingerprint_only_after_success(
 #[test]
 fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let outputs = rotate(root.path(), Scenario::MixedCommands)?;
+    let (validators, outputs) = rotate(root.path(), Scenario::MixedCommands)?;
+    assert_eq!(outputs.len(), 2);
     let mut reported = false;
     for (i, output) in outputs.into_iter().enumerate() {
         let stderr = String::from_utf8(output.stderr)?;
@@ -195,7 +197,31 @@ fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
         } else {
             "local Participate, peer Reshare"
         };
-        reported |= stderr.contains("ceremony mode mismatch") && stderr.contains(expected);
+        let expected =
+            format!("Error: ceremony mode mismatch with {}: {expected}", validators[1 - i]);
+        let diagnostic = stderr.lines().find(|line| line.starts_with("Error: "));
+        if diagnostic == Some(expected.as_str()) {
+            reported = true;
+        } else {
+            assert!(
+                matches!(
+                    diagnostic,
+                    Some(
+                        "Error: failed to read ceremony config"
+                            | "Error: failed to send ceremony config"
+                    )
+                ),
+                "{stderr}"
+            );
+            let causes = stderr.split_once("Caused by:").expect("missing transport error").1;
+            assert!(
+                causes.contains("connection lost")
+                    || causes.contains("stream reset by peer")
+                    || causes.contains("stream finished early")
+                    || causes.contains("stopped by peer"),
+                "{stderr}"
+            );
+        }
     }
     assert!(reported, "neither operator reported the mismatched commands");
     Ok(())

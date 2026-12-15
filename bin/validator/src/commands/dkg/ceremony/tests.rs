@@ -28,19 +28,24 @@ fn test_signing_key(seed: u8) -> SigningKey {
 #[rstest::rstest]
 #[case::participate(CeremonyKind::Participate, 0)]
 #[case::reshare(CeremonyKind::Reshare, 1)]
-fn ceremony_config_codec_roundtrip(#[case] kind: CeremonyKind, #[case] tag: u8) {
+fn ceremony_config_v4_encoding(#[case] kind: CeremonyKind, #[case] tag: u8) {
     let expected = CeremonyConfig::new(
-        &[SigningKey::new().public_key()],
-        1,
+        &[test_signing_key(1).public_key(), test_signing_key(2).public_key()],
+        2,
         StorageKeyEpoch::new([9; 32]),
         kind,
     );
-    let mut encoded = expected.encode();
-    let decoded = CeremonyConfig::decode(&encoded).unwrap();
+    let mut encoded = hex::decode(concat!(
+        "aa0d5c2e2729fb7d11ec031b3f2b9d26b73e8d46c3fd560777a4175d34b8fd5a",
+        "02000000",
+        "0909090909090909090909090909090909090909090909090909090909090909",
+    ))
+    .unwrap();
+    encoded.push(tag);
+    assert_eq!(CeremonyConfig::decode(&encoded).unwrap(), expected);
+    assert_eq!(expected.encode(), encoded);
 
-    assert_eq!(decoded, expected);
     let last = encoded.len() - 1;
-    assert_eq!(encoded[last], tag);
     assert!(CeremonyConfig::decode(&encoded[..last]).is_err());
     encoded.push(0);
     assert!(CeremonyConfig::decode(&encoded).is_err());
@@ -50,6 +55,21 @@ fn ceremony_config_codec_roundtrip(#[case] kind: CeremonyKind, #[case] tag: u8) 
         CeremonyConfig::decode(&encoded).unwrap_err().to_string(),
         "unknown ceremony mode 2"
     );
+}
+
+#[test]
+fn ceremony_config_roundtrip() -> TestResult {
+    let keys = (1..=5).map(|seed| test_signing_key(seed).public_key()).collect::<Vec<_>>();
+    for (i, _) in keys.iter().enumerate() {
+        for threshold in 1..=u32::try_from(i + 1)? {
+            for kind in [CeremonyKind::Participate, CeremonyKind::Reshare] {
+                let epoch = StorageKeyEpoch::new([u8::try_from(i)?; 32]);
+                let config = CeremonyConfig::new(&keys[..=i], threshold, epoch, kind);
+                assert_eq!(CeremonyConfig::decode(&config.encode())?, config);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn test_ceremony(

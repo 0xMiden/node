@@ -176,7 +176,7 @@ async fn ceremony_succeeds(
             ceremony.persist(&output_file, output.clone())?;
             tokio::time::timeout(
                 Duration::from_secs(10),
-                ceremony.confirm_completion(&mut participants, completion),
+                participants.confirm_completion(completion),
             )
             .await
             .context("DKG test completion exchange timed out")??;

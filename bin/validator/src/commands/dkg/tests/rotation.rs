@@ -96,18 +96,20 @@ async fn rotate_storage_key_over_direct_connections(
             return Ok(());
         },
         Scenario::BlockPublication => {
-            assert!(results.iter().all(Result::is_err), "{results:?}");
-            let errors =
-                results.into_iter().map(|r| format!("{:#}", r.unwrap_err())).collect::<Vec<_>>();
-            for (message, expected) in [
-                ("storage key output already exists", 1),
-                ("resharing completion unconfirmed", 3),
-            ] {
-                assert_eq!(
-                    errors.iter().filter(|error| error.contains(message)).count(),
-                    expected,
-                    "{message}: {errors:?}"
-                );
+            let shared = root.path().join("new-3.bundle");
+            let publisher =
+                ValidatorStorageKey { file: shared.clone() }.load()?.participant().get();
+            assert!((2..=3).contains(&publisher));
+            // Results follow A, C, D, E. Only D and E compete for the shared path.
+            let conflict = format!("storage key output already exists: {}", shared.display());
+            assert_eq!(results.len(), 4);
+            for (index, result) in results.into_iter().enumerate() {
+                let expected = if index >= 2 && index != publisher as usize {
+                    &conflict
+                } else {
+                    "resharing completion unconfirmed, discard any new bundle"
+                };
+                assert_eq!(result.unwrap_err().to_string(), expected, "validator {index}");
             }
             return Ok(());
         },
@@ -201,16 +203,7 @@ async fn run_rotation(
             }
         }
         if member == 4 && matches!(scenario, Scenario::Success) {
-            let mut wrong = args.clone();
-            wrong.extend(["--output-file".into(), public.display().to_string()]);
-            let error = ValidatorCommand::try_parse_from(wrong)?
-                .handle(CancellationToken::new())
-                .await
-                .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("storage key bundle already exists: {}", public.display())
-            );
+            check_recipient_inputs(&args, public).await?;
         }
         if member >= 2 {
             // Both recipients pass preflight before either can publish to the shared path.
@@ -243,6 +236,26 @@ async fn run_rotation(
         commands.into_iter().map(|cmd| cmd.handle(CancellationToken::new())),
     )
     .await)
+}
+
+async fn check_recipient_inputs(args: &[String], existing: &Path) -> anyhow::Result<()> {
+    let mut args = args.to_vec();
+    let missing = ValidatorCommand::try_parse_from(&args)?
+        .handle(CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(missing.to_string(), "supply --output-file exactly when receiving a new share");
+
+    args.extend(["--output-file".into(), existing.display().to_string()]);
+    let error = ValidatorCommand::try_parse_from(args)?
+        .handle(CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("storage key bundle already exists: {}", existing.display())
+    );
+    Ok(())
 }
 
 async fn check_retiring_validator_inputs(

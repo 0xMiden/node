@@ -8,7 +8,7 @@ use super::super::wire::WireCodec;
 use super::dkg::StorageGroup;
 use super::dkg::confirmation::DkgDealingsCommitment;
 use super::session::SessionId;
-use super::{Ceremony, DkgParticipants, Session};
+use super::{DkgParticipants, Session};
 
 /// Announces persistence of a bundle for one session, dealing transcript, and public output.
 ///
@@ -73,17 +73,13 @@ impl WireCodec for Completion {
     }
 }
 
-impl Ceremony {
+impl DkgParticipants {
     /// Announces local bundle persistence and waits for matching completion messages from every peer.
     ///
     /// Call this only after persistence succeeds. A missing or different peer completion must
     /// prevent the command from reporting ceremony success.
-    pub async fn confirm_completion(
-        &self,
-        participants: &mut DkgParticipants,
-        completion: Completion,
-    ) -> anyhow::Result<()> {
-        participants.session.confirm_completion(completion).await
+    pub async fn confirm_completion(&mut self, completion: Completion) -> anyhow::Result<()> {
+        self.session.confirm_completion(completion).await
     }
 }
 

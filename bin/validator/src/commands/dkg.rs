@@ -95,6 +95,12 @@ struct ParticipateOptions {
     ceremony: CeremonyOptions,
 }
 
+/// The rotation starts as CLI options and becomes a validated rotation before the endpoint binds.
+enum CeremonyInput<R> {
+    Participate(PathBuf),
+    Reshare(Box<R>),
+}
+
 /// Mesh participants and target storage-key settings shared by both ceremonies.
 #[derive(clap::Args)]
 struct CeremonyOptions {
@@ -174,7 +180,7 @@ impl DkgOptions {
                 Ok(())
             },
             DkgCommand::Reshare { ceremony, rotation } => {
-                Box::pin(ceremony.run(shutdown, None, Some(*rotation))).await
+                Box::pin(ceremony.run(shutdown, CeremonyInput::Reshare(rotation))).await
             },
             DkgCommand::ValidateFixture { bundle_file, expected_participant } => {
                 let expected_participant = ParticipantIndex::new(expected_participant)?;
@@ -197,8 +203,7 @@ impl DkgOptions {
 
 impl ParticipateOptions {
     async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
-        check_output_file(&self.output_file)?;
-        self.ceremony.run(shutdown, Some(self.output_file), None).await
+        self.ceremony.run(shutdown, CeremonyInput::Participate(self.output_file)).await
     }
 }
 
@@ -229,23 +234,27 @@ impl CeremonyOptions {
     async fn run(
         self,
         shutdown: CancellationToken,
-        initial_output: Option<PathBuf>,
-        rotation: Option<RotationOptions>,
+        input: CeremonyInput<RotationOptions>,
     ) -> anyhow::Result<()> {
         let timeout = self.timeout;
-        let kind = if rotation.is_some() {
-            CeremonyKind::Reshare
-        } else {
-            CeremonyKind::Participate
-        };
-        let (ceremony, rotation, endpoint) = tokio::select! {
+        let (ceremony, input, endpoint) = tokio::select! {
             biased;
             () = shutdown.cancelled() => anyhow::bail!("DKG ceremony cancelled"),
             result = async {
-                let ceremony = self.validate(kind).await?;
-                let rotation = rotation.map(|opts| Rotation::new(&ceremony, opts)).transpose()?;
+                let (ceremony, input) = match input {
+                    CeremonyInput::Participate(path) => {
+                        check_output_file(&path)?;
+                        let ceremony = self.validate(CeremonyKind::Participate).await?;
+                        (ceremony, CeremonyInput::Participate(path))
+                    },
+                    CeremonyInput::Reshare(options) => {
+                        let ceremony = self.validate(CeremonyKind::Reshare).await?;
+                        let rotation = Rotation::new(&ceremony, *options)?;
+                        (ceremony, CeremonyInput::Reshare(Box::new(rotation)))
+                    },
+                };
                 let endpoint = ceremony.bind_endpoint().await?;
-                Ok::<_, anyhow::Error>((ceremony, rotation, endpoint))
+                Ok::<_, anyhow::Error>((ceremony, input, endpoint))
             } => result?,
         };
         let attempt = tokio::time::timeout(timeout.into(), async {
@@ -257,10 +266,10 @@ impl CeremonyOptions {
                 "DKG peer session established",
                 dkg.session_id = session.id().to_string() #[nonstandard]
             );
-            if let Some(rotation) = rotation {
-                return rotation.run(&ceremony, session).await;
-            }
-            let output_file = initial_output.context("missing storage key output path")?;
+            let output_file = match input {
+                CeremonyInput::Participate(path) => path,
+                CeremonyInput::Reshare(rotation) => return rotation.run(&ceremony, session).await,
+            };
             let participants = ceremony.exchange_dkg_public_keys(session).await?;
             let mut participants = ceremony.confirm_dkg_registry(participants).await?;
             info!(
@@ -302,8 +311,8 @@ impl CeremonyOptions {
                 "Local storage key bundle written",
                 dkg.storage_key_file = output_file #[nonstandard]
             );
-            ceremony
-                .confirm_completion(&mut participants, completion)
+            participants
+                .confirm_completion(completion)
                 .await
                 .context("local bundle was written, but peer completion was not confirmed")?;
             info!("Every validator confirmed storage key bundle persistence");
