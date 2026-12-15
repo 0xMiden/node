@@ -263,8 +263,10 @@ async fn reject_mismatched_bundles(
     let other = crate::commands::tests::test_operator_keys(9, 8).remove(0);
     fs_err::write(&different, other.encode().to_bytes())?;
     let error = rejection(&different).await?;
-    let expected = StorageKeyPredecessor::from_bytes(&fs_err::read(public)?)?.fingerprint();
-    let actual = other.predecessor().fingerprint();
+    let expected = hex::encode(miden_protocol::Hasher::hash(&fs_err::read(public)?).as_bytes());
+    let actual =
+        hex::encode(miden_protocol::Hasher::hash(&other.predecessor().to_bytes()).as_bytes());
+    assert_ne!(expected, actual);
     assert_eq!(
         error,
         format!(

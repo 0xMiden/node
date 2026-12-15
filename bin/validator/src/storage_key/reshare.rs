@@ -89,7 +89,7 @@ impl StorageKeyPredecessor {
             !previous.setups.contains_key(&StorageKeyEpoch::new(setup.epoch)),
             "repeated storage epoch"
         );
-        ensure!(previous.valid_for(&setup), "invalid recipient history for current committee");
+        previous.validate(&setup)?;
         let state = Self { setup, public, previous };
         ensure!(bytes == state.to_bytes(), "noncanonical storage public state");
         Combiner::new(state.public.clone(), state.setup.clone())?;
@@ -227,6 +227,76 @@ pub(crate) mod tests {
     use crate::EncodedGoldenOperatorKey;
     use crate::storage_key::tests::operator_keys;
 
+    // Public test key only. ChaCha20 seed [17; 32] drove three Golden 0.5.0 rotations from
+    // operator_keys() to committees of three, two and one, each with threshold one.
+    const BUNDLE: &[u8] = include_bytes!("../../tests/fixtures/rotation-v4.bundle");
+    const PUBLIC: &[u8] = include_bytes!("../../tests/fixtures/rotation-v3.public");
+
+    #[test]
+    fn accepted_rotation_files_retain_their_exact_encoding() -> anyhow::Result<()> {
+        let key = EncodedGoldenOperatorKey::from_bytes(BUNDLE)?.decode()?;
+        let public = StorageKeyPredecessor::from_bytes(PUBLIC)?;
+        assert_eq!(key.predecessor(), public);
+        assert_eq!(key.encode().to_bytes().as_slice(), BUNDLE);
+        assert_eq!(public.to_bytes(), PUBLIC);
+        assert_eq!(
+            hex::encode(public.previous.commitment),
+            "af45c356b34eae28bf4ecec29c7d68bd5e6612a3de5edbc83729ffe1435e2e78"
+        );
+        assert_eq!(
+            public.fingerprint(),
+            "81e7f84a384a7c0081e51ed97d7edd23bb13d6dc676ee85458ba3ed6ded11570"
+        );
+        Ok(())
+    }
+
+    enum Change {
+        Recipient,
+        SetupRoot,
+        CommitteeSizes,
+        CurrentSetup,
+    }
+
+    #[rstest::rstest]
+    #[case::recipient(Change::Recipient)]
+    #[case::historical_root(Change::SetupRoot)]
+    #[case::committee_sizes(Change::CommitteeSizes)]
+    #[case::transplanted_history(Change::CurrentSetup)]
+    fn history_commitment_binds_each_input(#[case] change: Change) -> anyhow::Result<()> {
+        let mut key = EncodedGoldenOperatorKey::from_bytes(BUNDLE)?.decode()?;
+        let first = StorageKeyEpoch::new([10; 32]);
+        let second = StorageKeyEpoch::new([11; 32]);
+        match change {
+            Change::Recipient => {
+                key.previous.recipient_keys.pop_first();
+                let fresh = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+                key.previous
+                    .recipient_keys
+                    .insert(StorageGroup::encode_element(&fresh.public_key()));
+            },
+            Change::SetupRoot => key.previous.setups.get_mut(&first).unwrap().0[0] ^= 1,
+            Change::CommitteeSizes => {
+                key.previous.setups.get_mut(&first).unwrap().1 -= 1;
+                key.previous.setups.get_mut(&second).unwrap().1 += 1;
+            },
+            Change::CurrentSetup => {
+                let mut other = reshare_to_one(&operator_keys(), 12)?;
+                other.previous = key.previous;
+                key = other;
+            },
+        }
+        let expected = format!(
+            "invalid storage key history commitment, expected {}, got {}",
+            hex::encode(key.previous.commitment_for(key.setup_context())),
+            hex::encode(key.previous.commitment)
+        );
+        let private = EncodedGoldenOperatorKey::from_bytes(&key.encode().to_bytes())?;
+        assert_eq!(private.decode().unwrap_err().to_string(), expected);
+        let public = StorageKeyPredecessor::from_bytes(&key.predecessor().to_bytes());
+        assert_eq!(public.unwrap_err().to_string(), expected);
+        Ok(())
+    }
+
     fn completed_runs(
         old: &[GoldenOperatorKey],
         epoch: StorageKeyEpoch,
@@ -318,9 +388,21 @@ pub(crate) mod tests {
         public.previous.clone_from(&encoded.previous);
         let error =
             EncodedGoldenOperatorKey::from_bytes(&encoded.to_bytes())?.decode().unwrap_err();
-        assert!(matches!(error, crate::GoldenOperatorKeyError::InvalidHistory));
+        let expected = if adjust {
+            format!(
+                "invalid storage key history commitment, expected {}, got {}",
+                hex::encode(public.previous.commitment_for(&public.setup)),
+                hex::encode(next.previous.commitment)
+            )
+        } else {
+            format!(
+                "invalid storage key history recipient keys, expected 8, got {}",
+                if extra { 10 } else { 6 }
+            )
+        };
+        assert_eq!(error.to_string(), expected);
         let error = StorageKeyPredecessor::from_bytes(&public.to_bytes()).unwrap_err();
-        assert_eq!(error.to_string(), "invalid recipient history for current committee");
+        assert_eq!(error.to_string(), expected);
         Ok(())
     }
 
@@ -367,14 +449,12 @@ pub(crate) mod tests {
                 matches!(error, DeserializationError::InvalidValue(message) if message == expected)
             );
         } else {
-            assert!(matches!(
-                private_result?.decode(),
-                Err(crate::GoldenOperatorKeyError::InvalidHistory)
-            ));
-            assert_eq!(
-                public_result.unwrap_err().to_string(),
-                "invalid recipient history for current committee"
+            let expected = format!(
+                "invalid storage key history initial DKG epochs, expected 1, got {}",
+                sizes.iter().filter(|&&count| count == 0).count()
             );
+            assert_eq!(private_result?.decode().unwrap_err().to_string(), expected);
+            assert_eq!(public_result.unwrap_err().to_string(), expected);
         }
         Ok(())
     }

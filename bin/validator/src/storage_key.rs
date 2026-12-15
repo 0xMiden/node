@@ -55,9 +55,9 @@ impl ReshareHistory {
     }
 
     /// Each transition adds a key and a zero registration per incoming validator.
-    fn valid_for(&self, setup: &SetupContext) -> bool {
+    fn validate(&self, setup: &SetupContext) -> Result<(), GoldenOperatorKeyError> {
         if self.setups.is_empty() {
-            return self.recipient_keys.is_empty();
+            return Ok(());
         }
         let mut initial = 0;
         let mut recipients = setup.participants.len() as u64;
@@ -67,9 +67,29 @@ impl ReshareHistory {
             }
             recipients += u64::from(*count);
         }
-        initial == 1
-            && recipients * 2 == self.recipient_keys.len() as u64
-            && self.commitment == self.commitment_for(setup)
+        if initial != 1 {
+            return Err(GoldenOperatorKeyError::InvalidHistory {
+                field: "initial DKG epochs",
+                expected: "1".into(),
+                actual: initial.to_string(),
+            });
+        }
+        if recipients * 2 != self.recipient_keys.len() as u64 {
+            return Err(GoldenOperatorKeyError::InvalidHistory {
+                field: "recipient keys",
+                expected: (recipients * 2).to_string(),
+                actual: self.recipient_keys.len().to_string(),
+            });
+        }
+        let expected = self.commitment_for(setup);
+        if self.commitment != expected {
+            return Err(GoldenOperatorKeyError::InvalidHistory {
+                field: "commitment",
+                expected: hex::encode(expected),
+                actual: hex::encode(self.commitment),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -307,9 +327,7 @@ impl EncodedGoldenOperatorKey {
 
         let mut key =
             GoldenOperatorKey::new(self.key_epoch, setup_context, public_key_set, secret_share)?;
-        if !self.previous.valid_for(&key.setup_context) {
-            return Err(GoldenOperatorKeyError::InvalidHistory);
-        }
+        self.previous.validate(&key.setup_context)?;
         key.previous = self.previous;
         Ok(key)
     }
@@ -511,9 +529,13 @@ impl GoldenOperatorKey {
 /// Error raised while loading a Golden operator key.
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenOperatorKeyError {
-    /// The historical registrations do not account for the current recipients.
-    #[error("invalid storage key history for current committee")]
-    InvalidHistory,
+    /// The persisted history disagrees with the accepted storage setup.
+    #[error("invalid storage key history {field}, expected {expected}, got {actual}")]
+    InvalidHistory {
+        field: &'static str,
+        expected: String,
+        actual: String,
+    },
     /// A canonical Golden value could not be decoded.
     #[error("invalid Golden {field}")]
     InvalidWireValue {
