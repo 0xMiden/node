@@ -61,7 +61,7 @@ mod tests {
         SchemaHash::from_hex("9ffe4ff90d1c7bfb26ea0d8472e06534c8ea4079e1ef66da85dc069ecfa40c0a"),
         SchemaHash::from_hex("f98c0d9dc9ea89f115cb54b0416369714b5d7d2a6655c6ceb58e80d2e15b015f"),
         SchemaHash::from_hex("e5bfcb987e7353cdf316a89a3adadab5a78bf2cd4895123dcf616808de88c40e"),
-        SchemaHash::from_hex("01f690f811d48c6a6384fde501ddb2a38ee062fb1e349155d8b87efa07c371b8"),
+        SchemaHash::from_hex("5f176e85cef6238523470dcb5d81f7b460a244fa68dd15b22197b9b3d0131bfa"),
     ];
 
     #[test]

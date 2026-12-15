@@ -150,12 +150,14 @@ impl ValidatorService {
             }
         }
 
-        Ok(resolved
+        resolved
             .into_iter()
             .map(|(header, variants)| {
-                (header, variants.unwrap_or_else(|| std::sync::Arc::from([])))
+                let variants = variants
+                    .ok_or_else(|| ValidatorError::UnvalidatedTransactions(vec![header.id()]))?;
+                Ok((header, variants))
             })
-            .collect())
+            .collect()
     }
 
     /// Evaluates one transaction's stored metadata variants against the in-memory chain window.

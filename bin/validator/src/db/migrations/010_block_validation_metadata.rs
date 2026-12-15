@@ -16,7 +16,7 @@ pub fn migrate(tx: &Transaction<'_>) -> anyhow::Result<()> {
              ref_block_commitment BLOB   NOT NULL CHECK (length(ref_block_commitment) = 32),
              account_id           BLOB   NOT NULL CHECK (length(account_id) = 15),
              expiration_block_num BIGINT NOT NULL CHECK (expiration_block_num BETWEEN 0 AND 0xFFFFFFFF),
-             PRIMARY KEY (transaction_id, ref_block_num, ref_block_commitment)
+             PRIMARY KEY (transaction_id, ref_block_num, ref_block_commitment, expiration_block_num)
          ) WITHOUT ROWID;
 
          CREATE TABLE block_notes (

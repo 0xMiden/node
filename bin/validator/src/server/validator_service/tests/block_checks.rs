@@ -522,47 +522,52 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         },
     );
 
-    // Re-inserting an unlinked TransactionId with a strictly later expiration updates both the
-    // forensic record and persisted metadata without double-counting the row.
+    // Re-inserting the same TransactionId with a later expiration records the new exact metadata
+    // variant without double-counting the row or mutating the immutable forensic record.
     let extended_meta = ValidatedTransactionMetadata {
         expiration_block_num: BlockNumber::from(5),
         ..expired_meta
     };
     let renewed_record = private_record_for(&tv, tx_id);
-    assert_eq!(
-        tv.server
-            .db
-            .insert_validated_transaction(renewed_record.clone(), extended_meta)
-            .await
-            .unwrap(),
-        InsertValidatedTransactionResult::Stored {
-            inserted_count: 0,
-            variants: vec![extended_meta],
-        },
-    );
+    let InsertValidatedTransactionResult::Stored { inserted_count, variants } = tv
+        .server
+        .db
+        .insert_validated_transaction(renewed_record, extended_meta)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Stored for extended expiration");
+    };
+    assert_eq!(inserted_count, 0);
+    assert_eq!(variants.len(), 2);
+    assert!(variants.contains(&expired_meta));
+    assert!(variants.contains(&extended_meta));
     assert_eq!(
         tv.server.db.load_private_record(tx_id).await.unwrap(),
-        Some(renewed_record.clone()),
+        Some(initial_record.clone()),
     );
 
-    // Replaying a shorter-expiration variant for the same reference block must not regress the
-    // stored expiration or overwrite the renewed forensic record, while a distinct valid reference
-    // block coexists alongside it.
+    // Replaying a shorter-expiration variant for the same reference block preserves the longer
+    // expiration variant and immutable forensic record, while a distinct valid reference block
+    // coexists alongside both.
     let shorter_same_ref = ValidatedTransactionMetadata {
         expiration_block_num: BlockNumber::from(3),
         ..expired_meta
     };
-    assert_eq!(
-        tv.server
-            .db
-            .insert_validated_transaction(initial_record.clone(), shorter_same_ref)
-            .await
-            .unwrap(),
-        InsertValidatedTransactionResult::Stored {
-            inserted_count: 0,
-            variants: vec![extended_meta],
-        },
-    );
+    let InsertValidatedTransactionResult::Stored { inserted_count, variants } = tv
+        .server
+        .db
+        .insert_validated_transaction(initial_record.clone(), shorter_same_ref)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Stored for shorter expiration variant");
+    };
+    assert_eq!(inserted_count, 0);
+    assert_eq!(variants.len(), 3);
+    assert!(variants.contains(&expired_meta));
+    assert!(variants.contains(&shorter_same_ref));
+    assert!(variants.contains(&extended_meta));
 
     let header_1 = tv.chain_tip.clone();
     let other_ref_shorter_meta = ValidatedTransactionMetadata {
@@ -574,17 +579,17 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
     let InsertValidatedTransactionResult::Stored { inserted_count, variants } = tv
         .server
         .db
-        .insert_validated_transaction(initial_record, other_ref_shorter_meta)
+        .insert_validated_transaction(initial_record.clone(), other_ref_shorter_meta)
         .await
         .unwrap()
     else {
         panic!("expected Stored for valid second reference block");
     };
     assert_eq!(inserted_count, 0);
-    assert_eq!(variants.len(), 2);
+    assert_eq!(variants.len(), 4);
     assert!(variants.contains(&extended_meta));
     assert!(variants.contains(&other_ref_shorter_meta));
-    assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(renewed_record));
+    assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(initial_record));
 
     // Validate against a fresh index (no manual cache seeding) so the DB state itself is tested.
     tv.server.index = std::sync::Arc::new(
@@ -1073,50 +1078,87 @@ mod proven_fixture_tests {
             ref_block_commitment: tx.ref_block_commitment(),
             expiration_block_num: tx.expiration_block_num(),
         };
-        assert_eq!(
-            tv.server.index.get_tx_metadata(&tx.id()).as_deref(),
-            Some([renewed_meta].as_slice()),
-        );
+        let cached = tv.server.index.get_tx_metadata(&tx.id()).unwrap();
+        assert_eq!(cached.len(), 2);
+        assert!(cached.contains(&initial_meta));
+        assert!(cached.contains(&renewed_meta));
     }
 
     #[rstest]
     #[case::hot_cache(true)]
     #[case::cold_sqlite(false)]
     #[tokio::test]
-    async fn shorter_expiration_submission_does_not_short_circuit_with_mismatched_inputs(
+    async fn shorter_expiration_submission_revalidates_matching_and_rejects_mismatched_inputs(
         #[case] keep_in_cache: bool,
     ) {
         let fixture = proven_transaction_fixture().await;
         let tv = TestValidator::new().await;
         tv.seed_reference_header(&fixture.inputs).await;
         let tx = &fixture.transaction;
-        let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
 
-        // First validate and persist the real transaction.
-        tv.call_submit_proven_transaction(tx, sealed).await.unwrap();
+        // Seed a longer-lived metadata variant for the same TransactionId and reference block.
+        let longer_meta = ValidatedTransactionMetadata {
+            account_id: tx.account_id(),
+            ref_block_num: tx.ref_block_num(),
+            ref_block_commitment: tx.ref_block_commitment(),
+            expiration_block_num: BlockNumber::from(tx.expiration_block_num().as_u32() + 5),
+        };
+        tv.server
+            .db
+            .insert_validated_transaction(private_record_for(&tv, tx.id()), longer_meta)
+            .await
+            .unwrap();
+        if keep_in_cache {
+            tv.server.index.insert_tx_metadata(tx.id(), vec![longer_meta]);
+        }
+
+        // Submitting the shorter-lived fixture with mismatched sealed inputs must NOT short-circuit
+        // against the longer-lived variant; it must fail input verification.
+        let bad_sealed =
+            tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
+        let err = tv.call_submit_proven_transaction(tx, bad_sealed).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("did not match"), "got: {}", err.message());
+
+        // Submitting the same shorter-lived fixture with valid matching inputs must succeed and
+        // record its exact metadata alongside the longer-lived variant so retries survive even
+        // after expiration.
+        let good_sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
+        tv.call_submit_proven_transaction(tx, good_sealed).await.unwrap();
+
+        let exact_meta = ValidatedTransactionMetadata {
+            account_id: tx.account_id(),
+            ref_block_num: tx.ref_block_num(),
+            ref_block_commitment: tx.ref_block_commitment(),
+            expiration_block_num: tx.expiration_block_num(),
+        };
+        let loaded = tv.server.db.load_validated_transactions(vec![tx.id()]).await.unwrap();
+        let stored = loaded.get(&tx.id()).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.contains(&longer_meta));
+        assert!(stored.contains(&exact_meta));
+
+        // Advance the confirmed tip past the shorter expiration and verify retrying the validated
+        // shorter submission still short-circuits via both cache and SQLite.
+        let exp = tx.expiration_block_num().as_u32();
+        for height in (tx.ref_block_num().as_u32() + 1)..=(exp + 2) {
+            tv.server
+                .db
+                .upsert_block_header_with_protocol_config(
+                    BlockHeader::mock(height, None, None, &[]),
+                    Some(test_protocol_config()),
+                )
+                .await
+                .unwrap();
+        }
+        tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
         if !keep_in_cache {
             tv.server.index.remove_tx_metadata(&tx.id());
         }
-
-        // Construct a same-ID transaction with a strictly shorter expiration and mismatched sealed
-        // inputs. It must NOT short-circuit against the longer-lived stored variant.
-        let shorter_tx = ProvenTransaction::new(
-            tx.account_update().clone(),
-            tx.input_notes().iter().cloned(),
-            tx.output_notes().iter().cloned(),
-            tx.ref_block_num(),
-            tx.ref_block_commitment(),
-            BlockNumber::from(tx.expiration_block_num().as_u32() - 1),
-            tx.proof().clone(),
-            tx.log_details().clone(),
-            tx.code_patch().clone(),
-        )
-        .unwrap();
-        assert_eq!(shorter_tx.id(), tx.id());
-        let bad_sealed =
-            tv.seal(shorter_tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
-        let err = tv.call_submit_proven_transaction(&shorter_tx, bad_sealed).await.unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let retry_sealed = tv.seal(tx.id(), b"not valid transaction inputs");
+        tv.call_submit_proven_transaction(tx, retry_sealed)
+            .await
+            .expect("retry of previously validated shorter expiration should survive expiration");
     }
 
     #[tokio::test]

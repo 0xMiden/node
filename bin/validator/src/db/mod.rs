@@ -22,8 +22,11 @@ use crate::{StorageKeyEpoch, StoredPrivateRecord};
 mod migrations;
 mod queries;
 mod transaction;
-pub use queries::InsertValidatedTransactionResult;
-pub(crate) use queries::{ListTransactionsParams, ListedTransaction};
+pub(crate) use queries::{
+    InsertValidatedTransactionResult,
+    ListTransactionsParams,
+    ListedTransaction,
+};
 #[cfg(test)]
 pub(crate) use tests::block_with_header;
 pub(crate) use transaction::{ReadTransaction, WriteTransaction};
@@ -358,10 +361,10 @@ impl ValidatorDbWriter {
             .await
     }
 
-    /// Persists a validated transaction's encrypted private record and upserts its block-validation
-    /// metadata variant against the writer's current chain snapshot.
+    /// Persists a validated transaction's encrypted private record and records its exact
+    /// block-validation metadata variant against the writer's current chain snapshot.
     #[instrument()]
-    pub async fn insert_validated_transaction(
+    pub(crate) async fn insert_validated_transaction(
         &self,
         record: StoredPrivateRecord,
         metadata: ValidatedTransactionMetadata,
