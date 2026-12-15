@@ -39,7 +39,9 @@ miden-protocol         = { workspace = true }
 miden-standards        = { workspace = true }
 miden-testing          = { optional = true, workspace = true }
 miden-tx               = { optional = true, workspace = true }
+noq-proto              = { default-features = false, features = ["ring-ml-kem"], version = "1.7" }
 reqwest                = { features = ["json"], version = "0.13" }
+rustls                 = { default-features = false, features = ["ring", "std"], version = "0.23" }
 serde                  = { workspace = true }
 thiserror              = { workspace = true }
 tokio                  = { features = ["macros", "net", "rt", "signal", "time"], workspace = true }
@@ -53,5 +55,7 @@ miden-crypto = { features = ["rocksdb"], workspace = true }
 
 [dev-dependencies]
 miden-protocol = { features = ["testing"], workspace = true }
+rcgen          = "0.14"
 rstest         = { workspace = true }
 tempfile       = { workspace = true }
+tokio-rustls   = { default-features = false, features = ["aws-lc-rs"], version = "0.26" }

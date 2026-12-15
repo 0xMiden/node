@@ -12,6 +12,7 @@ mod commands;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    miden_node_utils::install_tls_provider()?;
     let command = commands::ValidatorCommand::parse();
 
     let _otel_guard = miden_node_tracing::setup_tracing(command.open_telemetry())?;
