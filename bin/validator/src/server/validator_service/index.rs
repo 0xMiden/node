@@ -78,24 +78,24 @@ impl ValidatorIndex {
             .lookup_commitment(block_num, max_block_num)
     }
 
-    /// Inserts metadata for a newly committed validated transaction.
+    /// Inserts authoritative metadata variants for a committed validated transaction.
     pub(super) fn insert_tx_metadata(
         &self,
         tx_id: TransactionId,
-        metadata: ValidatedTransactionMetadata,
+        variants: Vec<ValidatedTransactionMetadata>,
     ) {
         let _aged_out = self
             .tx_metadata
             .write()
             .expect("tx metadata cache lock poisoned")
-            .insert(tx_id, metadata);
+            .insert(tx_id, variants);
     }
 
-    /// Looks up cached metadata for `tx_id`.
+    /// Looks up cached metadata variants for `tx_id`.
     pub(super) fn get_tx_metadata(
         &self,
         tx_id: &TransactionId,
-    ) -> Option<ValidatedTransactionMetadata> {
+    ) -> Option<Vec<ValidatedTransactionMetadata>> {
         self.tx_metadata.read().expect("tx metadata cache lock poisoned").get(tx_id)
     }
 
@@ -234,12 +234,12 @@ impl ChainIndex {
     }
 }
 
-/// Bounded two-generation FIFO map for validated transaction metadata.
+/// Bounded two-generation FIFO map for validated transaction metadata variants.
 ///
 /// Aged-out generations are returned so callers can drop them outside the write lock.
 struct TxMetadataCache {
-    current: HashMap<TransactionId, ValidatedTransactionMetadata>,
-    previous: HashMap<TransactionId, ValidatedTransactionMetadata>,
+    current: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>,
+    previous: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>,
     generation_capacity: usize,
 }
 
@@ -256,8 +256,8 @@ impl TxMetadataCache {
     fn insert(
         &mut self,
         tx_id: TransactionId,
-        metadata: ValidatedTransactionMetadata,
-    ) -> Option<HashMap<TransactionId, ValidatedTransactionMetadata>> {
+        variants: Vec<ValidatedTransactionMetadata>,
+    ) -> Option<HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>> {
         let aged_out = if self.current.len() >= self.generation_capacity {
             let full = std::mem::replace(
                 &mut self.current,
@@ -267,12 +267,12 @@ impl TxMetadataCache {
         } else {
             None
         };
-        self.current.insert(tx_id, metadata);
+        self.current.insert(tx_id, variants);
         aged_out
     }
 
-    fn get(&self, tx_id: &TransactionId) -> Option<ValidatedTransactionMetadata> {
-        self.current.get(tx_id).or_else(|| self.previous.get(tx_id)).copied()
+    fn get(&self, tx_id: &TransactionId) -> Option<Vec<ValidatedTransactionMetadata>> {
+        self.current.get(tx_id).or_else(|| self.previous.get(tx_id)).cloned()
     }
 
     fn remove(&mut self, tx_id: &TransactionId) {

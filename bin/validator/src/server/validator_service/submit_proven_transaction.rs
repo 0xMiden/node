@@ -12,7 +12,7 @@ use tonic::Status;
 
 use super::index::CommitmentLookup;
 use super::{StatusResultExt, ValidatorService};
-use crate::db::ValidatedTransactionMetadata;
+use crate::db::{InsertValidatedTransactionResult, ValidatedTransactionMetadata};
 use crate::tx_validation::validate_transaction;
 use crate::{PrivateRecordContext, PrivateRecordId};
 
@@ -54,10 +54,14 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             expiration_block_num: tx.expiration_block_num(),
         };
 
-        // Short-circuit retries whose validation metadata matches what is already stored.
-        // Re-submissions with a new reference block or expiration (same TransactionId) fall through
-        // to revalidation so stored metadata stays current.
-        if self.index.get_tx_metadata(&tx_id) == Some(tx_metadata) {
+        // Short-circuit retries whose validation metadata is already covered by a stored variant.
+        // Re-submissions with a new reference block or higher expiration (same TransactionId) fall
+        // through to revalidation so the new variant is recorded.
+        if self
+            .index
+            .get_tx_metadata(&tx_id)
+            .is_some_and(|variants| has_covering_metadata(&variants, tx_metadata))
+        {
             return Ok(());
         }
         let existing = self
@@ -65,8 +69,9 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .load_validated_transactions(vec![tx_id])
             .await
             .or_internal("Failed to query transaction")?;
-        if let Some(Some(stored)) = existing.get(&tx_id)
-            && *stored == tx_metadata
+        if existing
+            .get(&tx_id)
+            .is_some_and(|variants| has_covering_metadata(variants, tx_metadata))
         {
             return Ok(());
         }
@@ -113,7 +118,9 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         // Acquire `tx_commit_lock` before spawning so waiting submissions stay cancellable and
         // bounded by `tx_validation_semaphore`. Once acquired, invalidate any stale cached entry
         // before writing so concurrent readers fall back to SQLite while reconciliation commits,
-        // then publish the authoritative metadata before releasing the guard.
+        // then publish the authoritative variants before releasing the guard.
+        #[cfg(test)]
+        self.tx_commit_waiting.notify_waiters();
         let commit_guard = Arc::clone(&self.tx_commit_lock).lock_owned().await;
         let db = self.db.clone();
         let index = Arc::clone(&self.index);
@@ -123,10 +130,10 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         let commit_task = tokio::spawn(
             async move {
                 let _guard = commit_guard;
+                index.remove_tx_metadata(&tx_id);
                 #[cfg(test)]
                 tx_commit_started.notify_waiters();
-                index.remove_tx_metadata(&tx_id);
-                let (count, authoritative) =
+                let outcome =
                     match db.insert_validated_transaction(private_record, tx_metadata).await {
                         Ok(result) => result,
                         Err(error) => {
@@ -138,20 +145,29 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
                             return Err(error);
                         },
                     };
-                if let Some(meta) = authoritative {
-                    index.insert_tx_metadata(tx_id, meta);
+                if let InsertValidatedTransactionResult::Stored { inserted_count, variants } =
+                    &outcome
+                {
+                    index.insert_tx_metadata(tx_id, variants.clone());
+                    validated_count.fetch_add(*inserted_count as u64, Ordering::Relaxed);
                 }
-                validated_count.fetch_add(count as u64, Ordering::Relaxed);
-                Ok(())
+                Ok(outcome)
             }
             .in_current_span(),
         );
-        commit_task
+        let outcome = commit_task
             .await
             .map_err(|err| Status::internal(format!("transaction commit task failed: {err}")))?
             .or_internal("Failed to insert transaction")?;
-
-        Ok(())
+        match outcome {
+            InsertValidatedTransactionResult::Stored { .. } => Ok(()),
+            InsertValidatedTransactionResult::StaleReferenceBlock => {
+                Err(Status::invalid_argument("Reference block commitment mismatch"))
+            },
+            InsertValidatedTransactionResult::Expired => {
+                Err(Status::invalid_argument("Transaction has expired"))
+            },
+        }
     }
 
     fn decode(
@@ -186,6 +202,20 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
 pub struct Input {
     tx: ProvenTransaction,
     sealed: grpc::submission::SealedTransactionInputs,
+}
+
+/// Returns whether any stored metadata variant already covers `target` (same account and reference
+/// block, with an equal or greater expiration height).
+fn has_covering_metadata(
+    variants: &[ValidatedTransactionMetadata],
+    target: ValidatedTransactionMetadata,
+) -> bool {
+    variants.iter().any(|stored| {
+        stored.account_id == target.account_id
+            && stored.ref_block_num == target.ref_block_num
+            && stored.ref_block_commitment == target.ref_block_commitment
+            && stored.expiration_block_num >= target.expiration_block_num
+    })
 }
 
 impl ValidatorService {

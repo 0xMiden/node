@@ -3,24 +3,21 @@ use miden_node_db::Transaction;
 use miden_protocol::block::SignedBlock;
 use miden_protocol::crypto::utils::Serializable;
 
-/// Adds nullable transaction validation metadata columns and a flat block note index.
+/// Adds the transaction validation metadata table and flat block note index.
 ///
-/// Existing rows in `validated_transactions` keep `NULL` metadata so blocks referencing them
-/// remain accepted. Existing rows in `blocks` are scanned to backfill `block_notes`.
+/// Existing rows in `validated_transactions` have no rows in `validated_transaction_metadata`, so
+/// blocks referencing them remain accepted. Existing rows in `blocks` are scanned to backfill
+/// `block_notes`.
 pub fn migrate(tx: &Transaction<'_>) -> anyhow::Result<()> {
     tx.execute_batch(
-        "ALTER TABLE validated_transactions
-            ADD COLUMN account_id BLOB
-            CHECK (account_id IS NULL OR length(account_id) = 15);
-         ALTER TABLE validated_transactions
-            ADD COLUMN ref_block_num BIGINT
-            CHECK (ref_block_num IS NULL OR ref_block_num BETWEEN 0 AND 0xFFFFFFFF);
-         ALTER TABLE validated_transactions
-            ADD COLUMN ref_block_commitment BLOB
-            CHECK (ref_block_commitment IS NULL OR length(ref_block_commitment) = 32);
-         ALTER TABLE validated_transactions
-            ADD COLUMN expiration_block_num BIGINT
-            CHECK (expiration_block_num IS NULL OR expiration_block_num BETWEEN 0 AND 0xFFFFFFFF);
+        "CREATE TABLE validated_transaction_metadata (
+             transaction_id       BLOB   NOT NULL REFERENCES validated_transactions(id) ON DELETE CASCADE,
+             ref_block_num        BIGINT NOT NULL CHECK (ref_block_num BETWEEN 0 AND 0xFFFFFFFF),
+             ref_block_commitment BLOB   NOT NULL CHECK (length(ref_block_commitment) = 32),
+             account_id           BLOB   NOT NULL CHECK (length(account_id) = 15),
+             expiration_block_num BIGINT NOT NULL CHECK (expiration_block_num BETWEEN 0 AND 0xFFFFFFFF),
+             PRIMARY KEY (transaction_id, ref_block_num, ref_block_commitment)
+         ) WITHOUT ROWID;
 
          CREATE TABLE block_notes (
              block_num BIGINT NOT NULL REFERENCES blocks(block_num) ON DELETE CASCADE,

@@ -186,7 +186,11 @@ pub(crate) struct ValidatorService {
     /// Test-only signal notified once the detached block commit task owns `signing_guard`.
     #[cfg(test)]
     block_commit_started: Arc<tokio::sync::Notify>,
-    /// Test-only signal notified once the detached transaction commit task owns `tx_commit_lock`.
+    /// Test-only signal notified just before a submission awaits `tx_commit_lock`.
+    #[cfg(test)]
+    tx_commit_waiting: Arc<tokio::sync::Notify>,
+    /// Test-only signal notified once the detached transaction commit task owns `tx_commit_lock`
+    /// and has invalidated any stale cached metadata for the transaction.
     #[cfg(test)]
     tx_commit_started: Arc<tokio::sync::Notify>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
@@ -286,6 +290,8 @@ impl ValidatorService {
             tx_commit_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             block_commit_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            tx_commit_waiting: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             tx_commit_started: Arc::new(tokio::sync::Notify::new()),
             tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),

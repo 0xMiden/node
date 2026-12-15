@@ -113,15 +113,16 @@ impl ValidatorService {
         &self,
         tx_headers: &[&'a TransactionHeader],
     ) -> Result<
-        Vec<(&'a TransactionHeader, Option<crate::db::ValidatedTransactionMetadata>)>,
+        Vec<(&'a TransactionHeader, Vec<crate::db::ValidatedTransactionMetadata>)>,
         ValidatorError,
     > {
-        let mut resolved = Vec::with_capacity(tx_headers.len());
+        let mut resolved: Vec<(&'a TransactionHeader, Option<Vec<_>>)> =
+            Vec::with_capacity(tx_headers.len());
         let mut cold_tx_ids = Vec::new();
         for tx_header in tx_headers {
             let tx_id = tx_header.id();
-            if let Some(meta) = self.index.get_tx_metadata(&tx_id) {
-                resolved.push((*tx_header, Some(meta)));
+            if let Some(variants) = self.index.get_tx_metadata(&tx_id) {
+                resolved.push((*tx_header, Some(variants)));
             } else {
                 cold_tx_ids.push(tx_id);
                 resolved.push((*tx_header, None));
@@ -140,7 +141,7 @@ impl ValidatorService {
                     continue;
                 }
                 match db_rows.get(&tx_header.id()) {
-                    Some(meta) => *slot = *meta,
+                    Some(variants) => *slot = Some(variants.clone()),
                     None => unvalidated.push(tx_header.id()),
                 }
             }
@@ -149,12 +150,83 @@ impl ValidatorService {
             }
         }
 
-        Ok(resolved)
+        Ok(resolved
+            .into_iter()
+            .map(|(header, variants)| (header, variants.unwrap_or_default()))
+            .collect())
+    }
+
+    /// Evaluates one transaction's stored metadata variants against the in-memory chain window.
+    ///
+    /// Returns `Ok(None)` when a variant passes in memory, `Ok(Some(candidates))` when one or more
+    /// account- and expiration-matching variants require a SQLite reference-block lookup, or the
+    /// most specific [`ValidatorError`] when no variant can satisfy the proposal.
+    fn evaluate_transaction_variants(
+        &self,
+        tx_header: &TransactionHeader,
+        variants: &[crate::db::ValidatedTransactionMetadata],
+        proposed_block_num: BlockNumber,
+        max_ref_block_num: BlockNumber,
+    ) -> Result<Option<Vec<(BlockNumber, miden_protocol::Word)>>, ValidatorError> {
+        let tx_id = tx_header.id();
+        let mut account_matched = false;
+        let mut max_expiration: Option<BlockNumber> = None;
+        let mut first_bad_ref: Option<BlockNumber> = None;
+        let mut cold_candidates = Vec::new();
+
+        for meta in variants {
+            if tx_header.account_id() != meta.account_id {
+                continue;
+            }
+            account_matched = true;
+            max_expiration = Some(max_expiration.map_or(meta.expiration_block_num, |current| {
+                current.max(meta.expiration_block_num)
+            }));
+            if meta.expiration_block_num < proposed_block_num {
+                continue;
+            }
+            match self.index.lookup_commitment(meta.ref_block_num, max_ref_block_num) {
+                CommitmentLookup::Found(commitment) if commitment == meta.ref_block_commitment => {
+                    return Ok(None);
+                },
+                CommitmentLookup::ColdMiss => {
+                    cold_candidates.push((meta.ref_block_num, meta.ref_block_commitment));
+                },
+                CommitmentLookup::AboveMax | CommitmentLookup::Found(_) => {
+                    first_bad_ref.get_or_insert(meta.ref_block_num);
+                },
+            }
+        }
+
+        if !cold_candidates.is_empty() {
+            return Ok(Some(cold_candidates));
+        }
+        if !account_matched {
+            return Err(ValidatorError::TransactionAccountIdMismatch {
+                transaction_id: tx_id,
+                expected: variants[0].account_id,
+                actual: tx_header.account_id(),
+            });
+        }
+        if let Some(expiration_block_num) = max_expiration
+            && expiration_block_num < proposed_block_num
+        {
+            return Err(ValidatorError::ExpiredTransaction {
+                transaction_id: tx_id,
+                expiration_block_num,
+                proposed_block_num,
+            });
+        }
+        let ref_block_num = first_bad_ref.unwrap_or(variants[0].ref_block_num);
+        Err(ValidatorError::InvalidTransactionReferenceBlock {
+            transaction_id: tx_id,
+            ref_block_num,
+        })
     }
 
     /// Checks every proposed transaction against the in-memory metadata index, falling back to
     /// SQLite only on a cold miss.
-    async fn validate_block_transactions(
+    pub(super) async fn validate_block_transactions(
         &self,
         proposed_header: &BlockHeader,
         proposed_body: &BlockBody,
@@ -171,52 +243,24 @@ impl ValidatorService {
 
         let resolved = self.resolve_transaction_metadata(&tx_headers).await?;
 
-        // Validate expiration, account binding, and reference block for every transaction with
-        // populated metadata. Rows inserted before migration 010 carry `None` and pass.
+        // Validate expiration, account binding, and reference block against all stored metadata
+        // variants. Rows inserted before migration 010 carry an empty variant list and pass.
         let mut cold_ref_blocks = BTreeSet::new();
         let mut pending_cold_checks = Vec::new();
-        for (tx_header, meta) in resolved {
-            let Some(meta) = meta else {
+        for (tx_header, variants) in resolved {
+            if variants.is_empty() {
                 continue;
-            };
-            let tx_id = tx_header.id();
-            if tx_header.account_id() != meta.account_id {
-                return Err(ValidatorError::TransactionAccountIdMismatch {
-                    transaction_id: tx_id,
-                    expected: meta.account_id,
-                    actual: tx_header.account_id(),
-                });
             }
-            if meta.expiration_block_num < proposed_header.block_num() {
-                return Err(ValidatorError::ExpiredTransaction {
-                    transaction_id: tx_id,
-                    expiration_block_num: meta.expiration_block_num,
-                    proposed_block_num: proposed_header.block_num(),
-                });
-            }
-            match self.index.lookup_commitment(meta.ref_block_num, max_ref_block_num) {
-                CommitmentLookup::AboveMax => {
-                    return Err(ValidatorError::InvalidTransactionReferenceBlock {
-                        transaction_id: tx_id,
-                        ref_block_num: meta.ref_block_num,
-                    });
-                },
-                CommitmentLookup::Found(commitment) => {
-                    if commitment != meta.ref_block_commitment {
-                        return Err(ValidatorError::InvalidTransactionReferenceBlock {
-                            transaction_id: tx_id,
-                            ref_block_num: meta.ref_block_num,
-                        });
-                    }
-                },
-                CommitmentLookup::ColdMiss => {
-                    cold_ref_blocks.insert(meta.ref_block_num);
-                    pending_cold_checks.push((
-                        tx_id,
-                        meta.ref_block_num,
-                        meta.ref_block_commitment,
-                    ));
-                },
+            if let Some(cold_candidates) = self.evaluate_transaction_variants(
+                tx_header,
+                &variants,
+                proposed_header.block_num(),
+                max_ref_block_num,
+            )? {
+                for &(ref_block_num, _) in &cold_candidates {
+                    cold_ref_blocks.insert(ref_block_num);
+                }
+                pending_cold_checks.push((tx_header.id(), cold_candidates));
             }
         }
 
@@ -226,11 +270,14 @@ impl ValidatorService {
                 .load_block_commitments(cold_ref_blocks.into_iter().collect())
                 .await
                 .map_err(ValidatorError::DatabaseError)?;
-            for (tx_id, ref_block_num, expected_commitment) in pending_cold_checks {
-                if commitments.get(&ref_block_num) != Some(&expected_commitment) {
+            for (tx_id, candidates) in pending_cold_checks {
+                let matched = candidates.iter().any(|(ref_block_num, expected_commitment)| {
+                    commitments.get(ref_block_num) == Some(expected_commitment)
+                });
+                if !matched {
                     return Err(ValidatorError::InvalidTransactionReferenceBlock {
                         transaction_id: tx_id,
-                        ref_block_num,
+                        ref_block_num: candidates[0].0,
                     });
                 }
             }

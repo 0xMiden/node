@@ -14,17 +14,16 @@ use crate::db::ValidatedTransactionMetadata;
 
 const SQL: &str = include_str!("load_validated_transactions.sql");
 
-/// Loads the validation metadata for every transaction id in `tx_ids` that exists in
+/// Loads all validation metadata variants for every transaction id in `tx_ids` that exists in
 /// `validated_transactions`.
 ///
-/// An absent key means the transaction has not been validated. A key mapped to `None` means the
-/// transaction was validated before migration 010 and has all four metadata columns set to `NULL`.
-/// A row with only a subset of the four metadata columns populated is treated as database
-/// corruption and returns an error.
+/// An absent key means the transaction has not been validated. A key mapped to an empty `Vec`
+/// means the transaction was validated before migration 010 and has no rows in
+/// `validated_transaction_metadata`.
 pub fn load_validated_transactions(
     tx: &ReadTx<'_>,
     tx_ids: &[TransactionId],
-) -> Result<HashMap<TransactionId, Option<ValidatedTransactionMetadata>>, DatabaseError> {
+) -> Result<HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>, DatabaseError> {
     if tx_ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -77,5 +76,12 @@ pub fn load_validated_transactions(
         };
         Ok((id, metadata))
     })?;
-    Ok(rows.into_iter().collect())
+    let mut grouped: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>> = HashMap::new();
+    for (id, metadata) in rows {
+        let entry = grouped.entry(id).or_default();
+        if let Some(meta) = metadata {
+            entry.push(meta);
+        }
+    }
+    Ok(grouped)
 }
