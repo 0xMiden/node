@@ -42,6 +42,10 @@ binary or image and restarting the service with the desired configuration.
 
 ## Migration Notes
 
+Validator migration 010 requires a database with no blocks or validated transactions. Even the genesis block counts. If
+the migration stops because the database contains data, keep the old directory for access to private records and
+backups. Bootstrap the validator in a new directory using the network's trusted genesis block.
+
 Stop a service before running migrations. Live migrations are not supported.
 
 Backwards migrations are not supported. If a data directory is older than the minimum supported schema version for the

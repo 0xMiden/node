@@ -28,8 +28,7 @@ async fn migration_preserves_legacy_block_without_inventing_inputs() {
     drop(connection);
     assert!(load(path.clone()).await.is_err());
     for _ in 0..2 {
-        migrate(&path).unwrap();
-        let db = load(path.clone()).await.unwrap();
+        let db = migrate_to_v9(&path);
         let backup = db.load_block_backup(BlockNumber::GENESIS).await.unwrap().unwrap();
         assert_eq!(backup.block, genesis);
         assert!(backup.proving_inputs.is_none());

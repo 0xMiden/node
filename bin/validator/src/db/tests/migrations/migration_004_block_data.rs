@@ -35,8 +35,7 @@ fn database_at_version_003(directory: &Path) -> (PathBuf, SignedBlock, SignedBlo
 async fn migration_counts_preexisting_signed_heights() {
     let directory = tempfile::tempdir().unwrap();
     let (path, _, next) = database_at_version_003(directory.path());
-    migrate(&path).unwrap();
-    let db = load(path).await.unwrap();
+    let db = migrate_to_v9(&path);
     assert_eq!(
         db.read("signing progress", |tx| tx.signing_progress()).await.unwrap(),
         Some((1, 2))
@@ -157,8 +156,7 @@ async fn migration_preserves_transaction_links_and_replacement_cascades() {
     assert_eq!(page.transactions[0].record.as_ref(), Some(&record));
 
     drop(db);
-    migrate(&path).unwrap();
-    let db = open_with_pool_size(&path, NonZeroUsize::new(2).unwrap()).unwrap();
+    let db = migrate_to_v9(&path);
     assert_eq!(
         db.list_validated_transactions(params).await.unwrap().transactions,
         page.transactions

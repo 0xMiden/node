@@ -57,11 +57,19 @@ fn private_record_for(tv: &TestValidator, tx_id: TransactionId) -> crate::Stored
         .unwrap()
 }
 
-#[rstest]
-#[case::hot_index(true)]
-#[case::cold_sqlite_fallback(false)]
+impl TestValidator {
+    async fn chain_state(&self) -> crate::db::ChainState {
+        self.server
+            .db
+            .read("chain_state", |tx| tx.select_chain_state())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
 #[tokio::test]
-async fn validate_block_enforces_transaction_expiration(#[case] populate_memory_index: bool) {
+async fn validate_block_enforces_transaction_expiration() {
     let mut tv = TestValidator::new().await;
     let genesis = tv.chain_tip.clone();
     tv.apply_empty_block().await; // height 1
@@ -76,17 +84,14 @@ async fn validate_block_enforces_transaction_expiration(#[case] populate_memory_
     };
     let record = private_record_for(&tv, tx.id());
     tv.server.db.insert_validated_transaction(record, metadata).await.unwrap();
-    if populate_memory_index {
-        tv.server.index.insert_tx_metadata(tx.id(), vec![metadata]);
-    }
 
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
     assert_eq!(proposed_header.block_num(), BlockNumber::from(2));
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
 
     let err = tv
         .server
-        .validate_block(&proposed_header, &body_with_tx(tx), &[], &chain)
+        .validate_block(&proposed_header, &[batch_with_tx(tx, &genesis)], &[], &chain)
         .await
         .unwrap_err();
     assert!(
@@ -126,16 +131,20 @@ async fn validate_block_rejects_transaction_referencing_replaced_pending_block()
     };
     let record = private_record_for(&tv, tx.id());
     tv.server.db.insert_validated_transaction(record, metadata).await.unwrap();
-    tv.server.index.insert_tx_metadata(tx.id(), vec![metadata]);
 
     // Replacing pending block 1A with a replacement block must reject the tx referencing 1A.
     let replacement_block =
         empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 2);
     let (replacement_header, _) = replacement_block.clone().into_header_and_body().unwrap();
-    let chain_before_replace = tv.server.index.chain_state();
+    let chain_before_replace = tv.chain_state().await;
     let err = tv
         .server
-        .validate_block(&replacement_header, &body_with_tx(tx.clone()), &[], &chain_before_replace)
+        .validate_block(
+            &replacement_header,
+            &[batch_with_tx(tx.clone(), &genesis_header)],
+            &[],
+            &chain_before_replace,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -153,10 +162,15 @@ async fn validate_block_rejects_transaction_referencing_replaced_pending_block()
         replacement_header.timestamp() + 1,
     );
     let (header_2, _) = block_2.into_header_and_body().unwrap();
-    let chain_after_replace = tv.server.index.chain_state();
+    let chain_after_replace = tv.chain_state().await;
     let err = tv
         .server
-        .validate_block(&header_2, &body_with_tx(tx), &[], &chain_after_replace)
+        .validate_block(
+            &header_2,
+            &[batch_with_tx(tx, &replacement_header)],
+            &[],
+            &chain_after_replace,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -166,19 +180,22 @@ async fn validate_block_rejects_transaction_referencing_replaced_pending_block()
 }
 
 #[tokio::test]
-async fn validate_block_accepts_pre_migration_transaction_with_null_metadata() {
+async fn validate_block_rejects_private_record_without_validation_metadata() {
     let tv = TestValidator::new().await;
     let account_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
     let tx = tx_header_for(account_id, 30);
-    let record = private_record_for(&tv, tx.id());
+    let tx_id = tx.id();
+    let record = private_record_for(&tv, tx_id);
     tv.server.db.insert_validated_private_transaction(record).await.unwrap();
 
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let chain = tv.server.index.chain_state();
-    tv.server
-        .validate_block(&proposed_header, &body_with_tx(tx), &[], &chain)
+    let chain = tv.chain_state().await;
+    let err = tv
+        .server
+        .validate_block(&proposed_header, &[batch_with_tx(tx, &tv.chain_tip)], &[], &chain)
         .await
-        .expect("pre-migration row with NULL metadata should be accepted");
+        .unwrap_err();
+    assert!(matches!(err, ValidatorError::UnvalidatedTransactions(ids) if ids == [tx_id]));
 }
 
 #[tokio::test]
@@ -201,13 +218,12 @@ async fn validate_block_rejects_account_id_mismatch() {
     };
     let record = private_record_for(&tv, real_tx.id());
     tv.server.db.insert_validated_transaction(record, metadata).await.unwrap();
-    tv.server.index.insert_tx_metadata(real_tx.id(), vec![metadata]);
 
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
     let err = tv
         .server
-        .validate_block(&proposed_header, &body_with_tx(forged_tx), &[], &chain)
+        .validate_block(&proposed_header, &[batch_with_tx(forged_tx, &tv.chain_tip)], &[], &chain)
         .await
         .unwrap_err();
     assert!(
@@ -262,20 +278,16 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         .insert_legacy_signed_block(signed_1, tv.protocol_config.clone(), vec![])
         .await
         .unwrap();
-    tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
 
     // Propose block 2 extending block 1.
-    let header_1 = tv.server.index.chain_state().pending.unwrap();
     let header_2 = mock_child_header(&header_1, 2);
-    let empty_body =
-        BlockBody::new_unchecked(vec![], vec![], vec![], vec![], PublicTransactionLogs::default());
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
 
     // Promoted note created in block 1 with batch ref block 1 is accepted.
     tv.server
         .validate_block(
             &header_2,
-            &empty_body,
+            &[],
             &[PromotedInputNote {
                 note_id: note.id(),
                 batch_ref_block_num: BlockNumber::from(1),
@@ -291,7 +303,7 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         .server
         .validate_block(
             &header_2,
-            &empty_body,
+            &[],
             &[PromotedInputNote {
                 note_id: note.id(),
                 batch_ref_block_num: BlockNumber::GENESIS,
@@ -320,7 +332,7 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         .server
         .validate_block(
             &header_2,
-            &empty_body,
+            &[],
             &[PromotedInputNote {
                 note_id: unknown_note.id(),
                 batch_ref_block_num: BlockNumber::from(1),
@@ -333,28 +345,11 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
 }
 
 #[tokio::test]
-async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
+async fn validate_block_accepts_historical_reference_block() {
     let mut tv = TestValidator::new().await;
     let genesis = tv.chain_tip.clone();
-    // Replace the default 10,000-block index with a 2-block window so genesis is evicted once we
-    // reach height 3 (confirmed tip 2, window [1, 2], pending 3).
-    tv.server.index = std::sync::Arc::new(
-        super::super::index::ValidatorIndex::load_with_window(
-            &tv.server.db,
-            std::num::NonZeroU32::new(2).unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap(),
-    );
-    tv.apply_empty_block().await; // height 1
-    tv.apply_empty_block().await; // height 2
-    tv.apply_empty_block().await; // height 3
-
-    assert_eq!(
-        tv.server.index.lookup_commitment(BlockNumber::GENESIS, BlockNumber::from(3)),
-        super::super::index::CommitmentLookup::ColdMiss,
-    );
+    tv.apply_empty_block().await;
+    tv.apply_empty_block().await;
 
     let account_id = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
     let valid_tx = tx_header_for(account_id, 70);
@@ -370,44 +365,17 @@ async fn validate_block_resolves_evicted_reference_block_from_sqlite() {
         .insert_validated_transaction(valid_record, valid_meta)
         .await
         .unwrap();
-    tv.server.index.insert_tx_metadata(valid_tx.id(), vec![valid_meta]);
 
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
     tv.server
-        .validate_block(&proposed_header, &body_with_tx(valid_tx), &[], &chain)
+        .validate_block(&proposed_header, &[batch_with_tx(valid_tx, &tv.chain_tip)], &[], &chain)
         .await
-        .expect("evicted valid reference block should succeed via SQLite cold fallback");
-
-    let bad_tx = tx_header_for(account_id, 71);
-    let bad_tx_id = bad_tx.id();
-    let bad_meta = ValidatedTransactionMetadata {
-        account_id,
-        ref_block_num: genesis.block_num(),
-        ref_block_commitment: Word::from([123_u32, 0, 0, 0]),
-        expiration_block_num: BlockNumber::from(10),
-    };
-    let bad_record = private_record_for(&tv, bad_tx_id);
-    tv.server.db.insert_validated_private_transaction(bad_record).await.unwrap();
-    tv.server.index.insert_tx_metadata(bad_tx_id, vec![bad_meta]);
-
-    let err = tv
-        .server
-        .validate_block(&proposed_header, &body_with_tx(bad_tx), &[], &chain)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            err,
-            ValidatorError::InvalidTransactionReferenceBlock { transaction_id, ref_block_num }
-                if transaction_id == bad_tx_id && ref_block_num == BlockNumber::GENESIS
-        ),
-        "expected InvalidTransactionReferenceBlock for ({bad_tx_id}, 0), got {err:?}",
-    );
+        .expect("a transaction may reference a block older than the confirmed tip");
 }
 
 #[tokio::test]
-async fn apply_stream_updates_validator_index_between_recovered_blocks() {
+async fn apply_stream_persists_each_recovered_block_before_stream_completion() {
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
 
@@ -448,14 +416,12 @@ async fn apply_stream_updates_validator_index_between_recovered_blocks() {
     .unwrap();
 
     let db = tv.server.db.clone();
-    let index = std::sync::Arc::clone(&tv.server.index);
     let stop = tokio_util::sync::CancellationToken::new();
     let stop_clone = stop.clone();
     let handle = tokio::spawn(async move {
         super::super::recovery::apply_stream(
             ReceiverStream::new(rx),
             &db,
-            index.as_ref(),
             genesis,
             &stop_clone,
             std::time::Duration::from_secs(5),
@@ -463,22 +429,13 @@ async fn apply_stream_updates_validator_index_between_recovered_blocks() {
         .await
     });
 
-    // Wait until block 1 is reflected in the index while block 2 has not yet been sent.
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            if tv.server.index.chain_state().pending.as_ref() == Some(&header_1) {
-                break;
-            }
+        while tv.load_chain_tip().await != header_1 {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("index must reflect recovered block 1 before stream completes");
-
-    assert_eq!(
-        tv.server.index.lookup_commitment(BlockNumber::from(1), BlockNumber::from(1)),
-        super::super::index::CommitmentLookup::Found(header_1.commitment()),
-    );
+    .expect("block 1 must be visible before the recovery stream completes");
 
     tx.send(Ok(proto::miden::node::v1::BlockSubscriptionResponse {
         committed_chain_tip: 2,
@@ -489,7 +446,7 @@ async fn apply_stream_updates_validator_index_between_recovered_blocks() {
     .unwrap();
     handle.await.unwrap().unwrap();
 
-    let final_state = tv.server.index.chain_state();
+    let final_state = tv.chain_state().await;
     assert_eq!(final_state.tip, header_1);
     assert_eq!(final_state.pending, Some(header_2));
 }
@@ -516,10 +473,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
             .insert_validated_transaction(initial_record.clone(), expired_meta)
             .await
             .unwrap(),
-        InsertValidatedTransactionResult::Stored {
-            inserted_count: 1,
-            variants: vec![expired_meta],
-        },
+        InsertValidatedTransactionResult::Stored { inserted_count: 1 },
     );
 
     // Re-inserting the same TransactionId with a later expiration records the new exact metadata
@@ -529,7 +483,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         ..expired_meta
     };
     let renewed_record = private_record_for(&tv, tx_id);
-    let InsertValidatedTransactionResult::Stored { inserted_count, variants } = tv
+    let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
         .insert_validated_transaction(renewed_record, extended_meta)
@@ -539,9 +493,6 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         panic!("expected Stored for extended expiration");
     };
     assert_eq!(inserted_count, 0);
-    assert_eq!(variants.len(), 2);
-    assert!(variants.contains(&expired_meta));
-    assert!(variants.contains(&extended_meta));
     assert_eq!(
         tv.server.db.load_private_record(tx_id).await.unwrap(),
         Some(initial_record.clone()),
@@ -554,7 +505,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         expiration_block_num: BlockNumber::from(3),
         ..expired_meta
     };
-    let InsertValidatedTransactionResult::Stored { inserted_count, variants } = tv
+    let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
         .insert_validated_transaction(initial_record.clone(), shorter_same_ref)
@@ -564,10 +515,6 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         panic!("expected Stored for shorter expiration variant");
     };
     assert_eq!(inserted_count, 0);
-    assert_eq!(variants.len(), 3);
-    assert!(variants.contains(&expired_meta));
-    assert!(variants.contains(&shorter_same_ref));
-    assert!(variants.contains(&extended_meta));
 
     let header_1 = tv.chain_tip.clone();
     let other_ref_shorter_meta = ValidatedTransactionMetadata {
@@ -576,7 +523,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         expiration_block_num: BlockNumber::from(3),
         ..expired_meta
     };
-    let InsertValidatedTransactionResult::Stored { inserted_count, variants } = tv
+    let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
         .insert_validated_transaction(initial_record.clone(), other_ref_shorter_meta)
@@ -586,25 +533,24 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
         panic!("expected Stored for valid second reference block");
     };
     assert_eq!(inserted_count, 0);
+    let loaded = tv.server.db.load_validated_transactions(vec![tx_id]).await.unwrap();
+    let variants = &loaded[&tx_id];
     assert_eq!(variants.len(), 4);
-    assert!(variants.contains(&extended_meta));
-    assert!(variants.contains(&other_ref_shorter_meta));
+    for metadata in [expired_meta, extended_meta, shorter_same_ref, other_ref_shorter_meta] {
+        assert!(variants.contains(&metadata));
+    }
     assert_eq!(tv.server.db.load_private_record(tx_id).await.unwrap(), Some(initial_record));
 
-    // Validate against a fresh index (no manual cache seeding) so the DB state itself is tested.
-    tv.server.index = std::sync::Arc::new(
-        super::super::index::ValidatorIndex::load(&tv.server.db).await.unwrap().unwrap(),
-    );
     let (proposed_header, _) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
     tv.server
-        .validate_block(&proposed_header, &body_with_tx(tx), &[], &chain)
+        .validate_block(&proposed_header, &[batch_with_tx(tx, &genesis)], &[], &chain)
         .await
         .expect("reconciled expiration metadata in SQLite should allow inclusion in block 2");
 }
 
 #[tokio::test]
-async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
+async fn cancelled_sign_block_still_commits_before_the_next_signature() {
     let mut tv = TestValidator::new().await;
     let genesis_header = tv.chain_tip.clone();
     let chain_at_genesis = tv.chain.clone();
@@ -656,9 +602,7 @@ async fn cancelled_sign_block_still_publishes_committed_block_to_index() {
     let guard = tv.server.signing_lock.lock().await;
     drop(guard);
 
-    // Both SQLite and the in-memory index must reflect block 2 as pending and block 1 as confirmed.
-    assert_eq!(tv.load_chain_tip().await, header_2);
-    let state = tv.server.index.chain_state();
+    let state = tv.chain_state().await;
     assert_eq!(state.tip, header_1);
     assert_eq!(state.pending, Some(header_2));
 
@@ -709,7 +653,7 @@ async fn pending_and_confirmed_transaction_forensic_record_is_not_overwritten_by
         ..initial_meta
     };
     let pending_renewal_record = private_record_for(&tv, tx_id);
-    let InsertValidatedTransactionResult::Stored { inserted_count, .. } = tv
+    let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
         .insert_validated_transaction(pending_renewal_record, pending_renewal_meta)
@@ -743,7 +687,7 @@ async fn pending_and_confirmed_transaction_forensic_record_is_not_overwritten_by
         ..initial_meta
     };
     let post_confirm_record = private_record_for(&tv, tx_id);
-    let InsertValidatedTransactionResult::Stored { inserted_count, .. } = tv
+    let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
         .insert_validated_transaction(post_confirm_record, post_confirm_renewal_meta)
@@ -813,9 +757,9 @@ async fn stale_pending_ref_renewal_is_rejected_without_overwriting_genesis_varia
     let loaded = tv.server.db.load_validated_transactions(vec![tx_id]).await.unwrap();
     assert_eq!(loaded.get(&tx_id), Some(&vec![genesis_meta]));
     let (header_2, _) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
     tv.server
-        .validate_block(&header_2, &body_with_tx(tx), &[], &chain)
+        .validate_block(&header_2, &[batch_with_tx(tx, &genesis_header)], &[], &chain)
         .await
         .expect("genesis-referenced variant should still validate on block 2");
 }
@@ -857,28 +801,15 @@ async fn distinct_reference_block_variants_coexist_regardless_of_submission_orde
     } else {
         (genesis_meta, pending_meta)
     };
-    let InsertValidatedTransactionResult::Stored { variants: first_variants, .. } = tv
-        .server
-        .db
-        .insert_validated_transaction(private_record_for(&tv, tx_id), first)
-        .await
-        .unwrap()
-    else {
-        panic!("expected Stored for first variant");
-    };
-    tv.server.index.insert_tx_metadata(tx_id, first_variants);
-
-    let InsertValidatedTransactionResult::Stored { variants: both_variants, .. } = tv
-        .server
-        .db
-        .insert_validated_transaction(private_record_for(&tv, tx_id), second)
-        .await
-        .unwrap()
-    else {
-        panic!("expected Stored for second variant");
-    };
-    assert_eq!(both_variants.len(), 2);
-    tv.server.index.insert_tx_metadata(tx_id, both_variants);
+    for metadata in [first, second] {
+        let result = tv
+            .server
+            .db
+            .insert_validated_transaction(private_record_for(&tv, tx_id), metadata)
+            .await
+            .unwrap();
+        assert!(matches!(result, InsertValidatedTransactionResult::Stored { .. }));
+    }
 
     // Replacing pending block 1A with 1B (parent genesis, height 1) can ONLY pass via the genesis
     // variant (pending_meta references height 1 > parent 0), while extending 1A into block 2
@@ -887,33 +818,46 @@ async fn distinct_reference_block_variants_coexist_regardless_of_submission_orde
         empty_block_at(&genesis_header, &chain_at_genesis, genesis_header.timestamp() + 2);
     let (header_1b, _) = replacement_1b.into_header_and_body().unwrap();
     let (header_2, _) = tv.propose_empty_block().into_header_and_body().unwrap();
-    let chain = tv.server.index.chain_state();
+    let chain = tv.chain_state().await;
 
-    for use_hot_cache in [true, false] {
-        if !use_hot_cache {
-            tv.server.index.remove_tx_metadata(&tx_id);
-        }
-        tv.server
-            .validate_block(&header_1b, &body_with_tx(tx.clone()), &[], &chain)
-            .await
-            .expect("replacement block 1B should validate solely via the genesis variant");
-        tv.server
-            .validate_block(&header_2, &body_with_tx(tx.clone()), &[], &chain)
-            .await
-            .expect("child block 2 should validate solely via the pending-ref variant");
-    }
+    let genesis_batch = [batch_with_tx(tx.clone(), &genesis_header)];
+    let pending_batch = [batch_with_tx(tx, &header_1a)];
+    tv.server
+        .validate_block(&header_1b, &genesis_batch, &[], &chain)
+        .await
+        .expect("replacement block 1B should validate solely via the genesis variant");
+
+    // At height 2, the genesis variant has expired and the pending variant is too recent for a
+    // batch built at genesis, even though its reference is canonical.
+    let err = tv
+        .server
+        .validate_block(&header_2, &genesis_batch, &[], &chain)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ValidatorError::InvalidTransactionReferenceBlock { transaction_id, ref_block_num }
+            if transaction_id == tx_id && ref_block_num == header_1a.block_num()
+    ));
+
+    tv.server
+        .validate_block(&header_2, &pending_batch, &[], &chain)
+        .await
+        .expect("child block 2 should validate solely via the pending-ref variant");
 }
 
 mod proven_fixture_tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancelled_submit_proven_transaction_still_publishes_to_index() {
+    async fn cancelled_submission_still_persists_metadata_and_updates_count() {
         let fixture = proven_transaction_fixture().await;
         let tv = TestValidator::new().await;
         tv.seed_reference_header(&fixture.inputs).await;
         let tx = &fixture.transaction;
         let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
+
+        let permits = tv.server.tx_validation_semaphore.available_permits();
 
         // Stall SQLite's writer so `SubmitProvenTransaction::handle` reaches its detached commit
         // task and blocks on the writer while we cancel the RPC future.
@@ -948,8 +892,13 @@ mod proven_fixture_tests {
 
         release_write_tx.send(()).unwrap();
         blocker.await.unwrap();
-        let guard = tv.server.tx_commit_lock.lock().await;
-        drop(guard);
+        // Once all permits are available, the detached write and status update have finished.
+        let _permits = tv
+            .server
+            .tx_validation_semaphore
+            .acquire_many(permits.try_into().unwrap())
+            .await
+            .unwrap();
 
         let expected_meta = ValidatedTransactionMetadata {
             account_id: tx.account_id(),
@@ -957,140 +906,14 @@ mod proven_fixture_tests {
             ref_block_commitment: tx.ref_block_commitment(),
             expiration_block_num: tx.expiration_block_num(),
         };
-        assert_eq!(
-            tv.server.index.get_tx_metadata(&tx.id()).as_deref(),
-            Some([expected_meta].as_slice()),
-        );
+        let stored = tv.server.db.load_validated_transactions(vec![tx.id()]).await.unwrap();
+        assert_eq!(stored.get(&tx.id()), Some(&vec![expected_meta]));
         assert_eq!(tv.validated_transaction_count().await, 1);
         assert_eq!(tv.call_status().await.validated_transactions_count, 1);
     }
 
     #[tokio::test]
-    async fn cancelled_submit_while_waiting_for_commit_lock_does_not_persist() {
-        let fixture = proven_transaction_fixture().await;
-        let tv = TestValidator::new().await;
-        tv.seed_reference_header(&fixture.inputs).await;
-        let tx = &fixture.transaction;
-        let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
-
-        // Hold `tx_commit_lock` so the submission blocks before spawning its detached commit task.
-        let held_guard = std::sync::Arc::clone(&tv.server.tx_commit_lock).lock_owned().await;
-
-        let cancelled = {
-            let waiting = tv.server.tx_commit_waiting.notified();
-            tokio::pin!(waiting);
-            let submit_future = tv.call_submit_proven_transaction(tx, sealed);
-            tokio::pin!(submit_future);
-
-            tokio::select! {
-                biased;
-                () = &mut waiting => true,
-                _ = &mut submit_future => false,
-            }
-        };
-        assert!(cancelled, "submit RPC future must be pending while waiting on tx_commit_lock");
-
-        drop(held_guard);
-        let guard = tv.server.tx_commit_lock.lock().await;
-        drop(guard);
-
-        assert_eq!(tv.server.index.get_tx_metadata(&tx.id()), None);
-        assert_eq!(tv.validated_transaction_count().await, 0);
-        assert_eq!(tv.call_status().await.validated_transactions_count, 0);
-    }
-
-    #[tokio::test]
-    async fn in_flight_renewal_invalidates_cache_so_readers_fall_back_to_sqlite() {
-        let fixture = proven_transaction_fixture().await;
-        let tv = TestValidator::new().await;
-        tv.seed_reference_header(&fixture.inputs).await;
-        let tx = &fixture.transaction;
-        let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
-
-        // Seed an existing shorter-expiration variant in both SQLite and the in-memory cache so the
-        // fixture submission acts as a renewal rather than a duplicate short-circuit.
-        let initial_meta = ValidatedTransactionMetadata {
-            account_id: tx.account_id(),
-            ref_block_num: tx.ref_block_num(),
-            ref_block_commitment: tx.ref_block_commitment(),
-            expiration_block_num: BlockNumber::from(tx.expiration_block_num().as_u32() - 1),
-        };
-        assert!(tx.expiration_block_num() > initial_meta.expiration_block_num);
-        tv.server
-            .db
-            .insert_validated_transaction(private_record_for(&tv, tx.id()), initial_meta)
-            .await
-            .unwrap();
-        tv.server.index.insert_tx_metadata(tx.id(), vec![initial_meta]);
-
-        // Hold the publication gate so the detached commit task commits the renewal in SQLite and
-        // pauses before publishing the renewed variant into `index`.
-        let publish_hold =
-            std::sync::Arc::clone(&tv.server.tx_commit_publish_lock).lock_owned().await;
-
-        let db_committed = tv.server.tx_commit_db_committed.notified();
-        tokio::pin!(db_committed);
-        let submit_future = tv.call_submit_proven_transaction(tx, sealed);
-        tokio::pin!(submit_future);
-
-        let paused = tokio::select! {
-            biased;
-            () = &mut db_committed => true,
-            _ = &mut submit_future => false,
-        };
-        assert!(paused, "renewal must pause between SQLite commit and cache publication");
-
-        // Cache entry was invalidated before writing, so both the retry handler and block
-        // validation fall back to SQLite and observe the newly committed renewal metadata.
-        assert_eq!(tv.server.index.get_tx_metadata(&tx.id()), None);
-
-        // A duplicate-submission retry (even with bad ciphertext, proving it short-circuited via
-        // SQLite) succeeds immediately.
-        let retry_sealed = tv.seal(tx.id(), b"not valid transaction inputs");
-        tv.call_submit_proven_transaction(tx, retry_sealed)
-            .await
-            .expect("retry reader should short-circuit against committed renewal in SQLite");
-
-        // A block proposal strictly above `initial_meta.expiration_block_num` (and within
-        // `tx.expiration_block_num()`) succeeds via SQLite fallback; stale cached `initial_meta`
-        // would have rejected it with `ExpiredTransaction`.
-        let chain = tv.server.index.chain_state();
-        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
-        let proposed_header =
-            mock_child_header(latest, initial_meta.expiration_block_num.child().as_u32());
-        assert_eq!(proposed_header.block_num(), tx.expiration_block_num());
-        let tx_header = TransactionHeader::from(tx);
-        tv.server
-            .validate_block_transactions(
-                &proposed_header,
-                &body_with_tx(tx_header),
-                latest.block_num(),
-            )
-            .await
-            .expect("signing reader should observe committed renewal in SQLite");
-
-        drop(publish_hold);
-        submit_future.await.unwrap();
-
-        let renewed_meta = ValidatedTransactionMetadata {
-            account_id: tx.account_id(),
-            ref_block_num: tx.ref_block_num(),
-            ref_block_commitment: tx.ref_block_commitment(),
-            expiration_block_num: tx.expiration_block_num(),
-        };
-        let cached = tv.server.index.get_tx_metadata(&tx.id()).unwrap();
-        assert_eq!(cached.len(), 2);
-        assert!(cached.contains(&initial_meta));
-        assert!(cached.contains(&renewed_meta));
-    }
-
-    #[rstest]
-    #[case::hot_cache(true)]
-    #[case::cold_sqlite(false)]
-    #[tokio::test]
-    async fn shorter_expiration_submission_revalidates_matching_and_rejects_mismatched_inputs(
-        #[case] keep_in_cache: bool,
-    ) {
+    async fn shorter_expiration_submission_revalidates_matching_and_rejects_mismatched_inputs() {
         let fixture = proven_transaction_fixture().await;
         let tv = TestValidator::new().await;
         tv.seed_reference_header(&fixture.inputs).await;
@@ -1108,13 +931,8 @@ mod proven_fixture_tests {
             .insert_validated_transaction(private_record_for(&tv, tx.id()), longer_meta)
             .await
             .unwrap();
-        if keep_in_cache {
-            tv.server.index.insert_tx_metadata(tx.id(), vec![longer_meta]);
-        }
 
-        // Submitting the shorter-lived fixture with mismatched sealed inputs must NOT short-circuit
-        // against the longer-lived variant; it must fail input verification without mutating
-        // persisted or cached metadata.
+        // A longer-lived variant must not bypass input verification for a shorter submission.
         let bad_sealed =
             tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
         let err = tv.call_submit_proven_transaction(tx, bad_sealed).await.unwrap_err();
@@ -1127,11 +945,6 @@ mod proven_fixture_tests {
         let loaded_after_err =
             tv.server.db.load_validated_transactions(vec![tx.id()]).await.unwrap();
         assert_eq!(loaded_after_err.get(&tx.id()), Some(&vec![longer_meta]));
-        let expected_cache = keep_in_cache.then_some([longer_meta]);
-        assert_eq!(
-            tv.server.index.get_tx_metadata(&tx.id()).as_deref(),
-            expected_cache.as_ref().map(AsRef::as_ref),
-        );
 
         // Submitting the same shorter-lived fixture with valid matching inputs must succeed and
         // record its exact metadata alongside the longer-lived variant so retries survive even
@@ -1152,7 +965,7 @@ mod proven_fixture_tests {
         assert!(stored.contains(&exact_meta));
 
         // Advance the confirmed tip past the shorter expiration and verify retrying the validated
-        // shorter submission still short-circuits via both cache and SQLite.
+        // shorter submission still short-circuits.
         let exp = tx.expiration_block_num().as_u32();
         for height in (tx.ref_block_num().as_u32() + 1)..=(exp + 2) {
             tv.server
@@ -1163,10 +976,6 @@ mod proven_fixture_tests {
                 )
                 .await
                 .unwrap();
-        }
-        tv.server.index.refresh_chain(&tv.server.db).await.unwrap();
-        if !keep_in_cache {
-            tv.server.index.remove_tx_metadata(&tx.id());
         }
         let retry_sealed = tv.seal(tx.id(), b"not valid transaction inputs");
         tv.call_submit_proven_transaction(tx, retry_sealed)
@@ -1193,7 +1002,6 @@ mod proven_fixture_tests {
             .insert_validated_transaction(private_record_for(&tv, tx.id()), initial_meta)
             .await
             .unwrap();
-        tv.server.index.insert_tx_metadata(tx.id(), vec![initial_meta]);
         tv.server
             .validated_transactions_count
             .store(1, std::sync::atomic::Ordering::Relaxed);
@@ -1216,7 +1024,6 @@ mod proven_fixture_tests {
 
         tv.server.db.execute_raw_sql("DROP TRIGGER fail_meta_upsert;").await.unwrap();
 
-        assert_eq!(tv.server.index.get_tx_metadata(&tx.id()), None);
         let loaded = tv.server.db.load_validated_transactions(vec![tx.id()]).await.unwrap();
         assert_eq!(loaded.get(&tx.id()), Some(&vec![initial_meta]));
         assert_eq!(tv.validated_transaction_count().await, 1);
