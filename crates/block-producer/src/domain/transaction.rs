@@ -10,8 +10,6 @@ use crate::errors::MempoolSubmissionError;
 pub const MAX_TRANSACTION_CODE_PATCH_BYTES: usize = 32 * 1024;
 
 /// Checks the code patch size and rejects upgrades visible in the public account update.
-///
-/// The validator also checks the replayed patch because private transactions hide their updates.
 pub fn validate_transaction_code(tx: &ProvenTransaction) -> Result<(), MempoolSubmissionError> {
     let update = tx.account_update();
     if !update.initial_state_commitment().is_empty()
