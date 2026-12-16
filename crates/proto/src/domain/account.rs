@@ -826,11 +826,9 @@ impl From<AccountStorageDetails> for proto::miden::node::v1::AccountStorageDetai
 // ACCOUNT SYNCHRONIZATION RESPONSE
 //================================================================================================
 
-/// Account headers and absolute storage-map and vault values for synchronization.
-#[derive(Debug, Clone)]
+/// Absolute storage-map and vault values for synchronization.
+#[derive(Debug, Clone, Default)]
 pub struct AccountSyncState {
-    pub header: AccountHeader,
-    pub storage_header: AccountStorageHeader,
     pub maps: BTreeMap<StorageSlotName, BTreeMap<StorageMapKey, Word>>,
     pub vault: BTreeMap<AssetId, Word>,
 }

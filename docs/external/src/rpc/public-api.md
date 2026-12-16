@@ -209,6 +209,11 @@ of storage slots, storage-map entries and vault assets at the target. A missing 
 snapshot. The server may also select a snapshot when the target is small or the delta exceeds its entry budget. An
 unchanged account can return an empty delta.
 
+The `--rpc.sync-account.limit` and `--rpc.sync-account.delta-limit` options count entries. Before raising either, check
+that clients and proxies can receive the largest encoded delta and snapshot, including fallback snapshots. The default
+gRPC receive limit for node clients is 4 MiB. For example, 70,000 pairs of 32-byte keys and 32-byte values exceed that
+limit even before protobuf overhead.
+
 Clients built against the earlier experimental v2 schema must upgrade together with the server. Response fields 2 and 3
 now carry a snapshot and delta. Earlier clients interpreted them as a witness and snapshot respectively.
 

@@ -7,21 +7,14 @@ use miden_protocol::account::{AccountId, StorageMapKey, StorageSlotName};
 use miden_protocol::asset::Asset;
 use miden_protocol::block::BlockNumber;
 
-use super::check_account_history_target;
 use crate::errors::DatabaseError;
-use crate::read::ReadTransaction;
 
-/// Loads the public account's headers, storage map entries, and vault assets at the requested
-/// block.
+/// Loads map entries and vault assets after the caller checks account existence and retention.
 pub(crate) fn load_full_account_at(
     tx: &ReadTx<'_>,
     account: AccountId,
     block: BlockNumber,
 ) -> Result<AccountSyncState, DatabaseError> {
-    check_account_history_target(tx, block)?;
-    let (header, storage_header) = ReadTransaction::new(tx)
-        .select_account_header_with_storage_header(account, block)?
-        .ok_or(DatabaseError::AccountNotFoundInDb(account))?;
     let mut maps: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
     let entries =
         tx.query(include_str!("select_storage_map_entries.sql"), &[&account, &block], |row| {
@@ -41,5 +34,5 @@ pub(crate) fn load_full_account_at(
         .into_iter()
         .map(|asset| (asset.id(), asset.to_value_word()))
         .collect::<BTreeMap<_, _>>();
-    Ok(AccountSyncState { header, storage_header, maps, vault })
+    Ok(AccountSyncState { maps, vault })
 }

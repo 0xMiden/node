@@ -65,6 +65,8 @@ impl RpcOptions {
 #[derive(clap::Args, Clone, Copy, Debug)]
 pub struct SyncAccountOptions {
     /// Maximum total storage slots, map entries, and vault assets accepted by `SyncAccount`.
+    ///
+    /// Keep encoded snapshots within client and proxy receive limits (4 MiB by default for node clients).
     #[arg(
         long = "rpc.sync-account.limit",
         env = "MIDEN_NODE_RPC_SYNC_ACCOUNT_LIMIT",
@@ -85,6 +87,8 @@ pub struct SyncAccountOptions {
     pub snapshot_threshold: u32,
 
     /// Maximum map entries and vault assets in a delta before falling back to a snapshot.
+    ///
+    /// Both deltas and fallback snapshots must fit client and proxy receive limits.
     #[arg(
         long = "rpc.sync-account.delta-limit",
         env = "MIDEN_NODE_RPC_SYNC_ACCOUNT_DELTA_LIMIT",

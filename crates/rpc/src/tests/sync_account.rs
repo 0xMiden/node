@@ -833,9 +833,10 @@ async fn account_read_transaction_survives_updates_and_history_pruning() {
                 let size = view.account_size(id, block)?;
                 started_tx.send(()).unwrap();
                 resume_rx.recv().unwrap();
+                let (header, _) = view.retained_public_account_headers(id, block)?;
                 let snapshot = view.account_state(id, block)?;
-                let code = view.account_code(commitment)?.unwrap();
-                Ok::<_, miden_node_store::DatabaseError>((size, snapshot, code))
+                let code = view.select_account_code(commitment)?.unwrap();
+                Ok::<_, miden_node_store::DatabaseError>((size, header, snapshot, code))
             })
             .await
     });
@@ -867,7 +868,7 @@ async fn account_read_transaction_survives_updates_and_history_pruning() {
             .read(move |view| {
                 Ok::<_, miden_node_store::DatabaseError>((
                     view.account_size(id, BlockNumber::GENESIS),
-                    view.account_code(commitment),
+                    view.select_account_code(commitment),
                 ))
             })
             .await
@@ -883,9 +884,9 @@ async fn account_read_transaction_survives_updates_and_history_pruning() {
     ));
 
     resume_tx.send(()).unwrap();
-    let (size, snapshot, code) = read.await.unwrap().unwrap();
+    let (size, header, snapshot, code) = read.await.unwrap().unwrap();
     assert_eq!(size.storage_map_entries, 1);
-    assert_eq!(snapshot.header.to_commitment(), initial.to_commitment());
+    assert_eq!(header.to_commitment(), initial.to_commitment());
     assert_eq!(snapshot.maps[&StorageSlotName::mock(0)], BTreeMap::from([(key(0), word(1))]));
     assert_eq!(code.commitment(), commitment);
 }

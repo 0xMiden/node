@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use miden_node_proto::domain::account::{AccountSyncState, AccountSyncUpdate, SyncAccountResponse};
@@ -121,19 +120,14 @@ fn read_account_update(
     };
 
     // The account may not have existed at the starting block, or its history may be pruned.
-    let Some((header, storage_header)) = account_headers_at(tx, account, from)? else {
+    let Some((header, _)) = account_headers_at(tx, account, from)? else {
         return read_account_snapshot(tx, account, target);
     };
 
     // Matching commitments mean the client already has the target state; skip entry reads.
-    let (target_header, _) = tx.account_headers(account, target)?;
+    let (target_header, _) = tx.retained_public_account_headers(account, target)?;
     if header.to_commitment() == target_header.to_commitment() {
-        return Ok(AccountSyncUpdate::Delta(AccountSyncState {
-            header,
-            storage_header,
-            maps: BTreeMap::new(),
-            vault: BTreeMap::new(),
-        }));
+        return Ok(AccountSyncUpdate::Delta(AccountSyncState::default()));
     }
 
     if account_entries <= u64::from(config.snapshot_threshold) {
@@ -156,7 +150,7 @@ fn account_headers_at(
     account: AccountId,
     block: BlockNumber,
 ) -> Result<Option<(AccountHeader, AccountStorageHeader)>, DatabaseError> {
-    match tx.account_headers(account, block) {
+    match tx.retained_public_account_headers(account, block) {
         Ok(headers) => Ok(Some(headers)),
         Err(DatabaseError::RangeBelowRetention(_) | DatabaseError::AccountNotFoundInDb(_)) => {
             Ok(None)
@@ -191,13 +185,7 @@ fn read_account_delta(
     target: BlockNumber,
     entry_limit: NonZeroUsize,
 ) -> Result<Option<AccountSyncState>, DatabaseError> {
-    let (header, storage_header) = tx.account_headers(account, target)?;
-    let mut delta = AccountSyncState {
-        header,
-        storage_header,
-        maps: BTreeMap::new(),
-        vault: BTreeMap::new(),
-    };
+    let mut delta = AccountSyncState::default();
     // Page queries take an inclusive range; the client's starting block is exclusive.
     let range = from.child()..=target;
     let maps = tx.account_storage_map_updates_page(account, range.clone(), None, entry_limit)?;
