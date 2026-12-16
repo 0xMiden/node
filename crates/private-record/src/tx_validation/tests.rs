@@ -1,13 +1,13 @@
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::asset::{Asset, FungibleAsset};
-use miden_protocol::note::NoteType;
+use miden_protocol::note::{Note, NoteType};
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
     ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
     ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE,
     ACCOUNT_ID_SENDER,
 };
-use miden_protocol::transaction::{ExecutedTransaction, TransactionCodePatch};
+use miden_protocol::transaction::{ExecutedTransaction, RawOutputNote, TransactionCodePatch};
 use miden_testing::{Auth, MockChain, MockChainBuilder};
 
 use super::*;
@@ -253,11 +253,15 @@ async fn replay_store_serves_foreign_state_code_and_witnesses() {
     assert!(store.get_storage_map_witness(foreign.id(), Word::empty(), key).await.is_err());
 }
 
-async fn captured_foreign_execution()
--> (miden_protocol::transaction::ProvableTransaction, Arc<CodeRegistry>) {
+async fn captured_foreign_execution() -> (
+    miden_protocol::transaction::ProvableTransaction,
+    Arc<CodeRegistry>,
+    Note,
+    RawOutputNote,
+) {
     use miden_protocol::account::{AccountBuilder, AccountType};
     use miden_protocol::asset::AssetAmount;
-    use miden_protocol::note::{Note, PartialNote};
+    use miden_protocol::note::PartialNote;
     use miden_standards::account::access::Authority;
     use miden_standards::account::faucets::{FungibleFaucet, TokenName};
     use miden_standards::account::policies::{
@@ -322,13 +326,17 @@ async fn captured_foreign_execution()
             .build()
             .unwrap(),
     );
-    let script =
-        SendNotesTransactionScript::new(&native.code_interface(), &[PartialNote::from(note)])
-            .unwrap();
+    let script = SendNotesTransactionScript::new(
+        &native.code_interface(),
+        &[PartialNote::from(note.clone())],
+    )
+    .unwrap();
+    let outgoing = RawOutputNote::Full(note);
     let executed = Box::pin(
         chain
             .build_transaction(native.id())
-            .authenticated_input_note(incoming)
+            .authenticated_input_note(incoming.clone())
+            .expected_output_note(outgoing.clone())
             .foreign_accounts([chain.get_foreign_account_inputs(faucet.id()).unwrap()])
             .send_notes_script(&script)
             .build()
@@ -337,12 +345,12 @@ async fn captured_foreign_execution()
     )
     .await
     .unwrap();
-    (executed, published_code(&chain))
+    (executed, published_code(&chain), incoming, outgoing)
 }
 
 #[tokio::test]
 async fn replay_validates_captured_foreign_state_with_a_real_proof() {
-    let (executed, code) = captured_foreign_execution().await;
+    let (executed, code, ..) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs().clone();
     assert_eq!(inputs.foreign_accounts().len(), 1);
     let proven = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
@@ -355,7 +363,7 @@ async fn replay_validates_captured_foreign_state_with_a_real_proof() {
 
 #[tokio::test]
 async fn replay_rejects_missing_foreign_account() {
-    let (executed, code) = captured_foreign_execution().await;
+    let (executed, code, ..) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs();
     let incomplete = TransactionInputs::builder()
         .account(inputs.account().clone())
@@ -570,7 +578,7 @@ async fn two_operators_recover_the_signed_replay_effects() {
         PrivateRecordShareRequest,
     };
 
-    let (executed, code) = captured_foreign_execution().await;
+    let (executed, code, incoming, outgoing) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs().clone();
     let tx = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
     let genesis = PrivateRecordChainId::new([7; 32]);
@@ -604,6 +612,9 @@ async fn two_operators_recover_the_signed_replay_effects() {
             .unwrap()
             .decode_and_verify()
             .unwrap();
+    assert_eq!(actual.input_notes().get_note(0).note(), &incoming);
+    assert!(matches!(actual.output_notes().get_note(0), RawOutputNote::Full(_)));
+    assert_eq!(actual.output_notes().get_note(0), &outgoing);
     assert_eq!(actual.input_notes().num_notes(), 1);
     assert_eq!(actual.output_notes().num_notes(), 1);
     assert_eq!(
