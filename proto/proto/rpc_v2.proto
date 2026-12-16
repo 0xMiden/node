@@ -13,6 +13,8 @@ import "types/submission.proto";
 import "transaction.proto";
 
 service NodeService {
+    rpc GetAccountInfos(GetAccountInfosRequest) returns (GetAccountInfosResponse) {}
+
     // Returns a chain MMR checkpoint at the first validator configuration change after the
     // starting height, or at the target if no change occurs before it.
     //
@@ -120,6 +122,7 @@ service NodeService {
     //
     // Use this endpoint to update local storage maps after an authenticated account state change.
     // Entry updates carry the absolute target value. A zero word deletes the key.
+    // GetAccountInfos supplies the target storage header, including the current slot layout.
     // Responses have nondecreasing last_updated_at, including across internal pages. Keep the
     // authenticated target fixed per request; interrupted scans may resume at the incomplete block
     // with the same or a newer authenticated target. Publish only after OK completion and final
@@ -629,4 +632,38 @@ message SyncChainMmrResponse {
     // The selected finality tip when processing the request. This may exceed both the
     // checkpoint height and an explicit target_block_num.
     fixed32 chain_tip = 6;
+}
+
+message GetAccountInfosRequest {
+    message AccountQuery {
+        account.AccountId account_id = 1;
+        // Omit to request headers unconditionally. A match selects the unchanged response.
+        optional primitives.Word known_commitment = 2;
+    }
+    // The block height at which to read the accounts. Zero selects genesis.
+    fixed32 block_num = 1;
+    // Unique public account IDs. GetLimits advertises the account_id request limit.
+    repeated AccountQuery accounts = 2;
+}
+
+message GetAccountInfosResponse {
+    message AccountInfo {
+        account.AccountId account_id = 1;
+        // Exactly one result. Unchanged means the supplied commitment matches at block_num.
+        oneof result {
+            AccountHeaders headers = 2;
+            google.protobuf.Empty unchanged = 3;
+            // The public account does not exist at block_num.
+            google.protobuf.Empty not_found = 4;
+        }
+    }
+    fixed32 block_num = 1;
+    // Exactly one result per requested account, in request order. Malformed requests and private account
+    // IDs fail the whole request with INVALID_ARGUMENT.
+    repeated AccountInfo accounts = 2;
+}
+
+message AccountHeaders {
+    account.AccountHeader account_header = 1;
+    account.AccountStorageHeader storage_header = 2;
 }
