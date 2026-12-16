@@ -3,6 +3,7 @@ use miden_node_store::DatabaseError;
 use miden_node_tracing::{debug, instrument};
 use miden_protocol::block::BlockNumber;
 
+use super::v2_error::{self, Version};
 use super::{GetBlockHeaderError, RpcService};
 
 #[tonic::async_trait]
@@ -35,6 +36,17 @@ impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcSe
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
+        self.handle_get_block_header_by_number(request, _metadata, Version::V1).await
+    }
+}
+
+impl RpcService {
+    pub(super) async fn handle_get_block_header_by_number(
+        &self,
+        request: proto::miden::node::v1::GetBlockHeaderByNumberRequest,
+        _metadata: &tonic::metadata::MetadataMap,
+        version: Version,
+    ) -> tonic::Result<proto::miden::node::v1::GetBlockHeaderByNumberResponse> {
         debug!(
             "Getting block header by number",
             block.number = request.block_num(),
@@ -68,7 +80,13 @@ impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcSe
                 Ok((Some(header), proof, config))
             })
             .await
-            .map_err(super::get_block_header_error_to_status)?;
+            .map_err(|err| match version {
+                Version::V1 => super::get_block_header_error_to_status(err),
+                Version::V2 => match err {
+                    GetBlockHeaderError::DatabaseError(err) => v2_error::database(&err),
+                    GetBlockHeaderError::MmrError(err) => v2_error::log_internal(&err),
+                },
+            })?;
 
         Ok(proto::miden::node::v1::GetBlockHeaderByNumberResponse {
             protocol_config: protocol_config.map(Into::into),

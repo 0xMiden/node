@@ -9,10 +9,9 @@ use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2;
 use tonic::Status;
 
-use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
 use super::get_account_witnesses::account_witness_error_to_status;
-use super::{RpcService, check};
+use super::{RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for RpcService {
@@ -21,20 +20,18 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
 
     fn decode(request: v2::GetAccountStorageWitnessesRequest) -> tonic::Result<Self::Input> {
         let target = request.block_num.into();
-        check::<QueryParamStorageMapSlotLimit>(request.maps.len())?;
-        check::<QueryParamStorageMapKeyTotalLimit>(
+        v2_error::check::<QueryParamStorageMapSlotLimit>("maps", request.maps.len())?;
+        v2_error::check::<QueryParamStorageMapKeyTotalLimit>(
+            "maps.keys",
             request.maps.iter().map(|query| query.keys.len()).sum(),
         )?;
-        let request = request
-            .decode_fields()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+        let request = request.decode_fields().map_err(|_| v2_error::invalid_request("request"))?;
         let account = request
             .account_id
             .verify()
-            .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+            .map_err(|_| v2_error::invalid_request("account_id"))?;
         if !account.is_public() {
-            return Err(ErrorCode::AccountNotPublic
-                .invalid_argument(format!("account {account} is not public")));
+            return Err(v2_error::account_not_public(account));
         }
         let mut names = HashSet::new();
         let entries = request
@@ -43,17 +40,14 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
             .into_iter()
             .map(|query| {
                 let slot_name = StorageSlotName::new(query.slot_name)
-                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+                    .map_err(|_| v2_error::invalid_request("maps"))?;
                 if !names.insert(slot_name.clone()) {
-                    return Err(ErrorCode::DeserializationFailed
-                        .invalid_argument(format!("storage map slot {slot_name} is repeated")));
+                    return Err(v2_error::invalid_request("maps.slot_name"));
                 }
                 let keys =
                     query.keys.into_inner().into_iter().map(StorageMapKey::new).collect::<Vec<_>>();
                 if keys.iter().collect::<HashSet<_>>().len() != keys.len() {
-                    return Err(ErrorCode::DeserializationFailed.invalid_argument(format!(
-                        "keys for storage map slot {slot_name} must be distinct"
-                    )));
+                    return Err(v2_error::invalid_request("maps.keys"));
                 }
                 Ok((slot_name, keys))
             })
@@ -112,9 +106,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
             .into_iter()
             .map(|slot| {
                 let StorageMapEntries::PartialMap { partial_smt, .. } = slot.entries else {
-                    return Err(super::error_codes::internal_error(
-                        "missing requested storage map proof",
-                    ));
+                    return Err(v2_error::internal("missing requested storage map proof"));
                 };
                 Ok(v2::get_account_storage_witnesses_response::MapWitness {
                     slot_name: slot.slot_name.to_string(),

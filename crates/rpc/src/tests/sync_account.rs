@@ -338,8 +338,9 @@ async fn account_witnesses_after_store_restart() {
         tracked.to_commitment()
     );
     let status = read(0).await.unwrap_err();
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert_eq!(status.details(), [4]);
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    let info = error_info(&status, "HISTORY_UNAVAILABLE");
+    assert_eq!(info.metadata["oldestRetainedBlock"], "1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -370,8 +371,9 @@ async fn account_infos_enforces_retention_for_an_unchanged_account() {
     };
     assert_eq!(headers.account_header, Some(AccountHeader::from(&initial).into()));
     let status = read(0).await.unwrap_err();
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert_eq!(status.details(), [4]);
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    let info = error_info(&status, "HISTORY_UNAVAILABLE");
+    assert_eq!(info.metadata["oldestRetainedBlock"], "1");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -424,7 +426,7 @@ async fn v2_contents_only_unchanged_account_returns_empty_delta() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-    assert_eq!(error.details(), &[5]);
+    error_info(&error, "ACCOUNT_TOO_LARGE");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -681,7 +683,7 @@ async fn sync_account_size_limit_is_target_based_and_advertised() {
     for from in [None, Some(0)] {
         let error = rpc.sync_account(request(&initial, from, 0)).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::ResourceExhausted);
-        assert_eq!(error.details(), &[5]);
+        error_info(&error, "ACCOUNT_TOO_LARGE");
     }
     let limits = V2Api::get_limits(&rpc, Request::new(v2::GetLimitsRequest {}))
         .await
@@ -753,10 +755,13 @@ async fn sync_account_validates_targets_and_bootstraps_after_starting_state_prun
     let account = account(1, 0, 1);
     let (mut store, _, config) = fixture(&account).await;
     let rpc = service(&store, 2);
-    for (from, target, code) in [(Some(2), 1, 2), (Some(1), 1, 3)] {
+    for (from, target, code, reason) in [
+        (Some(2), 1, tonic::Code::InvalidArgument, "INVALID_RANGE"),
+        (Some(1), 1, tonic::Code::OutOfRange, "FUTURE_TARGET"),
+    ] {
         let error = rpc.sync_account(request(&account, from, target)).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(error.details(), &[code]);
+        assert_eq!(error.code(), code);
+        error_info(&error, reason);
     }
     for _ in 0..52 {
         let block = next_block_with_protocol_config(&store, &config).await;
@@ -766,7 +771,8 @@ async fn sync_account_validates_targets_and_bootstraps_after_starting_state_prun
     assert!(payload(&response).1);
     assert_eq!(reconstruct(&store, account.id(), response, None, account.code()).await, account);
     let error = rpc.sync_account(request(&account, None, 0)).await.unwrap_err();
-    assert_eq!(error.details(), &[4]);
+    assert_eq!(error.code(), tonic::Code::OutOfRange);
+    error_info(&error, "HISTORY_UNAVAILABLE");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -778,22 +784,23 @@ async fn sync_account_rejects_malformed_private_and_unknown_accounts() {
     missing.range = None;
     let error = rpc.sync_account(Request::new(missing)).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert_eq!(error.details(), &[1]);
+    error_info(&error, "INVALID_REQUEST");
     let mut private = request(&account, None, 0).into_inner();
     let id: AccountId = ACCOUNT_ID_PRIVATE_SENDER.try_into().unwrap();
     private.account_id = Some(id.into());
     let error = rpc.sync_account(Request::new(private)).await.unwrap_err();
-    assert_eq!(error.details(), &[6]);
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    error_info(&error, "ACCOUNT_NOT_PUBLIC");
     let mut unknown = request(&account, None, 0).into_inner();
     let id: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap();
     unknown.account_id = Some(id.into());
     let error = rpc.sync_account(Request::new(unknown)).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::NotFound);
-    assert_eq!(error.details(), &[7]);
+    error_info(&error, "ACCOUNT_NOT_FOUND");
     let mut malformed = request(&account, None, 0).into_inner();
     malformed.account_id = None;
     let error = rpc.sync_account(Request::new(malformed)).await.unwrap_err();
-    assert_eq!(error.details(), &[1]);
+    error_info(&error, "INVALID_REQUEST");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -950,17 +957,23 @@ async fn v2_account_infos() {
             Info::NotFound(()) => panic!("genesis account should exist"),
         }
     }
-    // Each rejected request carries its account-read detail code.
+    // Each rejected request identifies the failure.
     let private = query(AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap(), None);
-    for (height, accounts, detail) in [
-        (0, vec![AccountQuery::default()], 1),
+    for (height, accounts, code, reason) in [
+        (
+            0,
+            vec![AccountQuery::default()],
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
         (
             0,
             vec![AccountQuery {
                 account_id: Some(proto::account::AccountId::default()),
                 known_commitment: None,
             }],
-            1,
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
         ),
         (
             0,
@@ -968,16 +981,27 @@ async fn v2_account_infos() {
                 account_id: Some(initial.id().into()),
                 known_commitment: Some(proto::primitives::Word::default()),
             }],
-            1,
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
         ),
-        (0, vec![existing.clone(), existing.clone()], 1),
-        (0, vec![existing, private], 6),
-        (2, vec![absent], 3),
-        (2, vec![], 3),
+        (
+            0,
+            vec![existing.clone(), existing.clone()],
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
+        (
+            0,
+            vec![existing, private],
+            tonic::Code::FailedPrecondition,
+            "ACCOUNT_NOT_PUBLIC",
+        ),
+        (2, vec![absent], tonic::Code::OutOfRange, "FUTURE_TARGET"),
+        (2, vec![], tonic::Code::OutOfRange, "FUTURE_TARGET"),
     ] {
         let status = call(height, accounts).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), [detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -1031,11 +1055,15 @@ async fn v2_account_witnesses() {
             );
         }
     }
-    // Each rejected request carries its account-read detail code.
-    for (height, ids, detail) in [(0, vec![], 1), (0, vec![id, id], 1), (2, vec![id], 3)] {
+    // Each rejected request identifies the failure.
+    for (height, ids, code, reason) in [
+        (0, vec![], tonic::Code::InvalidArgument, "INVALID_REQUEST"),
+        (0, vec![id, id], tonic::Code::InvalidArgument, "INVALID_REQUEST"),
+        (2, vec![id], tonic::Code::OutOfRange, "FUTURE_TARGET"),
+    ] {
         let status = call(height, ids).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), [detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
     assert_eq!(call(0, vec![id; 1001]).await.unwrap_err().code(), tonic::Code::OutOfRange);
 }
@@ -1150,7 +1178,11 @@ async fn v2_entry_witness_rejections() {
     let asset = vault_stream_values(1)[0].0;
     let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
     let private = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
-    for (account_id, height, detail) in [(account.id(), 1, 3), (private, 0, 6), (missing, 0, 7)] {
+    for (account_id, height, code, reason) in [
+        (account.id(), 1, tonic::Code::OutOfRange, "FUTURE_TARGET"),
+        (private, 0, tonic::Code::FailedPrecondition, "ACCOUNT_NOT_PUBLIC"),
+        (missing, 0, tonic::Code::NotFound, "ACCOUNT_NOT_FOUND"),
+    ] {
         let status = rpc
             .get_account_vault_witnesses(Request::new(v2::GetAccountVaultWitnessesRequest {
                 account_id: Some(account_id.into()),
@@ -1159,8 +1191,8 @@ async fn v2_entry_witness_rejections() {
             }))
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), [detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 
     let map = StorageSlotName::mock(0);
@@ -1184,18 +1216,31 @@ async fn v2_entry_witness_rejections() {
             .code(),
         tonic::Code::OutOfRange
     );
-    assert_eq!(
-        maps(vec![query(&map, vec![key(0), key(0)])]).await.unwrap_err().code(),
-        tonic::Code::InvalidArgument
-    );
-    for (queries, detail) in [
-        (vec![query(&map, vec![]), query(&map, vec![])], 1),
-        (vec![query(&StorageSlotName::mock(31), vec![key(0)])], 8),
-        (vec![query(&value_slot, vec![])], 9),
+    for (queries, code, reason) in [
+        (
+            vec![query(&map, vec![key(0), key(0)])],
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
+        (
+            vec![query(&map, vec![]), query(&map, vec![])],
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
+        (
+            vec![query(&StorageSlotName::mock(31), vec![key(0)])],
+            tonic::Code::NotFound,
+            "STORAGE_SLOT_NOT_FOUND",
+        ),
+        (
+            vec![query(&value_slot, vec![])],
+            tonic::Code::InvalidArgument,
+            "STORAGE_SLOT_NOT_MAP",
+        ),
     ] {
         let status = maps(queries).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), [detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 

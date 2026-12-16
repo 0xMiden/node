@@ -39,6 +39,7 @@ tokio-stream              = { features = ["net"], workspace = true }
 tonic                     = { default-features = true, features = ["tls-native-roots", "tls-ring"], workspace = true }
 tonic-health              = { workspace = true }
 tonic-reflection          = { workspace = true }
+tonic-types               = { version = "0.14" }
 tonic-web                 = { workspace = true }
 tower                     = { workspace = true }
 url                       = { workspace = true }

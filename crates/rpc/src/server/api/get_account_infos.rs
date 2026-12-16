@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
+use miden_node_proto::{DecodeMessage, DecodeMessageExt, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamAccountInfoLimit;
@@ -11,19 +11,15 @@ use proto::miden::node::v2::get_account_infos_response::AccountInfo;
 use proto::miden::node::v2::get_account_infos_response::account_info::Result as Info;
 use proto::miden::node::v2::{self};
 
-use super::error_codes::AccountReadErrorCode as ErrorCode;
-use super::{RpcService, check, database_error_to_status};
+use super::{RpcService, v2_error};
 
-/// Maps database failures of a historical account read to its status and detail code.
-pub(super) fn account_read_error_to_status(err: &DatabaseError) -> tonic::Status {
-    match err {
-        DatabaseError::RangeBeyondTip(_) => ErrorCode::FutureTarget.invalid_argument(err),
-        DatabaseError::RangeBelowRetention(_) => {
-            ErrorCode::HistoryUnavailable.invalid_argument(err)
-        },
-        DatabaseError::AccountNotPublic(_) => ErrorCode::AccountNotPublic.invalid_argument(err),
-        _ => database_error_to_status(err),
-    }
+pub(super) fn account_id(
+    raw: Option<proto::account::AccountId>,
+    field: &'static str,
+) -> tonic::Result<AccountId> {
+    raw.ok_or_else(|| v2_error::invalid_request(field))?
+        .decode_and_verify()
+        .map_err(|_| v2_error::invalid_request(field))
 }
 
 #[tonic::async_trait]
@@ -33,26 +29,23 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
 
     fn decode(request: v2::GetAccountInfosRequest) -> tonic::Result<Self::Input> {
         let target = request.block_num.into();
-        check::<QueryParamAccountInfoLimit>(request.accounts.len())?;
+        v2_error::check::<QueryParamAccountInfoLimit>("accounts", request.accounts.len())?;
         let mut seen = HashSet::new();
         let accounts = request
             .accounts
             .into_iter()
             .map(|query| {
-                let query = query
-                    .decode_fields()
-                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+                let query =
+                    query.decode_fields().map_err(|_| v2_error::invalid_request("accounts"))?;
                 let id = query
                     .account_id
                     .verify()
-                    .map_err(|err| ErrorCode::DeserializationFailed.invalid_argument(err))?;
+                    .map_err(|_| v2_error::invalid_request("accounts.account_id"))?;
                 if !id.is_public() {
-                    return Err(ErrorCode::AccountNotPublic
-                        .invalid_argument(format!("account {id} is not public")));
+                    return Err(v2_error::account_not_public(id));
                 }
                 if !seen.insert(id) {
-                    return Err(ErrorCode::DeserializationFailed
-                        .invalid_argument(format!("account {id} is requested more than once")));
+                    return Err(v2_error::invalid_request("accounts"));
                 }
                 Ok((id, query.known_commitment.into_inner()))
             })
@@ -105,7 +98,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
                     .collect::<Result<Vec<_>, DatabaseError>>()
             })
             .await
-            .map_err(|err| account_read_error_to_status(&err))?;
+            .map_err(|err| v2_error::database(&err))?;
 
         Ok(v2::GetAccountInfosResponse { block_num: target.as_u32(), accounts })
     }
@@ -174,27 +167,33 @@ mod tests {
         assert!(response.encoded_len() <= MAX_RESPONSE_PAYLOAD_BYTES);
     }
 
-    /// Clients tell a future height from pruned history by the detail code.
+    /// A client can distinguish future targets from pruned history and choose its next action.
     #[rstest::rstest]
     #[case::future_target(
         DatabaseError::RangeBeyondTip(miden_node_store::RangeBeyondTip {
             chain_tip: 1.into(),
             block_to: 2.into(),
         }),
-        3
+        "FUTURE_TARGET", "chainTip", "1"
     )]
     #[case::history_unavailable(
         DatabaseError::RangeBelowRetention(miden_node_store::RangeBelowRetention {
             oldest_retained: 2.into(),
             block_to: 1.into(),
         }),
-        4
+        "HISTORY_UNAVAILABLE", "oldestRetainedBlock", "2"
     )]
-    fn read_failures_carry_account_read_codes(#[case] err: DatabaseError, #[case] detail: u8) {
-        let status = account_read_error_to_status(&err);
+    fn read_failures_carry_recovery_context(
+        #[case] err: DatabaseError,
+        #[case] reason: &str,
+        #[case] key: &str,
+        #[case] value: &str,
+    ) {
+        let status = v2_error::database(&err);
 
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), [detail]);
+        assert_eq!(status.code(), tonic::Code::OutOfRange);
+        let info = crate::tests::error_info(&status, reason);
+        assert_eq!(info.metadata[key], value);
     }
 
     #[test]
@@ -207,5 +206,9 @@ mod tests {
         let status = <RpcService as GetAccountInfos>::decode(request).unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::OutOfRange);
+        let info = crate::tests::error_info(&status, "REQUEST_LIMIT_EXCEEDED");
+        assert_eq!(info.metadata["field"], "accounts");
+        assert_eq!(info.metadata["limit"], "50");
+        assert_eq!(info.metadata["actualCount"], "51");
     }
 }

@@ -1,12 +1,15 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::read::Page;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::Status;
+use tonic::Code;
 use tracing::Instrument;
+
+use super::v2_error;
 
 #[cfg(test)]
 mod tests;
@@ -75,7 +78,9 @@ impl<T: PageSource> SyncStream<T> {
         let is_continuation = cursor.is_some();
         let page = self.source.fetch_page(cursor).await?;
         if page.items.is_empty() && (is_continuation || page.next.is_some()) {
-            return Err(Status::internal("synchronization paginator returned an empty page"));
+            return Err(v2_error::internal(
+                "The node could not continue the synchronization stream.",
+            ));
         }
         Ok(page)
     }
@@ -92,8 +97,10 @@ impl<T: PageSource> SyncStream<T> {
                     Ok(()) => {},
                     Err(SendTimeoutError::Closed(_)) => return Ok(()),
                     Err(SendTimeoutError::Timeout(_)) => {
-                        return Err(Status::deadline_exceeded(
-                            "synchronization client stopped consuming updates",
+                        return Err(v2_error::simple(
+                            Code::DeadlineExceeded,
+                            ErrorReason::StreamSendTimeout,
+                            "The client stopped consuming updates. Resume synchronization when ready.",
                         ));
                     },
                 }

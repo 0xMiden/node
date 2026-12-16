@@ -5,9 +5,12 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::header::{ACCEPT, ToStrError};
 use mediatype::{Name, ReadParams};
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::ErrorReport;
 use miden_protocol::{Word, WordError};
 use tower::{Layer, Service};
+
+use super::api::v2_error;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GenesisNegotiation {
@@ -56,6 +59,41 @@ enum AcceptHeaderError {
 
     #[error("server does not support any of the specified application/vnd.miden content types")]
     NoSupportedMediaRange,
+
+    #[error("the genesis parameter is required")]
+    GenesisRequired,
+
+    #[error("the genesis commitment does not match this network")]
+    GenesisMismatch,
+}
+
+impl AcceptHeaderError {
+    fn into_v2_status(self) -> tonic::Status {
+        use tonic::Code;
+        let (code, reason, message) = match self {
+            Self::GenesisRequired => (
+                Code::InvalidArgument,
+                ErrorReason::GenesisRequired,
+                "Include the network's genesis commitment in the Accept header.",
+            ),
+            Self::GenesisMismatch => (
+                Code::FailedPrecondition,
+                ErrorReason::GenesisMismatch,
+                "Use the genesis commitment for the network served by this node.",
+            ),
+            Self::NoSupportedMediaRange => (
+                Code::InvalidArgument,
+                ErrorReason::UnsupportedAcceptMediaType,
+                "Specify a supported Miden media type in the Accept header.",
+            ),
+            _ => (
+                Code::InvalidArgument,
+                ErrorReason::InvalidAcceptHeader,
+                "Provide a valid Accept header.",
+            ),
+        };
+        v2_error::status(code, reason, message, [], None)
+    }
 }
 
 impl AcceptHeaderLayer {
@@ -118,12 +156,14 @@ impl AcceptHeaderLayer {
         if media_types.peek().is_none() {
             // If there are no media types provided and genesis is required, reject.
             if matches!(genesis_mode, GenesisNegotiation::Mandatory) {
-                return Err(AcceptHeaderError::NoSupportedMediaRange);
+                return Err(AcceptHeaderError::GenesisRequired);
             }
             return Ok(());
         }
 
         let mut candidate_error = None;
+        let mut missing_genesis = false;
+        let mut mismatched_genesis = false;
 
         // Parse media types until we find one we support.
         //
@@ -182,8 +222,14 @@ impl AcceptHeaderLayer {
                 },
             };
             match (genesis_mode, genesis) {
-                (_, Some(value)) if value != self.genesis_commitment => continue,
-                (GenesisNegotiation::Mandatory, None) => continue,
+                (_, Some(value)) if value != self.genesis_commitment => {
+                    mismatched_genesis = true;
+                    continue;
+                },
+                (GenesisNegotiation::Mandatory, None) => {
+                    missing_genesis = true;
+                    continue;
+                },
                 _ => {},
             }
 
@@ -193,7 +239,13 @@ impl AcceptHeaderLayer {
 
         // We've already handled the case where there are no media types specified, so if we are
         // here its because the client _did_ specify some but none of them are a match.
-        Err(candidate_error.unwrap_or(AcceptHeaderError::NoSupportedMediaRange))
+        Err(candidate_error.unwrap_or(if mismatched_genesis {
+            AcceptHeaderError::GenesisMismatch
+        } else if missing_genesis {
+            AcceptHeaderError::GenesisRequired
+        } else {
+            AcceptHeaderError::NoSupportedMediaRange
+        }))
     }
 }
 
@@ -231,17 +283,22 @@ where
 
         // Determine if this RPC method requires the `genesis` parameter.
         let path = request.uri().path();
-        let method_name = path.rsplit('/').next().unwrap_or_default();
+        let (service, method_name) = path.rsplit_once('/').unwrap_or_default();
+        let is_v2 = service == "/miden.node.v2.NodeService";
 
         let requires_genesis = self.verifier.require_genesis_methods.contains(&method_name);
 
         // If `genesis` is required but the header is missing entirely, reject early.
         if !request.headers().contains_key(ACCEPT) {
             if requires_genesis {
-                let response = tonic::Status::invalid_argument(
-                    "Accept header with 'genesis' parameter is required for write RPC methods",
-                )
-                .into_http();
+                let status = if is_v2 {
+                    AcceptHeaderError::GenesisRequired.into_v2_status()
+                } else {
+                    tonic::Status::invalid_argument(
+                        "Accept header with 'genesis' parameter is required for write RPC methods",
+                    )
+                };
+                let response = status.into_http();
                 return futures::future::ready(Ok(response)).boxed();
             }
             return self.inner.call(request).boxed();
@@ -258,7 +315,18 @@ where
         match result {
             Ok(()) => self.inner.call(request).boxed(),
             Err(err) => {
-                let response = tonic::Status::invalid_argument(err.as_report()).into_http();
+                let status = if is_v2 {
+                    err.into_v2_status()
+                } else {
+                    let err = match err {
+                        AcceptHeaderError::GenesisRequired | AcceptHeaderError::GenesisMismatch => {
+                            AcceptHeaderError::NoSupportedMediaRange
+                        },
+                        other => other,
+                    };
+                    tonic::Status::invalid_argument(err.as_report())
+                };
+                let response = status.into_http();
 
                 futures::future::ready(Ok(response)).boxed()
             },

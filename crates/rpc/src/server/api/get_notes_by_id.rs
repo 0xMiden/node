@@ -5,8 +5,9 @@ use miden_node_tracing::{debug, instrument, miden_span_record};
 use miden_node_utils::limiter::QueryParamNoteIdLimit;
 use miden_protocol::note::NoteId;
 
+use super::RpcService;
 use super::error_codes::GetNotesByIdErrorCode;
-use super::{RpcService, check, database_error_to_status};
+use super::v2_error::Version;
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetNotesById for RpcService {
@@ -14,10 +15,7 @@ impl proto::server::miden_node_v1_node_service::GetNotesById for RpcService {
     type Output = Vec<CommittedNote>;
 
     fn decode(request: proto::miden::node::v1::GetNotesByIdRequest) -> tonic::Result<Self::Input> {
-        check::<QueryParamNoteIdLimit>(request.note_ids.len())?;
-        request
-            .decode_fields()
-            .map_err(|err| GetNotesByIdErrorCode::DeserializationFailed.invalid_argument(err))
+        Self::decode_get_notes_by_id(request, Version::V1)
     }
 
     fn encode(notes: Self::Output) -> tonic::Result<proto::miden::node::v1::GetNotesByIdResponse> {
@@ -31,27 +29,7 @@ impl proto::server::miden_node_v1_node_service::GetNotesById for RpcService {
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
-        let note_ids: Vec<NoteId> = request.note_ids.verify_infallible();
-        miden_span_record!(
-            note.ids = &note_ids[..note_ids.len().min(10)],
-            note.count = note_ids.len()
-        );
-        debug!(
-            "Getting notes by ID",
-            note.ids = &note_ids[..note_ids.len().min(10)],
-            note.count = note_ids.len()
-        );
-
-        let notes = self
-            .state
-            .read(move |view| view.select_notes_by_id(&note_ids))
-            .await
-            .map_err(|err| database_error_to_status(&err))?
-            .into_iter()
-            .map(note_record_to_proto)
-            .collect();
-
-        Ok(notes)
+        self.handle_get_notes_by_id(request, _metadata, Version::V1).await
     }
 }
 
@@ -71,4 +49,48 @@ fn note_record_to_proto(note: NoteRecord) -> proto::miden::node::v1::CommittedNo
         note_attachments: Some(note.attachments.into()),
     });
     proto::miden::node::v1::CommittedNote { inclusion_proof, note }
+}
+
+impl RpcService {
+    pub(super) fn decode_get_notes_by_id(
+        request: proto::miden::node::v1::GetNotesByIdRequest,
+        version: Version,
+    ) -> tonic::Result<proto::miden::node::v1::DecodedGetNotesByIdRequest> {
+        version.check::<QueryParamNoteIdLimit>("note_ids", request.note_ids.len())?;
+        request.decode_fields().map_err(|err| {
+            version.invalid("note_ids", || {
+                GetNotesByIdErrorCode::DeserializationFailed.invalid_argument(err)
+            })
+        })
+    }
+
+    #[instrument(name = "get_notes_by_id_read")]
+    pub(super) async fn handle_get_notes_by_id(
+        &self,
+        request: proto::miden::node::v1::DecodedGetNotesByIdRequest,
+        _metadata: &tonic::metadata::MetadataMap,
+        version: Version,
+    ) -> tonic::Result<Vec<CommittedNote>> {
+        let note_ids: Vec<NoteId> = request.note_ids.verify_infallible();
+        miden_span_record!(
+            note.ids = &note_ids[..note_ids.len().min(10)],
+            note.count = note_ids.len()
+        );
+        debug!(
+            "Getting notes by ID",
+            note.ids = &note_ids[..note_ids.len().min(10)],
+            note.count = note_ids.len()
+        );
+
+        let notes = self
+            .state
+            .read(move |view| view.select_notes_by_id(&note_ids))
+            .await
+            .map_err(|err| version.database(&err))?
+            .into_iter()
+            .map(note_record_to_proto)
+            .collect();
+
+        Ok(notes)
+    }
 }
