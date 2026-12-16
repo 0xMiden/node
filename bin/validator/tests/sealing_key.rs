@@ -3,6 +3,45 @@ use std::process::Command;
 use miden_validator::EncodedGoldenOperatorKey;
 
 #[test]
+fn ceremony_prints_commitment_with_info_logs_disabled() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let run_dkg = |args: &[&str]| -> anyhow::Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_miden-validator"))
+            .env_clear()
+            .env("MIDEN_STDOUT_FILTER", "warn")
+            .current_dir(directory.path())
+            .args(["privacy", "dkg"])
+            .args(args)
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        Ok(String::from_utf8(output.stdout)?)
+    };
+
+    run_dkg(&["generate-endpoint", "--output-file", "endpoint.secret"])?;
+    let stdout = run_dkg(&[
+        "participate",
+        "--endpoint-secret",
+        "endpoint.secret",
+        "--bind-address",
+        "127.0.0.1:0",
+        "--threshold",
+        "1",
+        "--epoch",
+        &"11".repeat(32),
+        "--signing-key.hex",
+        &"01".repeat(32),
+        "--output-file",
+        "operator.bundle",
+    ])?;
+
+    let bytes = fs_err::read(directory.path().join("operator.bundle"))?;
+    let operator = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
+    let (_, commitment) = operator.export_sealing_bundle();
+    assert!(stdout.contains(&commitment.to_string()), "expected {commitment} in {stdout:?}");
+    Ok(())
+}
+
+#[test]
 fn sealing_key_commitment_from_environment() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(

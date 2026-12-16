@@ -443,7 +443,7 @@ impl GoldenOperatorKey {
         }
     }
 
-    /// Exports the public bundle and the commitment to compare with the ceremony log.
+    /// Exports the public bundle and its commitment for comparison with the ceremony output.
     pub fn export_sealing_bundle(&self) -> (EncodedGoldenSealingBundle, DkgOutputCommitment) {
         let bundle = self.bundle.encode();
         let commitment = bundle.output_commitment();
