@@ -372,6 +372,9 @@ message GetNotesByIdRequest {
 message CommittedNote {
     note.Note note = 1;
     note.NoteInclusionProof inclusion_proof = 2;
+
+    // Combine with the metadata commitment to recompute the note ID in the inclusion proof.
+    primitives.Word details_commitment = 3;
 }
 
 // Notes returned from a note ID query.

@@ -64,6 +64,7 @@ impl proto::server::miden_node_v1_node_service::GetNotesById for RpcService {
 // ================================================================================================
 
 fn note_record_to_proto(note: NoteRecord) -> proto::miden::node::v1::CommittedNote {
+    let details_commitment = Some(note.details_commitment.into());
     let inclusion_proof = Some(proto::note::NoteInclusionProof {
         note_id: Some(note.note_id.into()),
         block_num: Some(note.block_num.into()),
@@ -75,7 +76,11 @@ fn note_record_to_proto(note: NoteRecord) -> proto::miden::node::v1::CommittedNo
         note_details: note.details.map(Into::into),
         note_attachments: Some(note.attachments.into()),
     });
-    proto::miden::node::v1::CommittedNote { inclusion_proof, note }
+    proto::miden::node::v1::CommittedNote {
+        inclusion_proof,
+        note,
+        details_commitment,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

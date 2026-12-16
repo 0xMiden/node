@@ -4158,6 +4158,64 @@ fn note_stream_fixture(
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn get_notes_by_id_authenticates_public_and_private_metadata_in_both_versions() {
+    use miden_protocol::note::{NoteDetailsCommitment, NoteId, NoteMetadata};
+    use miden_protocol::transaction::RawOutputNote;
+    use proto::miden::node::v1;
+
+    let (mut legacy, address, mut store, _guard) = start_rpc().await;
+    let mut current = connect_rpc::<RpcV2Client>(address).await;
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    let sender = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
+    let notes = note_stream_fixture(sender, 1, 2);
+    let outputs = notes
+        .iter()
+        .cloned()
+        .map(|note| RawOutputNote::Full(note).into_output_note().unwrap())
+        .collect();
+    let block = next_sync_test_block(&store, &config, None, outputs).await;
+    let root = block.header().note_root();
+    store.writer.apply_block(block, None).await.unwrap();
+
+    for expected in notes {
+        let note_ids = vec![expected.id().as_word().into()];
+        let legacy_response = legacy
+            .get_notes_by_id(v1::GetNotesByIdRequest { note_ids: note_ids.clone() })
+            .await
+            .unwrap()
+            .into_inner();
+        let current_response = current
+            .get_notes_by_id(v2::GetNotesByIdRequest { note_ids })
+            .await
+            .unwrap()
+            .into_inner();
+        for response in [legacy_response.into(), current_response] {
+            let [record]: [_; 1] = response.notes.try_into().unwrap();
+            let note = record.note.unwrap();
+            assert_eq!(
+                note.note_details.is_some(),
+                expected.metadata().note_type() == NoteType::Public
+            );
+            let partial = note.metadata.unwrap().decode_fields().unwrap().verify().unwrap();
+            let attachments =
+                note.note_attachments.unwrap().decode_fields().unwrap().verify().unwrap();
+            let metadata = NoteMetadata::new(partial, &attachments);
+            let details = Word::try_from(record.details_commitment.as_ref().unwrap()).unwrap();
+            let id = NoteId::new(NoteDetailsCommitment::from_raw(details), &metadata);
+            let (proven_id, proof) =
+                record.inclusion_proof.unwrap().decode_fields().unwrap().verify().unwrap();
+            assert_eq!(id, expected.id());
+            assert_eq!(id, proven_id);
+            proof
+                .note_path()
+                .verify(u64::from(proof.location().block_note_tree_index()), id.as_word(), &root)
+                .unwrap();
+        }
+    }
+}
+
 /// Reconstructs the note ID from the fields delivered to a sync client.
 fn note_id_from_sync_record(record: &v2::NoteSyncRecord) -> miden_protocol::note::NoteId {
     use miden_protocol::Hasher;

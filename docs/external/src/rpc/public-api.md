@@ -161,9 +161,10 @@ and metadata and check it against the ID in the inclusion proof. Verify the note
 each block path against the MMR with `N + 1` leaves, including the authenticated target header. Fetch public note bodies
 and missing attachment content with `GetNotesById`. Reject malformed or incomplete records.
 
-For a private note, the inclusion path returned by `GetNotesById` authenticates the note ID. To authenticate the
-metadata, recompute the ID using the private note details or their commitment and compare it with the proven ID. Both v1
-and v2 require callers to obtain those details or their commitment separately.
+Both v1 and v2 of `GetNotesById` return `details_commitment` for public and private notes. Recompute the note ID from
+this commitment and the metadata, including the returned attachments. Check that it matches the requested ID and the ID
+in the inclusion proof, then verify the path against the block's note root. For public notes, also check that the
+returned details match the commitment. Private note details remain hidden.
 
 Use `GetTransactionsById` for locally pending or unconfirmed transaction IDs. Returned IDs committed by `N`. An ID
 omitted from a successfully completed stream was not committed by `N`; omission alone does not mean expiration,
