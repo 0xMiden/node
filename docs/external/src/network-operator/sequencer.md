@@ -313,18 +313,28 @@ Route retries of an unexpired transaction to the same sequencer or pre-authentic
 reuses the first signed result it saved before contacting validators. Another node may send different ciphertext for the
 same transaction, which validators that already stored it will reject.
 
-If a submission reports `DataLoss`, check the node logs for `Invalid signed processor journal entry`. Pause admission on
-that node and back up the current SQLite journal, including any pending writes. Preserve newer records when recovering
-an older result.
+If a submission reports `DataLoss`, check the node logs for `Invalid signed processor journal entry`. Isolate that node
+from public submissions and back up the current SQLite journal, including any pending writes.
+
+Check the transaction ID against the committed chain and the mempool. If the transaction has committed, resume traffic.
+If it has expired, the node rejects a retry before reading the journal and prunes the entry on its next write. Resume
+traffic without resubmitting it. A pending transaction can still leave the mempool before it commits, so recover its
+entry while it remains valid.
 
 1. Locate the affected row in `results` using all four hexadecimal values from the log. Match `journal.digest`,
    `journal.writer`, `journal.epoch` and `journal.setup` to the binary columns `digest`, `writer`, `epoch` and `setup`.
 2. Find the same row in a trusted backup from this node. In a transaction, update only its `signed_record` column in the
-   current journal. Roll back if either database lacks an exact match or the update affects more than one row.
-3. Keep public traffic paused and retry the original submission through the node. The node verifies the restored
-   signature and sealing context before contacting validators. Confirm acceptance before resuming admission.
-4. If verification fails, preserve both copies for investigation. If the original bytes are unavailable, a fresh
-   ciphertext may conflict with a validator's record until the transaction expires.
+   current journal. Roll back unless both databases contain exactly one matching row and the update changes that row.
+   Keep all newer entries.
+3. Retry the original unexpired submission through the isolated node. The node checks the restored signature and sealing
+   context before sending the record to validators. Validator acknowledgements for that retry confirm verification even
+   if mempool admission subsequently fails.
+4. Resume traffic once verification succeeds. `TRANSACTION_ALREADY_PENDING` needs no new admission. For
+   `TRANSACTION_STATE_CONFLICT`, check whether the transaction committed during recovery. If it committed or expired,
+   resume traffic even if the retry stopped before verification. A state conflict alone does not confirm either outcome.
+
+If verification fails, preserve both copies for investigation. Losing the original signed bytes can cause a ciphertext
+conflict on that transaction until it expires.
 
 Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
 which recovers from a stuck connection without holding the block for the full validator timeout.

@@ -34,83 +34,92 @@ pub(super) async fn retain(
         .commitment();
     let genesis = PrivateRecordChainId::new(genesis.as_bytes());
     spawn_blocking_in_current_span(move || {
-        // SAFETY: replay checked the proof. The signature binds the entire canonical transaction.
-        let proven = transaction.clone().decode_and_build_unchecked()?;
-        let fresh = SignedPrivateRecord::try_from(result)?;
-        let record = fresh.verify_integrity(&proven, genesis)?;
-        // The transaction ID alone would conflate renewals, whose signed commitments differ.
-        let digest = Hasher::hash(&miden_node_persistence::encode(&proven)).as_bytes();
-        let writer = *record.record_id().validator_id();
-        let epoch = record.context().key_epoch();
-        let setup = *record.setup_context_id();
-        let mut db = Connection::open(path)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS results (
+        retain_in_journal(&path, tip, genesis, transaction, result)
+    })
+    .await?
+}
+
+pub(super) fn retain_in_journal(
+    path: &std::path::Path,
+    tip: u32,
+    genesis: PrivateRecordChainId,
+    transaction: ProvenTransaction,
+    result: wire::SignedPrivateRecord,
+) -> anyhow::Result<StoreValidatedPrivateRecordRequest> {
+    // SAFETY: replay checked the proof. The signature binds the entire canonical transaction.
+    let proven = transaction.clone().decode_and_build_unchecked()?;
+    let fresh = SignedPrivateRecord::try_from(result)?;
+    let record = fresh.verify_integrity(&proven, genesis)?;
+    // The transaction ID alone would conflate renewals, whose signed commitments differ.
+    let digest = Hasher::hash(&miden_node_persistence::encode(&proven)).as_bytes();
+    let writer = *record.record_id().validator_id();
+    let epoch = record.context().key_epoch();
+    let setup = *record.setup_context_id();
+    let mut db = Connection::open(path)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS results (
                 digest BLOB NOT NULL, writer BLOB NOT NULL, epoch BLOB NOT NULL,
                 setup BLOB NOT NULL, expires INTEGER NOT NULL, signed_record BLOB NOT NULL,
                 PRIMARY KEY (digest, writer, epoch, setup)
             ) STRICT, WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS by_expiration ON results(expires);",
-        )?;
-        tx.execute("DELETE FROM results WHERE expires <= ?1", [tip])?;
-        let cached: Option<Vec<u8>> = tx
-            .query_row(
-                "SELECT signed_record FROM results
+    )?;
+    tx.execute("DELETE FROM results WHERE expires <= ?1", [tip])?;
+    let cached: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT signed_record FROM results
                WHERE digest = ?1 AND writer = ?2 AND epoch = ?3 AND setup = ?4",
-                params![digest, writer.as_slice(), epoch.as_bytes(), setup],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let verify = |bytes: Vec<u8>| -> anyhow::Result<_> {
-            let signed = SignedPrivateRecord::try_from(wire::SignedPrivateRecord::decode(
-                bytes.as_slice(),
-            )?)?;
-            signed.verify(
-                &proven,
-                std::slice::from_ref(&fresh.processor_public_key),
-                genesis,
-                epoch,
+            params![digest, writer.as_slice(), epoch.as_bytes(), setup],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let verify = |bytes: Vec<u8>| -> anyhow::Result<_> {
+        let signed =
+            SignedPrivateRecord::try_from(wire::SignedPrivateRecord::decode(bytes.as_slice())?)?;
+        signed.verify(
+            &proven,
+            std::slice::from_ref(&fresh.processor_public_key),
+            genesis,
+            epoch,
+            setup,
+        )?;
+        Ok(wire::SignedPrivateRecord::from(signed))
+    };
+    let result = if let Some(bytes) = cached {
+        // Validators may have already committed these exact bytes. A fresh ciphertext would
+        // conflict and overwrite the only evidence available for recovery.
+        verify(bytes)
+            .inspect_err(|error| {
+                miden_node_tracing::warn!(
+                    error,
+                    "Invalid signed processor journal entry",
+                    transaction.id = proven.id(),
+                    journal.digest = hex::encode(digest),
+                    journal.writer = hex::encode(writer),
+                    journal.epoch = hex::encode(epoch.as_bytes()),
+                    journal.setup = hex::encode(setup)
+                );
+            })
+            .context(InvalidJournalEntry(proven.id()))?
+    } else {
+        let fresh = wire::SignedPrivateRecord::from(fresh);
+        tx.execute(
+            "INSERT INTO results VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                digest,
+                writer.as_slice(),
+                epoch.as_bytes(),
                 setup,
-            )?;
-            Ok(wire::SignedPrivateRecord::from(signed))
-        };
-        let result = if let Some(bytes) = cached {
-            // Validators may have already committed these exact bytes. A fresh ciphertext would
-            // conflict and overwrite the only evidence available for recovery.
-            verify(bytes)
-                .inspect_err(|error| {
-                    miden_node_tracing::warn!(
-                        error,
-                        "Invalid signed processor journal entry",
-                        transaction.id = proven.id(),
-                        journal.digest = hex::encode(digest),
-                        journal.writer = hex::encode(writer),
-                        journal.epoch = hex::encode(epoch.as_bytes()),
-                        journal.setup = hex::encode(setup)
-                    );
-                })
-                .context(InvalidJournalEntry(proven.id()))?
-        } else {
-            let fresh = wire::SignedPrivateRecord::from(fresh);
-            tx.execute(
-                "INSERT INTO results VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    digest,
-                    writer.as_slice(),
-                    epoch.as_bytes(),
-                    setup,
-                    proven.expiration_block_num().as_u32(),
-                    fresh.encode_to_vec()
-                ],
-            )?;
-            fresh
-        };
-        tx.commit()?;
-        Ok(StoreValidatedPrivateRecordRequest {
-            transaction: Some(transaction),
-            result: Some(result),
-        })
+                proven.expiration_block_num().as_u32(),
+                fresh.encode_to_vec()
+            ],
+        )?;
+        fresh
+    };
+    tx.commit()?;
+    Ok(StoreValidatedPrivateRecordRequest {
+        transaction: Some(transaction),
+        result: Some(result),
     })
-    .await?
 }
