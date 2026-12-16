@@ -309,7 +309,8 @@ fn mempool_v2(err: &MempoolSubmissionError) -> Status {
         Rejection::StateConflict(StateConflict::TransactionAlreadyPending) => {
             (Code::Aborted, ErrorReason::TransactionAlreadyPending)
         },
-        Rejection::StateConflict(_) => (Code::Aborted, ErrorReason::TransactionStateConflict),
+        Rejection::AuthenticationFailed(StateConflict::NullifiersAlreadyExist(_))
+        | Rejection::StateConflict(_) => (Code::Aborted, ErrorReason::TransactionStateConflict),
         Rejection::CapacityExceeded => {
             (Code::ResourceExhausted, ErrorReason::MempoolCapacityExceeded)
         },

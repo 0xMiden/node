@@ -70,7 +70,10 @@ A pass-through transaction leaves the commitment unchanged. If its ID is already
 `TRANSACTION_ALREADY_PENDING`. For a batch, this means at least one submitted transaction is pending. The batch itself
 was rejected. Pending transactions can still be evicted.
 
-Use `GetTransactionsById` to confirm inclusion.
+A retry reaches the account commitment check only after the node authenticates the transaction against committed state.
+If a nullifier is already spent, both single and batch submissions can return `TRANSACTION_STATE_CONFLICT` without a
+commitment. Another transaction could have spent the same note. Use `GetTransactionsById` to confirm which transactions
+were included.
 
 Validators can return the same rejection code for invalid sealed inputs and other validation failures. The public API
 can report an opaque rejection as `UPSTREAM_REQUEST_REJECTED` without forwarding validator diagnostics. Use the

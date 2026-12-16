@@ -925,7 +925,7 @@ async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
         TransactionLogDetails::Private(TransactionLogs::default().commitment()),
-        CodePatch::default(),
+        TransactionCodePatch::default(),
     )
     .unwrap();
     let inputs = TransactionInputs {
@@ -2031,8 +2031,7 @@ async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs
     use proto::miden::sequencer::{v1, v2};
 
     let fixture = build_valid_batch_fixture(false).await;
-    let store =
-        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let (client, _guard) = start_test_sequencer(&store).await;
     let inputs = get_tx_inputs(&store.state, &fixture.proposed_batch.transactions()[0])
         .await
@@ -2082,8 +2081,7 @@ async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs
 #[tokio::test(flavor = "multi_thread")]
 async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     let fixture = build_valid_batch_fixture(true).await;
-    let store =
-        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let transaction = fixture.proposed_batch.transactions()[0].as_ref();
     let current_commitment = transaction.account_update().final_state_commitment();
     let guard = TestServerGuard(CancellationToken::new());
@@ -2134,6 +2132,63 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
     assert_eq!(info.metadata["accountId"], transaction.account_id().to_hex());
     assert_eq!(info.metadata["currentCommitment"], current_commitment.to_hex());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_batch() {
+    use v2::node_service_server::NodeService as V2Api;
+
+    let mut fixture = build_valid_batch_fixture(true).await;
+    let mut store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let transaction = fixture.proposed_batch.transactions()[0].as_ref();
+    fixture.chain.add_pending_proven_transaction(transaction.clone());
+    let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
+    let block = SignedBlock::new(header, body, signatures).unwrap();
+    store.writer.apply_block(block, None).await.unwrap();
+
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let guard = TestServerGuard(CancellationToken::new());
+    let producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        guard.0.clone(),
+    );
+    let rpc = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::sequencer(
+            producer,
+            validator_clients(validators),
+            AccountAdmission::enabled(store.bootstrap_allowlist()),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let single = V2Api::submit_proven_tx(
+        &rpc,
+        Request::new(v2::SubmitProvenTxRequest {
+            submission: Some(proto::submission::ProvenTransactionSubmission {
+                transaction: Some(transaction.into()),
+                sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+            }),
+        }),
+    )
+    .await
+    .unwrap_err();
+    let batch = V2Api::submit_proven_tx_batch(
+        &rpc,
+        Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(fixture.request) }),
+    )
+    .await
+    .unwrap_err();
+    for status in [single, batch] {
+        assert_eq!(status.code(), Code::Aborted, "{status}");
+        let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
+        assert!(!info.metadata.contains_key("currentCommitment"));
+    }
 }
 
 #[tokio::test]
@@ -5393,8 +5448,7 @@ async fn v2_full_node_preserves_forwarded_batch_errors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn v2_sequencer_classifies_validator_batch_rejections() {
     let fixture = build_valid_batch_fixture(false).await;
-    let store =
-        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let (address, validator) = start_rejecting_grpc_stub(
         "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
         vec![
