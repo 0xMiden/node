@@ -7,13 +7,11 @@ use miden_testing::{Auth, MockChain, MockChainBuilder};
 
 use super::*;
 
-fn published_code(chain: &MockChain) -> Arc<TransactionMastStore> {
-    let code = Arc::new(TransactionMastStore::new());
-    code.insert(Arc::clone(chain.code_registry().mast()));
-    code
+fn published_code(chain: &MockChain) -> Arc<CodeRegistry> {
+    Arc::new(CodeRegistry::from_forest(chain.code_registry().mast().as_ref().clone(), 0).unwrap())
 }
 
-async fn captured_execution() -> (ExecutedTransaction, Arc<TransactionMastStore>) {
+async fn captured_execution() -> (ExecutedTransaction, Arc<CodeRegistry>) {
     let mut builder = MockChainBuilder::new();
     let account = builder
         .add_existing_wallet(Auth::BasicAuth { auth_scheme: AuthScheme::Falcon512Eidos })
@@ -46,13 +44,14 @@ async fn captured_execution() -> (ExecutedTransaction, Arc<TransactionMastStore>
 
 async fn replay(
     inputs: TransactionInputs,
-    code: Arc<TransactionMastStore>,
+    code: Arc<CodeRegistry>,
+    pending: Option<Arc<MastForest>>,
 ) -> Result<ExecutedTransaction, TransactionExecutorError> {
     let args = replay_args(&inputs);
     let store = TransactionInputsDataStore::new(
         inputs.clone(),
         code,
-        None,
+        pending,
         TransactionCodePatch::default(),
     );
     Box::pin(TransactionExecutor::<_, UnreachableAuth>::new(&store).execute_transaction(
@@ -68,11 +67,25 @@ async fn replay(
 async fn replay_uses_captured_signatures_without_an_authenticator() {
     let (executed, code) = captured_execution().await;
     assert_ne!(executed.tx_inputs().signatures(), []);
-    let replayed = replay(executed.tx_inputs().clone(), code).await.unwrap();
+    let replayed = replay(executed.tx_inputs().clone(), code, None).await.unwrap();
     assert_eq!(replayed.id(), executed.id());
     assert_eq!(replayed.final_account(), executed.final_account());
     assert_eq!(replayed.expiration_block_num(), executed.expiration_block_num());
     assert_eq!(replayed.output_notes(), executed.output_notes());
+}
+
+#[tokio::test]
+async fn replay_resolves_account_procedures_from_a_pending_block() {
+    use miden_protocol::code::ProcedureRoot;
+
+    let (executed, published) = captured_execution().await;
+    let inputs = executed.tx_inputs();
+    let auth = ProcedureRoot::from_raw(inputs.account().code().procedures()[0].as_word());
+    let pending = published.resolve(&auth).unwrap();
+    let empty = Arc::new(CodeRegistry::default());
+    assert!(replay(inputs.clone(), Arc::clone(&empty), None).await.is_err());
+    let replayed = replay(inputs.clone(), empty, Some(pending)).await.unwrap();
+    assert_eq!(replayed.id(), executed.id());
 }
 
 #[tokio::test]
@@ -88,7 +101,7 @@ async fn replay_rejects_missing_signatures() {
         .tx_args(inputs.tx_args().clone())
         .build()
         .unwrap();
-    assert!(replay(unsigned, code).await.is_err());
+    assert!(replay(unsigned, code, None).await.is_err());
 }
 
 #[tokio::test]
@@ -236,7 +249,7 @@ async fn replay_store_serves_foreign_state_code_and_witnesses() {
 }
 
 async fn captured_foreign_execution()
--> (miden_protocol::transaction::ProvableTransaction, Arc<TransactionMastStore>) {
+-> (miden_protocol::transaction::ProvableTransaction, Arc<CodeRegistry>) {
     use miden_protocol::account::{AccountBuilder, AccountType};
     use miden_protocol::asset::AssetAmount;
     use miden_protocol::note::{Note, PartialNote};
@@ -338,15 +351,15 @@ async fn replay_rejects_missing_foreign_account() {
         .signatures(inputs.signatures().to_vec())
         .build()
         .unwrap();
-    assert!(replay(incomplete, code).await.is_err());
+    assert!(replay(incomplete, code, None).await.is_err());
 }
 
-async fn expiration_fixture()
--> &'static (ProvenTransaction, TransactionInputs, Arc<TransactionMastStore>) {
+async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs, Arc<CodeRegistry>)
+{
     static FIXTURE: tokio::sync::OnceCell<(
         ProvenTransaction,
         TransactionInputs,
-        Arc<TransactionMastStore>,
+        Arc<CodeRegistry>,
     )> = tokio::sync::OnceCell::const_new();
     FIXTURE
         .get_or_init(|| async {
@@ -437,7 +450,7 @@ async fn validation_rejects_replayed_expiration_mismatch() {
         .unwrap();
     let mut inputs = inputs.clone();
     inputs.set_tx_args(inputs.tx_args().clone().with_tx_script(expiration_script(6)));
-    let executed = replay(inputs.clone(), Arc::clone(code)).await.unwrap();
+    let executed = replay(inputs.clone(), Arc::clone(code), None).await.unwrap();
     assert_eq!(TransactionHeader::from(&executed), TransactionHeader::from(tx));
     assert_ne!(executed.expiration_block_num(), tx.expiration_block_num());
 

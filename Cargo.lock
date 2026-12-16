@@ -5416,6 +5416,7 @@ dependencies = [
  "iroh",
  "iroh-relay",
  "itertools 0.14.0",
+ "miden-node-code-registry",
  "miden-node-db",
  "miden-node-persistence",
  "miden-node-proto",

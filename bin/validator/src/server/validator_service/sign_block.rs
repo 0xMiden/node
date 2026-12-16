@@ -140,7 +140,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             .expect("a single signature is within the signature set bounds");
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
-        let _guard_until_commit = self
+        let guard_until_commit = self
             .db
             .write("upsert_signed_block", move |tx| {
                 tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
@@ -155,6 +155,12 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             .await
             .or_internal("Failed to persist signed block")?;
 
+        drop(guard_until_commit);
+        if let Some(parent) =
+            chain.pending.filter(|parent| Some(parent.block_num()) == proposed_parent)
+        {
+            self.code.on_confirmation(&self.db, &parent).await;
+        }
         Ok((signature, block_commitment, self.signer.public_key()))
     }
 }
