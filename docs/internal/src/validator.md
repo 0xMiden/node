@@ -72,5 +72,5 @@ partial blockchain, the advice witness, and the transaction arguments, so a reco
 transaction rather than a means to execute it again. A record names its own format in
 `format_version`, and both encryption layers authenticate that version.
 
-Only format version 1 is supported. Migration 010 adds block validation metadata and the note index
-only if the database contains no blocks or validated transactions.
+Only private record format version 1 is supported. The validator database includes transaction validation
+metadata and the block note index from bootstrap.
