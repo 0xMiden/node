@@ -275,7 +275,7 @@ pub struct MonitorConfig {
 
     /// The base URL of the agglayer-monitor API.
     ///
-    /// The monitor reads the Agglayer bridge status from `GET /v1/status` on this URL.
+    /// Setting it enables the Agglayer bridge E2E card, which reads `GET /v1/status` on this URL.
     #[arg(
         long = "agglayer-monitor-url",
         env = "MIDEN_MONITOR_AGGLAYER_MONITOR_URL",
@@ -329,7 +329,7 @@ pub struct MonitorConfig {
     /// The ID of the Agglayer bridge account on Miden, in hex.
     ///
     /// Setting it together with `--agglayer-l1-rpc-url` and `--agglayer-l1-bridge-address` enables
-    /// the Agglayer tokens card.
+    /// the Agglayer bridge card.
     #[arg(
         long = "agglayer-bridge-account-id",
         env = "MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID",
@@ -353,7 +353,7 @@ pub struct MonitorConfig {
 
     /// The address of the Agglayer bridge contract on L1.
     ///
-    /// The Agglayer tokens card shows the chain ID of `--agglayer-l1-rpc-url` and whether this
+    /// The Agglayer bridge card shows the chain ID of `--agglayer-l1-rpc-url` and whether this
     /// contract is in emergency state.
     #[arg(
         long = "agglayer-l1-bridge-address",
@@ -365,7 +365,7 @@ pub struct MonitorConfig {
 
     /// The address of the Agglayer Manager contract on L1.
     ///
-    /// When set, the Agglayer tokens card reads the names of the networks that tokens come from
+    /// When set, the Agglayer bridge card reads the names of the networks that tokens come from
     /// through `--agglayer-l1-rpc-url`.
     #[arg(
         long = "agglayer-manager-address",
@@ -535,7 +535,7 @@ mod tests {
     const AGGLAYER_MANAGER_ADDRESS: [&str; 2] =
         ["--agglayer-manager-address", "0x0000000000000000000000000000000000000001"];
 
-    /// The Agglayer tokens card is off by default.
+    /// The Agglayer bridge card is off by default.
     #[test]
     fn agglayer_tokens_card_is_off_by_default() {
         let config = MonitorConfig::try_parse_from(["monitor"]).unwrap();
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
     }
 
-    /// The Agglayer tokens card needs the bridge account, the L1 endpoint and the L1 contract.
+    /// The Agglayer bridge card needs the bridge account, the L1 endpoint and the L1 contract.
     #[rstest::rstest]
     #[case::only_the_bridge_account(&[AGGLAYER_BRIDGE_ACCOUNT_ID])]
     #[case::only_the_l1_endpoint(&[AGGLAYER_L1_RPC_URL])]

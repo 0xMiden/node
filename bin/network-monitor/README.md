@@ -15,9 +15,9 @@ monitor:
 - an explorer endpoint;
 - a note transport service;
 - named validator services;
-- the Agglayer bridge, through the status endpoint of an agglayer-monitor instance;
+- the Agglayer bridge E2E tests, through the status endpoint of an agglayer-monitor instance;
 - the USDCx bridge, through the native faucet on Miden and the Circle xReserve contract that holds its collateral;
-- the tokens bridged through the Agglayer, through their faucets on Miden and the bridge contract on L1;
+- the Agglayer bridge, through the faucets of its tokens on Miden and the bridge contract on L1;
 - an end-to-end network transaction flow using temporary in-memory accounts.
 
 The monitor serves a web dashboard and can emit OpenTelemetry traces when standard OTLP environment variables are
@@ -114,10 +114,11 @@ metadata does not include a token symbol, so these values are labeled `tokens`.
 The note transport check uses the standard gRPC health service for `miden.note_transport.v1.NoteTransportService`. Only
 a `SERVING` response marks the service as healthy. Its dashboard card shows the service URL.
 
-The Agglayer bridge check reads `GET /v1/status` from the agglayer-monitor API at `MIDEN_MONITOR_AGGLAYER_MONITOR_URL`.
-The agglayer-monitor runs the E2E bridge tests between L1 and Miden. The monitor does not send bridge transactions. The
-card status is the overall status that the agglayer-monitor reports. That status is unknown until both directions have a
-result. The card is unhealthy when the endpoint is unreachable, returns an error, or uses an unsupported schema version.
+The Agglayer bridge E2E card reads `GET /v1/status` from the agglayer-monitor API at
+`MIDEN_MONITOR_AGGLAYER_MONITOR_URL`. The agglayer-monitor runs the E2E bridge tests between L1 and Miden. The monitor
+does not send bridge transactions. The card status is the overall status that the agglayer-monitor reports. That status
+is unknown until both directions have a result. The card is unhealthy when the endpoint is unreachable, returns an
+error, or uses an unsupported schema version.
 
 The USDCx bridge card compares the USDCx circulating on Miden with the USDC that Circle's xReserve contract holds as
 collateral for it on Arc. Enable it by setting both `MIDEN_MONITOR_XRESERVE_RPC_URL`, a JSON-RPC endpoint of Arc, and
@@ -146,16 +147,16 @@ latest one. The monitor keeps these counts in memory and rebuilds them from chai
 take a few checks on a busy network; the card shows the block it has caught up to until then. A failure to read this
 history is shown as a warning and does not change the card status.
 
-The Agglayer tokens card lists every token registered in the Agglayer bridge on Miden, which has one faucet per bridged
+The Agglayer bridge card lists every token registered in the Agglayer bridge on Miden, which has one faucet per bridged
 token, with the supply of each faucet on Miden. It also shows the bridge contract on L1: its chain ID and whether it is
 in emergency state, in which the contract stops deposits and claims. The card shows how many tokens are registered. The
 supply of each token is in a collapsed list, with the tokens whose read failed first, so the card keeps its size as
-tokens are registered. It is separate from the Agglayer bridge card above and does not depend on the agglayer-monitor.
-Enable it by setting all three of `MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID`, the bridge account on Miden in hex,
-`MIDEN_MONITOR_AGGLAYER_L1_RPC_URL`, a JSON-RPC endpoint of L1, and `MIDEN_MONITOR_AGGLAYER_L1_BRIDGE_ADDRESS`, the
-bridge contract on L1. The RPC URL is never displayed or logged, so it may carry a provider API key. Each check reads
-every registered faucet from Miden, so the card is checked every `MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL`, which
-defaults to `30s`.
+tokens are registered. It is separate from the Agglayer bridge E2E card above and does not depend on the
+agglayer-monitor. Enable it by setting all three of `MIDEN_MONITOR_AGGLAYER_BRIDGE_ACCOUNT_ID`, the bridge account on
+Miden in hex, `MIDEN_MONITOR_AGGLAYER_L1_RPC_URL`, a JSON-RPC endpoint of L1, and
+`MIDEN_MONITOR_AGGLAYER_L1_BRIDGE_ADDRESS`, the bridge contract on L1. The RPC URL is never displayed or logged, so it
+may carry a provider API key. Each check reads every registered faucet from Miden, so the card is checked every
+`MIDEN_MONITOR_AGGLAYER_TOKENS_CHECK_INTERVAL`, which defaults to `30s`.
 
 The card is healthy when every read succeeds and the L1 bridge is not in emergency state. It is unhealthy when the
 bridge account, a faucet or the L1 bridge cannot be read, or when the L1 bridge is in emergency state.

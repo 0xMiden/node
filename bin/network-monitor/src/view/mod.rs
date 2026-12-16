@@ -718,8 +718,8 @@ mod tests {
             },
         };
         let html =
-            render(vec![healthy("Agglayer Bridge", ServiceDetails::AgglayerStatus(details))]);
-        assert!(html.contains("Agglayer Bridge"));
+            render(vec![healthy("Agglayer Bridge E2E", ServiceDetails::AgglayerStatus(details))]);
+        assert!(html.contains("Agglayer Bridge E2E"));
         assert!(html.contains("L1 → Miden:"));
         assert!(html.contains("Miden → L1:"));
         assert!(html.contains("2021-01-01 00:00:00 UTC"));
@@ -846,7 +846,7 @@ mod tests {
     #[test]
     fn renders_agglayer_tokens_card() {
         let html = render(vec![ServiceStatus::unhealthy(
-            "Agglayer Tokens",
+            "Agglayer Bridge",
             "faucet 0xnativefaucet: failed to load the faucet",
             ServiceDetails::AgglayerTokens(agglayer_tokens_details()),
         )]);
@@ -884,7 +884,7 @@ mod tests {
         };
 
         let html = render(vec![ServiceStatus::unhealthy(
-            "Agglayer Tokens",
+            "Agglayer Bridge",
             "the L1 bridge is in emergency state; bridging is paused",
             ServiceDetails::AgglayerTokens(details),
         )]);

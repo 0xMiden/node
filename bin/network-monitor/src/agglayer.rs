@@ -49,7 +49,7 @@ impl AgglayerService {
 
 impl Service for AgglayerService {
     fn name(&self) -> &'static str {
-        "Agglayer Bridge"
+        "Agglayer Bridge E2E"
     }
 
     fn interval(&self) -> Duration {
@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn testnet_status_maps_to_card_details() {
         let snapshot = parse_response(TESTNET_STATUS).unwrap();
-        let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
+        let status = status_from_snapshot("Agglayer Bridge E2E", &url(), &snapshot);
 
         assert_eq!(status.status, Status::Unknown);
         let details = agglayer_details(&status);
@@ -428,7 +428,7 @@ mod tests {
                 direction(RemoteHealth::Healthy),
                 direction(RemoteHealth::Healthy),
             );
-            let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
+            let status = status_from_snapshot("Agglayer Bridge E2E", &url(), &snapshot);
             assert_eq!(status.status, expected);
         }
     }
@@ -444,7 +444,7 @@ mod tests {
             "message": "timed out contacting /secret-provider-key"
         });
         let snapshot = parse_response(&body.to_string()).unwrap();
-        let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
+        let status = status_from_snapshot("Agglayer Bridge E2E", &url(), &snapshot);
 
         assert_eq!(status.status, Status::Unhealthy);
         assert_eq!(status.error.as_deref(), Some("Miden → L1: deadline_exceeded"),);
@@ -459,7 +459,7 @@ mod tests {
             direction(RemoteHealth::Unhealthy),
             direction(RemoteHealth::Healthy),
         );
-        let status = status_from_snapshot("Agglayer Bridge", &url(), &snapshot);
+        let status = status_from_snapshot("Agglayer Bridge E2E", &url(), &snapshot);
 
         assert_eq!(status.error.as_deref(), Some("e2e_failure"));
     }
