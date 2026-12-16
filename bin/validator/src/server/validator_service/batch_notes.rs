@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use miden_protocol::batch::{BatchId, ProvenBatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{NoteHeader, NoteId, Nullifier};
-use miden_protocol::transaction::InputNoteCommitment;
+use miden_protocol::transaction::{InputNoteCommitment, OutputNote};
 
 /// An input note that was unauthenticated in a transaction header and promoted to authenticated
 /// when the batch was built.
@@ -54,7 +54,7 @@ fn validate_single_batch(
     promoted: &mut Vec<PromotedInputNote>,
 ) -> Result<(), BatchNoteAggregationError> {
     let batch_id = batch.id();
-    let mut expected_inputs = BTreeMap::<Nullifier, InputNoteCommitment>::new();
+    let mut expected_inputs = BTreeMap::<Nullifier, &InputNoteCommitment>::new();
     let mut expected_outputs = BTreeMap::<NoteId, NoteHeader>::new();
     let mut seen_outputs = BTreeSet::<NoteId>::new();
     let mut seen_nullifiers = BTreeSet::<Nullifier>::new();
@@ -96,7 +96,7 @@ fn validate_single_batch(
                 }
             }
 
-            expected_inputs.insert(nullifier, input_note.clone());
+            expected_inputs.insert(nullifier, input_note);
         }
     }
 
@@ -114,25 +114,19 @@ fn validate_single_batch(
         }
     }
 
-    // Compare aggregated output note headers against the batch's output notes.
-    if batch.output_notes().len() != expected_outputs.len() {
+    // ProposedBatch orders surviving outputs by note ID and inputs by nullifier.
+    let output_headers = batch.output_notes().iter().map(OutputNote::header);
+    if !output_headers.eq(expected_outputs.values()) {
         return Err(BatchNoteAggregationError::OutputNotesMismatch { batch_id });
     }
-    for output_note in batch.output_notes() {
-        if expected_outputs.get(&output_note.id()) != Some(output_note.header()) {
-            return Err(BatchNoteAggregationError::OutputNotesMismatch { batch_id });
-        }
-    }
 
-    // Compare aggregated input notes against the batch's input notes and collect any notes promoted
-    // from unauthenticated (in the transaction) to authenticated (in the batch).
     if usize::from(batch.input_notes().num_notes()) != expected_inputs.len() {
         return Err(BatchNoteAggregationError::InputNotesMismatch { batch_id });
     }
-    for batch_note in batch.input_notes() {
-        let Some(expected) = expected_inputs.get(&batch_note.nullifier()) else {
+    for (batch_note, (nullifier, expected)) in batch.input_notes().iter().zip(expected_inputs) {
+        if batch_note.nullifier() != nullifier {
             return Err(BatchNoteAggregationError::InputNotesMismatch { batch_id });
-        };
+        }
         match (expected.header(), batch_note.header()) {
             (None, None) => {},
             (Some(expected_header), Some(actual_header)) if expected_header == actual_header => {},
@@ -165,7 +159,6 @@ mod tests {
         InputNoteCommitment,
         InputNotes,
         OrderedTransactionHeaders,
-        OutputNote,
         PublicTransactionLogs,
         RawOutputNote,
         TransactionHeader,
@@ -258,6 +251,52 @@ mod tests {
         );
         let promoted = validate_batch_note_aggregation(&[batch]).unwrap();
         assert_eq!(promoted, Vec::new());
+    }
+
+    #[test]
+    fn batch_inputs_follow_nullifier_order_after_promotion() {
+        let mut notes = [test_note(11), test_note(12)];
+        notes.sort_by_key(Note::nullifier);
+        let [first, second] = notes;
+        let unauthenticated =
+            InputNoteCommitment::from_parts_unchecked(second.nullifier(), Some(*second.header()));
+        let promoted = InputNoteCommitment::from_parts_unchecked(second.nullifier(), None);
+        let authenticated = InputNoteCommitment::from_parts_unchecked(first.nullifier(), None);
+        let tx = tx_header(1, 2, vec![unauthenticated, authenticated.clone()], vec![]);
+
+        let ordered =
+            build_batch(vec![tx.clone()], vec![authenticated.clone(), promoted.clone()], vec![], 5);
+        assert_eq!(
+            validate_batch_note_aggregation(&[ordered]).unwrap(),
+            [PromotedInputNote {
+                note_id: second.id(),
+                batch_ref_block_num: BlockNumber::from(5)
+            }]
+        );
+
+        let reversed = build_batch(vec![tx], vec![promoted, authenticated], vec![], 5);
+        let err = validate_batch_note_aggregation(&[reversed]).unwrap_err();
+        assert!(matches!(err, BatchNoteAggregationError::InputNotesMismatch { .. }));
+    }
+
+    #[test]
+    fn batch_outputs_follow_note_id_order_across_transactions() {
+        let mut notes = [test_note(13), test_note(14)];
+        notes.sort_by_key(Note::id);
+        let [first, second] =
+            notes.map(|note| RawOutputNote::Full(note).into_output_note().unwrap());
+        let transactions = vec![
+            tx_header(1, 2, vec![], vec![*second.header()]),
+            tx_header(2, 3, vec![], vec![*first.header()]),
+        ];
+
+        let ordered =
+            build_batch(transactions.clone(), vec![], vec![first.clone(), second.clone()], 5);
+        validate_batch_note_aggregation(&[ordered]).unwrap();
+
+        let reversed = build_batch(transactions, vec![], vec![second, first], 5);
+        let err = validate_batch_note_aggregation(&[reversed]).unwrap_err();
+        assert!(matches!(err, BatchNoteAggregationError::OutputNotesMismatch { .. }));
     }
 
     #[test]
