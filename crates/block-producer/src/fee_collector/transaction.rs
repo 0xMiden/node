@@ -201,10 +201,6 @@ fn read_faucet_inputs(
     let code = view
         .select_account_code(header.code_commitment())?
         .context("native faucet account code is missing")?;
-    anyhow::ensure!(
-        code.commitment() == header.code_commitment(),
-        "native faucet code does not match the reference block",
-    );
     let witness = view
         .account_tree()
         .open_at(id, block)
