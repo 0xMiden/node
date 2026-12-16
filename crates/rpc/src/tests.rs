@@ -51,7 +51,7 @@ use miden_node_utils::limiter::{
 };
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::testing::{
-    deferred_transaction_fixture,
+    build_deferred_transaction_fixture,
     proof_with_missing_deferred_witness,
 };
 use miden_protocol::Word;
@@ -68,13 +68,12 @@ use miden_protocol::account::{
 };
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
 use miden_protocol::batch::ProposedBatch;
-use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::{
+    BlockCodePatch,
     BlockHeader,
     BlockNumber,
     BlockSignatures,
     FeeParameters,
-    ProvenBlock,
     SignedBlock,
     ValidatorConfig,
     ValidatorSignature,
@@ -94,6 +93,7 @@ use miden_protocol::transaction::{
     ProvenTransaction,
     PublicOutputNote,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
     TxAccountUpdate,
@@ -103,7 +103,7 @@ use miden_protocol::vm::ExecutionProof;
 use miden_standards::account::auth::{FeeConversionInfo, commit_fee_conversion_info};
 use miden_standards::account::wallets::BasicWallet;
 use miden_standards::note::TxFeeNote;
-use miden_testing::{Auth, MockChainBuilder};
+use miden_testing::{Auth, MockChain, MockChainBuilder};
 use miden_tx::LocalTransactionProver;
 use miden_tx_batch::{BatchExecutor, LocalBatchProver};
 use tempfile::TempDir;
@@ -220,14 +220,9 @@ impl TestStore {
         }
     }
 
-    async fn start_from_mock_genesis(
-        genesis_block: &ProvenBlock,
-        protocol_config: &ProtocolConfig,
-    ) -> Self {
+    async fn start_from_mock_genesis(chain: &MockChain) -> Self {
         let data_directory = new_tempdir();
-        let genesis_commitment =
-            Self::bootstrap_from_mock_genesis(&data_directory, genesis_block, protocol_config)
-                .await;
+        let genesis_commitment = Self::bootstrap_from_mock_genesis(&data_directory, chain).await;
         let (state, writer, proof_writer) = State::for_tests(&data_directory).await;
         Self {
             state,
@@ -272,11 +267,8 @@ impl TestStore {
         genesis_commitment
     }
 
-    async fn bootstrap_from_mock_genesis(
-        path: &std::path::Path,
-        genesis_block: &ProvenBlock,
-        protocol_config: &ProtocolConfig,
-    ) -> Word {
+    async fn bootstrap_from_mock_genesis(path: &std::path::Path, chain: &MockChain) -> Word {
+        let genesis_block = chain.latest_block();
         let signatures = BlockSignatures::new(Vec::new()).unwrap();
         let signed_block = SignedBlock::new(
             genesis_block.header().clone(),
@@ -284,11 +276,11 @@ impl TestStore {
             signatures,
         )
         .expect("mock genesis header and body should be consistent");
-        let genesis_block = GenesisBlock::new(signed_block, protocol_config.clone())
+        let genesis_block = GenesisBlock::new(signed_block, chain.protocol_config().clone())
             .expect("mock genesis should become a store genesis block after stripping signatures");
         let genesis_commitment = genesis_block.inner().header().commitment();
 
-        State::bootstrap_mock_genesis(genesis_block, path)
+        State::bootstrap_mock_genesis(genesis_block, path, chain.code_registry())
             .await
             .expect("store should bootstrap from mock genesis");
 
@@ -367,7 +359,7 @@ fn build_test_proven_tx_with_fee(
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
         log_details,
-        CodePatch::default(),
+        TransactionCodePatch::default(),
     )
     .unwrap()
 }
@@ -389,7 +381,7 @@ fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
     }
     source.push_str("end");
     let package = assemble_test_package("oversized-patch", "test::oversized_patch", &source);
-    let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
+    let patch = TransactionCodePatch::new(package.mast_forest().clone()).unwrap();
     transaction.code_patch = Some((&patch).into());
 
     let request = proto::miden::node::v1::SubmitProvenTxBatchRequest {
@@ -449,7 +441,7 @@ fn build_test_proven_tx_with_id(
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
         log_details,
-        CodePatch::default(),
+        TransactionCodePatch::default(),
     )
     .unwrap()
 }
@@ -467,7 +459,7 @@ fn replace_transaction_proof(
         transaction.expiration_block_num(),
         proof,
         transaction.log_details().clone(),
-        CodePatch::default(),
+        TransactionCodePatch::default(),
     )
     .unwrap()
 }
@@ -475,8 +467,7 @@ fn replace_transaction_proof(
 struct ValidBatchFixture {
     request: proto::submission::TransactionBatch,
     proposed_batch: ProposedBatch,
-    genesis_block: ProvenBlock,
-    protocol_config: ProtocolConfig,
+    chain: MockChain,
 }
 
 async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
@@ -502,8 +493,6 @@ async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
         )
         .unwrap();
     let mock_chain = mock_chain_builder.build().unwrap();
-    let genesis_block = mock_chain.latest_block();
-    let protocol_config = mock_chain.protocol_config().clone();
 
     let (auth_args, advice) = commit_fee_conversion_info(
         FeeConversionInfo::one_to_one(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap()),
@@ -517,8 +506,7 @@ async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
         .add_advice_map_entry(auth_args, advice)
         .build()
         .unwrap();
-    let executed_tx = Box::pin(tx_context.execute()).await.unwrap();
-    let _tx_inputs = executed_tx.tx_inputs().clone();
+    let executed_tx = Box::pin(tx_context.execute_provable()).await.unwrap();
     let proven_tx = spawn_blocking_in_current_span(move || {
         LocalTransactionProver::default().prove(executed_tx)
     })
@@ -558,8 +546,7 @@ async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
     ValidBatchFixture {
         request,
         proposed_batch,
-        genesis_block,
-        protocol_config,
+        chain: mock_chain,
     }
 }
 
@@ -929,12 +916,9 @@ async fn rpc_server_rejects_invalid_deferred_transaction_proofs() {
 
 #[tokio::test]
 async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses() {
-    let fixture = deferred_transaction_fixture().await;
+    let (fixture, chain) = build_deferred_transaction_fixture().await;
     let data_directory = new_tempdir();
-    let genesis =
-        GenesisBlock::new(fixture.genesis.clone(), fixture.inputs.protocol_config().clone())
-            .unwrap();
-    State::bootstrap_mock_genesis(genesis, &data_directory).await.unwrap();
+    TestStore::bootstrap_from_mock_genesis(&data_directory, &chain).await;
     let (state, ..) = State::for_tests(&data_directory).await;
     let submissions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (validator, _, _, _guard) =
@@ -1263,34 +1247,27 @@ async fn start_source_rpc(
 async fn start_source_rpc_with_genesis(
     ntx_builder: NtxBuilderClient,
     validators: Vec<ValidatorClient>,
-    genesis_block: Option<(&ProvenBlock, &ProtocolConfig)>,
+    chain: Option<&MockChain>,
 ) -> (RpcClient, TestStore, TestServerGuard) {
-    let store = match genesis_block {
-        Some((genesis_block, protocol_config)) => {
-            TestStore::start_from_mock_genesis(genesis_block, protocol_config).await
-        },
+    let store = match chain {
+        Some(chain) => TestStore::start_from_mock_genesis(chain).await,
         None => TestStore::start().await,
     };
-    start_source_rpc_with_store(ntx_builder, validators, store, genesis_block).await
+    start_source_rpc_with_store(ntx_builder, validators, store, chain).await
 }
 
 async fn start_source_rpc_with_store(
     ntx_builder: NtxBuilderClient,
     validators: Vec<ValidatorClient>,
     store: TestStore,
-    genesis_block: Option<(&ProvenBlock, &ProtocolConfig)>,
+    chain: Option<&MockChain>,
 ) -> (RpcClient, TestStore, TestServerGuard) {
     let genesis = store.genesis_commitment();
     let allowlist = store.bootstrap_allowlist();
     let block_producer_dir = new_tempdir();
-    match genesis_block {
-        Some((genesis_block, protocol_config)) => {
-            TestStore::bootstrap_from_mock_genesis(
-                &block_producer_dir,
-                genesis_block,
-                protocol_config,
-            )
-            .await;
+    match chain {
+        Some(chain) => {
+            TestStore::bootstrap_from_mock_genesis(&block_producer_dir, chain).await;
         },
         None => {
             TestStore::bootstrap(&block_producer_dir).await;
@@ -1828,7 +1805,7 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
         start_validator(test_encryption_key(), None).await;
     let mut validators = vec![validator];
     let mut validator_servers = vec![validator_server];
-    for _ in 1..fixture.genesis_block.header().validator_config().quorum() {
+    for _ in 1..fixture.chain.latest_block_header().validator_config().quorum() {
         let (validator, _, _, server) = start_validator(test_encryption_key(), None).await;
         validators.push(validator);
         validator_servers.push(server);
@@ -1836,11 +1813,10 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
     let (source_rpc, _source_store, _source_server) = start_source_rpc_with_genesis(
         dummy_client::<NtxBuilderClient>(),
         validators,
-        Some((&fixture.genesis_block, &fixture.protocol_config)),
+        Some(&fixture.chain),
     )
     .await;
-    let local_store =
-        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let local_store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
         RpcBackend::full_node(source_rpc, None),
@@ -1874,8 +1850,7 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
 #[tokio::test(flavor = "multi_thread")]
 async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
     let fixture = build_valid_batch_fixture(false).await;
-    let store =
-        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let guard = TestServerGuard(CancellationToken::new());
     let block_producer = BlockProducerApi::new(
         Arc::clone(&store.state),
@@ -2792,9 +2767,15 @@ async fn next_sync_test_block(
     } else {
         vec![notes.into_iter().enumerate().collect()]
     };
-    let body =
-        BlockBody::new(vec![], batches, vec![], Vec::new(), PublicTransactionLogs::default())
-            .unwrap();
+    let body = BlockBody::new(
+        vec![],
+        batches,
+        vec![],
+        Vec::new(),
+        PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
+    )
+    .unwrap();
 
     let header = BlockHeader::new(
         parent.commitment(),
@@ -3193,7 +3174,7 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
                 InputNotes::default(),
                 vec![],
                 logs.commitment(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap()
         })
@@ -3204,7 +3185,8 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
         .chunks(1024)
         .map(|chunk| OrderedTransactionHeaders::new_unchecked(chunk.to_vec()))
         .collect();
-    let body = BlockBody::new(vec![], vec![], vec![], groups, public).unwrap();
+    let body =
+        BlockBody::new(vec![], vec![], vec![], groups, public, BlockCodePatch::default()).unwrap();
     let t = template.header();
     let header = BlockHeader::new(
         t.prev_block_commitment(),
@@ -3230,8 +3212,15 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
 async fn append_empty_blocks(store: &mut TestStore, previous: &BlockHeader, mut mmr: Mmr) {
     use miden_protocol::block::{BlockBody, BlockHeader};
     use miden_protocol::transaction::PublicTransactionLogs;
-    let empty =
-        BlockBody::new(vec![], vec![], vec![], vec![], PublicTransactionLogs::default()).unwrap();
+    let empty = BlockBody::new(
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
+    )
+    .unwrap();
     let mut previous = previous.clone();
     for _ in 0..512 {
         mmr.add(previous.commitment()).unwrap();
@@ -4112,7 +4101,7 @@ fn transaction_stream_fixture(account: AccountId, number: u32) -> TransactionHea
         InputNotes::new_unchecked(vec![]),
         vec![],
         TransactionLogs::default().commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap()
 }
@@ -4228,7 +4217,7 @@ async fn transaction_lookup_stream_reports_a_late_invalid_record_as_error() {
         InputNotes::new_unchecked(vec![]),
         outputs,
         TransactionLogs::default().commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap();
     let valid = (1..1000)
@@ -4316,7 +4305,7 @@ fn large_transaction_stream_fixture(
                 InputNotes::new_unchecked(vec![]),
                 notes,
                 TransactionLogs::default().commitment(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap()
         })

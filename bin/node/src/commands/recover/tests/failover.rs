@@ -14,6 +14,7 @@ use miden_node_store::{GenesisState, State};
 use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::batch::OrderedBatches;
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{
     BlockInputs,
     BlockNumber,
@@ -99,6 +100,7 @@ async fn failover(already_committed: bool) -> anyhow::Result<()> {
             BTreeMap::default(),
             BTreeMap::default(),
             BTreeMap::default(),
+            PartialCodeTree::default(),
         );
         let (header, body) =
             ProposedBlock::new_at(block_inputs.clone(), vec![], 1)?.into_header_and_body()?;
@@ -425,6 +427,7 @@ async fn catch_up_and_sign(
                     BTreeMap::new(),
                     BTreeMap::new(),
                     BTreeMap::new(),
+                    PartialCodeTree::default(),
                 );
                 let (header, _) = ProposedBlock::new_at(inputs.clone(), vec![], timestamp)?
                     .into_header_and_body()?;
@@ -524,6 +527,7 @@ async fn interrupted_recovery_preserves_prefix_and_releases_streams() -> anyhow:
                 BTreeMap::default(),
                 BTreeMap::default(),
                 BTreeMap::default(),
+                PartialCodeTree::default(),
             );
             let (header, body) =
                 ProposedBlock::new_at(inputs.clone(), vec![], parent.timestamp() + 1)?
@@ -855,6 +859,7 @@ async fn restore_rotating_quorums_across_activation() -> anyhow::Result<()> {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         );
         let (header, body) = ProposedBlock::new_at(inputs.clone(), vec![], parent.timestamp() + 1)?
             .with_next_validator_config(validators(2)?)

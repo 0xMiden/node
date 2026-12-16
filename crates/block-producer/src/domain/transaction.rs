@@ -73,11 +73,15 @@ mod tests {
     use miden_protocol::Word;
     use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
     use miden_protocol::block::FeeParameters;
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::note::{Note, NoteAssets};
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
     use miden_protocol::testing::assembler::assemble_test_package;
-    use miden_protocol::transaction::{OutputNote, ProvenTransaction, PublicOutputNote};
+    use miden_protocol::transaction::{
+        OutputNote,
+        ProvenTransaction,
+        PublicOutputNote,
+        TransactionCodePatch,
+    };
     use miden_standards::note::TxFeeNote;
     use rstest::rstest;
 
@@ -99,7 +103,7 @@ mod tests {
         }
         source.push_str("end");
         let package = assemble_test_package("transaction-code-patch", "test::code_patch", &source);
-        let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
+        let patch = TransactionCodePatch::new(package.mast_forest().clone()).unwrap();
         let base = MockProvenTxBuilder::with_account_index(1).build();
         let tx = ProvenTransaction::new(
             base.account_update().clone(),

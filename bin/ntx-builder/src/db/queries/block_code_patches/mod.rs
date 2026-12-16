@@ -2,15 +2,15 @@ use miden_node_code_registry::{CodePatchReader, CommittedCodePatch};
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::WriteTx;
 use miden_protocol::Word;
-use miden_protocol::block::code_tree::{CodePatch, CodeTreeRoot};
-use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::block::code_tree::CodeTreeRoot;
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
 
 use crate::db::NtxDbReader;
 
 pub(crate) fn insert_block_code_patch(
     tx: &WriteTx<'_>,
     header: &BlockHeader,
-    patch: &CodePatch,
+    patch: &BlockCodePatch,
 ) -> Result<(), DatabaseError> {
     tx.execute(
         include_str!("insert.sql"),

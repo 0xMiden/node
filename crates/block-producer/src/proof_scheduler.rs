@@ -347,6 +347,7 @@ mod persistence_tests {
     use std::collections::BTreeMap;
 
     use miden_protocol::batch::OrderedBatches;
+    use miden_protocol::block::code_tree::PartialCodeTree;
     use miden_protocol::block::{BlockInputs, ProposedBlock, ValidatorConfig};
     use miden_protocol::transaction::PartialBlockchain;
 
@@ -370,6 +371,7 @@ mod persistence_tests {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         );
         let (header, _) = ProposedBlock::new_at(inputs.clone(), vec![], 1)
             .unwrap()

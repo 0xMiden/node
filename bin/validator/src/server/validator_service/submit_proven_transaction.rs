@@ -1,10 +1,14 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use anyhow::Context;
 use miden_node_proto::domain::encryption::transaction_inputs_associated_data;
 use miden_node_proto::prost::Message;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as grpc};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record};
+use miden_protocol::MastForest;
+use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
 use rand_core_06::OsRng;
 use tonic::Status;
@@ -54,7 +58,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             return Ok(());
         }
 
-        self.authenticate_transaction_chain_state(&tx).await?;
+        let pending = self.authenticate_transaction_chain_state(&tx).await?;
         let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
 
         // Bound concurrent validations; see `tx_validation_semaphore`. Acquired after the
@@ -67,7 +71,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .or_internal("validation semaphore closed")?;
 
         // Validate the transaction.
-        let effects = validate_transaction(tx, inputs)
+        let effects = validate_transaction(tx, inputs, Arc::clone(&self.confirmed_code), pending)
             .await
             .or_invalid_argument("Invalid transaction")?;
 
@@ -143,7 +147,7 @@ impl ValidatorService {
     async fn authenticate_transaction_chain_state(
         &self,
         tx: &ProvenTransaction,
-    ) -> tonic::Result<()> {
+    ) -> tonic::Result<Option<Arc<MastForest>>> {
         let ref_block_num = tx.ref_block_num();
         let (header, chain) = self
             .db
@@ -170,7 +174,62 @@ impl ValidatorService {
         if tx.expiration_block_num() <= chain.tip.block_num() {
             return Err(Status::invalid_argument("Transaction has expired"));
         }
-        Ok(())
+        self.load_replay_code(chain.tip, &header).await
+    }
+
+    /// Caches code by procedure digest. Only a pending child can be replaced, so its code is scoped
+    /// to this replay. The kernel checks membership against the reference block's tree.
+    pub(super) async fn load_replay_code(
+        &self,
+        tip: BlockHeader,
+        reference: &BlockHeader,
+    ) -> tonic::Result<Option<Arc<MastForest>>> {
+        let mut cursor = self.code_tip.lock().await;
+        if cursor.as_ref().is_none_or(|header| header.block_num() < tip.block_num()) {
+            let mut previous = cursor.clone();
+            let confirmed = Arc::clone(&self.confirmed_code);
+            let height = tip.block_num();
+            self.db
+                .read("load_replay_code", move |db| -> anyhow::Result<()> {
+                    let mut next = previous
+                        .as_ref()
+                        .map_or(BlockNumber::GENESIS, |header| header.block_num().child());
+                    while next <= height {
+                        let header =
+                            db.select_block_header(next)?.context("missing confirmed header")?;
+                        if previous
+                            .as_ref()
+                            .is_none_or(|prev| prev.code_tree_root() != header.code_tree_root())
+                        {
+                            let patch =
+                                db.select_code_patch(next)?.context("missing confirmed block")?;
+                            confirmed.insert(Arc::clone(patch.mast()));
+                        }
+                        previous = Some(header);
+                        next = next.child();
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|err| {
+                    Status::internal(format!("Failed to load confirmed code: {err:#}"))
+                })?;
+            *cursor = Some(tip.clone());
+        }
+        drop(cursor);
+        if reference.block_num() <= tip.block_num()
+            || reference.code_tree_root() == tip.code_tree_root()
+        {
+            return Ok(None);
+        }
+        let block = self
+            .db
+            .load_block(reference.block_num())
+            .await
+            .or_internal("Failed to load pending code")?
+            .filter(|block| block.header().commitment() == reference.commitment())
+            .ok_or_else(|| Status::unavailable("Pending reference block changed"))?;
+        Ok(Some(Arc::clone(block.body().code_patch().mast())))
     }
 
     /// Unseals transaction inputs submitted for `tx_id`.

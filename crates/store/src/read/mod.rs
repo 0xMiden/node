@@ -3,6 +3,7 @@
 use std::ops::Deref;
 
 use miden_crypto::merkle::smt::RocksDbSnapshotStorage;
+use miden_node_code_registry::CodeRegistry;
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{BlockNumber, Blockchain};
 use miden_protocol::crypto::merkle::smt::LargeSmt;
@@ -31,6 +32,7 @@ pub use crate::db::pagination::Page;
 /// remaining snapshot operations.
 pub struct ReadView<'a> {
     tx: ReadTransaction<'a>,
+    code_registry: &'a CodeRegistry,
     snapshot: StateSnapshot<'a>,
 }
 
@@ -48,6 +50,11 @@ impl<'a> ReadView<'a> {
     /// Returns the account tree at the view's block.
     pub fn account_tree(&self) -> &'a AccountTreeWithHistory<RocksDbSnapshotStorage> {
         self.snapshot.account_tree
+    }
+
+    /// Returns the code registry at the view's block.
+    pub fn code_registry(&self) -> &'a CodeRegistry {
+        self.code_registry
     }
 
     /// Returns the nullifier tree at the view's block.

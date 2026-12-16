@@ -16,11 +16,11 @@ use miden_protocol::account::{
 };
 use miden_protocol::asset::{Asset, AssetVault, FungibleAsset};
 use miden_protocol::block::account_tree::AccountTree;
-use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{
     BlockAccountUpdate,
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockNumber,
     BlockSignatures,
@@ -40,6 +40,7 @@ use miden_protocol::transaction::{
     OutputNote,
     PrivateOutputNote,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
 };
@@ -98,6 +99,75 @@ async fn reads_header_and_configuration_from_the_snapshot() {
             assert_eq!(view.blockchain().as_mmr().get(0).unwrap(), header.commitment());
             let config = view.select_protocol_config(header.protocol_config_commitment())?.unwrap();
             assert_eq!(config, test_protocol_config());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn genesis_registers_agglayer_and_standard_components_without_accounts() {
+    use miden_protocol::code::ProcedureRoot;
+    use miden_standards::account::components::StandardAccountComponent;
+
+    let (_directory, state, _writer) = state().await;
+    state
+        .read(|view| -> Result<(), DatabaseError> {
+            let agglayer = miden_agglayer::agglayer_package();
+            let components = StandardAccountComponent::all_codes()
+                .iter()
+                .flat_map(|code| code.procedure_roots().map(|root| root.as_word()));
+            for digest in agglayer.mast_forest().local_procedure_digests().chain(components) {
+                let root = ProcedureRoot::from_raw(digest);
+                assert!(view.code_registry().resolve(&root).is_some(), "missing {digest}");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn public_account_code_is_executable_after_bootstrap() {
+    use miden_protocol::account::AccountProcedureRoot;
+    use miden_protocol::testing::assembler::assemble_test_package;
+
+    let package = assemble_test_package(
+        "account-code",
+        "test::account",
+        "pub proc authenticate push.11 drop end
+         pub proc helper push.22 drop end
+         pub proc entry call.helper end
+         pub proc unrelated push.33 drop end",
+    );
+    let root = |name: &str| package.get_procedure_root_by_path(name).unwrap();
+    let helper = root("test::account::helper");
+    let unrelated = root("test::account::unrelated");
+    let code = AccountCode::from_parts(
+        Arc::clone(package.mast_forest()),
+        vec![
+            AccountProcedureRoot::from_raw(root("test::account::authenticate")),
+            AccountProcedureRoot::from_raw(root("test::account::entry")),
+        ],
+    )
+    .unwrap();
+    let account = Account::new_existing(
+        ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap(),
+        AssetVault::default(),
+        AccountStorage::default(),
+        code.clone(),
+        Felt::ONE,
+    );
+    let (_directory, state, _writer, _task) = state_with_writer_task(2, vec![account]).await;
+    state
+        .read(move |view| -> Result<(), DatabaseError> {
+            let loaded = view.executable_account_code(code.commitment())?.unwrap();
+            assert_eq!(loaded.commitment(), code.commitment());
+            let mast = loaded.mast();
+            for root in code.procedure_roots().chain([helper]) {
+                assert!(mast.local_procedure_digests().any(|digest| digest == root));
+            }
+            assert!(mast.find_procedure_root(unrelated).is_none());
             Ok(())
         })
         .await
@@ -179,9 +249,15 @@ pub(crate) async fn next_block(state: &State) -> miden_protocol::block::SignedBl
     state
         .read(|view| -> Result<_, DatabaseError> {
             let parent = view.select_block_header(view.block_num())?.unwrap();
-            let body =
-                BlockBody::new(vec![], vec![], vec![], vec![], PublicTransactionLogs::default())
-                    .unwrap();
+            let body = BlockBody::new(
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+                PublicTransactionLogs::default(),
+                BlockCodePatch::default(),
+            )
+            .unwrap();
             let header = BlockHeader::new(
                 parent.commitment(),
                 parent.block_num().child(),
@@ -217,7 +293,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 InputNotes::new_unchecked(vec![note.nullifier().into()]),
                 vec![*note.header()],
                 TransactionLogs::default().commitment(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap();
             let body = BlockBody::new(
@@ -233,6 +309,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 nullifiers.entries().map(|(nullifier, _)| nullifier).collect(),
                 vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
                 PublicTransactionLogs::default(),
+                BlockCodePatch::default(),
             )
             .unwrap();
             let header = BlockHeader::new(

@@ -110,9 +110,8 @@ mod tests {
     use miden_node_proto::generated::miden::node::v1 as node;
     use miden_node_proto::prost::Message;
     use miden_protocol::Word;
-    use miden_protocol::block::code_tree::CodePatchCommitment;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
-    use miden_protocol::transaction::InputNotes;
+    use miden_protocol::transaction::{InputNotes, TransactionCodePatchCommitment};
 
     use super::*;
 
@@ -141,7 +140,7 @@ mod tests {
             .unwrap(),
             vec![],
             Word::from([3_u32; 4]),
-            CodePatchCommitment::from_raw(Word::from([4_u32; 4])),
+            TransactionCodePatchCommitment::from_raw(Word::from([4_u32; 4])),
         )
         .unwrap();
         let record = node::TransactionRecord {
@@ -174,7 +173,7 @@ mod tests {
             InputNotes::default(),
             vec![],
             Word::from([3_u32; 4]),
-            CodePatchCommitment::from_raw(Word::from([4_u32; 4])),
+            TransactionCodePatchCommitment::from_raw(Word::from([4_u32; 4])),
         )
         .unwrap();
         let record = node::TransactionRecord {

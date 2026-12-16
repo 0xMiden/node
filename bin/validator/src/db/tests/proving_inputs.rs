@@ -1,8 +1,14 @@
 use std::collections::BTreeMap;
 
 use miden_protocol::account::AccountUpdateDetails;
-use miden_protocol::batch::{BatchAccountUpdate, BatchId, OrderedBatches, ProvenBatch};
-use miden_protocol::block::code_tree::CodePatch;
+use miden_protocol::batch::{
+    BatchAccountUpdate,
+    BatchCodePatch,
+    BatchId,
+    OrderedBatches,
+    ProvenBatch,
+};
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{BlockInputs, ProposedBlock};
 use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_protocol::transaction::{
@@ -10,6 +16,7 @@ use miden_protocol::transaction::{
     OrderedTransactionHeaders,
     PartialBlockchain,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
 };
 
@@ -21,8 +28,14 @@ fn block_pair(
     timestamp: u32,
     batches: Vec<ProvenBatch>,
 ) -> (SignedBlock, BlockProofRequest) {
-    let block_inputs =
-        BlockInputs::new(parent.clone(), chain, BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let block_inputs = BlockInputs::new(
+        parent.clone(),
+        chain,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        PartialCodeTree::default(),
+    );
     let proposal = ProposedBlock::new_at(block_inputs.clone(), batches.clone(), timestamp).unwrap();
     let (header, body) = proposal.into_header_and_body().unwrap();
     let inputs = BlockProofRequest {
@@ -59,7 +72,7 @@ fn transaction_batch_for(
         InputNotes::default(),
         vec![],
         Word::empty(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap();
     let id = header.id();
@@ -75,6 +88,7 @@ fn transaction_batch_for(
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![header]),
         PublicTransactionLogs::default(),
+        BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )
     .unwrap();

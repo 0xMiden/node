@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{error, instrument, warn};
-use miden_protocol::block::code_tree::{CodePatch, CodeTreeRoot};
-use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::block::code_tree::CodeTreeRoot;
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
 
 use crate::{CodeRegistry, CodeRegistryError};
 
@@ -17,7 +17,7 @@ const PAGE_SIZE: u32 = 16;
 pub struct CommittedCodePatch {
     pub block_num: BlockNumber,
     pub root: CodeTreeRoot,
-    pub patch: CodePatch,
+    pub patch: BlockCodePatch,
 }
 
 /// Reads committed patches for code registry startup.

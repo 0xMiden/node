@@ -179,7 +179,7 @@ fn fetch_public_account_details(
 
     let account_code = match code_commitment {
         Some(commitment) if commitment == account_header.code_commitment() => None,
-        Some(_) => view.select_account_code(account_header.code_commitment())?,
+        Some(_) => view.executable_account_code(account_header.code_commitment())?,
         None => None,
     };
 

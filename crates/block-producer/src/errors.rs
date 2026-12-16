@@ -225,6 +225,8 @@ impl BuildBlockError {
 /// Errors returned by the store state.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("failed to open the block's code tree")]
+    CodeTree(#[from] miden_protocol::errors::CodeTreeError),
     #[error("failed to read from store")]
     ReadFailed(#[from] DatabaseError),
     #[error("reference block {reference_block} is after the store's chain tip {chain_tip}")]

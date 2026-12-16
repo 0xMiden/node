@@ -1,13 +1,13 @@
 use miden_node_proto::generated::blockchain::BlockBody as ProtoBlockBody;
 use miden_node_proto::{DecodeMessageExt, generated};
 use miden_protocol::Word;
-use miden_protocol::block::BlockBody;
-use miden_protocol::block::code_tree::CodePatch;
+use miden_protocol::block::{BlockBody, BlockCodePatch};
 use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
 };
@@ -25,15 +25,21 @@ fn block_transport_preserves_batch_boundaries_and_order() {
                 InputNotes::default(),
                 vec![],
                 TransactionLogs::default().commitment(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap();
             OrderedTransactionHeaders::new_unchecked(vec![header])
         })
         .collect();
-    let body =
-        BlockBody::new(vec![], vec![], vec![], groups.clone(), PublicTransactionLogs::default())
-            .unwrap();
+    let body = BlockBody::new(
+        vec![],
+        vec![],
+        vec![],
+        groups.clone(),
+        PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
+    )
+    .unwrap();
     let bytes = generated::blockchain::BlockBody::from(&body).encode_to_vec();
     let decoded = generated::blockchain::BlockBody::decode(bytes.as_slice())
         .unwrap()
@@ -53,6 +59,7 @@ fn block_transport_preserves_batch_boundaries_and_order() {
             vec![],
             vec![OrderedTransactionHeaders::new_unchecked(vec![])],
             PublicTransactionLogs::default(),
+            BlockCodePatch::default()
         )
         .is_err()
     );
@@ -79,7 +86,7 @@ fn block_transport_preserves_complete_public_logs() {
                 InputNotes::default(),
                 vec![],
                 if index == 0 { Word::empty() } else { logs.commitment() },
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap()
         })
@@ -92,6 +99,7 @@ fn block_transport_preserves_complete_public_logs() {
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(headers)],
         public,
+        BlockCodePatch::default(),
     )
     .unwrap();
     let encoded = ProtoBlockBody::from(&body);

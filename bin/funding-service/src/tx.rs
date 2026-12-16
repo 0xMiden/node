@@ -14,10 +14,10 @@ use miden_protocol::crypto::rand::EidosRandomCoin;
 use miden_protocol::note::{Note, PartialNote};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
-    ExecutedTransaction,
     InputNote,
     InputNotes,
     PartialBlockchain,
+    ProvableTransaction,
     RawOutputNote,
     TransactionArgs,
 };
@@ -68,7 +68,7 @@ pub async fn execute(
     deposits: Vec<Note>,
     outputs: Vec<Note>,
     rng: &mut EidosRandomCoin,
-) -> Result<ExecutedTransaction> {
+) -> Result<ProvableTransaction> {
     let ExecutionInputs {
         rpc_client,
         funder,
@@ -91,7 +91,7 @@ pub async fn execute(
         InputNotes::new(deposits.into_iter().map(InputNote::unauthenticated).collect())
             .context("failed to build the deposit input notes")?;
 
-    let executed_tx = spawn_blocking_in_current_span(move || {
+    let provable = spawn_blocking_in_current_span(move || {
         let data_store = InMemoryDataStore::new(
             reference_header,
             blockchain,
@@ -104,7 +104,7 @@ pub async fn execute(
         let authenticator = BasicAuthenticator::new(&[secret_key]);
         let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
 
-        futures::executor::block_on(executor.execute_transaction(
+        futures::executor::block_on(executor.execute_provable_transaction(
             account_id,
             reference_block,
             input_notes,
@@ -117,6 +117,7 @@ pub async fn execute(
 
     // The output notes are what the caller already promised to a requester, so a mismatch must fail
     // here instead of after the transaction is submitted.
+    let executed_tx = provable.executed_transaction();
     let output_note_ids: Vec<_> =
         executed_tx.output_notes().iter().map(RawOutputNote::id).collect();
     for note in &outputs {
@@ -140,7 +141,7 @@ pub async fn execute(
         transaction.id = executed_tx.id(),
         transaction.expires_at = executed_tx.expiration_block_num()
     );
-    Ok(executed_tx)
+    Ok(provable)
 }
 
 /// Builds the arguments of one transaction.
@@ -208,8 +209,8 @@ mod tests {
         let chain = fixture.chain.lock().await;
         let reference_header = chain.latest_block_header();
         let blockchain = chain.latest_partial_blockchain();
-        let funder = chain.committed_account(fixture.funder.id())?.clone();
-        let faucet = chain.committed_account(fixture.fee_faucet_id)?.clone();
+        let funder = fixture.funder.clone();
+        let faucet = fixture.faucet.clone();
         let witness = chain
             .account_witnesses([fixture.fee_faucet_id])
             .remove(&fixture.fee_faucet_id)
@@ -217,9 +218,10 @@ mod tests {
 
         let protocol_config = chain.protocol_config().clone();
         let funder_witness = chain.account_witnesses([funder.id()]).remove(&funder.id()).unwrap();
-        drop(chain);
         let block = reference_header.block_num();
         let mut state = TestChain::new(block.as_u32());
+        state.code_tree = chain.code_tree().clone();
+        drop(chain);
         state.account = Some((funder.clone(), funder_witness));
         let server = TestServer::start(state).await;
         let rpc_client = server.node.rpc_client();
@@ -285,7 +287,10 @@ mod tests {
     }
 
     /// The balance of the native asset after `executed_tx` is applied to the funding account.
-    fn balance_after(fixture: &Fixture, executed_tx: &ExecutedTransaction) -> Result<u64> {
+    fn balance_after(
+        fixture: &Fixture,
+        executed_tx: &miden_protocol::transaction::ExecutedTransaction,
+    ) -> Result<u64> {
         let mut updated = fixture.funder.clone();
         updated.apply_patch(executed_tx.account_patch())?;
 
@@ -325,9 +330,10 @@ mod tests {
         let targets = targets(&fixture)?;
         let notes = funding_notes(&fixture, &targets, &mut rng)?;
         let executed = execute(inputs, vec![], notes, &mut rng).await?;
+        let executed = executed.executed_transaction();
         assert_eq!(executed.output_notes().num_notes(), targets.len() + 1);
         assert!(
-            balance_after(&fixture, &executed)?
+            balance_after(&fixture, executed)?
                 < BALANCE - targets.iter().map(|(_, amount)| amount).sum::<u64>()
         );
         Ok(())
@@ -350,6 +356,7 @@ mod tests {
 
         let (inputs, _wallet_server) = execution_inputs(&fixture, EXPIRATION).await?;
         let executed_tx = execute(inputs, Vec::new(), notes.clone(), &mut rng).await?;
+        let executed_tx = executed_tx.executed_transaction();
 
         // Three funding notes plus the fee note the kernel emits.
         assert_eq!(executed_tx.output_notes().num_notes(), 4);
@@ -370,7 +377,7 @@ mod tests {
 
         // The vault pays both the notes and the fee, so it loses more than the requested amount.
         // The funding account exists on chain, so its patch is a delta and is applied.
-        let remaining = balance_after(&fixture, &executed_tx)?;
+        let remaining = balance_after(&fixture, executed_tx)?;
         assert!(
             remaining < BALANCE - requested,
             "the fee must be paid on top of the notes: {remaining} vs {}",
@@ -408,7 +415,7 @@ mod tests {
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
         )?;
         let executed = execute(inputs, Vec::new(), notes, &mut rng).await?;
-        let transaction_id = executed.id();
+        let transaction_id = executed.executed_transaction().id();
 
         let (telemetry, _guard) = Telemetry::capture();
         let result = Box::pin(prover.prove(executed))
@@ -441,6 +448,7 @@ mod tests {
 
         let (inputs, _wallet_server) = execution_inputs(&fixture, EXPIRATION).await?;
         let executed_tx = execute(inputs, deposits.clone(), notes.clone(), &mut rng).await?;
+        let executed_tx = executed_tx.executed_transaction();
 
         let consumed: Vec<_> = executed_tx.input_notes().iter().map(InputNote::id).collect();
         for deposit in &deposits {
@@ -465,7 +473,7 @@ mod tests {
             .count();
         assert_eq!(fee_notes, 1, "the combined transaction must pay one fee");
 
-        let remaining = balance_after(&fixture, &executed_tx)?;
+        let remaining = balance_after(&fixture, executed_tx)?;
         assert!(
             remaining < collected - requested,
             "the fee must be paid on top of the notes: {remaining}"
@@ -485,8 +493,9 @@ mod tests {
 
         let (inputs, _wallet_server) = execution_inputs(&fixture, EXPIRATION).await?;
         let executed_tx = execute(inputs, vec![deposit], Vec::new(), &mut rng).await?;
+        let executed_tx = executed_tx.executed_transaction();
 
-        let balance = balance_after(&fixture, &executed_tx)?;
+        let balance = balance_after(&fixture, executed_tx)?;
         assert!(balance > 0, "the deposit must raise the balance above zero");
         assert!(balance < 5_000_000, "the transaction must pay its fee from the deposit");
 
@@ -504,6 +513,7 @@ mod tests {
 
         let (inputs, _wallet_server) = execution_inputs(&fixture, EXPIRATION).await?;
         let executed_tx = execute(inputs, deposits.clone(), Vec::new(), &mut rng).await?;
+        let executed_tx = executed_tx.executed_transaction();
 
         let consumed: Vec<_> = executed_tx.input_notes().iter().map(InputNote::id).collect();
         assert_eq!(consumed.len(), deposits.len());
@@ -520,7 +530,7 @@ mod tests {
             .count();
         assert_eq!(fee_notes, 1, "the deposits must share one fee");
 
-        let balance = balance_after(&fixture, &executed_tx)?;
+        let balance = balance_after(&fixture, executed_tx)?;
         assert!(balance > 0 && balance < collected, "unexpected balance {balance}");
 
         Ok(())

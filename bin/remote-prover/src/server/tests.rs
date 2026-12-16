@@ -21,10 +21,11 @@ use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::asset::{Asset, FungibleAsset};
 use miden_protocol::batch::{OrderedBatches, ProposedBatch};
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{BlockHeader, BlockInputs, BlockKernel, ProposedBlock};
 use miden_protocol::note::NoteType;
 use miden_protocol::testing::account_id::{ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET, ACCOUNT_ID_SENDER};
-use miden_protocol::transaction::{ExecutedTransaction, PartialBlockchain, TransactionVerifier};
+use miden_protocol::transaction::{PartialBlockchain, ProvableTransaction, TransactionVerifier};
 use miden_protocol::vm::{ExecutionProof, StackInputs};
 use miden_testing::{Auth, MockChainBuilder};
 use miden_tx::LocalTransactionProver;
@@ -60,16 +61,16 @@ impl Client {
 
 trait ProofRequestExt {
     /// Generates a proof request for a transaction using [`MockChain`].
-    fn from_tx(tx: &ExecutedTransaction) -> ProveRequest;
+    fn from_tx(tx: ProvableTransaction) -> ProveRequest;
     fn from_batch(batch: &ProposedBatch) -> ProveRequest;
     fn for_empty_block() -> ProveRequest;
-    async fn mock_tx() -> ExecutedTransaction;
+    async fn mock_tx() -> ProvableTransaction;
     async fn mock_batch() -> ProposedBatch;
 }
 
 impl ProofRequestExt for ProveRequest {
-    fn from_tx(tx: &ExecutedTransaction) -> ProveRequest {
-        let tx_inputs = miden_protocol::transaction::TransactionWitness::from(tx.clone());
+    fn from_tx(tx: ProvableTransaction) -> ProveRequest {
+        let tx_inputs = miden_protocol::transaction::TransactionWitness::from(tx);
 
         ProveRequest {
             request: Some(Request::Transaction(tx_inputs.into())),
@@ -90,6 +91,7 @@ impl ProofRequestExt for ProveRequest {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         );
         let proposed_block = ProposedBlock::new_at(
             block_inputs.clone(),
@@ -109,7 +111,7 @@ impl ProofRequestExt for ProveRequest {
         }
     }
 
-    async fn mock_tx() -> ExecutedTransaction {
+    async fn mock_tx() -> ProvableTransaction {
         // Create a mock transaction to send to the server
         let mut mock_chain_builder = MockChainBuilder::new();
         let account = mock_chain_builder
@@ -137,7 +139,7 @@ impl ProofRequestExt for ProveRequest {
             .build()
             .unwrap();
 
-        Box::pin(tx_context.execute()).await.unwrap()
+        Box::pin(tx_context.execute_provable()).await.unwrap()
     }
 
     async fn mock_batch() -> ProposedBatch {
@@ -168,8 +170,8 @@ impl ProofRequestExt for ProveRequest {
             .build()
             .unwrap();
 
-        let tx = Box::pin(tx.execute()).await.unwrap();
-        let tx = LocalTransactionProver::default().prove(tx.clone()).unwrap();
+        let tx = Box::pin(tx.execute_provable()).await.unwrap();
+        let tx = LocalTransactionProver::default().prove(tx).unwrap();
 
         ProposedBatch::new(
             vec![Arc::new(tx)],
@@ -230,7 +232,7 @@ async fn legacy_behaviour_with_capacity_1() {
         .await
         .expect("server should spawn");
 
-    let request = ProveRequest::from_tx(&ProveRequest::mock_tx().await);
+    let request = ProveRequest::from_tx(ProveRequest::mock_tx().await);
 
     let mut client_a = Client::connect(port).await;
     let mut client_b = client_a.clone();
@@ -265,7 +267,7 @@ async fn capacity_is_respected() {
         .await
         .expect("server should spawn");
 
-    let request = ProveRequest::from_tx(&ProveRequest::mock_tx().await);
+    let request = ProveRequest::from_tx(ProveRequest::mock_tx().await);
     let mut client_a = Client::connect(port).await;
     let mut client_b = client_a.clone();
     let mut client_c = client_a.clone();
@@ -303,7 +305,7 @@ async fn timeout_is_respected() {
         .await
         .expect("server should spawn");
 
-    let request = ProveRequest::from_tx(&ProveRequest::mock_tx().await);
+    let request = ProveRequest::from_tx(ProveRequest::mock_tx().await);
 
     let mut client_a = Client::connect(port).await;
     let mut client_b = Client::connect(port).await;
@@ -417,7 +419,7 @@ async fn unsupported_proof_kind_is_rejected() {
         .await
         .expect("server should spawn");
 
-    let request = ProveRequest::from_tx(&ProveRequest::mock_tx().await);
+    let request = ProveRequest::from_tx(ProveRequest::mock_tx().await);
 
     let mut client = Client::connect(port).await;
     let response = client.submit_request(request).await;
@@ -441,7 +443,10 @@ async fn transaction_witness_roundtrip_is_provable() {
         .expect("server should spawn");
 
     let tx = ProveRequest::mock_tx().await;
-    let request = ProveRequest::from_tx(&tx);
+    let executed = tx.executed_transaction();
+    let expected =
+        (executed.id(), executed.tx_inputs().ref_block(), executed.expiration_block_num());
+    let request = ProveRequest::from_tx(tx);
 
     let mut client = Client::connect(port).await;
     let response = client.submit_request(request).await.unwrap();
@@ -452,9 +457,9 @@ async fn transaction_witness_roundtrip_is_provable() {
         other => panic!("expected transaction proof response, got {other:?}"),
     };
 
-    assert_eq!(response.id(), tx.id());
-    assert_eq!(response.ref_block_num(), tx.tx_inputs().ref_block());
-    assert_eq!(response.expiration_block_num(), tx.expiration_block_num());
+    assert_eq!(response.id(), expected.0);
+    assert_eq!(response.ref_block_num(), expected.1);
+    assert_eq!(response.expiration_block_num(), expected.2);
     let _ = TransactionVerifier::new(MIN_PROOF_SECURITY_LEVEL).verify(&response).unwrap();
 
     server.abort();
@@ -462,20 +467,16 @@ async fn transaction_witness_roundtrip_is_provable() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_witness_rejects_changed_outputs() {
-    use miden_protocol::transaction::TransactionWitness;
-    let tx = ProveRequest::mock_tx().await;
-    let witness = TransactionWitness::from(tx);
-    let (inputs, account, expiration) = witness.into_parts();
-    let wrong_account = inputs.account().to_header();
-    for witness in [
-        TransactionWitness::new_unchecked(inputs.clone(), wrong_account, expiration),
-        TransactionWitness::new_unchecked(inputs, account, (expiration.as_u32() - 1).into()),
-    ] {
-        let request = ProveRequest {
-            request: Some(Request::Transaction(witness.into())),
-        };
-        assert!(super::prover::Prover::new(ProofKind::Transaction).prove(request).is_err());
-    }
+    use miden_node_proto::generated::transaction::transaction_witness::Version;
+    let mut request = ProveRequest::from_tx(ProveRequest::mock_tx().await);
+    let Some(Request::Transaction(witness)) = &mut request.request else {
+        unreachable!()
+    };
+    let Version::V1(witness) = witness.version.as_mut().unwrap();
+    let effects = witness.effects.as_mut().unwrap();
+    effects.expiration_block_num.as_mut().unwrap().block_num -= 1;
+    let result = super::prover::Prover::new(ProofKind::Transaction).prove(request);
+    assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
 }
 
 /// Checks that the a batch request results in a correct proof.

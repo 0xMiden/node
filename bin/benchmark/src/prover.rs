@@ -20,7 +20,7 @@ use miden_node_proto::generated::miden::remote_prover::v1::prove_request::Reques
 use miden_node_proto::generated::miden::remote_prover::v1::{DecodedProveResponse, ProveRequest};
 use miden_node_proto::{BuildUnchecked, DecodeMessage};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_protocol::transaction::{ExecutedTransaction, ProvenTransaction, TransactionWitness};
+use miden_protocol::transaction::{ProvableTransaction, ProvenTransaction, TransactionWitness};
 use miden_tx::{LocalTransactionProver, TransactionProverError};
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
@@ -88,7 +88,7 @@ impl BenchmarkProver {
     /// in-process prover directly.
     pub(crate) async fn prove(
         &self,
-        executed_tx: ExecutedTransaction,
+        executed_tx: ProvableTransaction,
     ) -> Result<ProvenTransaction> {
         match self {
             Self::Local(prover) => {

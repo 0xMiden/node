@@ -215,7 +215,7 @@ impl Sequencer {
         tasks.spawn("block-builder", {
             let mempool = mempool.clone();
             let shutdown = shutdown.clone();
-            async { block_builder.run(mempool, shutdown).await }
+            async { Box::pin(block_builder.run(mempool, shutdown)).await }
         });
         tasks.spawn("proof-scheduler", {
             let state = Arc::clone(&api.state);

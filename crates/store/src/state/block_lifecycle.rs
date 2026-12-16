@@ -319,8 +319,7 @@ mod tests {
         StorageSlotPatch,
         StorageValuePatch,
     };
-    use miden_protocol::block::code_tree::CodePatch;
-    use miden_protocol::block::{BlockAccountUpdate, BlockBody};
+    use miden_protocol::block::{BlockAccountUpdate, BlockBody, BlockCodePatch};
     use miden_protocol::note::{
         NoteAttachments,
         NoteDetailsCommitment,
@@ -341,6 +340,7 @@ mod tests {
         OutputNote,
         PrivateOutputNote,
         PublicTransactionLogs,
+        TransactionCodePatch,
         TransactionHeader,
     };
 
@@ -384,7 +384,7 @@ mod tests {
             input_notes,
             vec![persisted_header, erased_header],
             miden_protocol::transaction::TransactionLogs::default().commitment(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .expect("test transaction header should be valid");
         let transaction_id = transaction.id();
@@ -404,6 +404,7 @@ mod tests {
                 }
             },
             PublicTransactionLogs::default(),
+            BlockCodePatch::default(),
         );
 
         let lifecycle = BlockLifecycle::from_block_body(BlockNumber::from(7), &body);
@@ -454,6 +455,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             PublicTransactionLogs::default(),
+            BlockCodePatch::default(),
         );
 
         let lifecycle = BlockLifecycle::from_block_body(BlockNumber::from(7), &body);

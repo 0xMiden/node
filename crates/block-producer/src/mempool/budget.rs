@@ -146,7 +146,6 @@ impl BlockBudget {
 
 #[cfg(test)]
 mod tests {
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::block::{BlockHeader, BlockNumber};
     use miden_protocol::testing::dummy_execution_proof;
     use miden_protocol::transaction::{
@@ -154,6 +153,7 @@ mod tests {
         OutputNote,
         ProvenTransaction,
         PublicOutputNote,
+        TransactionCodePatch,
     };
 
     use super::*;
@@ -243,7 +243,7 @@ mod tests {
             BlockNumber::MAX,
             dummy_execution_proof(),
             TransactionLogDetails::Public(logs),
-            CodePatch::default(),
+            TransactionCodePatch::default(),
         )
         .unwrap()
     }

@@ -16,6 +16,7 @@ use miden_node_proto::prost::Message;
 use miden_protocol::account::Account;
 use miden_protocol::asset::{AssetId, FungibleAsset};
 use miden_protocol::block::account_tree::AccountWitness;
+use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::note::{Note, NoteType, Nullifier};
 use miden_standards::note::P2idNote;
 use tokio::net::TcpListener;
@@ -35,6 +36,7 @@ pub(crate) struct TestChain {
     genesis_response: Option<rpc::GetBlockHeaderByNumberResponse>,
     status_version_bytes: usize,
     pub tip: u32,
+    pub code_tree: CodeTree,
     pub account: Option<(Account, AccountWitness)>,
     pub chain_mmr: Option<rpc::SyncChainMmrResponse>,
     pub notes: Vec<(u32, Note)>,
@@ -52,6 +54,7 @@ impl TestChain {
             genesis_response: None,
             status_version_bytes: 0,
             tip,
+            code_tree: CodeTree::default(),
             account: None,
             chain_mmr: None,
             notes: vec![],
@@ -369,6 +372,8 @@ pub(crate) struct TestServer {
 
 impl TestServer {
     pub(crate) async fn start(chain: TestChain) -> Self {
+        let witnesses =
+            miden_node_proto::clients::CodeWitnessFixture(Arc::new(chain.code_tree.clone()));
         let chain = Arc::new(StdMutex::new(chain));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -379,6 +384,7 @@ impl TestServer {
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(service)
+                .add_service(witnesses)
                 .serve_with_incoming(incoming)
                 .await
                 .map_err(|err| tonic::Status::internal(err.to_string()))
@@ -501,7 +507,7 @@ pub(crate) async fn large_faucet_server(fixture: &crate::test_utils::Fixture) ->
     use miden_testing::MockChain;
 
     let mut chain = fixture.chain.lock().await;
-    let mut faucet = chain.committed_account(fixture.fee_faucet_id).unwrap().clone();
+    let mut faucet = fixture.faucet.clone();
     let maps: Vec<_> = faucet
         .storage()
         .slots()
@@ -524,6 +530,7 @@ pub(crate) async fn large_faucet_server(fixture: &crate::test_utils::Fixture) ->
     *chain = builder.build().unwrap();
     let witness = chain.account_witnesses([faucet.id()]).remove(&faucet.id()).unwrap();
     let mut state = TestChain::new(chain.latest_block_header().block_num().as_u32());
+    state.code_tree = chain.code_tree().clone();
     state.account = Some((faucet, witness));
     TestServer::start(state).await
 }

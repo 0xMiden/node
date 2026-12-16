@@ -18,8 +18,9 @@ use miden_node_proto::generated::server::miden_node_v1_node_service::service;
 use miden_node_store::{DataDirectory, GenesisState};
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
-use miden_protocol::block::code_tree::CodePatch;
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{
+    BlockCodePatch,
     BlockHeader,
     BlockInputs,
     BlockSignatures,
@@ -28,7 +29,7 @@ use miden_protocol::block::{
     ValidatorConfig,
 };
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-use miden_protocol::transaction::PartialBlockchain;
+use miden_protocol::transaction::{PartialBlockchain, TransactionCodePatch};
 use miden_protocol::utils::serde::Serializable;
 use rusqlite::{Connection, OpenFlags};
 use tokio::net::TcpListener;
@@ -220,8 +221,14 @@ fn child(
     signer: &SigningKey,
     next_signer: &SigningKey,
 ) -> SignedBlock {
-    let inputs =
-        BlockInputs::new(parent.clone(), chain, BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let inputs = BlockInputs::new(
+        parent.clone(),
+        chain,
+        BTreeMap::new(),
+        BTreeMap::new(),
+        BTreeMap::new(),
+        PartialCodeTree::default(),
+    );
     let (header, body) = ProposedBlock::new_at(inputs, vec![], parent.timestamp() + 1)
         .unwrap()
         .with_next_validator_config(
@@ -305,7 +312,7 @@ async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
         InputNotes::default(),
         vec![],
         logs.commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap();
     let public =
@@ -316,6 +323,7 @@ async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
         public,
+        BlockCodePatch::default(),
     )
     .unwrap();
     let t = empty.header();

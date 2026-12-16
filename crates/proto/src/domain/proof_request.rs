@@ -4,6 +4,7 @@ use miden_protobuf::{BuildUnchecked, ConversionResultExt, DecodeMessageExt, Veri
 use miden_protocol::account::AccountId;
 use miden_protocol::batch::OrderedBatches;
 use miden_protocol::block::account_tree::AccountWitness;
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::nullifier_tree::NullifierWitness;
 use miden_protocol::block::{BlockBody, BlockHeader, BlockInputs, ProposedBlock};
 use miden_protocol::note::{NoteId, NoteInclusionProof, Nullifier};
@@ -115,6 +116,7 @@ impl proto::block_proving::DecodedBlockProofRequest {
 impl From<&BlockInputs> for proto::block_proving::BlockInputs {
     fn from(value: &BlockInputs) -> Self {
         Self {
+            partial_code_tree: Some(value.partial_code_tree().partial_smt().clone().into()),
             prev_block_header: Some(value.prev_block_header().into()),
             partial_blockchain: Some(value.partial_blockchain().into()),
             account_witnesses: value
@@ -201,12 +203,17 @@ impl BuildUnchecked for proto::block_proving::DecodedBlockInputs {
             }
         }
 
+        let partial_code_tree = PartialCodeTree::from_partial_smt(
+            self.partial_code_tree.verify().context("partial_code_tree")?,
+        )
+        .map_err(ConversionError::new)?;
         Ok(BlockInputs::new(
             prev_block_header,
             partial_blockchain,
             account_witnesses,
             nullifier_witnesses,
             unauthenticated_note_proofs,
+            partial_code_tree,
         ))
     }
 }

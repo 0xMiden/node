@@ -54,6 +54,11 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 mod channel;
 pub use channel::RecoveringChannel;
 
+#[cfg(feature = "testing")]
+mod code_witness_fixture;
+#[cfg(feature = "testing")]
+pub use code_witness_fixture::CodeWitnessFixture;
+mod code_witnesses;
 mod foreign_account;
 mod usdcx_faucet;
 mod validator;
@@ -273,7 +278,7 @@ pub trait GrpcClient {
 macro_rules! grpc_client {
     ($name:ident, $raw:ty, { $( $(#[$doc:meta])* fn $method:ident($request:ty) -> $response:ty; )* }) => {
         #[derive(Clone, Debug)]
-        pub struct $name($crate::clients::ClientConfig);
+        pub struct $name(pub(in crate::clients) $crate::clients::ClientConfig);
 
         impl $crate::clients::GrpcClient for $name {
             fn with_interceptor(channel: $crate::clients::RecoveringChannel, interceptor: $crate::clients::Interceptor) -> Self {

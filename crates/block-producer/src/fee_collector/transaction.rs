@@ -17,13 +17,13 @@ use miden_protocol::asset::{Asset, AssetId, AssetWitness};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
-use miden_protocol::note::{Note, NoteAssets, NoteScript, NoteScriptRoot, NoteType};
+use miden_protocol::note::{Note, NoteAssets, NoteType};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
-    ExecutedTransaction,
     InputNotes,
     PartialBlockchain,
+    ProvableTransaction,
     ProvenTransaction,
     TransactionArgs,
 };
@@ -108,7 +108,7 @@ impl FeeCollectorTransactionBuilder {
         partial_blockchain: PartialBlockchain,
         fee_faucet_inputs: AccountInputs,
         state: &State,
-    ) -> anyhow::Result<ExecutedTransaction> {
+    ) -> anyhow::Result<ProvableTransaction> {
         let asset_ids = notes
             .iter()
             .flat_map(|note| note.assets().iter())
@@ -142,7 +142,7 @@ impl FeeCollectorTransactionBuilder {
 
         Ok(TransactionExecutor::new(&data_store)
             .with_authenticator(&self.authenticator)
-            .execute_transaction(
+            .execute_provable_transaction(
                 self.account.id(),
                 data_store.reference_block_header.block_num(),
                 notes,
@@ -151,7 +151,7 @@ impl FeeCollectorTransactionBuilder {
             .await?)
     }
 
-    pub(crate) fn prove(transaction: ExecutedTransaction) -> anyhow::Result<ProvenTransaction> {
+    pub(crate) fn prove(transaction: ProvableTransaction) -> anyhow::Result<ProvenTransaction> {
         Ok(LocalTransactionProver::default().prove(transaction)?)
     }
 }
@@ -312,21 +312,16 @@ impl DataStore for FeeCollectorDataStore<'_> {
         async move { Ok(Vec::new()) }
     }
 
-    fn get_note_script(
+    fn get_mast_forest(
         &self,
-        _script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        async { Ok(None) }
-    }
-}
-
-impl MastForestStore for FeeCollectorDataStore<'_> {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash).or_else(|| {
-            self.state
-                .resolve_code(&ProcedureRoot::from_raw(*procedure_hash))
-                .map(LoadedMastForest::new)
-        })
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        async move {
+            Ok(self
+                .mast_store
+                .get(&procedure_root.as_word())
+                .or_else(|| self.state.resolve_code(&procedure_root).map(LoadedMastForest::new)))
+        }
     }
 }
 
@@ -497,6 +492,7 @@ mod tests {
                 assert_transaction_executor_error!(Err::<(), _>(error), ERR_ACCOUNT_IS_BLOCKED);
             } else {
                 let executed = result?;
+                let executed = executed.executed_transaction();
                 assert_eq!(
                     executed.final_account().to_commitment(),
                     builder.account.to_commitment()
@@ -516,7 +512,7 @@ mod tests {
         notes: Vec<Note>,
         chain: &MockChain,
         state: &State,
-    ) -> anyhow::Result<ExecutedTransaction> {
+    ) -> anyhow::Result<ProvableTransaction> {
         let reference_block_header = chain.latest_block_header();
         let block = reference_block_header.block_num();
         let fee_faucet = builder.fee_faucet().clone();
@@ -577,6 +573,7 @@ mod tests {
                 chain.protocol_config().clone(),
             )?,
             path,
+            chain.code_registry(),
         )
         .await
     }

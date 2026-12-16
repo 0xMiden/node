@@ -4,7 +4,7 @@ use miden_node_code_registry::CodeRegistry;
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountComponent, AccountId, AccountType};
 use miden_protocol::block::code_tree::CodeTreeRoot;
-use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
 use miden_protocol::note::{NoteId, NoteScriptRoot};
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
@@ -286,6 +286,7 @@ pub fn mock_genesis_block_with_network_account() -> (miden_protocol::block::Sign
         Vec::new(),
         Vec::new(),
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).unwrap();
     (SignedBlock::new_unchecked(header, body, signatures), account_id)

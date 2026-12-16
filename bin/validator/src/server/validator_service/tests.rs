@@ -26,8 +26,8 @@ use miden_protocol::Word;
 use miden_protocol::account::AccountUpdateDetails;
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
-use miden_protocol::batch::OrderedBatches;
-use miden_protocol::block::code_tree::CodePatch;
+use miden_protocol::batch::{BatchCodePatch, OrderedBatches};
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{
     BlockHeader,
     BlockInputs,
@@ -54,6 +54,7 @@ use miden_protocol::transaction::{
     PartialBlockchain,
     ProvenTransaction,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionEffects,
     TransactionId,
     TransactionInputs,
@@ -155,6 +156,15 @@ impl TestValidator {
 
     /// Seeds the `MockChain` reference header used by a submission fixture.
     async fn seed_reference_header(&self, inputs: &TransactionInputs) {
+        // MockChain publishes wallet procedures in its genesis registry, outside the block body.
+        let mut builder = MockChainBuilder::new();
+        builder.add_existing_wallet(Auth::basic_ecdsa()).unwrap();
+        builder
+            .add_existing_wallet(Auth::BasicAuth { auth_scheme: AuthScheme::Falcon512Eidos })
+            .unwrap();
+        let chain = builder.build().unwrap();
+        self.server.confirmed_code.insert(Arc::clone(chain.code_registry().mast()));
+        *self.server.code_tip.lock().await = Some(inputs.block_header().clone());
         self.server
             .db
             .upsert_block_header_with_protocol_config(
@@ -231,6 +241,7 @@ impl TestValidator {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         );
         let (block_header, _) = proposed_block.clone().into_header_and_body().unwrap();
         let request: proto::miden::validator::v1::SignBlockRequest = SignBlockRequest {
@@ -360,7 +371,7 @@ async fn setup_db_with_validators(
     let protocol_config = test_protocol_config();
     let genesis_state =
         GenesisState::new(vec![], test_fee_params(), 0, validators, protocol_config.clone());
-    let genesis_block = genesis_state.into_block().unwrap();
+    let genesis_block = genesis_state.into_block_with_empty_registry().unwrap();
     let genesis_header = genesis_block.inner().header().clone();
 
     let dir = tempfile::tempdir().unwrap();
@@ -374,6 +385,50 @@ async fn setup_db_with_validators(
     .unwrap();
 
     (dir, db, genesis_header, protocol_config)
+}
+
+#[tokio::test]
+async fn replay_uses_pending_code_only_for_its_reference_block() {
+    use miden_protocol::block::BlockCodePatch;
+    use miden_protocol::block::code_tree::CodeTree;
+    use miden_protocol::testing::assembler::assemble_test_package;
+    use miden_tx::MastForestStore;
+
+    let tv = TestValidator::new().await;
+    let package = assemble_test_package(
+        "replay-code",
+        "test::replay_code",
+        "pub proc entry push.42 drop end",
+    );
+    let patch = BlockCodePatch::new(Arc::clone(package.mast_forest())).unwrap();
+    let procedure = patch.created_procedures().into_iter().next().unwrap();
+    let tree = CodeTree::with_entries([procedure]).unwrap();
+    let (header, body) = tv.propose_empty_block().into_header_and_body().unwrap();
+    let block = SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![]).unwrap());
+    let mut wire = proto::blockchain::SignedBlock::from(block);
+    wire.header.as_mut().unwrap().code_tree_root = Some(tree.root().as_word().into());
+    wire.body.as_mut().unwrap().code_patch = Some((&patch).into());
+    let block: SignedBlock = wire.decode_and_build_unchecked().unwrap();
+    let child = block.header().clone();
+    tv.server
+        .db
+        .insert_legacy_signed_block(block, tv.protocol_config.clone(), vec![])
+        .await
+        .unwrap();
+
+    let pending = tv.server.load_replay_code(tv.chain_tip.clone(), &child).await.unwrap().unwrap();
+    assert!(pending.local_procedure_digests().any(|digest| digest == procedure.as_word()));
+    assert!(
+        tv.server
+            .load_replay_code(tv.chain_tip.clone(), &tv.chain_tip)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(tv.server.confirmed_code.get(&procedure.as_word()).is_none());
+
+    assert!(tv.server.load_replay_code(child.clone(), &child).await.unwrap().is_none());
+    assert!(tv.server.confirmed_code.get(&procedure.as_word()).is_some());
 }
 
 /// Builds an empty [`ProposedBlock`] that extends the given parent block header using the provided
@@ -399,6 +454,7 @@ fn empty_block_inputs(parent_header: &BlockHeader, chain: &PartialBlockchain) ->
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::new(),
+        PartialCodeTree::default(),
     )
 }
 
@@ -434,7 +490,7 @@ fn dummy_proven_tx_at(seed: u8, reference_block: Word) -> ProvenTransaction {
         BlockNumber::from(u32::from(seed) + 1),
         miden_protocol::testing::dummy_execution_proof(),
         log_details,
-        CodePatch::default(),
+        TransactionCodePatch::default(),
     )
     .unwrap()
 }
@@ -491,7 +547,6 @@ async fn deferred_transaction_fixture() -> &'static DeferredTransactionFixture {
             .get_or_init(|| async {
                 let dir = std::path::Path::new(&dir);
                 DeferredTransactionFixture {
-                    genesis: read_fixture(dir, "genesis"),
                     transaction: read_fixture(dir, "transaction"),
                     inputs: read_fixture(dir, "inputs"),
                 }
@@ -561,8 +616,8 @@ async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
                 .tx_script(script.clone())
                 .build()
                 .unwrap();
-            let executed_a = Box::pin(context_a.execute()).await.unwrap();
-            let inputs = executed_a.tx_inputs().clone();
+            let executed_a = Box::pin(context_a.execute_provable()).await.unwrap();
+            let inputs = executed_a.executed_transaction().tx_inputs().clone();
             let transaction = LocalTransactionProver::default().prove(executed_a).unwrap();
 
             let context_b = chain
@@ -609,7 +664,6 @@ async fn generate_nextest_fixture() {
         },
         "deferred" => {
             let fixture = deferred_transaction_fixture().await;
-            write_fixture(&dir, "genesis", &fixture.genesis);
             write_fixture(&dir, "transaction", &fixture.transaction);
             write_fixture(&dir, "inputs", &fixture.inputs);
         },
@@ -893,7 +947,7 @@ async fn commitment_mismatch_rejected() {
         ValidatorConfig::new(vec![other_genesis_signer.public_key()], 1).unwrap(),
         test_protocol_config(),
     );
-    let other_genesis_block = other_genesis_state.into_block().unwrap();
+    let other_genesis_block = other_genesis_state.into_block_with_empty_registry().unwrap();
     let other_genesis_header = other_genesis_block.inner().header().clone();
     let mismatched_block = empty_block(&other_genesis_header, &PartialBlockchain::default());
 
@@ -926,7 +980,7 @@ async fn replacement_commitment_mismatch_rejected() {
         ValidatorConfig::new(vec![other_genesis_signer.public_key()], 1).unwrap(),
         test_protocol_config(),
     );
-    let other_genesis_block = other_genesis_state.into_block().unwrap();
+    let other_genesis_block = other_genesis_state.into_block_with_empty_registry().unwrap();
     let other_genesis_header = other_genesis_block.inner().header().clone();
     let mismatched_replacement = empty_block(&other_genesis_header, &PartialBlockchain::default());
 
@@ -979,7 +1033,7 @@ async fn unknown_transactions_rejected() {
         InputNotes::<InputNoteCommitment>::default(),
         vec![],
         miden_protocol::transaction::TransactionLogs::default().commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap();
     let tx_id = tx_header.id();
@@ -1003,6 +1057,7 @@ async fn unknown_transactions_rejected() {
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![tx_header]),
         PublicTransactionLogs::default(),
+        BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )
     .unwrap();
@@ -1014,6 +1069,7 @@ async fn unknown_transactions_rejected() {
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::new(),
+        PartialCodeTree::default(),
     );
     let proposed = ProposedBlock::new(block_inputs, vec![batch]).unwrap();
 
@@ -1084,6 +1140,7 @@ async fn sign_block_links_transactions_to_the_signed_block() {
         BTreeMap::from([(account_id, accounts.open(account_id))]),
         BTreeMap::new(),
         BTreeMap::new(),
+        PartialCodeTree::default(),
     );
     let proposed = ProposedBlock::new(block_inputs.clone(), vec![batch]).unwrap();
     let request: proto::miden::validator::v1::SignBlockRequest = SignBlockRequest {
@@ -1793,6 +1850,7 @@ async fn single_signature_backup_reopens_and_streams_with_multiple_validators() 
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         ),
         protocol_config: Some(config),
     };
