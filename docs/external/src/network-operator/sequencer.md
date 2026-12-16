@@ -326,9 +326,10 @@ entry while it remains valid.
 2. Find the same row in a trusted backup from this node. In a transaction, update only its `signed_record` column in the
    current journal. Roll back unless both databases contain exactly one matching row and the update changes that row.
    Keep all newer entries.
-3. Retry the original unexpired submission through the isolated node. The node checks the restored signature and sealing
-   context before sending the record to validators. Validator acknowledgements for that retry confirm verification even
-   if mempool admission subsequently fails.
+3. Use the original processor signing key and the same Golden epoch and setup. Enable info logs on the isolated node and
+   retry the original unexpired submission. Look for `Verified signed processor journal entry` for that transaction.
+   Match all four lookup fields against the original warning. A different signing key or setup selects another row, so
+   validator acknowledgements alone cannot confirm recovery.
 4. Resume traffic once verification succeeds. `TRANSACTION_ALREADY_PENDING` needs no new admission. For
    `TRANSACTION_STATE_CONFLICT`, check whether the transaction committed during recovery. If it committed or expired,
    resume traffic even if the retry stopped before verification. A state conflict alone does not confirm either outcome.

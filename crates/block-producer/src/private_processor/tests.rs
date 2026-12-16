@@ -200,8 +200,12 @@ async fn bootstrap(directory: &tempfile::TempDir) -> Word {
     commitment
 }
 
-/// Read the recovery key from the operator warning, just as the recovery procedure requires.
-fn capture_recovery_key(fail: impl FnOnce() -> anyhow::Error) -> (anyhow::Error, [Vec<u8>; 4]) {
+/// Read the journal key from the event used by the operator recovery procedure.
+fn capture_recovery_key<T>(
+    level: &str,
+    message: &str,
+    attempt: impl FnOnce() -> T,
+) -> (T, [Vec<u8>; 4]) {
     use std::io::Seek;
 
     use tracing_subscriber::util::SubscriberInitExt;
@@ -210,20 +214,61 @@ fn capture_recovery_key(fail: impl FnOnce() -> anyhow::Error) -> (anyhow::Error,
     let subscriber = tracing_subscriber::fmt()
         .json()
         .without_time()
-        .with_max_level(miden_node_tracing::Level::WARN)
+        .with_max_level(miden_node_tracing::Level::INFO)
         .with_writer(log.try_clone().unwrap())
         .finish();
     let guard = subscriber.set_default();
-    let error = fail();
+    let result = attempt();
     drop(guard);
     log.rewind().unwrap();
     let event: serde_json::Value = serde_json::from_reader(log).unwrap();
-    assert_eq!(event["level"], "WARN");
+    assert_eq!(event["level"], level);
     let fields = &event["fields"];
-    assert_eq!(fields["message"], "Invalid signed processor journal entry");
+    assert_eq!(fields["message"], message);
     let key = ["journal.digest", "journal.writer", "journal.epoch", "journal.setup"]
         .map(|name| hex::decode(fields[name].as_str().unwrap()).unwrap());
-    (error, key)
+    (result, key)
+}
+
+#[test]
+fn journal_prunes_at_expiration_and_keeps_unexpired_neighbors() {
+    use miden_node_private_record::{PrivateRecordChainId, test_signed_record};
+    use miden_protocol::transaction::ProvenTransaction;
+
+    use crate::test_utils::MockProvenTxBuilder;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("results.sqlite3");
+    let genesis = Word::from([42u32; 4]);
+    let early = MockProvenTxBuilder::with_account_index(1)
+        .expiration_block_num(10.into())
+        .build();
+    let later = MockProvenTxBuilder::with_account_index(2)
+        .expiration_block_num(12.into())
+        .build();
+    let save = |tx: &ProvenTransaction, tip| {
+        results::retain_in_journal(
+            &path,
+            tip,
+            PrivateRecordChainId::new(genesis.as_bytes()),
+            tx.into(),
+            test_signed_record(tx, genesis, 1, 3),
+        )
+        .unwrap()
+    };
+    let original = save(&early, BlockNumber::GENESIS);
+    let neighbor = save(&later, BlockNumber::GENESIS);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let remaining = || {
+        db.query_row("SELECT count(*) FROM results", [], |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    assert_eq!(save(&early, 9.into()), original);
+    assert_eq!(remaining(), 2);
+    assert_eq!(save(&later, 10.into()), neighbor);
+    assert_eq!(remaining(), 1);
+    assert_eq!(save(&later, 11.into()), neighbor);
+    assert_eq!(remaining(), 1);
 }
 
 #[test]
@@ -241,7 +286,7 @@ fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
     let save = |signed| {
         results::retain_in_journal(
             &path,
-            0,
+            BlockNumber::GENESIS,
             PrivateRecordChainId::new(genesis.as_bytes()),
             (&tx).into(),
             signed,
@@ -272,7 +317,9 @@ fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
         assert_eq!(changed, 1);
         let retry = test_signed_record(&tx, genesis, 1, 3);
         let (error, [digest, writer, epoch, setup]) =
-            capture_recovery_key(|| save(retry).unwrap_err());
+            capture_recovery_key("WARN", "Invalid signed processor journal entry", || {
+                save(retry).unwrap_err()
+            });
         assert_eq!(
             error.to_string(),
             format!("restore the signed processor result for transaction {} from backup", tx.id())
@@ -293,7 +340,13 @@ fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
             rusqlite::params![digest, writer, epoch, setup, original],
         ).unwrap();
         assert_eq!(restored, 1);
-        assert_eq!(save(test_signed_record(&tx, genesis, 1, 3)).unwrap(), first);
+        let retry = test_signed_record(&tx, genesis, 1, 3);
+        let (reused, verified_key) =
+            capture_recovery_key("INFO", "Verified signed processor journal entry", || {
+                save(retry).unwrap()
+            });
+        assert_eq!(verified_key, [digest, writer, epoch, setup]);
+        assert_eq!(reused, first);
         assert_eq!(save(test_signed_record(&tx, genesis, 1, 4)).unwrap(), corrected);
         assert_eq!(save(test_signed_record(&tx, genesis, 2, 4)).unwrap(), rotated);
     }
