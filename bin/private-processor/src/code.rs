@@ -217,19 +217,85 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn queued_snapshot_cannot_undo_a_patch() {
-        let cache = ProcessorCodeCache::default();
+    fn procedure(value: u32) -> BlockCodePatch {
         let package = miden_protocol::testing::assembler::assemble_test_package(
             "processor-test",
             "test::registry",
-            "pub proc entry push.1 drop end",
+            &format!("pub proc entry push.{value} drop end"),
         );
-        let patch = BlockCodePatch::new(package.mast_forest().clone()).unwrap();
-        let expected =
-            miden_protocol::block::code_tree::CodeTree::with_entries(patch.created_procedures())
-                .unwrap()
-                .root();
+        BlockCodePatch::new(package.mast_forest().clone()).unwrap()
+    }
+
+    fn root(patch: &BlockCodePatch) -> CodeTreeRoot {
+        miden_protocol::block::code_tree::CodeTree::with_entries(patch.created_procedures())
+            .unwrap()
+            .root()
+    }
+
+    #[tokio::test]
+    async fn snapshots_can_add_procedures_but_cannot_swap_them() {
+        let cache = ProcessorCodeCache::default();
+        let first = procedure(1);
+        let second = procedure(2);
+        let old = first.created_procedures().into_iter().next().unwrap();
+        let new = second.created_procedures().into_iter().next().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(first.created_procedures().len(), second.created_procedures().len());
+        let first_root = root(&first);
+        cache
+            .install(
+                BlockNumber::GENESIS,
+                first_root,
+                ConfirmedCode::Snapshot(first.mast().as_ref().clone()),
+            )
+            .await
+            .unwrap();
+        let combined =
+            MastForest::merge([first.mast().as_ref(), second.mast().as_ref()]).unwrap().0;
+        let combined_root = CodeRegistry::from_forest(combined.clone(), 0).unwrap().root();
+        for (expected, forest, message) in [
+            (
+                root(&second),
+                second.mast().as_ref().clone(),
+                "snapshot drops confirmed procedures",
+            ),
+            (first_root, combined.clone(), "confirmed code root mismatch"),
+        ] {
+            let error = cache
+                .install(BlockNumber::ONE, expected, ConfirmedCode::Snapshot(forest))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert_eq!(error.message(), message);
+            assert_eq!(*cache.height.lock().await, Some(BlockNumber::GENESIS));
+            let current = cache.confirmed.borrow();
+            assert_eq!(current.root(), first_root);
+            assert!(current.resolve(&old).unwrap().find_procedure_root(old.as_word()).is_some());
+            assert!(current.resolve(&new).is_none());
+        }
+        cache
+            .install(BlockNumber::ONE, combined_root, ConfirmedCode::Snapshot(combined))
+            .await
+            .unwrap();
+        assert_eq!(*cache.height.lock().await, Some(BlockNumber::ONE));
+        let current = cache.confirmed.borrow();
+        assert_eq!(current.root(), combined_root);
+        for procedure in [old, new] {
+            assert!(
+                current
+                    .resolve(&procedure)
+                    .unwrap()
+                    .find_procedure_root(procedure.as_word())
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_snapshot_cannot_undo_a_patch() {
+        let cache = ProcessorCodeCache::default();
+        let patch = procedure(1);
+        let expected = root(&patch);
         let empty = cache.confirmed.borrow().root();
         // Queue both writes before either can publish. Tokio's mutex admits them in FIFO order.
         let guard = cache.height.lock().await;
