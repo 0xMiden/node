@@ -30,8 +30,14 @@ impl Error {
 }
 
 /// A reusable HTTP client that traces requests through response consumption.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Client(reqwest::Client);
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::builder().build().expect("failed to build HTTP client")
+    }
+}
 
 impl Client {
     pub fn new() -> Self {
@@ -77,6 +83,15 @@ impl ClientBuilder {
     }
 
     pub fn build(self) -> Result<Client, Error> {
+        // With `rustls-no-provider`, reqwest panics during client construction if no process-wide
+        // crypto provider is installed, even for clients that only send plain HTTP requests.
+        //
+        // Binary startup normally installs the provider. Library callers and tests can skip
+        // startup, so install it here only when missing. If another thread installs a provider
+        // first, reqwest uses that provider.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = crate::tls_provider().install_default();
+        }
         self.0.build().map(Client).map_err(Error)
     }
 }

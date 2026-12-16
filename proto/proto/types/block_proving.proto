@@ -36,6 +36,8 @@ message BlockInputs {
   repeated NullifierWitness nullifier_witnesses = 4;
   // The inclusion proofs for unauthenticated notes consumed by the proposed block.
   repeated note.NoteInclusionProof unauthenticated_note_proofs = 5;
+  // The parent code tree with openings for procedures created by the block.
+  primitives.PartialSmt partial_code_tree = 6;
 }
 
 // The inputs required to reconstruct and prove a proposed block.

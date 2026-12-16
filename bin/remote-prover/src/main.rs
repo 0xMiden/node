@@ -13,6 +13,7 @@ mod server;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    miden_node_utils::install_tls_provider()?;
     let server = server::Server::parse();
 
     let _otel_guard = miden_node_tracing::setup_tracing(server.open_telemetry())?;

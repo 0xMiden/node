@@ -473,8 +473,7 @@ async fn sync_resumption_authenticates_final_account_state() {
     let mut builder = MockChainBuilder::new();
     builder.add_account(account.clone()).unwrap();
     let chain = builder.build().unwrap();
-    let mut store =
-        TestStore::start_from_mock_genesis(&chain.latest_block(), chain.protocol_config()).await;
+    let mut store = TestStore::start_from_mock_genesis(&chain).await;
     let rpc = service(&store);
     let mut vault = VaultStage::new(BTreeMap::new(), None, 0);
     let mut maps = MapStage::new(BTreeMap::new(), None, 0);

@@ -35,9 +35,10 @@ use miden_protocol::account::{
     StorageSlotPatch,
 };
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
-use miden_protocol::block::code_tree::{CodePatch, CodePatchCommitment, CodeTree};
+use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::block::{
     BlockAccountUpdate,
+    BlockCodePatch,
     BlockHeader,
     BlockNoteIndex,
     BlockNoteTree,
@@ -82,6 +83,8 @@ use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PublicTransactionLogs,
+    TransactionCodePatch,
+    TransactionCodePatchCommitment,
     TransactionHeader,
     TransactionId,
 };
@@ -2290,7 +2293,7 @@ fn mock_block_transaction(account_id: AccountId, num: u64) -> TransactionHeader 
         input_notes,
         output_notes,
         miden_protocol::transaction::TransactionLogs::default().commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .expect("test transaction header should be valid")
 }
@@ -2328,7 +2331,7 @@ fn mock_block_transaction_with_output_notes(
         input_notes,
         output_notes,
         miden_protocol::transaction::TransactionLogs::default().commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .expect("test transaction header should be valid")
 }
@@ -2421,7 +2424,7 @@ fn test_select_account_code_by_commitment() {
 
     // Get the code commitment and code before inserting
     let code_commitment = account.code().commitment();
-    let expected_code = account.code().clone();
+    let expected_code = account.code().to_minimal();
 
     // Insert the account at block 1
     upsert_accounts(
@@ -2469,7 +2472,7 @@ fn test_select_account_code_by_commitment_multiple_codes() {
     ";
     let account_v1 = create_account_with_code(code_v1_str, [1u8; 32]);
     let code_v1_commitment = account_v1.code().commitment();
-    let code_v1 = account_v1.code().clone();
+    let code_v1 = account_v1.code().to_minimal();
 
     // Insert the account at block 1
     upsert_accounts(
@@ -2495,7 +2498,7 @@ fn test_select_account_code_by_commitment_multiple_codes() {
     ";
     let account_v2 = create_account_with_code(code_v2_str, [1u8; 32]); // Same seed to keep same account_id
     let code_v2_commitment = account_v2.code().commitment();
-    let code_v2 = account_v2.code().clone();
+    let code_v2 = account_v2.code().to_minimal();
 
     // Verify that the codes are actually different
     assert_ne!(
@@ -2559,7 +2562,9 @@ fn upsert_accounts_applies_account_creation_and_code_upgrade() -> anyhow::Result
         &precomputed_states_from_account(&account),
         &BTreeSet::from([account_id]),
     )?;
-    assert_eq!(select_account(db, account_id)?.details, Some(account.clone()));
+    let created = select_account(db, account_id)?.details.unwrap();
+    assert_eq!(created.to_commitment(), account.to_commitment());
+    assert_eq!(created.code(), &account.code().to_minimal());
 
     let upgraded_code = create_account_with_code(
         "@account_procedure pub proc account_procedure_1 push.3.4 mul end",
@@ -2948,18 +2953,6 @@ fn serialization_symmetry_core_types() {
     let bytes = word.to_bytes();
     let restored = Word::read_from_bytes(&bytes).unwrap();
     assert_eq!(word, restored, "Word serialization must be symmetric");
-
-    // Nullifier
-    let nullifier = num_to_nullifier(0xDEAD_BEEF);
-    let bytes = nullifier.to_bytes();
-    let restored = Nullifier::read_from_bytes(&bytes).unwrap();
-    assert_eq!(nullifier, restored, "Nullifier serialization must be symmetric");
-
-    // NoteId
-    let note_id = NoteId::from_raw(num_to_word(1));
-    let bytes = note_id.to_bytes();
-    let restored = NoteId::read_from_bytes(&bytes).unwrap();
-    assert_eq!(note_id, restored, "NoteId serialization must be symmetric");
 }
 
 #[test]
@@ -3013,22 +3006,6 @@ fn serialization_symmetry_sparse_merkle_path() {
     let bytes = miden_node_persistence::encode(&path);
     let restored: SparseMerklePath = miden_node_persistence::decode(&bytes).unwrap();
     assert_eq!(path, restored, "SparseMerklePath serialization must be symmetric");
-}
-
-#[test]
-fn serialization_symmetry_nullifier_vec() {
-    let nullifiers: Vec<Nullifier> = (0..5).map(num_to_nullifier).collect();
-    let bytes = nullifiers.to_bytes();
-    let restored: Vec<Nullifier> = Deserializable::read_from_bytes(&bytes).unwrap();
-    assert_eq!(nullifiers, restored, "Vec<Nullifier> serialization must be symmetric");
-}
-
-#[test]
-fn serialization_symmetry_note_id_vec() {
-    let note_ids: Vec<NoteId> = (0..5).map(|i| NoteId::from_raw(num_to_word(i))).collect();
-    let bytes = note_ids.to_bytes();
-    let restored: Vec<NoteId> = Deserializable::read_from_bytes(&bytes).unwrap();
-    assert_eq!(note_ids, restored, "Vec<NoteId> serialization must be symmetric");
 }
 
 #[test]
@@ -4236,7 +4213,7 @@ fn transaction_records_preserve_commitments_after_reopen() {
         base.input_notes().clone(),
         base.output_notes().to_vec(),
         Word::from([17_u32; 4]),
-        CodePatchCommitment::from_raw(Word::from([23_u32; 4])),
+        TransactionCodePatchCommitment::from_raw(Word::from([23_u32; 4])),
     )
     .unwrap();
     let ordered = OrderedTransactionHeaders::new_unchecked(vec![tx.clone()]);
@@ -4354,7 +4331,7 @@ fn multi_batch_erasure_fixture()
             InputNotes::new(inputs).unwrap(),
             outputs,
             TransactionLogs::default().commitment(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .unwrap()
     };
@@ -4401,6 +4378,7 @@ fn multi_batch_erasure_fixture()
         vec![external.nullifier()],
         groups,
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     )
     .unwrap();
     let (template, signatures) = mock_block(BlockNumber::ONE);
@@ -4525,7 +4503,7 @@ fn transaction_records_paginate_with_new_commitments() {
                 InputNotes::default(),
                 vec![],
                 Word::from([value + 2; 4]),
-                CodePatchCommitment::from_raw(Word::from([value + 3; 4])),
+                TransactionCodePatchCommitment::from_raw(Word::from([value + 3; 4])),
             )
             .unwrap()
         })
@@ -5473,7 +5451,7 @@ fn nullifier_updates_page_preserves_partial_blocks_and_target() {
         }
         assert_eq!(found, expected.iter().copied().collect());
         let mut expected_order = expected.clone();
-        expected_order.sort_by_key(Serializable::to_bytes);
+        expected_order.sort_by_key(|nullifier| nullifier.as_word().to_bytes());
         assert_eq!(ordered, expected_order);
     }
 

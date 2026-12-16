@@ -1,9 +1,12 @@
+use std::sync::Arc;
+
 mod data_store;
 
 #[cfg(test)]
 mod tests;
 
 pub use data_store::TransactionInputsDataStore;
+use miden_node_code_registry::CodeRegistry;
 use miden_node_tracing::spawn::{spawn_blocking_in_current_span, spawn_blocking_in_span};
 use miden_node_tracing::{Instrument, info_span, instrument};
 use miden_protocol::block::BlockNumber;
@@ -16,7 +19,7 @@ use miden_protocol::transaction::{
     TransactionInputs,
     TransactionVerifier,
 };
-use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
+use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, MastForest, Word};
 use miden_tx::auth::UnreachableAuth;
 use miden_tx::{TransactionExecutor, TransactionExecutorError};
 
@@ -34,6 +37,8 @@ pub enum TransactionValidationError {
         proven: BlockNumber,
         executed: BlockNumber,
     },
+    #[error("account code upgrades are not supported")]
+    CodeUpgradeUnsupported,
     #[error("failed to re-executed the transaction")]
     ExecutionError(#[from] TransactionExecutorError),
     #[error("re-executed transaction did not match the provided proven transaction")]
@@ -48,7 +53,7 @@ pub enum TransactionValidationError {
 // TRANSACTION VALIDATION
 // ================================================================================================
 
-/// Validates a transaction without chain state by verifying its proof and binding its re-execution
+/// Validates a transaction using published code by verifying its proof and binding its re-execution
 /// and inputs to every public commitment, including the reference block and expiration.
 ///
 /// Callers must authenticate the proven transaction's reference block and expiration against chain
@@ -59,6 +64,8 @@ pub enum TransactionValidationError {
 pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
     tx_inputs: TransactionInputs,
+    confirmed: Arc<CodeRegistry>,
+    pending: Option<Arc<MastForest>>,
 ) -> Result<TransactionEffects, TransactionValidationError> {
     if tx_inputs.block_header().block_num() != proven_tx.ref_block_num() {
         return Err(TransactionValidationError::ReferenceBlockNumberMismatch {
@@ -84,7 +91,12 @@ pub async fn validate_transaction(
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
 
     // Create a DataStore from the transaction inputs.
-    let data_store = TransactionInputsDataStore::new(tx_inputs.clone());
+    let data_store = TransactionInputsDataStore::new(
+        tx_inputs.clone(),
+        confirmed,
+        pending,
+        proven_tx.code_patch().clone(),
+    );
 
     // VM execution may not yield; run it on a dedicated blocking thread.
     let tx_args = replay_args(&tx_inputs);
@@ -110,6 +122,12 @@ pub async fn validate_transaction(
     .await
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
 
+    // Upgrades can introduce procedures that the protocol does not publish to the registry. Check
+    // the replayed patch so the same rule applies to private accounts.
+    if !executed_tx.initial_account().is_new() && !executed_tx.account_patch().code().is_empty() {
+        return Err(TransactionValidationError::CodeUpgradeUnsupported);
+    }
+
     // Validate that the executed transaction matches the submitted transaction.
     if executed_tx.expiration_block_num() != proven_tx.expiration_block_num() {
         return Err(TransactionValidationError::ExpirationBlockMismatch {
@@ -120,7 +138,7 @@ pub async fn validate_transaction(
     let executed_tx_header: TransactionHeader = (&executed_tx).into();
     let proven_tx_header: TransactionHeader = (&proven_tx).into();
     if executed_tx_header == proven_tx_header {
-        Ok(TransactionEffects::from(&executed_tx))
+        Ok(TransactionEffects::from(executed_tx))
     } else {
         Err(TransactionValidationError::Mismatch {
             proven_tx_header: proven_tx_header.into(),

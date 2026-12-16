@@ -368,15 +368,12 @@ impl Rpc {
             .accept_http1(true)
             .timeout(self.grpc_options.request_timeout.into())
             .layer(CatchPanicLayer::custom(catch_panic_layer_fn))
-            .layer(grpc_trace_layer())
             .layer(HealthCheckLayer)
             .layer(cors_for_grpc_web_layer())
-            // Note: must wrap the accept layer so grpc-web callers receive grpc-web-compatible
-            // error responses instead of opaque transport failures.
+            // Trace the gRPC status before gRPC-web encodes trailers into the response body.
             .layer(GrpcWebLayer::new())
-            // Note: must come after the CORS layer, as otherwise accept rejections do _not_ get
-            // CORS headers applied, masking the accept error in web-clients (which would experience
-            // CORS rejection).
+            .layer(grpc_trace_layer())
+            // Accept rejections also need gRPC-web encoding and CORS headers.
             .layer(
                 AcceptHeaderLayer::new(genesis.commitment())
                     .with_genesis_enforced_method("RegisterAccount")

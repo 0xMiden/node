@@ -90,6 +90,7 @@ where
                         .entered();
                 Ok(Attempt::Complete(read(ReadView {
                     tx: ReadTransaction::new(tx),
+                    code_registry: &snapshot.code_registry,
                     snapshot: StateSnapshot {
                         block_num,
                         blockchain: &snapshot.blockchain,

@@ -60,7 +60,6 @@ pub(super) fn encode(
 mod tests {
     use miden_node_proto::prost::Message;
     use miden_protocol::account::{AccountId, AccountIdVersion, AccountType, AssetCallbackFlag};
-    use miden_protocol::block::code_tree::CodePatchCommitment;
     use miden_protocol::block::{BlockNoteIndex, BlockNumber};
     use miden_protocol::crypto::merkle::SparseMerklePath;
     use miden_protocol::note::{
@@ -75,7 +74,12 @@ mod tests {
         Nullifier,
         PartialNoteMetadata,
     };
-    use miden_protocol::transaction::{InputNoteCommitment, InputNotes, TransactionHeader};
+    use miden_protocol::transaction::{
+        InputNoteCommitment,
+        InputNotes,
+        TransactionCodePatchCommitment,
+        TransactionHeader,
+    };
     use miden_protocol::{Felt, Word};
 
     use super::*;
@@ -162,7 +166,7 @@ mod tests {
             InputNotes::new(inputs).unwrap(),
             outputs,
             word,
-            CodePatchCommitment::from_raw(word),
+            TransactionCodePatchCommitment::from_raw(word),
         )
         .unwrap();
         TransactionRecord {

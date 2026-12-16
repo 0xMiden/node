@@ -23,7 +23,7 @@ use crate::batch_builder::{BatchBuilder, BatchProver};
 use crate::block_builder::BlockBuilder;
 use crate::block_prover::BlockProver;
 use crate::domain::batch::BatchParameters;
-use crate::domain::transaction::ensure_transaction_code_patch_size;
+use crate::domain::transaction::validate_transaction_code;
 use crate::errors::{MempoolSubmissionError, StateConflict};
 use crate::mempool::{BatchBudget, BlockBudget, Mempool, MempoolConfig, SharedMempool};
 use crate::store::get_tx_inputs;
@@ -183,8 +183,7 @@ impl Sequencer {
             fee_collector_account,
             validators,
             self.validator_timeouts.transaction_request,
-        )
-        .await?;
+        )?;
         let api_config = BlockProducerApiConfig {
             max_txs_per_batch: self.max_txs_per_batch,
             max_batches_per_block: self.max_batches_per_block,
@@ -215,7 +214,7 @@ impl Sequencer {
         tasks.spawn("block-builder", {
             let mempool = mempool.clone();
             let shutdown = shutdown.clone();
-            async { block_builder.run(mempool, shutdown).await }
+            async { Box::pin(block_builder.run(mempool, shutdown)).await }
         });
         tasks.spawn("proof-scheduler", {
             let state = Arc::clone(&api.state);
@@ -410,7 +409,7 @@ impl BlockProducerApi {
         &self,
         tx: TransactionCandidate,
     ) -> Result<BlockNumber, MempoolSubmissionError> {
-        ensure_transaction_code_patch_size(tx.raw_proven_transaction())?;
+        validate_transaction_code(tx.raw_proven_transaction())?;
         let shared_mempool = self.mempool.lock().await;
         // We need the let binding here to avoid E0597 `shared_mempool` does not live long enough
         let result = shared_mempool
@@ -464,7 +463,7 @@ impl BlockProducerApi {
         };
         let mut txs = Vec::with_capacity(batch.transactions().len());
         for (tx, inputs) in batch.transactions().iter().zip(inputs) {
-            ensure_transaction_code_patch_size(tx)?;
+            validate_transaction_code(tx)?;
             // SAFETY: We assume that the rpc component has verified the transaction proofs, as well
             // as the batch integrity itself.
             let tx = TransactionCandidate::new_unchecked(Arc::clone(tx), inputs)

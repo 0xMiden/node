@@ -1,7 +1,6 @@
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockBody, BlockNumber, OutputNoteBatch};
+use miden_protocol::block::{BlockBody, BlockCodePatch, BlockNumber, OutputNoteBatch};
 use miden_protocol::note::Note;
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PRIVATE_SENDER,
@@ -29,7 +28,7 @@ fn tx_header_for(account_id: AccountId, seed: u32) -> TransactionHeader {
         InputNotes::default(),
         vec![],
         Word::empty(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap()
 }
@@ -41,6 +40,7 @@ fn body_with_tx(header: TransactionHeader) -> BlockBody {
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![header])],
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     )
 }
 
@@ -270,6 +270,7 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         vec![],
         vec![],
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     );
     let signed_1 =
         SignedBlock::new_unchecked(header_1.clone(), body_1, BlockSignatures::new(vec![]).unwrap());
@@ -672,7 +673,14 @@ async fn pending_and_confirmed_transaction_forensic_record_is_not_overwritten_by
     let header_2 = mock_child_header(&header_1, 2);
     let signed_2 = SignedBlock::new_unchecked(
         header_2,
-        BlockBody::new_unchecked(vec![], vec![], vec![], vec![], PublicTransactionLogs::default()),
+        BlockBody::new_unchecked(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            PublicTransactionLogs::default(),
+            BlockCodePatch::default(),
+        ),
         BlockSignatures::new(vec![]).unwrap(),
     );
     tv.server

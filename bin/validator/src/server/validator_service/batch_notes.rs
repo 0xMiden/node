@@ -149,9 +149,8 @@ fn validate_single_batch(
 mod tests {
     use miden_protocol::Word;
     use miden_protocol::account::{AccountId, AccountUpdateDetails};
-    use miden_protocol::batch::{BatchAccountUpdate, ProvenBatch};
+    use miden_protocol::batch::{BatchAccountUpdate, BatchCodePatch, ProvenBatch};
     use miden_protocol::block::BlockNumber;
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::note::{Note, NoteHeader};
     use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
     use miden_protocol::testing::dummy_execution_proof;
@@ -161,6 +160,7 @@ mod tests {
         OrderedTransactionHeaders,
         PublicTransactionLogs,
         RawOutputNote,
+        TransactionCodePatch,
         TransactionHeader,
     };
 
@@ -187,7 +187,7 @@ mod tests {
             InputNotes::new(input_notes).unwrap(),
             output_notes,
             Word::empty(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .unwrap()
     }
@@ -216,6 +216,7 @@ mod tests {
             BlockNumber::from(ref_block_num + 10),
             OrderedTransactionHeaders::new_unchecked(transactions),
             PublicTransactionLogs::default(),
+            BatchCodePatch::default(),
             dummy_execution_proof(),
         )
         .unwrap()

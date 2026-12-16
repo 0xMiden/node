@@ -17,7 +17,6 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountId, AccountUpdateDetails};
 use miden_protocol::block::account_tree::AccountMutationSet;
-use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::nullifier_tree::{NullifierMutationSet, NullifierTree};
 use miden_protocol::block::{BlockBody, BlockHeader, BlockNumber, Blockchain, SignedBlock};
 use miden_protocol::crypto::merkle::smt::LargeSmt;
@@ -278,8 +277,7 @@ impl WriteWorker {
         } = prepared;
         let precomputed_public_states = account_forest_update.account_states.clone();
 
-        // TODO(#2999): Use signed_block.code_patch() when the protocol exposes it.
-        let code_patch = CodePatch::default();
+        let code_patch = signed_block.body().code_patch().clone();
         let validated_code_patch = self
             .code_registry
             .validate_patch(&code_patch, header.code_tree_root())
@@ -319,7 +317,6 @@ impl WriteWorker {
                 unresolved_note_nullifiers,
                 prune_tip,
                 logs,
-                &code_patch,
             )
             .await
             .map_err(|err| ApplyBlockError::DbUpdateTaskFailed(err.as_report()))?;
@@ -694,10 +691,11 @@ mod tests {
     };
     use miden_protocol::asset::AssetId;
     use miden_protocol::block::account_tree::AccountTree;
-    use miden_protocol::block::code_tree::{CodePatch, CodeTree};
+    use miden_protocol::block::code_tree::CodeTree;
     use miden_protocol::block::{
         BlockAccountUpdate,
         BlockBody,
+        BlockCodePatch,
         BlockHeader,
         BlockNumber,
         BlockSignatures,
@@ -705,13 +703,12 @@ mod tests {
         ValidatorConfig,
     };
     use miden_protocol::crypto::merkle::mmr::Mmr;
-    use miden_protocol::crypto::merkle::smt::Smt;
     use miden_protocol::protocol_config::ProtocolConfig;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
     use miden_protocol::testing::add_component::AddComponent;
     use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
     use miden_protocol::testing::random_secret_key::random_secret_key;
-    use miden_protocol::transaction::PublicTransactionLogs;
+    use miden_protocol::transaction::{PublicTransactionLogs, TransactionCodePatch};
     use tempfile::TempDir;
 
     use crate::db::HISTORICAL_BLOCK_RETENTION;
@@ -730,7 +727,7 @@ mod tests {
             ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
             protocol_config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .expect("genesis block should be created");
         State::bootstrap(genesis, temp_dir.path())
             .await
@@ -779,6 +776,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             PublicTransactionLogs::default(),
+            BlockCodePatch::default(),
         )
         .unwrap();
         let header = BlockHeader::new(
@@ -787,7 +785,7 @@ mod tests {
             mmr.peaks().hash_peaks(),
             parent.account_root(),
             parent.nullifier_root(),
-            CodeTree::<Smt>::default().root(),
+            parent.code_tree_root(),
             body.compute_block_note_tree().root(),
             body.compute_transactions_commitment(),
             validator_config.unwrap_or_else(|| parent.validator_config().clone()),
@@ -1059,6 +1057,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_block_publishes_and_persists_its_code_patch() {
+        use miden_node_code_registry::CodePatchReader;
+        use miden_node_proto::DecodeMessageExt;
+        use miden_protocol::testing::assembler::assemble_test_package;
+
+        let (_dir, state, mut writer, task, config) = start_store().await;
+        let package = assemble_test_package(
+            "block-code",
+            "test::block_code",
+            "pub proc entry push.1 drop end",
+        );
+        let patch = BlockCodePatch::new(package.mast_forest().clone()).unwrap();
+        let procedure = patch.created_procedures().into_iter().next().unwrap();
+        let tree = CodeTree::with_entries([procedure]).unwrap();
+        let mut wire = ProtoSignedBlock::from(empty_block(&state, &config).await);
+        wire.header.as_mut().unwrap().code_tree_root = Some(tree.root().as_word().into());
+        wire.body.as_mut().unwrap().code_patch = Some((&patch).into());
+        let block = wire.decode_and_build_unchecked().unwrap();
+
+        assert!(state.resolve_code(&procedure).is_none());
+        writer.apply_block(block, None).await.unwrap();
+        assert!(state.resolve_code(&procedure).is_some());
+        assert_eq!(
+            state.code_witnesses(tree.root(), &[procedure]).unwrap(),
+            [tree.open(&procedure)]
+        );
+        let persisted = state.db.next_patch_chunk(1, 1).await.unwrap();
+        assert_eq!(persisted[0].patch, patch);
+        writer.stop(task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn writer_inserts_a_new_protocol_config_with_its_block() {
         let (_temp_dir, state, mut writer, writer_task, _genesis_config) = start_store().await;
         let protocol_config = alternate_protocol_config();
@@ -1290,7 +1320,7 @@ mod tests {
             InputNotes::default(),
             vec![],
             logs.commitment(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )
         .unwrap();
         let public = PublicTransactionLogs::new(vec![(header.id(), logs)], once(&header)).unwrap();
@@ -1300,6 +1330,7 @@ mod tests {
             vec![],
             vec![OrderedTransactionHeaders::new_unchecked(vec![header])],
             public,
+            BlockCodePatch::default(),
         )
         .unwrap();
         let mut wire = ProtoSignedBlock::from(empty_block(state, config).await);

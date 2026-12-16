@@ -51,22 +51,14 @@ use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublicKey;
 use miden_protocol::crypto::dsa::falcon512_eidos::SecretKey;
 use miden_protocol::crypto::merkle::mmr::{Forest, MmrDelta, MmrPeaks, PartialMmr};
-use miden_protocol::note::{
-    Note,
-    NoteAssets,
-    NoteScript,
-    NoteScriptRoot,
-    NoteType,
-    PartialNote,
-    PartialNoteMetadata,
-};
+use miden_protocol::note::{Note, NoteAssets, NoteType, PartialNote, PartialNoteMetadata};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
-    ExecutedTransaction,
     InputNote,
     InputNotes,
     PartialBlockchain,
+    ProvableTransaction,
     ProvenTransaction,
     TransactionArgs,
 };
@@ -98,6 +90,8 @@ use crate::funding::{
 };
 use crate::registration::{MonitorAccountPair, RegistrationPool};
 
+mod code_witnesses;
+pub(crate) use code_witnesses::CodeWitnessCache;
 pub mod counter;
 pub mod wallet;
 
@@ -972,10 +966,15 @@ pub(crate) async fn execute_counter_genesis_tx(
     funding_note: Option<UsdcxP2Id>,
     fee_faucet: Option<UsdcxFaucet>,
     rpc_client: RpcClient,
-) -> Result<ExecutedTransaction> {
+) -> Result<ProvableTransaction> {
     let reference_block = reference_header.block_num();
-    let mut data_store =
-        MonitorDataStore::new(reference_header, protocol_config, blockchain, rpc_client);
+    let mut data_store = MonitorDataStore::new(
+        reference_header,
+        protocol_config,
+        blockchain,
+        rpc_client,
+        CodeWitnessCache::default(),
+    );
     data_store.add_account(counter_account.clone());
     // Paying the fee moves the callback-enabled asset, which loads the issuing faucet.
     if let Some(faucet) = fee_faucet {
@@ -1000,7 +999,7 @@ pub(crate) async fn execute_counter_genesis_tx(
     };
 
     let executed_tx = executor
-        .execute_transaction(counter_account.id(), reference_block, input_notes, tx_args)
+        .execute_provable_transaction(counter_account.id(), reference_block, input_notes, tx_args)
         .await
         .context("Failed to execute transaction")?;
 
@@ -1125,11 +1124,11 @@ pub async fn deploy_counter_account(
     ))
     .await?;
 
-    let transaction_inputs = executed_tx.tx_inputs().clone();
+    let transaction_inputs = executed_tx.executed_transaction().tx_inputs().clone();
 
     let mut committed_counter = counter_account.clone();
     committed_counter
-        .apply_patch(executed_tx.account_patch())
+        .apply_patch(executed_tx.executed_transaction().account_patch())
         .context("counter creation patch should apply to the counter account")?;
 
     let prover = prover.clone();
@@ -1150,6 +1149,7 @@ pub async fn deploy_counter_account(
 pub struct MonitorDataStore {
     accounts: HashMap<AccountId, Account>,
     foreign_accounts: HashMap<AccountId, ForeignAccount>,
+    code_witnesses: CodeWitnessCache,
     rpc_client: RpcClient,
     block_header: BlockHeader,
     protocol_config: ProtocolConfig,
@@ -1163,8 +1163,10 @@ impl MonitorDataStore {
         protocol_config: ProtocolConfig,
         partial_block_chain: PartialBlockchain,
         rpc_client: RpcClient,
+        code_witnesses: CodeWitnessCache,
     ) -> Self {
         Self {
+            code_witnesses,
             accounts: HashMap::new(),
             foreign_accounts: HashMap::new(),
             rpc_client,
@@ -1319,10 +1321,20 @@ impl DataStore for MonitorDataStore {
 
     fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { Err(DataStoreError::other("code witnesses are unavailable in this data store")) }
+        async move {
+            self.code_witnesses
+                .get_or_fetch(code_tree_root, &procedure_roots, async |missing| {
+                    self.rpc_client.fetch_code_witnesses(code_tree_root, missing).await
+                })
+                .await
+                .map_err(|err| DataStoreError::Other {
+                    error_msg: "failed to fetch code witnesses".into(),
+                    source: Some(err.into()),
+                })
+        }
     }
 
     /// This store has no code designated for publication in the code registry.
@@ -1333,17 +1345,11 @@ impl DataStore for MonitorDataStore {
         async move { Ok(Vec::new()) }
     }
 
-    fn get_note_script(
+    fn get_mast_forest(
         &self,
-        _script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        async move { Ok(None) }
-    }
-}
-
-impl MastForestStore for MonitorDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        async move { Ok(self.mast_store.get(&procedure_root.as_word())) }
     }
 }
 
@@ -1519,6 +1525,7 @@ mod tests {
             mismatched_protocol_config,
             blockchain,
             rpc_client,
+            super::CodeWitnessCache::default(),
         );
         data_store.add_account(account.clone());
 

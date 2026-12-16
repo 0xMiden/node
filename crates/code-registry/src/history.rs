@@ -38,7 +38,7 @@ impl TreeChange {
             let mut node = NodeIndex::from(index);
             change.hashes.insert(node, proof.leaf().hash());
             for ancestor in proof.authenticated_nodes() {
-                node.move_up();
+                node = node.parent();
                 if node.is_root() || change.hashes.insert(node, ancestor.value).is_some() {
                     break;
                 }

@@ -4,6 +4,7 @@ use miden_protocol::Word;
 use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::block::{
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockSignatures,
     FeeParameters,
@@ -39,6 +40,7 @@ fn genesis(block_num: BlockNumber, config: &ProtocolConfig) -> SignedBlock {
         Vec::new(),
         Vec::new(),
         PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
     );
     let key = SigningKey::read_from_bytes(&[7; 32]).unwrap();
     let header = BlockHeader::new(

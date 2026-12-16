@@ -12,6 +12,7 @@ use miden_protocol::account::{
     AccountUpdateDetails,
     AssetCallbackFlag,
 };
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{BlockHeader, BlockInputs, ProposedBlock};
 use miden_protocol::transaction::{
     InputNoteCommitment,
@@ -125,6 +126,7 @@ async fn signature_retries_stop_at_each_validator_deadline() {
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::new(),
+        PartialCodeTree::default(),
     );
     let proposal = ProposedBlock::new(inputs.clone(), Vec::new()).unwrap();
 
@@ -189,7 +191,7 @@ fn transaction() -> ProvenTransaction {
         10.into(),
         miden_protocol::testing::dummy_execution_proof(),
         miden_protocol::transaction::TransactionLogDetails::Private(Word::empty()),
-        miden_protocol::block::code_tree::CodePatch::default(),
+        miden_protocol::transaction::TransactionCodePatch::default(),
     )
     .unwrap()
 }

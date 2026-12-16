@@ -62,7 +62,6 @@ mod tests {
     use miden_node_proto::generated as proto;
     use miden_protocol::account::{Account, AccountCode, AccountStorage, AccountUpdateDetails};
     use miden_protocol::asset::AssetVault;
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::block::{BlockHeader, BlockNumber};
     use miden_protocol::protocol_config::ProtocolConfig;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
@@ -71,6 +70,7 @@ mod tests {
         InputNotes,
         OutputNote,
         PartialBlockchain,
+        TransactionCodePatch,
         TxAccountUpdate,
     };
     use miden_protocol::{Felt, Word};
@@ -98,7 +98,7 @@ mod tests {
             (seed + 1).into(),
             miden_protocol::testing::dummy_execution_proof(),
             log_details,
-            CodePatch::default(),
+            TransactionCodePatch::default(),
         )
         .unwrap()
     }

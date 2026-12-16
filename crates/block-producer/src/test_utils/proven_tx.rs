@@ -5,7 +5,6 @@ use itertools::Itertools;
 use miden_node_proto::domain::sequencer::TransactionCandidate;
 use miden_protocol::account::{AccountId, AccountUpdateDetails};
 use miden_protocol::block::BlockNumber;
-use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::note::{Note, NoteAttachments, Nullifier};
 use miden_protocol::transaction::{
     InputNote,
@@ -13,6 +12,7 @@ use miden_protocol::transaction::{
     OutputNote,
     PrivateOutputNote,
     ProvenTransaction,
+    TransactionCodePatch,
     TxAccountUpdate,
 };
 use miden_protocol::{Felt, ONE, Word};
@@ -167,7 +167,7 @@ impl MockProvenTxBuilder {
             self.expiration_block_num,
             miden_protocol::testing::dummy_execution_proof(),
             log_details,
-            CodePatch::default(),
+            TransactionCodePatch::default(),
         )
         .unwrap()
     }

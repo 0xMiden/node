@@ -9,8 +9,8 @@ mod tests {
     use std::sync::Arc;
 
     use miden_node_code_registry::{CodePatchReader, CodeRegistry, CodeRegistryRestoreError};
-    use miden_protocol::block::BlockNumber;
-    use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot};
+    use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+    use miden_protocol::block::{BlockCodePatch, BlockNumber};
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
     use miden_protocol::testing::assembler::assemble_test_package;
     use rstest::rstest;
@@ -20,17 +20,17 @@ mod tests {
     use crate::db::{self, NtxDbWriter};
     use crate::test_utils::{mock_block_header_with_code_root, mock_genesis_block};
 
-    fn patch(body: &str) -> CodePatch {
+    fn patch(body: &str) -> BlockCodePatch {
         let source = format!("pub proc entry {body} end");
         let package = assemble_test_package("ntx-code-registry", "test::registry", &source);
-        CodePatch::new(package.mast_forest().clone()).unwrap()
+        BlockCodePatch::new(package.mast_forest().clone()).unwrap()
     }
 
     async fn commit_patch(
         db: &NtxDbWriter,
         height: BlockNumber,
         root: CodeTreeRoot,
-        patch: &CodePatch,
+        patch: &BlockCodePatch,
     ) {
         let effects = CommittedBlockEffects {
             header: mock_block_header_with_code_root(height, root),
@@ -74,9 +74,9 @@ mod tests {
         let (db, _dir, path) = bootstrap().await;
         let mut expected = Arc::new(CodeRegistry::default());
         let first = patch("push.1 drop");
-        let dependency = first.created_procedures().next().unwrap();
+        let dependency = first.created_procedures().into_iter().next().unwrap();
         let second = patch(&format!("call.{dependency}"));
-        let caller = second.created_procedures().next().unwrap();
+        let caller = second.created_procedures().into_iter().next().unwrap();
         let first_root = CodeTree::with_entries([dependency]).unwrap().root();
         let tip_root = CodeTree::with_entries([dependency, caller]).unwrap().root();
 
@@ -84,7 +84,7 @@ mod tests {
         expected.apply_patch(BlockNumber::ONE, &first, first_root).unwrap();
         let stale_checkpoint = expected.checkpoint();
 
-        commit_patch(&db, 2_u32.into(), first_root, &CodePatch::default()).await;
+        commit_patch(&db, 2_u32.into(), first_root, &BlockCodePatch::default()).await;
         commit_patch(&db, 3_u32.into(), tip_root, &second).await;
         expected.apply_patch(3_u32.into(), &second, tip_root).unwrap();
         let (_, tip, _) = db.select_chain_state().await.unwrap().unwrap();
@@ -162,7 +162,7 @@ mod tests {
         let patch = patch("push.1 drop");
         let root = CodeTree::with_entries(patch.created_procedures()).unwrap().root();
         commit_patch(&db, BlockNumber::ONE, root, &patch).await;
-        commit_patch(&db, 2_u32.into(), root, &CodePatch::default()).await;
+        commit_patch(&db, 2_u32.into(), root, &BlockCodePatch::default()).await;
 
         let stored = db.next_patch_chunk(BlockNumber::GENESIS.as_u64(), 16).await.unwrap();
         assert_eq!(stored.iter().map(|row| row.block_num.as_u32()).collect::<Vec<_>>(), [0, 1]);

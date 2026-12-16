@@ -6,14 +6,14 @@ use std::sync::Arc;
 use miden_core::mast::MastForestError;
 use miden_node_tracing::{info_span, instrument};
 use miden_protocol::MastForest;
-use miden_protocol::block::BlockNumber;
 use miden_protocol::block::code_tree::{
     CodeMutationSet,
-    CodePatch,
     CodeTree,
     CodeTreeRoot,
     CodeWitness,
+    PartialCodeTree,
 };
+use miden_protocol::block::{BlockCodePatch, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::errors::CodeTreeError;
 
@@ -26,7 +26,7 @@ use crate::history::History;
 /// leaves the registry untouched and defers merging the forest until apply.
 pub struct ValidatedCodePatch<'a> {
     registry: &'a mut Arc<CodeRegistry>,
-    patch: &'a CodePatch,
+    patch: &'a BlockCodePatch,
     mutations: CodeMutationSet,
 }
 
@@ -143,6 +143,18 @@ impl CodeRegistry {
         self.tree.contains(procedure).then(|| Arc::clone(&self.forest))
     }
 
+    /// Opens the procedures a block creates against this registry's code tree.
+    pub fn partial_tree(
+        &self,
+        procedures: &BTreeSet<ProcedureRoot>,
+    ) -> Result<PartialCodeTree, CodeTreeError> {
+        let mut tree = PartialCodeTree::new(self.root());
+        for procedure in procedures {
+            tree.track_procedure(self.tree.open(procedure))?;
+        }
+        Ok(tree)
+    }
+
     /// Returns presence or absence proofs in input order at a root retained at `tip`.
     ///
     /// The tip is the block height of the chain snapshot that holds this registry. It can advance
@@ -165,10 +177,13 @@ impl CodeRegistry {
     /// committed registry during that write. The forest merge runs when the patch is applied.
     pub fn validate_patch<'a>(
         self: &'a mut Arc<Self>,
-        patch: &'a CodePatch,
+        patch: &'a BlockCodePatch,
         expected_root: CodeTreeRoot,
     ) -> Result<ValidatedCodePatch<'a>, CodeRegistryError> {
-        if let Some(missing) = patch.dependencies().find(|procedure| !self.tree.contains(procedure))
+        if let Some(missing) = patch
+            .dependencies()
+            .into_iter()
+            .find(|procedure| !self.tree.contains(procedure))
         {
             return Err(CodeRegistryError::MissingDependency(missing));
         }
@@ -185,7 +200,7 @@ impl CodeRegistry {
     pub fn apply_patch(
         self: &mut Arc<Self>,
         block_num: BlockNumber,
-        patch: &CodePatch,
+        patch: &BlockCodePatch,
         expected_root: CodeTreeRoot,
     ) -> Result<(), CodeRegistryError> {
         self.validate_patch(patch, expected_root)?.apply(block_num)
