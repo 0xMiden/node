@@ -15,7 +15,7 @@ use rand_core_06::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
 use crate::storage_key::EpochSetups;
-use crate::{GoldenOperatorKey, GoldenSealingBundle, StorageKeyEpoch};
+use crate::{GoldenOperatorKey, GoldenSealingBundle, StorageKeyEpoch, StorageKeyPublicState};
 
 /// Supported private record formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -333,13 +333,17 @@ pub struct PrivateRecordCombiner {
 impl PrivateRecordCombiner {
     /// Creates a combiner from one validated operator key without copying its secret share.
     pub fn from_operator_key(operator_key: &GoldenOperatorKey) -> Result<Self, PrivateRecordError> {
-        let combiner = Combiner::new(
-            operator_key.public_key_set().clone(),
-            operator_key.setup_context().clone(),
-        )
-        .map_err(PrivateRecordError::InvalidCombinerSetup)?;
+        Self::from_public_state(operator_key.public_state())
+    }
+
+    /// Creates a combiner from authenticated public state for the current committee.
+    pub fn from_public_state(public: &StorageKeyPublicState) -> Result<Self, PrivateRecordError> {
+        let bundle = public.sealing_bundle();
+        let combiner =
+            Combiner::new(bundle.public_key_set().clone(), bundle.setup_context().clone())
+                .map_err(PrivateRecordError::InvalidCombinerSetup)?;
         Ok(Self {
-            record_setups: operator_key.record_setups(),
+            record_setups: public.record_setups(),
             combiner,
         })
     }

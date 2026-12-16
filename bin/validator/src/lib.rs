@@ -49,6 +49,6 @@ pub use storage_key::{
     GoldenSealingBundle,
     StorageKeyEpoch,
     StorageKeyHistoryError,
-    StorageKeyPredecessor,
+    StorageKeyPublicState,
     UnverifiedBundleCommitment,
 };
