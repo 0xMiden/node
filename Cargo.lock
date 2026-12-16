@@ -4694,6 +4694,7 @@ dependencies = [
  "miden-node-persistence",
  "miden-node-proto",
  "miden-node-tracing",
+ "miden-processor",
  "miden-protocol",
  "miden-standards",
  "miden-testing",
@@ -5077,6 +5078,28 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wincode",
+]
+
+[[package]]
+name = "miden-private-processor"
+version = "1.0.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
+ "hex",
+ "miden-core",
+ "miden-node-code-registry",
+ "miden-node-private-record",
+ "miden-node-proto",
+ "miden-node-tracing",
+ "miden-protocol",
+ "miden-testing",
+ "miden-tx",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "zeroize",
 ]
 
 [[package]]
