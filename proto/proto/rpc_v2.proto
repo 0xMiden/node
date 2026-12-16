@@ -708,7 +708,8 @@ message GetAccountStorageWitnessesRequest {
         repeated primitives.Word keys = 2;
     }
     account.AccountId account_id = 1;
-    optional fixed32 block_num = 2;
+    // The block height at which to open the witnesses. Zero selects genesis.
+    fixed32 block_num = 2;
     repeated MapQuery maps = 3;
 }
 
