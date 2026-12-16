@@ -1,5 +1,5 @@
-//! Renders the Agglayer bridge card: agglayer-monitor runner info plus the latest E2E test results
-//! for each bridge direction.
+//! Renders the Agglayer bridge E2E card: agglayer-monitor runner info plus the latest E2E test
+//! results for each bridge direction.
 
 use maud::{Markup, html};
 

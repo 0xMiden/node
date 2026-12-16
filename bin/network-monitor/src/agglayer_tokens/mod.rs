@@ -113,7 +113,7 @@ impl AgglayerTokensService {
 
 impl Service for AgglayerTokensService {
     fn name(&self) -> &'static str {
-        "Agglayer Tokens"
+        "Agglayer Bridge"
     }
 
     fn interval(&self) -> Duration {
@@ -311,7 +311,7 @@ mod tests {
     }
 
     fn status(l1: L1BridgeRead, reads: Vec<TokenRead>) -> ServiceStatus {
-        tokens_status("Agglayer Tokens", AgglayerTokensDetails::default(), l1, reads)
+        tokens_status("Agglayer Bridge", AgglayerTokensDetails::default(), l1, reads)
     }
 
     fn details(status: &ServiceStatus) -> &AgglayerTokensDetails {

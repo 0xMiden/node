@@ -1,4 +1,4 @@
-//! Renders the Agglayer tokens card: the bridges, a summary of the registered tokens, and a
+//! Renders the Agglayer bridge card: the bridges, a summary of the registered tokens, and a
 //! collapsed table with the Miden supply of each token.
 //!
 //! The number of registered tokens has no fixed bound, so the card shows counts by default and
