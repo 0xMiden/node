@@ -78,7 +78,19 @@ pub(super) async fn retain(
         let result = if let Some(bytes) = cached {
             // Validators may have already committed these exact bytes. A fresh ciphertext would
             // conflict and overwrite the only evidence available for recovery.
-            verify(bytes).context(InvalidJournalEntry(proven.id()))?
+            verify(bytes)
+                .inspect_err(|error| {
+                    miden_node_tracing::warn!(
+                        error,
+                        "Invalid signed processor journal entry",
+                        transaction.id = proven.id(),
+                        journal.digest = hex::encode(digest),
+                        journal.writer = hex::encode(writer),
+                        journal.epoch = hex::encode(epoch.as_bytes()),
+                        journal.setup = hex::encode(setup)
+                    );
+                })
+                .context(InvalidJournalEntry(proven.id()))?
         } else {
             let fresh = wire::SignedPrivateRecord::from(fresh);
             tx.execute(

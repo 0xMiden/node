@@ -311,9 +311,20 @@ request timeout can exceed `--validator.timeout`, so raise both when needed; the
 Route retries of an unexpired transaction to the same sequencer or pre-authenticated full node. Keep
 `miden-processor-results.sqlite3` in its data directory across restarts. Each replay produces new ciphertext. The node
 reuses the first signed result it saved before contacting validators. Another node may send different ciphertext for the
-same transaction, which validators that already stored it will reject. If the node reports a corrupt signed result,
-restore the journal from a backup containing that transaction. Without the original bytes, a retry can conflict until
-the transaction expires.
+same transaction, which validators that already stored it will reject.
+
+If a submission reports `DataLoss`, check the node logs for `Invalid signed processor journal entry`. Pause admission on
+that node and back up the current SQLite journal, including any pending writes. Preserve newer records when recovering
+an older result.
+
+1. Locate the affected row in `results` using all four hexadecimal values from the log. Match `journal.digest`,
+   `journal.writer`, `journal.epoch` and `journal.setup` to the binary columns `digest`, `writer`, `epoch` and `setup`.
+2. Find the same row in a trusted backup from this node. In a transaction, update only its `signed_record` column in the
+   current journal. Roll back if either database lacks an exact match or the update affects more than one row.
+3. Keep public traffic paused and retry the original submission through the node. The node verifies the restored
+   signature and sealing context before contacting validators. Confirm acceptance before resuming admission.
+4. If verification fails, preserve both copies for investigation. If the original bytes are unavailable, a fresh
+   ciphertext may conflict with a validator's record until the transaction expires.
 
 Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
 which recovers from a stuck connection without holding the block for the full validator timeout.

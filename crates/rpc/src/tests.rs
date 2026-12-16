@@ -2185,20 +2185,38 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     assert_eq!(info.metadata["currentCommitment"], current_commitment.to_hex());
 }
 
+#[rstest::rstest]
+#[case::committed(false)]
+#[case::corrupt_journal(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_batch() {
+async fn v2_single_and_batch_preserve_submission_failures(#[case] corrupt_journal: bool) {
     use v2::node_service_server::NodeService as V2Api;
 
     let mut fixture = build_valid_batch_fixture(true).await;
     let mut store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let transaction = fixture.proposed_batch.transactions()[0].as_ref();
-    fixture.chain.add_pending_proven_transaction(transaction.clone());
-    let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
-    let block = SignedBlock::new(header, body, signatures).unwrap();
-    store.writer.apply_block(block, None).await.unwrap();
-
+    if !corrupt_journal {
+        fixture.chain.add_pending_proven_transaction(transaction.clone());
+        let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
+        let block = SignedBlock::new(header, body, signatures).unwrap();
+        store.writer.apply_block(block, None).await.unwrap();
+    }
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
     let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let clients = validator_clients(validators);
+    if corrupt_journal {
+        crate::server::api::submit_batch_to_validators(
+            &store.state,
+            &clients,
+            &fixture.proposed_batch,
+            &fixture.request.sealed_transaction_inputs,
+            store.state.validator_quorum(),
+        )
+        .await
+        .unwrap();
+        let db = rusqlite::Connection::open(store.state.processor_results_path()).unwrap();
+        assert_eq!(db.execute("UPDATE results SET signed_record = x'ff'", []).unwrap(), 1);
+    }
     let guard = TestServerGuard(CancellationToken::new());
     let producer = BlockProducerApi::new(
         Arc::clone(&store.state),
@@ -2210,7 +2228,7 @@ async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_
         Arc::clone(&store.state),
         RpcBackend::sequencer(
             producer,
-            validator_clients(validators),
+            clients,
             AccountAdmission::enabled(store.bootstrap_allowlist()),
         ),
         None,
@@ -2236,9 +2254,15 @@ async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_
     .await
     .unwrap_err();
     for status in [single, batch] {
-        assert_eq!(status.code(), Code::Aborted, "{status}");
-        let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
-        assert!(!info.metadata.contains_key("currentCommitment"));
+        if corrupt_journal {
+            assert_eq!(status.code(), Code::DataLoss);
+            assert_eq!(status.message(), "The node could not verify stored transaction data.");
+            assert!(error_info(&status, "INTERNAL_ERROR").metadata.is_empty());
+        } else {
+            assert_eq!(status.code(), Code::Aborted, "{status}");
+            let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
+            assert!(!info.metadata.contains_key("currentCommitment"));
+        }
     }
 }
 

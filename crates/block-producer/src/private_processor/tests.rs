@@ -228,7 +228,17 @@ async fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() 
     assert_eq!(save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap(), corrected);
     let db = rusqlite::Connection::open(state.processor_results_path()).unwrap();
     for (bytes, signature_error) in [(invalid.encode_to_vec(), true), (vec![0xff], false)] {
-        db.execute("UPDATE results SET signed_record = ?1", [&bytes]).unwrap();
+        let digest = miden_protocol::Hasher::hash(&miden_node_persistence::encode(&tx)).as_bytes();
+        let signed =
+            miden_node_private_record::SignedPrivateRecord::try_from(invalid.clone()).unwrap();
+        let writer = signed.processor_public_key.to_bytes();
+        let epoch = [1u8; 32];
+        let setup = [1u8; 32];
+        let changed = db.execute(
+            "UPDATE results SET signed_record = ?5 WHERE digest = ?1 AND writer = ?2 AND epoch = ?3 AND setup = ?4",
+            rusqlite::params![digest, writer, epoch, setup, bytes],
+        ).unwrap();
+        assert_eq!(changed, 1);
         let error = save(test_signed_record(&tx, genesis, 1, 1)).await.unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -241,9 +251,12 @@ async fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() 
             );
         }
         let stored: Vec<u8> = db
-            .query_row("SELECT signed_record FROM results LIMIT 1", [], |row| row.get(0))
+            .query_row("SELECT signed_record FROM results WHERE digest = ?1 AND writer = ?2 AND epoch = ?3 AND setup = ?4",
+                rusqlite::params![digest, writer, epoch, setup], |row| row.get(0))
             .unwrap();
         assert_eq!(stored, bytes);
+        assert_eq!(save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap(), corrected);
+        assert_eq!(save(test_signed_record(&tx, genesis, 2, 2)).await.unwrap(), rotated);
     }
     shutdown.cancel();
     writer.stop(task).await;

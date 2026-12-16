@@ -678,8 +678,9 @@ mod tests {
             std::io::ErrorKind::AlreadyExists
         );
         let missing = format!("0x{}", hex::encode(other.record_id().validator_id()));
-        let error = export(missing).await.unwrap_err();
-        assert!(format!("{error:#}").contains("was not found"));
+        let error = export(missing.clone()).await.unwrap_err();
+        let id = other.record_id().transaction_id();
+        assert_eq!(error.to_string(), format!("private record ({id}, {missing}) was not found"));
         assert_eq!(fs_err::read(existing).unwrap(), original);
     }
 
