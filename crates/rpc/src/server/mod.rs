@@ -55,6 +55,7 @@ pub struct Rpc {
     pub grpc_options: GrpcOptions,
     pub transaction_encryption_key_refresh_interval: std::time::Duration,
     pub network_tx_auth: Option<AsciiMetadataValue>,
+    pub sync_account: crate::SyncAccountConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -300,6 +301,7 @@ impl Rpc {
             self.ntx_builder.clone(),
             NonZeroUsize::new(1_000_000).unwrap(),
             self.network_tx_auth.map(NetworkTxAuth),
+            self.sync_account,
         );
 
         api.configure_encryption_key_cache(
