@@ -128,6 +128,9 @@ error_codes!(AccountReadErrorCode {
     FutureTarget = 3,
     HistoryUnavailable = 4,
     AccountNotPublic = 6,
+    AccountNotFound = 7,
+    StorageSlotNotFound = 8,
+    StorageSlotNotMap = 9,
 });
 
 error_codes!(SyncNullifiersV2ErrorCode {
