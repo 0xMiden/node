@@ -73,6 +73,7 @@ miden-funding-service start \
 | `--tx-expiration-delta`          | `50`         | Largest number of blocks after its reference block at which a funding transaction expires.                                                                           |
 | `--poll-interval`                | `1s`         | Interval for syncing the wallet, discovering deposits, and checking submitted transactions.                                                                          |
 | `--http.timeout`                 | `30s`        | Largest duration allocated to one HTTP request.                                                                                                                      |
+| `--http.trust-trace-context`     | off          | Continue the caller's trace from incoming HTTP headers.                                                                                                              |
 | `--rpc.timeout`                  | `10s`        | Timeout of a request to the node.                                                                                                                                    |
 | `--tx-prover.timeout`            | `1m`         | Timeout of a request to the remote prover.                                                                                                                           |
 
@@ -150,6 +151,12 @@ input note, which the node authenticates when it builds the block. The notes are
 details once they commit.
 
 The service does not authenticate requests. Restrict access to the API with a proxy or a load balancer.
+
+To follow a request from a trusted client into the funding service, enable `--http.trust-trace-context` or set
+`MIDEN_FUNDING_HTTP_TRUST_TRACE_CONTEXT=true`. This applies to both endpoints. Only enable it when you trust all callers
+or your proxy strips `traceparent` and `tracestate` from untrusted requests. These headers let callers supply the trace
+ID and influence sampling. With tracing enabled, a request with a valid `traceparent` appears in the caller's trace. The
+worker processes queued notes in separate traces.
 
 The worker checks for pending requests at startup and waits `--poll-interval` between funding attempts. Requests that
 arrive between checks are grouped into batches in acceptance order, up to `--max-notes-per-tx`. Requests can accumulate
