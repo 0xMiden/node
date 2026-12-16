@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use miden_node_proto::clients::RpcClient;
 use miden_protocol::account::auth::AuthSecretKey;
 use miden_protocol::account::{
     Account,
@@ -28,7 +29,6 @@ use miden_protocol::note::{
     NoteAttachments,
     NoteRecipient,
     NoteScript,
-    NoteScriptRoot,
     NoteStorage,
     NoteType,
     PartialNote,
@@ -167,6 +167,7 @@ impl Driver {
         tx_args.add_output_note_recipient(recipient);
 
         let mut data_store = DriverDataStore::new(
+            client.rpc_client(),
             self.genesis_header.clone(),
             self.protocol_config.clone(),
             PartialBlockchain::default(),
@@ -181,7 +182,7 @@ impl Driver {
         let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
 
         let executed = executor
-            .execute_transaction(
+            .execute_provable_transaction(
                 self.wallet.id(),
                 self.genesis_header.block_num(),
                 InputNotes::default(),
@@ -190,8 +191,8 @@ impl Driver {
             .await
             .context("failed to execute the increment transaction")?;
 
-        let tx_inputs = executed.tx_inputs().clone();
-        let patch = executed.account_patch().clone();
+        let tx_inputs = executed.executed_transaction().tx_inputs().clone();
+        let patch = executed.executed_transaction().account_patch().clone();
 
         let proving_started = Instant::now();
         let proven = self.prover.prove(executed).context("failed to prove the transaction")?;
@@ -353,6 +354,7 @@ fn create_increment_tx_script(network_note: &Note) -> Result<TransactionScript> 
 /// The transaction consumes no input notes and reads no storage maps, so only the account,
 /// blockchain, foreign-account and vault-witness methods need real implementations.
 struct DriverDataStore {
+    rpc_client: RpcClient,
     accounts: HashMap<AccountId, Account>,
     account_witnesses: HashMap<AccountId, AccountWitness>,
     block_header: BlockHeader,
@@ -363,11 +365,13 @@ struct DriverDataStore {
 
 impl DriverDataStore {
     fn new(
+        rpc_client: RpcClient,
         block_header: BlockHeader,
         protocol_config: ProtocolConfig,
         partial_blockchain: PartialBlockchain,
     ) -> Self {
         Self {
+            rpc_client,
             accounts: HashMap::new(),
             account_witnesses: HashMap::new(),
             block_header,
@@ -501,10 +505,18 @@ impl DataStore for DriverDataStore {
 
     fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { Err(DataStoreError::other("code witnesses are unavailable in this data store")) }
+        async move {
+            self.rpc_client
+                .fetch_code_witnesses(code_tree_root, &procedure_roots)
+                .await
+                .map_err(|err| DataStoreError::Other {
+                    error_msg: "failed to fetch code witnesses".into(),
+                    source: Some(err.into()),
+                })
+        }
     }
 
     /// This store has no code designated for publication in the code registry.
@@ -515,16 +527,10 @@ impl DataStore for DriverDataStore {
         async move { Ok(Vec::new()) }
     }
 
-    fn get_note_script(
+    fn get_mast_forest(
         &self,
-        _script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        async move { Ok(None) }
-    }
-}
-
-impl MastForestStore for DriverDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        async move { Ok(self.mast_store.get(&procedure_root.as_word())) }
     }
 }

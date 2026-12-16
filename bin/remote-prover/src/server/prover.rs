@@ -3,7 +3,14 @@ use miden_node_proto::generated::miden::remote_prover::v1 as proto;
 use miden_node_proto::generated::miden::remote_prover::v1::prove_request::DecodedRequest as Request;
 use miden_node_proto::generated::miden::remote_prover::v1::prove_response::Proof as ProofVariant;
 use miden_node_proto::generated::{block_proving, transaction};
-use miden_node_proto::{BlockProofRequest, BuildUnchecked, DecodeMessage, Decoded, VerifyWith};
+use miden_node_proto::{
+    BlockProofRequest,
+    BuildUnchecked,
+    DecodeMessage,
+    Decoded,
+    Verify,
+    VerifyWith,
+};
 use miden_node_tracing::{ErrorReport, instrument};
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::block::ProposedBlock;
@@ -68,12 +75,8 @@ fn prove_transaction(
     prover: &LocalTransactionProver,
     input: Decoded<transaction::TransactionWitness>,
 ) -> Result<ProofVariant, tonic::Status> {
-    // SAFETY: Construction checks input consistency and note inclusion against supplied headers.
-    // This stateless prover cannot authenticate the chain. The submitting client must do that.
-    let input: TransactionWitness = input.build_unchecked().map_err(|error| {
-        tonic::Status::invalid_argument(
-            error.as_report_context("failed to build transaction inputs"),
-        )
+    let input: TransactionWitness = input.verify().map_err(|error| {
+        tonic::Status::invalid_argument(error.as_report_context("invalid transaction witness"))
     })?;
     let transaction = prover.prove(input).map_err(|error| {
         tonic::Status::internal(error.as_report_context("failed to prove transaction"))

@@ -2,7 +2,7 @@ use anyhow::{Context, ensure};
 use futures::future::try_join_all;
 use golden_ehtdh1::Ehtdh1Material;
 use golden_ehtdh1::wire::to_wire_bytes;
-use miden_protocol::Hasher;
+use miden_validator::DkgOutputCommitment;
 
 use super::super::wire::WireCodec;
 use super::dkg::StorageGroup;
@@ -22,7 +22,6 @@ pub struct Completion {
 
 impl Completion {
     pub const BYTES: usize = SessionId::BYTES + DkgDealingsCommitment::BYTES + 32;
-    const OUTPUT_DOMAIN: &'static [u8] = b"miden-validator-dkg-p2p-public-output-v1";
 
     /// Both accepted boards commit to the frozen configuration and determine the public output.
     pub(super) fn reshared(session_id: SessionId, key: [u8; 32], zero: [u8; 32]) -> Self {
@@ -38,16 +37,19 @@ impl Completion {
         dealings_commitment: DkgDealingsCommitment,
         output: &Ehtdh1Material<StorageGroup>,
     ) -> Self {
-        let mut transcript = Self::OUTPUT_DOMAIN.to_vec();
-        for bytes in [to_wire_bytes(&output.setup_context), to_wire_bytes(&output.public_key_set)] {
-            transcript.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-            transcript.extend_from_slice(&bytes);
-        }
+        let output_commitment = DkgOutputCommitment::new(
+            &to_wire_bytes(&output.setup_context),
+            &to_wire_bytes(&output.public_key_set),
+        );
         Self {
             session_id: participants.session.id,
             dealings_commitment: dealings_commitment.as_bytes(),
-            output_commitment: Hasher::hash(&transcript).as_bytes(),
+            output_commitment: *output_commitment.as_bytes(),
         }
+    }
+
+    pub const fn output_commitment(&self) -> DkgOutputCommitment {
+        DkgOutputCommitment::from_bytes(self.output_commitment)
     }
 }
 

@@ -41,10 +41,14 @@ pub use signers::{
     decrypt_key_material,
 };
 pub use storage_key::{
+    DkgOutputCommitment,
     EncodedGoldenOperatorKey,
+    EncodedGoldenSealingBundle,
     GoldenOperatorKey,
     GoldenOperatorKeyError,
+    GoldenSealingBundle,
     StorageKeyEpoch,
     StorageKeyHistoryError,
     StorageKeyPredecessor,
+    UnverifiedBundleCommitment,
 };

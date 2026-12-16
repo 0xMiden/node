@@ -37,6 +37,11 @@ For backups while the validator is running, take a consistent volume snapshot of
 the database and its write-ahead log (WAL). Keep the signing and storage keys available as well; restoring the data
 directory alone is not sufficient to restart the validator.
 
+The validator saves a code registry checkpoint alongside its database to speed up restarts. Every hour it saves a new
+checkpoint if the confirmed code has changed. At startup it replays changes since the checkpoint and checks the result
+against the confirmed block header. If the checkpoint is missing, damaged, or from a different chain, the validator
+rebuilds the registry from signed blocks starting at genesis. This can take longer and requires no proving inputs.
+
 For storage compatibility and migration procedures, see
 [Upgrades and Migrations](/network-operator/upgrades-and-migrations).
 
@@ -97,8 +102,9 @@ For other conflicts, run `status` to see which change, if any, is pending.
 
 ## Storage Key Setup
 
-The distributed key generation (DKG) ceremony creates the key material used to protect stored private inputs. Every
-validator must participate, and each produces its own private bundle for starting the validator service.
+The distributed key generation (DKG) ceremony creates the keys that protect stored transaction effects. Every validator
+participates. Each operator receives a private bundle with its own decryption share and the public setup shared by all
+participants.
 
 Validators compare ceremony transcript commitments and abort on a mismatch, including when a participant sends
 conflicting contributions to different peers (equivocation).
@@ -152,8 +158,9 @@ discovery and works without internet access. IPv6 peer addresses use brackets, s
 Validators can start at different times; the ceremony waits for all participants to join. The entire ceremony must
 finish within `--timeout`, which defaults to `30m`. For a single validator, omit `--peer` and use `--threshold 1`.
 
-The command reports success only after every validator confirms it has saved its bundle. Only then is the bundle safe to
-use. Each bundle belongs to one validator and must remain private.
+Once every validator confirms it has saved its bundle, the command prints the DKG output commitment to standard output.
+Save this 64-digit hexadecimal value separately from the bundle. You will need it to verify a public sealing bundle at
+startup. Each operator bundle belongs to one validator and must remain private.
 
 A failed or timed-out ceremony cannot resume. Do not use any bundles from that attempt. Restart the ceremony with all
 participants and new output paths, reusing the endpoint secrets.
@@ -208,23 +215,47 @@ differ. Keep the agreed fingerprint separately from the bundles. Compare it with
 `export-public` before the next rotation. A history commitment detects corruption but cannot authenticate a replacement
 file by itself.
 
-At the agreed handover, start each incoming validator with its own `--storage-key.file next.bundle`. Check recovery of
-an earlier record with shares from the new set. Once the transition is final and recovery is verified, securely retire
-all old shares, including backups and offline copies. The command never deletes them. Anyone who retains an old
-threshold of shares can still recover the joint secret.
+Each incoming validator also prints the DKG output commitment for the new epoch. If you use public sealing, save this
+commitment separately and [export a new sealing bundle](#start) from `next.bundle`. Use the new commitment to verify
+that bundle at startup. The public state fingerprint is for the next rotation.
+
+At the agreed handover, start each incoming validator with its new public bundle or its own
+`--storage-key.file next.bundle`. Check recovery of an earlier record with shares from the new set. Once the transition
+is final and recovery is verified, securely retire all old shares, including backups and offline copies. The command
+never deletes them. Anyone who retains an old threshold of shares can still recover the joint secret.
 
 ## Start
 
-Pass the bundle produced for this validator using `--storage-key.file <FILE>` or `MIDEN_VALIDATOR_STORAGE_KEY_FILE`. The
-validator will not start without a valid bundle. To use a text-only secret store, base64-encode the bundle for upload
-and decode it back to the original bytes before loading it.
+Choose exactly one bundle for the validator. If you need the [administration API](#administration-api), pass the private
+operator bundle from the ceremony with `--storage-key-path` (also called `--storage-key.file`) or set
+`MIDEN_VALIDATOR_STORAGE_KEY_FILE`. For a text-only secret store, base64-encode the bundle for upload and decode it back
+to the original bytes before loading it.
+
+A validator with the administration API disabled can seal records using a public bundle. On the machine that holds the
+private operator bundle, export the public setup to a new file after the ceremony succeeds.
+
+```bash
+miden-validator privacy export-sealing-key \
+  --storage-key-path /secure/storage-key.bundle \
+  --output sealing-key.bundle
+```
+
+The export command prints the bundle's commitment and refuses to replace an existing file. Compare the printed value
+with the commitment you saved from the successful ceremony. If they differ, stop and check which operator bundle you
+exported. Copy only `sealing-key.bundle` to the validator. Keep the private bundle safe for issuing decryption shares.
+
+Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting with the public bundle. Supply the
+commitment saved from the ceremony through `--sealing-key-commitment` or `MIDEN_VALIDATOR_SEALING_KEY_COMMITMENT`.
+Provision this value independently of the file. Startup rejects a missing or mismatched commitment. If that happens,
+verify the ceremony and epoch before retrying.
 
 ```bash
 miden-validator start \
   --recovery.url https://your-full-node.example:57291 \
   --listen 0.0.0.0:50101 \
   --data-directory validator-data \
-  --storage-key.file storage-key.bundle \
+  --sealing-key-path sealing-key.bundle \
+  --sealing-key-commitment <trusted-commitment-hex> \
   --signing-key.kms-id <validator-kms-key-id> \
   --encryption-key.kms-ciphertext <encryption-key-ciphertext-base64>
 ```
@@ -247,7 +278,8 @@ is the supported provisioning path.
 Each validator must run inside its trusted execution environment. If transaction proving uses a remote prover, that
 prover also receives the plaintext inputs and must run inside the same trusted boundary.
 
-After validation, the validator stores only the transaction ID and the threshold-encrypted record. It does not store the
+After validation, the validator stores the transaction ID, its public block-validation metadata (`account_id`, reference
+block number and commitment, and expiration block number), and the threshold-encrypted record. It does not store the
 client ciphertext.
 
 Use `miden-validator start --help` for the complete current option list.
@@ -270,13 +302,15 @@ child. Bootstrap works with the endpoint offline.
 ## Administration API
 
 Use the private JSON API to [register a pending quorum change](#changing-the-chains-validator-quorum), inspect stored
-transactions, and request decryption shares. The listener is disabled by default. Enable it with:
+transactions, and request decryption shares. The listener is disabled by default. To enable it, use the private operator
+bundle and add the listener address to the start command. The validator rejects `--sealing-key-path` when an admin
+address is configured.
 
 ```bash
---admin.listen 127.0.0.1:50102
+--storage-key-path /secure/storage-key.bundle --admin-address 127.0.0.1:50102
 ```
 
-The corresponding environment variable is `MIDEN_ADMIN_LISTEN`. The API does not authenticate requests. Enforce
+The listener also accepts `--admin.listen` or `MIDEN_ADMIN_LISTEN`. The API does not authenticate requests. Enforce
 authentication and authorization externally, and prevent direct access to this listener. Keep it on an isolated operator
 network behind an authenticated proxy or gateway. The listener serves HTTP; terminate TLS at the proxy for remote
 access.
@@ -392,9 +426,9 @@ curl --fail-with-body --silent --show-error \
   --output decrypted-record.json
 ```
 
-A `200` response contains `{"plaintext":"<hex>"}`. Decode that hexadecimal string to obtain the original binary record
-(currently serialized transaction inputs). Success verifies the shares and authenticates the decrypted bytes; it does
-not change the stored record or issue another share. Protect the response as private transaction data.
+A `200` response contains `{"plaintext":"<hex>"}`. Decode the hexadecimal string to obtain a Protobuf-encoded
+`TransactionEffects` message. Success verifies the shares and authenticates the decrypted bytes. The stored record
+remains unchanged and the validator issues no additional share. Protect the response as private transaction data.
 
 A `400` response means the identifier or shares are invalid, the share count is not exactly the threshold, or the record
 does not match the active storage-key setup. Check that every share targets the selected record and comes from a
@@ -433,11 +467,10 @@ miden-validator privacy record decrypt \
   --storage-key.file /secure/operator.bundle --output plaintext.bin
 ```
 
-The record bundle and shares use their existing binary encodings. Share files contain raw canonical share bytes, not the
-hexadecimal strings returned by the HTTP API. A successful decrypt command writes authenticated binary record bytes,
-currently serialized transaction inputs, to `plaintext.bin`. It does not write plaintext to the terminal. The output
-file is readable and writable only by its owner. Keep storage-key bundles and recovered plaintext in access-controlled
-locations.
+Share files contain raw canonical share bytes. The HTTP API returns those bytes as hexadecimal strings. A successful
+decrypt command writes the authenticated, Protobuf-encoded `TransactionEffects` message to `plaintext.bin`. Only the
+file owner can read or write it. The command keeps plaintext off the terminal. Keep storage-key bundles and recovered
+plaintext in access-controlled locations.
 
 Successful recovery replaces the output file with the complete plaintext. Any failure, including malformed files,
 mismatched keys, invalid shares, authentication failures, and filesystem errors, leaves an existing output file

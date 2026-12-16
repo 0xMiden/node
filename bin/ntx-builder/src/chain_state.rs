@@ -213,6 +213,7 @@ mod tests {
 
     use miden_node_store::GenesisState;
     use miden_node_utils::fee::{test_fee_params, test_protocol_config};
+    use miden_protocol::block::code_tree::PartialCodeTree;
     use miden_protocol::block::{BlockInputs, BlockSignatures, ProposedBlock, ValidatorConfig};
     use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 
@@ -229,7 +230,7 @@ mod tests {
             ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
             test_protocol_config(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap();
         let parent = genesis.inner().header();
         let mut chain = ChainState::new(
@@ -245,6 +246,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         );
         let (header, body) = ProposedBlock::new_at(inputs, vec![], parent.timestamp() + 1)
             .unwrap()

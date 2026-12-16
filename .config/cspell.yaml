@@ -20,6 +20,7 @@ words:
   - Iroh
   - Merkle
   - Miden
+  - MLKEM
   - Midenscan
   - RocksDB
   - USDCx
@@ -34,3 +35,4 @@ words:
   - undeployed
   - reshare
   - resharing
+  - tracestate

@@ -2,14 +2,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use miden_node_code_registry::CodeRegistry;
 use miden_protocol::account::{AccountId, PartialAccount, StorageMapKey, StorageMapWitness};
 use miden_protocol::asset::{AssetId, AssetWitness};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
-use miden_protocol::code::ProcedureRoot;
-use miden_protocol::note::{NoteScript, NoteScriptRoot};
+use miden_protocol::code::{CodeRegistry as PendingCode, ProcedureRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::{AccountInputs, PartialBlockchain, TransactionInputs};
+use miden_protocol::transaction::{
+    AccountInputs,
+    PartialBlockchain,
+    TransactionCodePatch,
+    TransactionInputs,
+};
 use miden_protocol::vm::FutureMaybeSend;
 use miden_protocol::{MastForest, Word};
 use miden_tx::{
@@ -27,16 +32,32 @@ use miden_tx::{
 pub struct TransactionInputsDataStore {
     tx_inputs: TransactionInputs,
     mast_store: TransactionMastStore,
+    pending: Option<PendingCode>,
+    confirmed: Arc<CodeRegistry>,
+    patch: TransactionCodePatch,
 }
 
 impl TransactionInputsDataStore {
-    pub fn new(tx_inputs: TransactionInputs) -> Self {
+    pub fn new(
+        tx_inputs: TransactionInputs,
+        confirmed: Arc<CodeRegistry>,
+        pending: Option<Arc<MastForest>>,
+        patch: TransactionCodePatch,
+    ) -> Self {
         let mast_store = TransactionMastStore::new();
+        let pending = pending.map(PendingCode::new);
+        mast_store.insert(Arc::clone(patch.mast()));
         mast_store.load_account_code(tx_inputs.account().code());
         for account in tx_inputs.foreign_accounts().values() {
             mast_store.load_account_code(account.code());
         }
-        Self { tx_inputs, mast_store }
+        Self {
+            tx_inputs,
+            mast_store,
+            pending,
+            confirmed,
+            patch,
+        }
     }
 
     fn account(&self, id: AccountId) -> Result<&PartialAccount, DataStoreError> {
@@ -148,8 +169,11 @@ impl DataStore for TransactionInputsDataStore {
             if tree.root() != code_tree_root {
                 return Err(DataStoreError::other("captured code tree root mismatch"));
             }
+            // The executor prefetches candidate procedures. The inputs only carry openings for the
+            // procedures the kernel verified during the original execution.
             procedure_roots
                 .iter()
+                .filter(|root| tree.is_tracked(root))
                 .map(|root| {
                     tree.open(root).map_err(|err| {
                         DataStoreError::other_with_source("missing captured code witness", err)
@@ -159,24 +183,31 @@ impl DataStore for TransactionInputsDataStore {
         }
     }
 
-    /// This store has no code designated for publication in the code registry.
+    /// Rebuild the patch from the procedures published by the proven transaction.
     fn get_code_to_register(
         &self,
         _procedure_roots: BTreeSet<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<Arc<MastForest>>, DataStoreError>> {
-        async move { Ok(Vec::new()) }
+        async move {
+            Ok(if self.patch.is_empty() {
+                Vec::new()
+            } else {
+                vec![Arc::clone(self.patch.mast())]
+            })
+        }
     }
 
-    fn get_note_script(
+    fn get_mast_forest(
         &self,
-        script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        async move { Ok(self.tx_inputs.note_scripts().get(&script_root).cloned()) }
-    }
-}
-
-impl MastForestStore for TransactionInputsDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        async move {
+            let digest = procedure_root.as_word();
+            Ok(self
+                .mast_store
+                .get(&digest)
+                .or_else(|| self.pending.as_ref()?.get(&digest))
+                .or_else(|| self.confirmed.resolve(&procedure_root).map(LoadedMastForest::new)))
+        }
     }
 }

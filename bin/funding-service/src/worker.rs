@@ -176,11 +176,9 @@ impl Funder {
             .largest_deposits(self.setup.config.max_deposits_per_tx)
             .await?;
         let Some(selection) = Selection::choose(deposits, &queued, balance, reserve) else {
-            miden_span_record!(funding.selection = "unaffordable" #[nonstandard]);
             return Ok(());
         };
 
-        miden_span_record!(funding.selection = "selected" #[nonstandard]);
         Box::pin(self.submit(inputs, selection)).await
     }
 
@@ -222,10 +220,10 @@ impl Funder {
             .await
             .context("failed to execute the funding transaction")?;
         miden_span_record!(
-            transaction.id = executed_tx.id(),
-            transaction.expires_at = executed_tx.expiration_block_num()
+            transaction.id = executed_tx.executed_transaction().id(),
+            transaction.expires_at = executed_tx.executed_transaction().expiration_block_num()
         );
-        let transaction_inputs = executed_tx.tx_inputs().clone();
+        let transaction_inputs = executed_tx.executed_transaction().tx_inputs().clone();
         let transaction = Box::pin(self.prover.prove(executed_tx))
             .await
             .context("failed to prove the funding transaction")?;

@@ -123,7 +123,6 @@ impl Server {
         grpc::server_builder()
             .accept_http1(true)
             .layer(CatchPanicLayer::custom(catch_panic_layer_fn))
-            .layer(grpc_trace_layer())
             .layer(
                 CorsLayer::new()
                     .allow_origin(Any)
@@ -132,6 +131,7 @@ impl Server {
                     .expose_headers(Any),
             )
             .layer(tonic_web::GrpcWebLayer::new())
+            .layer(grpc_trace_layer())
             .layer(GlobalConcurrencyLimitLayer::new(self.config.max_connections.get()))
             .timeout(self.config.grpc.request_timeout.into())
             .add_service(health_service.max_decoding_message_size(max_decoding_message_size))

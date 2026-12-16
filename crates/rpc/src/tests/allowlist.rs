@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use miden_protocol::batch::ProposedBatch;
-use miden_protocol::block::code_tree::CodePatch;
+use miden_protocol::transaction::TransactionCodePatch;
 use miden_standards::account::auth::NetworkAccount;
 use miden_standards::account::fees::{BasicConstantFeePolicy, FeePolicyManager};
 
@@ -252,8 +252,7 @@ impl TestStore {
                 .unwrap()
         });
         let chain = builder.build().unwrap();
-        let store =
-            Self::start_from_mock_genesis(&chain.latest_block(), chain.protocol_config()).await;
+        let store = Self::start_from_mock_genesis(&chain).await;
         let mut transactions = Vec::new();
         // Batch decoding verifies each transaction proof before the admission check.
         for (account, note) in accounts.into_iter().zip(notes) {
@@ -268,7 +267,7 @@ impl TestStore {
                 .add_advice_map_entry(auth_args, advice)
                 .build()
                 .unwrap();
-            let executed = Box::pin(context.execute()).await.unwrap();
+            let executed = Box::pin(context.execute_provable()).await.unwrap();
             let proven = spawn_blocking_in_current_span(move || {
                 LocalTransactionProver::default().prove(executed)
             })
@@ -323,7 +322,7 @@ impl TestStore {
             u32::MAX.into(),
             miden_protocol::testing::dummy_execution_proof(),
             log_details,
-            CodePatch::default(),
+            TransactionCodePatch::default(),
         )
         .unwrap()
     }
@@ -447,7 +446,7 @@ async fn account_admission_only_restricts_new_non_network_accounts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn submission_endpoints_reject_unregistered_creation_without_partial_batch_admission() {
-    let (store, batch) = TestStore::with_account_creation_batch().await;
+    let (store, batch) = Box::pin(TestStore::with_account_creation_batch()).await;
     let transactions = batch.transactions();
     let allowlist = store.bootstrap_allowlist();
     let admission = AccountAdmission::enabled(Arc::clone(&allowlist));

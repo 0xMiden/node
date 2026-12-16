@@ -117,6 +117,11 @@ impl SubmissionClient {
         Ok(client)
     }
 
+    /// Shares the submission connection for code witness queries.
+    pub fn rpc_client(&self) -> RpcClient {
+        self.rpc.clone()
+    }
+
     /// The genesis block header, used as the reference block for every increment transaction.
     pub fn genesis_header(&self) -> &BlockHeader {
         &self.genesis_header

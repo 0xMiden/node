@@ -1,3 +1,4 @@
+use miden_protocol::account::AccountUpdateDetails;
 use miden_protocol::asset::AssetId;
 use miden_protocol::block::FeeParameters;
 use miden_protocol::transaction::{OutputNote, ProvenTransaction};
@@ -8,10 +9,16 @@ use crate::errors::MempoolSubmissionError;
 /// Maximum serialized hashless MAST size for a submitted transaction's code patch.
 pub const MAX_TRANSACTION_CODE_PATCH_BYTES: usize = 32 * 1024;
 
-/// Rejects transactions whose serialized code patch exceeds the node's admission limit.
-pub fn ensure_transaction_code_patch_size(
-    tx: &ProvenTransaction,
-) -> Result<(), MempoolSubmissionError> {
+/// Checks the code patch size and rejects upgrades visible in the public account update.
+pub fn validate_transaction_code(tx: &ProvenTransaction) -> Result<(), MempoolSubmissionError> {
+    let update = tx.account_update();
+    if !update.initial_state_commitment().is_empty()
+        && let AccountUpdateDetails::Public(patch) = update.details()
+        && !patch.code().is_empty()
+    {
+        return Err(MempoolSubmissionError::CodeUpgradeUnsupported { transaction_id: tx.id() });
+    }
+
     let patch = tx.code_patch();
     if patch.is_empty() {
         return Ok(());
@@ -73,21 +80,88 @@ mod tests {
     use miden_protocol::Word;
     use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
     use miden_protocol::block::FeeParameters;
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::note::{Note, NoteAssets};
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
     use miden_protocol::testing::assembler::assemble_test_package;
-    use miden_protocol::transaction::{OutputNote, ProvenTransaction, PublicOutputNote};
+    use miden_protocol::transaction::{
+        OutputNote,
+        ProvenTransaction,
+        PublicOutputNote,
+        TransactionCodePatch,
+    };
     use miden_standards::note::TxFeeNote;
     use rstest::rstest;
 
-    use super::{ensure_transaction_code_patch_size, ensure_transaction_has_fee};
+    use super::{ensure_transaction_has_fee, validate_transaction_code};
     use crate::errors::MempoolSubmissionError;
     use crate::test_utils::{
         MockProvenTxBuilder,
         MockTransactionCandidateBuilder,
         mock_account_id,
     };
+
+    #[rstest]
+    #[case::creation(0)]
+    #[case::upgrade(1)]
+    fn admission_allows_public_code_only_at_creation(#[case] prior_nonce: u32) {
+        use miden_protocol::account::{
+            AccountCode,
+            AccountCodePatch,
+            AccountPatch,
+            AccountStoragePatch,
+            AccountUpdateDetails,
+            AccountVaultPatch,
+        };
+        use miden_protocol::block::BlockNumber;
+        use miden_protocol::testing::account_id::ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE;
+        use miden_protocol::testing::dummy_execution_proof;
+        use miden_protocol::transaction::{
+            InputNoteCommitment,
+            TransactionLogDetails,
+            TransactionLogs,
+            TxAccountUpdate,
+        };
+
+        let id = ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE.try_into().unwrap();
+        let patch = AccountPatch::new(
+            id,
+            AccountStoragePatch::default(),
+            AccountVaultPatch::default(),
+            AccountCodePatch::new(Some(AccountCode::mock())),
+            Some((prior_nonce + 1).into()),
+        )
+        .unwrap();
+        let update = TxAccountUpdate::new(
+            id,
+            Word::from([prior_nonce; 4]),
+            patch.try_to_new_account().unwrap().to_commitment(),
+            patch.to_commitment(),
+            AccountUpdateDetails::Public(patch),
+        )
+        .unwrap();
+        let tx = ProvenTransaction::new(
+            update,
+            Vec::<InputNoteCommitment>::new(),
+            Vec::<OutputNote>::new(),
+            BlockNumber::GENESIS,
+            Word::empty(),
+            BlockNumber::ONE,
+            dummy_execution_proof(),
+            TransactionLogDetails::Public(TransactionLogs::default()),
+            TransactionCodePatch::default(),
+        )
+        .unwrap();
+        let result = validate_transaction_code(&tx);
+        if prior_nonce == 0 {
+            result.unwrap();
+        } else {
+            assert_matches!(
+                result,
+                Err(MempoolSubmissionError::CodeUpgradeUnsupported { transaction_id })
+                    if transaction_id == tx.id()
+            );
+        }
+    }
 
     #[rstest]
     #[case::small(1, true)]
@@ -99,7 +173,7 @@ mod tests {
         }
         source.push_str("end");
         let package = assemble_test_package("transaction-code-patch", "test::code_patch", &source);
-        let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
+        let patch = TransactionCodePatch::new(package.mast_forest().clone()).unwrap();
         let base = MockProvenTxBuilder::with_account_index(1).build();
         let tx = ProvenTransaction::new(
             base.account_update().clone(),
@@ -114,7 +188,7 @@ mod tests {
         )
         .unwrap();
 
-        let result = ensure_transaction_code_patch_size(&tx);
+        let result = validate_transaction_code(&tx);
         if allowed {
             result.unwrap();
         } else {

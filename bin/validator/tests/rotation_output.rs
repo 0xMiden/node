@@ -172,9 +172,12 @@ fn retiring_validator_confirms_handover_without_publishing() -> anyhow::Result<(
     let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
     assert_eq!(key.participant().get(), 1);
     let fingerprint = key.predecessor().fingerprint();
+    let (_, commitment) = key.export_sealing_bundle();
     assert_eq!(
         String::from_utf8(incoming.stdout)?,
-        format!("Storage public state fingerprint: {fingerprint}\n")
+        format!(
+            "Storage public state fingerprint: {fingerprint}\nDKG output commitment: {commitment}\n"
+        )
     );
     Ok(())
 }
@@ -232,7 +235,11 @@ fn recipients_print_a_common_fingerprint_only_after_success(
         let state = fs_err::read(root.path().join(&file))?;
         let digest = hex::encode(Hasher::hash(&state).as_bytes());
         let expected = format!("Storage public state fingerprint: {digest}\n");
-        assert_eq!(String::from_utf8(output.stdout)?, expected);
+        let (_, commitment) = key.export_sealing_bundle();
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!("{expected}DKG output commitment: {commitment}\n")
+        );
         assert_eq!(String::from_utf8(export.stdout)?, expected);
         let sentinel = b"previous export must survive";
         fs_err::write(root.path().join(&file), sentinel)?;

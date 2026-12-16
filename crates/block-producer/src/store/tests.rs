@@ -7,11 +7,11 @@ use miden_node_utils::fee::{test_fee_params, test_protocol_config};
 use miden_protocol::Word;
 use miden_protocol::account::{AccountId, AccountType, AccountUpdateDetails, AssetCallbackFlag};
 use miden_protocol::block::account_tree::AccountTree;
-use miden_protocol::block::code_tree::CodePatch;
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{
     BlockAccountUpdate,
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockNumber,
     BlockSignatures,
@@ -27,6 +27,7 @@ use miden_protocol::transaction::{
     OutputNote,
     PrivateOutputNote,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
 };
@@ -70,7 +71,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 InputNotes::new_unchecked(vec![note.nullifier().into()]),
                 vec![*note.header()],
                 TransactionLogs::default().commitment(),
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap();
             let body = BlockBody::new(
@@ -86,6 +87,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 nullifiers.entries().map(|(nullifier, _)| nullifier).collect(),
                 vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
                 PublicTransactionLogs::default(),
+                BlockCodePatch::default(),
             )
             .unwrap();
             let header = BlockHeader::new(

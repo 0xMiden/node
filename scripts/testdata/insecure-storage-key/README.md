@@ -3,10 +3,11 @@
 These files hold a deterministic **two-of-three** storage key used by the docker-compose network and the benchmark smoke
 test to exercise threshold storage.
 
-Layout:
+Each `validator-<n>/storage-key.bundle` contains the public setup for the epoch and one participant's private share.
+Compose stages the matching bundle. The benchmark uses participant 1's bundle.
 
-- `validator-<n>/storage-key.bundle`: the complete startup bundle for each participant, including the epoch, shared
-  public setup and its private share. Compose stages the matching bundle; the benchmark uses participant 1's bundle.
+The validator tests use `sealing-key-v1.bundle` to check the public file format and recover a sealed record with two
+private shares. Keep this fixture unchanged when adding a new format version.
 
 Every validator must hold a **different** share. Mounting the same share into all three validators makes any 2-of-3
 recovery collapse to a single participant, which the combiner rejects — so threshold recovery would silently be

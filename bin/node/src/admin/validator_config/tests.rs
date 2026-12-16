@@ -6,6 +6,7 @@ use miden_node_store::{BlockWriter, GenesisState, State as StoreState, WriterTas
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
 use miden_node_utils::shutdown::CancellationToken;
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::testing::random_secret_key::random_secret_key;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -272,6 +273,7 @@ async fn transition_block(
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                PartialCodeTree::default(),
             ))
         })
         .await

@@ -20,7 +20,7 @@ impl FunderSetup {
         let fixture = Fixture::new(0, 0).unwrap();
         let fee_faucet_id = fixture.fee_faucet_id;
         let chain = fixture.chain.try_lock().unwrap();
-        let faucet = chain.committed_account(fee_faucet_id).unwrap().clone();
+        let faucet = fixture.faucet.clone();
         let witness = chain.account_witnesses([fee_faucet_id]).remove(&fee_faucet_id).unwrap();
         let fee_faucet = UsdcxFaucet::new(ForeignAccount::from_account(faucet, witness));
         let native_asset = crate::status::NativeAsset::new(
@@ -176,13 +176,14 @@ async fn a_failure_before_submission_releases_requests_for_retry() {
         reference_header: chain.latest_block_header(),
         blockchain: chain.latest_partial_blockchain(),
     };
-    let faucet = chain.committed_account(fixture.fee_faucet_id).unwrap().clone();
+    let faucet = fixture.faucet.clone();
     let witness = chain
         .account_witnesses([fixture.fee_faucet_id])
         .remove(&fixture.fee_faucet_id)
         .unwrap();
-    drop(chain);
     let mut rpc_chain = TestChain::new(inputs.reference_header.block_num().as_u32());
+    rpc_chain.code_tree = chain.code_tree().clone();
+    drop(chain);
     rpc_chain.account = Some((faucet.clone(), witness.clone()));
     rpc_chain.unavailable_for = Some(("GetTransactionEncryptionKey", 1));
     let server = TestServer::start(rpc_chain).await;

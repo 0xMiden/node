@@ -15,7 +15,7 @@ use rand_core_06::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
 use crate::storage_key::EpochSetups;
-use crate::{GoldenOperatorKey, StorageKeyEpoch};
+use crate::{GoldenOperatorKey, GoldenSealingBundle, StorageKeyEpoch};
 
 /// Supported private record formats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,10 +261,15 @@ pub struct PrivateRecordSealer {
 impl PrivateRecordSealer {
     /// Creates a sealer from a validated operator key without copying its secret share.
     pub fn from_operator_key(operator_key: &GoldenOperatorKey) -> Self {
+        Self::from_sealing_key(operator_key.sealing_bundle())
+    }
+
+    /// Creates a sealer using only the public setup for the storage epoch.
+    pub fn from_sealing_key(bundle: &GoldenSealingBundle) -> Self {
         Self {
-            key_epoch: operator_key.key_epoch(),
-            setup_context_id: operator_key.setup_context_id(),
-            sealing_key: operator_key.sealing_key().clone(),
+            key_epoch: bundle.key_epoch(),
+            setup_context_id: bundle.setup_context_id(),
+            sealing_key: bundle.sealing_key().clone(),
         }
     }
 
@@ -1028,11 +1033,30 @@ mod tests {
     }
 
     #[test]
-    fn two_of_three_canonical_shares_open_the_record() {
-        let operator_keys = operator_keys();
+    fn two_of_three_canonical_shares_open_a_record_sealed_with_the_public_bundle() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/testdata/insecure-storage-key");
+        let operator_keys = [1, 2, 3].map(|index| {
+            let bytes = Zeroizing::new(
+                fs_err::read(dir.join(format!("validator-{index}/storage-key.bundle"))).unwrap(),
+            );
+            crate::EncodedGoldenOperatorKey::from_bytes(&bytes).unwrap().decode().unwrap()
+        });
         let inputs = transaction_inputs();
         let plaintext = miden_node_persistence::encode(&inputs);
-        let original = threshold_record(&operator_keys[0], transaction_id(), 20, &plaintext);
+        let bytes = fs_err::read(dir.join("sealing-key-v1.bundle")).unwrap();
+        let (exported, expected) = operator_keys[0].export_sealing_bundle();
+        let bundle = crate::EncodedGoldenSealingBundle::from_bytes(&bytes)
+            .unwrap()
+            .decode(expected)
+            .unwrap();
+        assert_eq!(bundle.encode().to_bytes(), bytes);
+        assert_eq!(exported.to_bytes(), bytes);
+        let context = PrivateRecordContext::new(CHAIN_ID, bundle.key_epoch(), transaction_id());
+        let mut rng = ChaCha20Rng::from_seed([20; 32]);
+        let original = PrivateRecordSealer::from_sealing_key(&bundle)
+            .seal(&mut rng, record_id(transaction_id()), context, &plaintext)
+            .unwrap();
         let record: StoredPrivateRecord =
             miden_node_persistence::decode(&miden_node_persistence::encode(&original)).unwrap();
         let request = PrivateRecordShareRequest::for_record(&record);
@@ -1058,9 +1082,9 @@ mod tests {
         use miden_node_persistence::prost::Message;
         use miden_protocol::Word;
         use miden_protocol::account::AccountPatch;
-        use miden_protocol::block::code_tree::CodePatch;
         use miden_protocol::transaction::{
             LogTopic,
+            TransactionCodePatch,
             TransactionEffects,
             TransactionLog,
             TransactionLogs,
@@ -1073,7 +1097,7 @@ mod tests {
             "pub proc entry push.1 drop end",
         );
         let mast = package.mast_forest().clone();
-        let patch = CodePatch::new(mast).unwrap();
+        let patch = TransactionCodePatch::new(mast).unwrap();
         let logs = TransactionLogs::new(vec![
             TransactionLog::new(
                 inputs.account().id(),

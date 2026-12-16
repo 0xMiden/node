@@ -37,8 +37,8 @@ impl GoldenOperatorKey {
     /// Exports the common public portion of a bundle, excluding all local secret material.
     pub fn predecessor(&self) -> StorageKeyPredecessor {
         StorageKeyPredecessor {
-            setup: self.setup_context.clone(),
-            public: self.public_key_set.clone(),
+            setup: self.setup_context().clone(),
+            public: self.public_key_set().clone(),
             previous: self.previous.clone(),
         }
     }
@@ -210,7 +210,7 @@ impl StorageKeyPredecessor {
             .previous
             .setups
             .insert(StorageKeyEpoch::new(self.setup.epoch), (self.setup.root(), count));
-        operator.previous.commitment = operator.previous.commitment_for(&operator.setup_context);
+        operator.previous.commitment = operator.previous.commitment_for(operator.setup_context());
         Ok(operator)
     }
 }
@@ -463,7 +463,7 @@ pub(crate) mod tests {
                 history.recipient_keys.insert(StorageGroup::encode_element(&fresh.public_key()));
             }
         }
-        history.commitment = history.commitment_for(&key.setup_context);
+        history.commitment = history.commitment_for(key.bundle.setup_context());
         let bundle = key.encode().to_bytes();
         let public = key.predecessor().to_bytes();
         let private_result = EncodedGoldenOperatorKey::from_bytes(&bundle);
@@ -523,16 +523,20 @@ pub(crate) mod tests {
         let encoded = key.encode();
         let mut bundle = Zeroizing::new(b"miden-validator-storage-key".to_vec());
         bundle.push(private_version);
-        bundle.extend_from_slice(encoded.key_epoch.as_bytes());
+        bundle.extend_from_slice(encoded.bundle.key_epoch.as_bytes());
         bundle.extend_from_slice(&history);
-        for field in [&encoded.setup_context, &encoded.public_key_set, &*encoded.secret_share] {
+        for field in [
+            &encoded.bundle.setup_context,
+            &encoded.bundle.public_key_set,
+            &*encoded.secret_share,
+        ] {
             bundle.write_u32(u32::try_from(field.len())?);
             bundle.extend_from_slice(field);
         }
         let mut public = b"miden-validator-storage-public".to_vec();
         public.push(public_version);
-        encoded.setup_context.write_into(&mut public);
-        encoded.public_key_set.write_into(&mut public);
+        encoded.bundle.setup_context.write_into(&mut public);
+        encoded.bundle.public_key_set.write_into(&mut public);
         public.extend_from_slice(&history);
 
         assert!(matches!(EncodedGoldenOperatorKey::from_bytes(&bundle),

@@ -67,6 +67,7 @@ struct StartArgs {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    miden_node_utils::install_tls_provider()?;
     let cli = Cli::parse();
     let otel = if matches!(&cli.command, Command::Start(args) if args.enable_otel) {
         OpenTelemetry::enabled()

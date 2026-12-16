@@ -12,8 +12,13 @@ use miden_node_db::sqlite::{DbReader, DbWriter};
 use miden_node_tracing::{info, instrument};
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountId};
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock, ValidatorConfig};
+use miden_protocol::block::{
+    BlockCodePatch,
+    BlockHeader,
+    BlockNumber,
+    SignedBlock,
+    ValidatorConfig,
+};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublicKey;
 use miden_protocol::crypto::merkle::mmr::PartialMmr;
 use miden_protocol::note::{Note, NoteId, NoteScript, Nullifier};
@@ -244,7 +249,7 @@ impl NtxDbWriter {
         effects: CommittedBlockEffects,
         chain_mmr: PartialMmr,
         prune_before: Option<BlockNumber>,
-        code_patch: &CodePatch,
+        code_patch: &BlockCodePatch,
     ) -> Result<(), DatabaseError> {
         let code_patch = (!code_patch.is_empty()).then(|| code_patch.clone());
         self.writer
@@ -392,8 +397,7 @@ fn open_with_pool_size(
     err,
 )]
 pub async fn bootstrap(database_filepath: PathBuf, genesis: &SignedBlock) -> anyhow::Result<()> {
-    // TODO(#2999): Use genesis.code_patch() when the protocol exposes it.
-    let code_patch = CodePatch::default();
+    let code_patch = genesis.body().code_patch().clone();
     let mut code_registry = Arc::new(CodeRegistry::default());
     code_registry
         .apply_patch(BlockNumber::GENESIS, &code_patch, genesis.header().code_tree_root())

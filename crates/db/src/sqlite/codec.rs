@@ -371,30 +371,33 @@ macro_rules! impl_protobuf_codec {
 impl_raw_blob_codec!(
     miden_protocol::account::AccountId,
     miden_protocol::account::StorageMapKey,
-    miden_protocol::note::NoteId,
-    miden_protocol::note::Nullifier,
     miden_protocol::Word,
 );
 
-/// Stores a [`TransactionId`] as its underlying word.
-///
-/// The ID has no byte serialization of its own, and the word encoding keeps the raw BLOB codec's
-/// fixed width and ordering.
-impl ToSqlValue for TransactionId {
-    fn to_sql_value(&self) -> DbValue {
-        self.as_word().to_sql_value()
-    }
+/// Stores word-backed identifiers using the fixed-width encoding of their underlying word.
+macro_rules! impl_word_codec {
+    ($t:ty) => {
+        impl ToSqlValue for $t {
+            fn to_sql_value(&self) -> DbValue {
+                self.as_word().to_sql_value()
+            }
+        }
+
+        impl FromSqlValue for $t {
+            fn from_sql_value(value: DbValueRef<'_>) -> Result<Self, DatabaseError> {
+                Word::from_sql_value(value).map(<$t>::from_raw)
+            }
+        }
+    };
 }
 
-impl FromSqlValue for TransactionId {
-    fn from_sql_value(value: DbValueRef<'_>) -> Result<Self, DatabaseError> {
-        Word::from_sql_value(value).map(TransactionId::from_raw)
-    }
-}
+impl_word_codec!(TransactionId);
+impl_word_codec!(miden_protocol::note::NoteId);
+impl_word_codec!(miden_protocol::note::Nullifier);
 
 impl_protobuf_codec!(
     miden_protocol::block::BlockHeader,
-    miden_protocol::block::code_tree::CodePatch,
+    miden_protocol::block::BlockCodePatch,
     miden_protocol::block::SignedBlock,
     miden_protocol::block::BlockSignatures,
     miden_protocol::account::Account,
@@ -610,6 +613,13 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, expected);
         }
+        fn check_word<T: ToSqlValue + FromSqlValue + Eq + std::fmt::Debug>(word: Word, id: &T) {
+            let DbValue::Single(Value::Blob(bytes)) = id.to_sql_value() else {
+                panic!("expected blob")
+            };
+            assert_eq!(bytes, word.to_bytes());
+            assert_eq!(&T::from_sql_value(DbValueRef::new(ValueRef::Blob(&bytes))).unwrap(), id);
+        }
         let words: Vec<_> =
             [256, 1, 42_u32].into_iter().map(|n| Word::from([n, 0, 0, 0])).collect();
         check(words.clone());
@@ -622,20 +632,11 @@ mod tests {
             .map(|id| id.try_into().unwrap())
             .collect(),
         );
-        // Transaction IDs share the word encoding, so they also share its ordering.
-        for word in &words {
-            let id = TransactionId::from_raw(*word);
-            let DbValue::Single(Value::Blob(bytes)) = id.to_sql_value() else {
-                panic!("expected blob")
-            };
-            assert_eq!(bytes, word.to_bytes());
-            assert_eq!(
-                TransactionId::from_sql_value(DbValueRef::new(ValueRef::Blob(&bytes))).unwrap(),
-                id
-            );
+        for &word in &words {
+            check_word(word, &TransactionId::from_raw(word));
+            check_word(word, &miden_protocol::note::NoteId::from_raw(word));
+            check_word(word, &miden_protocol::note::Nullifier::from_raw(word));
         }
-        check(words.iter().copied().map(miden_protocol::note::NoteId::from_raw).collect());
-        check(words.iter().copied().map(miden_protocol::note::Nullifier::from_raw).collect());
         check(
             words
                 .into_iter()

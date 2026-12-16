@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -8,18 +9,25 @@ use miden_node_db::sqlite::{DbReader, DbWriter};
 use miden_node_proto::BlockProofRequest;
 use miden_node_tracing::{info, instrument};
 use miden_protocol::Word;
+use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
+use miden_protocol::note::NoteId;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::TransactionId;
+use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 
 use crate::db::migrations::{bootstrap_database, migrate_database, verify_latest_schema};
 use crate::metrics::InitialMetrics;
 use crate::{StorageKeyEpoch, StoredPrivateRecord};
 
+mod code_patches;
 mod migrations;
 mod queries;
 mod transaction;
-pub(crate) use queries::{ListTransactionsParams, ListedTransaction};
+pub(crate) use queries::{
+    InsertValidatedTransactionResult,
+    ListTransactionsParams,
+    ListedTransaction,
+};
 #[cfg(test)]
 pub(crate) use tests::block_with_header;
 pub(crate) use transaction::{ReadTransaction, WriteTransaction};
@@ -58,9 +66,37 @@ pub(crate) enum BlockSource<'a> {
 ///
 /// Genesis is confirmed at bootstrap. Persisting a signed or recovered child confirms its parent and
 /// makes the child pending.
+#[derive(Clone, Debug)]
 pub(crate) struct ChainState {
     pub tip: BlockHeader,
     pub pending: Option<BlockHeader>,
+}
+
+/// Metadata persisted alongside a validated transaction so block validation can recheck it against
+/// the validator's current chain view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValidatedTransactionMetadata {
+    pub account_id: AccountId,
+    pub ref_block_num: BlockNumber,
+    pub ref_block_commitment: Word,
+    pub expiration_block_num: BlockNumber,
+}
+
+impl From<&ProvenTransaction> for ValidatedTransactionMetadata {
+    fn from(tx: &ProvenTransaction) -> Self {
+        Self {
+            account_id: tx.account_id(),
+            ref_block_num: tx.ref_block_num(),
+            ref_block_commitment: tx.ref_block_commitment(),
+            expiration_block_num: tx.expiration_block_num(),
+        }
+    }
+}
+
+/// Transaction metadata and canonical reference commitments from the same SQLite snapshot.
+pub(crate) struct BlockTransactionData {
+    pub transactions: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>,
+    pub commitments: HashMap<BlockNumber, Word>,
 }
 
 impl ValidatorDbReader {
@@ -90,6 +126,7 @@ impl ValidatorDbReader {
     }
 
     /// Returns whether a transaction with the given id has already been validated.
+    #[cfg(test)]
     pub(crate) async fn transaction_exists(
         &self,
         tx_id: TransactionId,
@@ -99,16 +136,49 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// Returns the subset of `tx_ids` that this validator has not validated yet.
-    ///
-    /// An empty result means all supplied transaction ids have been validated in the past.
-    pub(crate) async fn find_unvalidated_transactions(
+    /// Loads all validated submissions for the requested transaction IDs.
+    #[instrument]
+    pub(crate) async fn load_validated_transactions(
         &self,
         tx_ids: Vec<TransactionId>,
-    ) -> Result<Vec<TransactionId>, DatabaseError> {
+    ) -> Result<HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>, DatabaseError> {
         self.reader
-            .read("find_unvalidated_transactions", move |tx| {
-                queries::find_unvalidated_transactions(tx, &tx_ids)
+            .read("load_validated_transactions", move |tx| {
+                queries::load_validated_transactions(tx, &tx_ids)
+            })
+            .await
+    }
+
+    /// Loads all proposed transactions and each distinct reference block once.
+    #[instrument(fields(block.transaction.count = tx_ids.len()))]
+    pub(crate) async fn load_block_transaction_data(
+        &self,
+        tx_ids: Vec<TransactionId>,
+    ) -> Result<BlockTransactionData, DatabaseError> {
+        self.reader
+            .read("load_block_transaction_data", move |tx| {
+                let transactions = queries::load_validated_transactions(tx, &tx_ids)?;
+                let heights = transactions
+                    .values()
+                    .flatten()
+                    .map(|metadata| metadata.ref_block_num)
+                    .collect::<BTreeSet<_>>();
+                let commitments = queries::load_block_commitments(tx, &heights)?;
+                Ok(BlockTransactionData { transactions, commitments })
+            })
+            .await
+    }
+
+    /// Loads the earliest creation block height at or before `max_block_num` for each note id.
+    #[instrument(fields(note.count = note_ids.len()))]
+    pub(crate) async fn load_note_creation_blocks(
+        &self,
+        note_ids: Vec<NoteId>,
+        max_block_num: BlockNumber,
+    ) -> Result<HashMap<NoteId, BlockNumber>, DatabaseError> {
+        self.reader
+            .read("load_note_creation_blocks", move |tx| {
+                queries::load_note_creation_blocks(tx, &note_ids, max_block_num)
             })
             .await
     }
@@ -240,6 +310,7 @@ impl ValidatorDbReader {
 #[derive(Clone)]
 pub struct ValidatorDbWriter {
     writer: Arc<DbWriter>,
+    pub(crate) code_checkpoint_path: PathBuf,
     proving_input_retention_blocks: NonZeroU32,
     reader: ValidatorDbReader,
 }
@@ -297,8 +368,14 @@ impl ValidatorDbWriter {
             .await
     }
 
-    /// Inserts a validated transaction and its encrypted private record, returning the number of
-    /// inserted rows. The count is zero if the transaction was already recorded.
+    /// Executes a raw SQL statement in tests (for example, to install a temporary trigger).
+    #[cfg(test)]
+    pub(crate) async fn execute_raw_sql(&self, sql: &'static str) -> Result<usize, DatabaseError> {
+        self.writer.write("execute_raw_sql", move |tx| tx.execute(sql, &[])).await
+    }
+
+    /// Stores an encrypted private record without validating a transaction.
+    #[cfg(test)]
     #[instrument()]
     pub async fn insert_validated_private_transaction(
         &self,
@@ -307,6 +384,21 @@ impl ValidatorDbWriter {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
                 queries::insert_validated_private_transaction(tx, &record)
+            })
+            .await
+    }
+
+    /// Persists a validated transaction's encrypted private record and records its exact
+    /// block-validation metadata variant against the writer's current chain snapshot.
+    #[instrument()]
+    pub(crate) async fn insert_validated_transaction(
+        &self,
+        record: StoredPrivateRecord,
+        metadata: ValidatedTransactionMetadata,
+    ) -> Result<InsertValidatedTransactionResult, DatabaseError> {
+        self.writer
+            .write("insert_validated_transaction", move |tx| {
+                queries::insert_validated_transaction(tx, &record, metadata)
             })
             .await
     }
@@ -387,6 +479,11 @@ fn persist_block(
         BlockSource::Recovered => None,
     };
     queries::insert_block(tx, block, inputs)?;
+    queries::insert_block_notes(
+        tx,
+        height,
+        block.body().output_notes().map(|(_, note)| note.id()),
+    )?;
     queries::link_block_transactions(tx, height, transactions)
 }
 
@@ -539,6 +636,7 @@ fn open_with_pool_size(
     );
     Ok(ValidatorDbWriter {
         writer: Arc::new(writer),
+        code_checkpoint_path: database_filepath.with_added_extension("code-registry.checkpoint"),
         proving_input_retention_blocks: DEFAULT_PROVING_INPUT_RETENTION_BLOCKS,
         reader: ValidatorDbReader { reader },
     })
@@ -581,7 +679,6 @@ mod tests {
         PrivateRecordCombiner,
         PrivateRecordContext,
         PrivateRecordError,
-        PrivateRecordFormatVersion,
         PrivateRecordId,
         PrivateRecordSealer,
         PrivateRecordShareRequest,
@@ -616,7 +713,7 @@ mod tests {
             ValidatorConfig::new(vec![SigningKey::new().public_key()], 1).unwrap(),
             config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap()
         .inner()
         .clone()
@@ -819,30 +916,204 @@ mod tests {
         );
     }
 
-    /// The `rarray`-based lookup must return exactly the ids that are absent, preserving the order
-    /// they were supplied in.
     #[tokio::test]
-    async fn find_unvalidated_transactions_returns_only_missing_ids() {
+    async fn load_validated_transactions_returns_metadata_and_handles_empty_input() {
         let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
         let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let config = test_protocol_config();
+        let genesis = genesis_block(&config);
+        db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config))
+            .await
+            .unwrap();
 
         let ids = (1u64..=4)
             .map(|i| TransactionId::from_raw(Word::try_from([i, i, i, i]).unwrap()))
             .collect::<Vec<_>>();
 
-        // Validate the second and fourth ids only.
+        let meta = ValidatedTransactionMetadata {
+            account_id: AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: genesis.header().commitment(),
+            expiration_block_num: BlockNumber::from(25),
+        };
+
         db.insert_validated_private_transaction(private_record(ids[1], 1))
             .await
             .unwrap();
-        db.insert_validated_private_transaction(private_record(ids[3], 2))
+        assert_eq!(
+            db.insert_validated_transaction(private_record(ids[3], 2), meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored { inserted_count: 1 },
+        );
+
+        let expected = HashMap::from([(ids[3], vec![meta])]);
+        assert_eq!(db.load_validated_transactions(ids).await.unwrap(), expected);
+        assert!(db.load_validated_transactions(vec![]).await.unwrap().is_empty());
+    }
+
+    /// Persisting a validated transaction without bootstrapped chain state returns an error rather
+    /// than silently succeeding.
+    #[tokio::test]
+    async fn insert_validated_transaction_errors_when_chain_state_is_missing() {
+        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let target_id = TransactionId::from_raw(Word::from([42_u32, 1, 2, 3]));
+        let meta = ValidatedTransactionMetadata {
+            account_id: AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: Word::from([7_u32, 8, 9, 10]),
+            expiration_block_num: BlockNumber::from(25),
+        };
+
+        let err = db
+            .insert_validated_transaction(private_record(target_id, 1), meta)
+            .await
+            .unwrap_err();
+        match err {
+            DatabaseError::ConversionSqlToRust { inner: Some(inner), to } => {
+                assert_eq!(to, "ChainState");
+                assert_eq!(
+                    inner.to_string(),
+                    format!("chain state is missing while persisting transaction {target_id}"),
+                );
+            },
+            other => panic!("expected ConversionSqlToRust for missing chain state, got {other:?}"),
+        }
+    }
+
+    /// If a metadata upsert is suppressed, `insert_validated_transaction` returns a database error
+    /// and rolls back the entire transaction so no metadata-free row is left behind.
+    #[tokio::test]
+    async fn insert_validated_transaction_rolls_back_when_metadata_upsert_is_suppressed() {
+        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let config = test_protocol_config();
+        let genesis = genesis_block(&config);
+        db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config))
             .await
             .unwrap();
 
-        let unvalidated = db.find_unvalidated_transactions(ids.clone()).await.unwrap();
-        assert_eq!(unvalidated, vec![ids[0], ids[2]]);
+        db.execute_raw_sql(
+            "CREATE TRIGGER suppress_meta_insert
+             BEFORE INSERT ON validated_transaction_metadata
+             BEGIN
+                 SELECT RAISE(IGNORE);
+             END;",
+        )
+        .await
+        .unwrap();
 
-        // An empty request must not error and must return nothing.
-        assert_eq!(db.find_unvalidated_transactions(vec![]).await.unwrap(), []);
+        let target_id = TransactionId::from_raw(Word::from([43_u32, 1, 2, 3]));
+        let meta = ValidatedTransactionMetadata {
+            account_id: AccountId::try_from(
+                miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER,
+            )
+            .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: genesis.header().commitment(),
+            expiration_block_num: BlockNumber::from(25),
+        };
+        let err = db
+            .insert_validated_transaction(private_record(target_id, 1), meta)
+            .await
+            .unwrap_err();
+        match err {
+            DatabaseError::ConversionSqlToRust { inner: Some(inner), to } => {
+                assert_eq!(to, "ValidatedTransactionMetadata");
+                assert_eq!(
+                    inner.to_string(),
+                    format!(
+                        "persisted transaction {target_id} is missing its upserted metadata \
+                         variant"
+                    ),
+                );
+            },
+            other => panic!("expected ConversionSqlToRust for missing metadata, got {other:?}"),
+        }
+        assert!(db.load_validated_transactions(vec![target_id]).await.unwrap().is_empty());
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 0);
+    }
+
+    /// Write-time expiration checks reject transactions at or below the confirmed tip while
+    /// accepting the adjacent `tip + 1` boundary.
+    #[tokio::test]
+    async fn insert_validated_transaction_enforces_write_time_expiration_boundary() {
+        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+        let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let config = test_protocol_config();
+        let genesis = genesis_block(&config);
+        db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config.clone()))
+            .await
+            .unwrap();
+        // Advance confirmed tip to block 2 (pending = block 3).
+        for height in 1..=3 {
+            db.upsert_block_header_with_protocol_config(
+                BlockHeader::mock(height, None, None, &[]),
+                Some(config.clone()),
+            )
+            .await
+            .unwrap();
+        }
+
+        let account_id =
+            AccountId::try_from(miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER)
+                .unwrap();
+        let expired_new_id = TransactionId::from_raw(Word::from([50_u32, 1, 2, 3]));
+        let expired_meta = ValidatedTransactionMetadata {
+            account_id,
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: genesis.header().commitment(),
+            expiration_block_num: BlockNumber::from(2),
+        };
+        assert_eq!(
+            db.insert_validated_transaction(private_record(expired_new_id, 1), expired_meta)
+                .await
+                .unwrap(),
+            InsertValidatedTransactionResult::Expired,
+        );
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 0);
+
+        // Adjacent still-valid boundary (`tip + 1 == 3`) succeeds.
+        let valid_id = TransactionId::from_raw(Word::from([51_u32, 1, 2, 3]));
+        let valid_meta = ValidatedTransactionMetadata {
+            expiration_block_num: BlockNumber::from(3),
+            ..expired_meta
+        };
+        let valid_record = private_record(valid_id, 2);
+        assert_eq!(
+            db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored { inserted_count: 1 },
+        );
+
+        // An expired renewal for an existing transaction returns `Expired` without mutating it.
+        assert_eq!(
+            db.insert_validated_transaction(private_record(valid_id, 3), expired_meta)
+                .await
+                .unwrap(),
+            InsertValidatedTransactionResult::Expired,
+        );
+        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record.clone()));
+        assert_eq!(
+            db.load_validated_transactions(vec![valid_id]).await.unwrap().get(&valid_id),
+            Some(&vec![valid_meta]),
+        );
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
+
+        // An exact duplicate reaching the writer (e.g. from concurrent submissions) is a no-op that
+        // preserves the original ciphertext and single metadata variant.
+        let duplicate_record = private_record(valid_id, 4);
+        assert_ne!(duplicate_record, valid_record);
+        assert_eq!(
+            db.insert_validated_transaction(duplicate_record, valid_meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored { inserted_count: 0 },
+        );
+        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
     }
 
     #[tokio::test]

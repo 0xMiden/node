@@ -17,9 +17,15 @@ use miden_protocol::account::{
     AccountUpdateDetails,
     AssetCallbackFlag,
 };
-use miden_protocol::batch::{BatchAccountUpdate, BatchId, OrderedBatches, ProvenBatch};
+use miden_protocol::batch::{
+    BatchAccountUpdate,
+    BatchCodePatch,
+    BatchId,
+    OrderedBatches,
+    ProvenBatch,
+};
 use miden_protocol::block::account_tree::{AccountTree, AccountWitness};
-use miden_protocol::block::code_tree::{CodePatch, CodeTree};
+use miden_protocol::block::code_tree::{CodeTree, PartialCodeTree};
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{
     BlockHeader,
@@ -32,7 +38,6 @@ use miden_protocol::block::{
     ValidatorConfig,
 };
 use miden_protocol::crypto::merkle::SparseMerklePath;
-use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::{Note, NoteInclusionProof, Nullifier};
 use miden_protocol::protocol_config::NextProtocolConfig;
 use miden_protocol::testing::dummy_execution_proof;
@@ -42,6 +47,7 @@ use miden_protocol::transaction::{
     OrderedTransactionHeaders,
     PartialBlockchain,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
 };
 use prost::Message;
@@ -69,6 +75,7 @@ fn empty_block_inputs() -> BlockInputs {
         BTreeMap::new(),
         BTreeMap::new(),
         BTreeMap::new(),
+        PartialCodeTree::default(),
     )
 }
 
@@ -97,6 +104,7 @@ fn empty_batch(reference_block_num: u32) -> ProvenBatch {
         BlockNumber::from(reference_block_num + 1),
         OrderedTransactionHeaders::new_unchecked(Vec::new()),
         PublicTransactionLogs::default(),
+        BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )
     .unwrap()
@@ -125,13 +133,19 @@ fn nonempty_block_request() -> BlockProofRequest {
     let (_, validator_config) = ValidatorConfig::random_with_signers(1);
     let previous_upgrade =
         NextProtocolConfig::new(BlockNumber::from(20), Word::from([1_u32, 2, 3, 4])).unwrap();
+    let patch = TransactionCodePatch::mock();
+    let code_tree = CodeTree::with_entries(patch.dependencies()).unwrap();
+    let partial_code_tree = PartialCodeTree::with_witnesses(
+        patch.created_procedures().iter().map(|root| code_tree.open(root)),
+    )
+    .unwrap();
     let prev_block_header = BlockHeader::new(
         Word::empty(),
         BlockNumber::GENESIS,
         partial_blockchain.peaks().hash_peaks(),
         account_tree.root(),
         nullifier_tree.root(),
-        CodeTree::<Smt>::default().root(),
+        code_tree.root(),
         note_tree.root(),
         Word::empty(),
         validator_config,
@@ -179,7 +193,7 @@ fn nonempty_block_request() -> BlockProofRequest {
                 input_notes.clone(),
                 Vec::new(),
                 miden_protocol::transaction::TransactionLogs::default().commitment(),
-                CodePatch::default().commitment(),
+                patch.commitment(),
             )
             .unwrap();
             let update = BatchAccountUpdate::new(
@@ -198,6 +212,7 @@ fn nonempty_block_request() -> BlockProofRequest {
                 BlockNumber::from(10),
                 OrderedTransactionHeaders::new_unchecked(vec![transaction]),
                 PublicTransactionLogs::default(),
+                BatchCodePatch::merge([&patch]).unwrap(),
                 miden_protocol::testing::dummy_execution_proof(),
             )
             .unwrap()
@@ -209,6 +224,7 @@ fn nonempty_block_request() -> BlockProofRequest {
         account_witnesses,
         nullifier_witnesses,
         note_proofs,
+        partial_code_tree,
     );
     let (_, rotated_validators) = ValidatorConfig::random_with_signers(2);
     let next_protocol_config =
@@ -297,6 +313,7 @@ fn recovered_proving_inputs_reject_a_different_body() {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         ),
         Vec::new(),
         original.block_header.timestamp(),
@@ -364,6 +381,10 @@ fn nonempty_block_proof_roundtrip_preserves_header_order_and_witnesses() {
     assert_eq!(
         generated::block_proving::BlockInputs::from(&decoded.block_inputs),
         generated::block_proving::BlockInputs::from(&request.block_inputs),
+    );
+    assert_ne!(
+        decoded.block_header.code_tree_root(),
+        decoded.block_inputs.prev_block_header().code_tree_root()
     );
     assert_eq!(decoded.block_inputs.account_witnesses().len(), 2);
     assert_eq!(decoded.block_inputs.nullifier_witnesses().len(), 2);
@@ -754,11 +775,11 @@ fn public_log_batch() -> ProvenBatch {
         AccountStoragePatch,
         AccountVaultPatch,
     };
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
     use miden_protocol::transaction::{
         LogTopic,
         PublicTransactionLogs,
+        TransactionCodePatch,
         TransactionLog,
         TransactionLogs,
     };
@@ -787,7 +808,7 @@ fn public_log_batch() -> ProvenBatch {
         InputNotes::default(),
         vec![],
         logs.commitment(),
-        CodePatch::default().commitment(),
+        TransactionCodePatch::default().commitment(),
     )
     .unwrap();
     let public = PublicTransactionLogs::new(vec![(header.id(), logs)], once(&header)).unwrap();
@@ -807,6 +828,7 @@ fn public_log_batch() -> ProvenBatch {
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![header]),
         public,
+        BatchCodePatch::default(),
         dummy_execution_proof(),
     )
     .unwrap()

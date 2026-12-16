@@ -1,10 +1,14 @@
-use miden_protocol::Word;
-use miden_protocol::account::{Account, AccountPatch, AccountUpdateDetails};
+use std::sync::Arc;
+
+use anyhow::ensure;
+use miden_protocol::account::{Account, AccountComponentCode, AccountPatch, AccountUpdateDetails};
+use miden_protocol::assembly::mast::SparseMastForest;
 use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
 use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::block::{
     BlockAccountUpdate,
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockNoteTree,
     BlockNumber,
@@ -17,7 +21,10 @@ use miden_protocol::crypto::merkle::mmr::{Forest, MmrPeaks};
 use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::Nullifier;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::PublicTransactionLogs;
+use miden_protocol::transaction::{PublicTransactionLogs, TransactionKernel};
+use miden_protocol::{CoreLibrary, MastForest, ProtocolLib, Word};
+use miden_standards::StandardsLib;
+use miden_standards::account::components::StandardAccountComponent;
 
 pub mod config;
 
@@ -59,6 +66,18 @@ impl GenesisState {
     /// must be obtained from a trusted source. Its header commits to the validator set, which is
     /// required to sign every block after genesis.
     pub fn into_block(self) -> anyhow::Result<GenesisBlock> {
+        let code_patch = genesis_code_patch(&self.accounts)?;
+        self.build_block(code_patch)
+    }
+
+    /// Builds a test genesis with no accounts or registered procedures.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn into_block_with_empty_registry(self) -> anyhow::Result<GenesisBlock> {
+        ensure!(self.accounts.is_empty(), "empty registry fixture requires no accounts");
+        self.build_block(BlockCodePatch::default())
+    }
+
+    fn build_block(self, code_patch: BlockCodePatch) -> anyhow::Result<GenesisBlock> {
         let accounts: Vec<BlockAccountUpdate> = self
             .accounts
             .iter()
@@ -96,12 +115,14 @@ impl GenesisState {
         let empty_output_notes = Vec::new();
         let empty_block_note_tree = BlockNoteTree::empty();
 
+        let code_tree = CodeTree::with_entries(code_patch.created_procedures())?;
         let body = BlockBody::new_unchecked(
             accounts,
             empty_output_notes,
             empty_nullifiers,
             Vec::new(),
             PublicTransactionLogs::default(),
+            code_patch,
         );
 
         let validator_config = self.validator_config;
@@ -112,7 +133,7 @@ impl GenesisState {
             MmrPeaks::new(Forest::empty(), Vec::new()).unwrap().hash_peaks(),
             account_smt.root(),
             empty_nullifier_tree.root(),
-            CodeTree::<Smt>::default().root(),
+            code_tree.root(),
             empty_block_note_tree.root(),
             body.compute_transactions_commitment(),
             validator_config,
@@ -129,11 +150,55 @@ impl GenesisState {
     }
 }
 
+/// Publishes the executable procedures of public and network accounts alongside the default libraries.
+///
+/// Account creation patches carry only procedure references. Genesis has no parent registry,
+/// so its code patch must resolve every external reference.
+fn genesis_code_patch(accounts: &[Account]) -> anyhow::Result<BlockCodePatch> {
+    let public = accounts.iter().filter(|account| !account.id().is_private());
+    let forests: Vec<_> = public.clone().map(|account| account.code().mast()).collect();
+
+    let libraries = [
+        TransactionKernel::package(),
+        CoreLibrary::default().package(),
+        ProtocolLib::default().package(),
+        StandardsLib::default().package(),
+        Arc::new(miden_agglayer::agglayer_package()),
+        miden_usdcx::UsdcxLibrary::default().package(),
+    ];
+    // Some standard components define procedures outside the standards library.
+    let components = StandardAccountComponent::all_codes()
+        .iter()
+        .map(AccountComponentCode::mast_forest);
+    let (forest, _) = MastForest::merge(
+        libraries
+            .iter()
+            .map(|library| library.mast_forest().as_ref())
+            .chain(components)
+            .chain(forests.iter().map(Arc::as_ref)),
+    )?;
+    // TODO(0xMiden/miden-vm#4338): Revisit this extraction once merging deduplicates procedure
+    // roots by digest. A block code patch can publish each digest only once.
+    let selected = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())?;
+    let (forest, _) = selected.to_mast_forest_with_externals()?;
+    let patch = BlockCodePatch::new(Arc::new(forest))?;
+    ensure!(patch.dependencies().is_empty(), "unresolved genesis code dependencies");
+    let created = patch.created_procedures();
+    for root in public.flat_map(|account| account.code().procedure_roots()) {
+        ensure!(
+            created.contains(&miden_protocol::code::ProcedureRoot::from_raw(root)),
+            "missing genesis account procedure {root}"
+        );
+    }
+    Ok(patch)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use miden_node_utils::fee::{test_fee_params, test_protocol_config};
+    use miden_protocol::block::code_tree::PartialCodeTree;
     use miden_protocol::block::{BlockInputs, ProposedBlock};
     use miden_protocol::crypto::merkle::smt::Smt;
     use miden_protocol::testing::random_secret_key::random_secret_key;
@@ -152,8 +217,8 @@ mod tests {
         )
         .into_block()
         .unwrap();
-        let expected_root = CodeTree::<Smt>::default().root();
-        assert_eq!(genesis.inner().header().code_tree_root(), expected_root);
+        let expected_root = genesis.inner().header().code_tree_root();
+        assert_ne!(expected_root, CodeTree::<Smt>::default().root());
         let proposal = ProposedBlock::new(
             BlockInputs::new(
                 genesis.inner().header().clone(),
@@ -161,6 +226,7 @@ mod tests {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
+                PartialCodeTree::new(expected_root),
             ),
             vec![],
         )

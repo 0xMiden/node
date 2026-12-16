@@ -64,6 +64,7 @@ pub use service_status::current_unix_timestamp_secs;
 /// monitoring service with its web dashboard.
 #[tokio::main]
 async fn main() -> Result<()> {
+    miden_node_utils::install_tls_provider()?;
     let cli = Cli::parse();
     Box::pin(cli.execute()).await
 }

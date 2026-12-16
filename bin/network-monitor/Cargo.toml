@@ -45,8 +45,9 @@ tonic-health       = { workspace = true }
 url                = { features = ["serde"], workspace = true }
 
 [dev-dependencies]
-miden-agglayer = { features = ["testing"], workspace = true }
-miden-protocol = { features = ["std", "testing"], workspace = true }
-miden-testing  = { workspace = true }
-rstest         = { workspace = true }
-tokio          = { features = ["test-util"], workspace = true }
+miden-agglayer   = { features = ["testing"], workspace = true }
+miden-node-proto = { features = ["testing"], workspace = true }
+miden-protocol   = { features = ["std", "testing"], workspace = true }
+miden-testing    = { workspace = true }
+rstest           = { workspace = true }
+tokio            = { features = ["test-util"], workspace = true }

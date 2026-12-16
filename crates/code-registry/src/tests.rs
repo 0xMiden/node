@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use miden_core::mast::{BasicBlockNodeBuilder, DenseMastForestBuilder};
 use miden_core::operations::Operation;
-use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot};
-use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::testing::assembler::assemble_test_package;
 use miden_protocol::{Felt, Word};
@@ -13,11 +13,11 @@ use rstest::rstest;
 
 use crate::{CodePatchReader, CodeRegistry, CodeRegistryError, CommittedCodePatch};
 
-fn procedure(body: &str) -> (ProcedureRoot, CodePatch) {
+fn procedure(body: &str) -> (ProcedureRoot, BlockCodePatch) {
     let source = format!("pub proc entry {body} end");
     let package = assemble_test_package("registry-test", "test::registry", &source);
-    let patch = CodePatch::new(package.mast_forest().clone()).unwrap();
-    let root = patch.created_procedures().next().unwrap();
+    let patch = BlockCodePatch::new(package.mast_forest().clone()).unwrap();
+    let root = patch.created_procedures().into_iter().next().unwrap();
     (root, patch)
 }
 
@@ -249,7 +249,7 @@ fn empty_and_repeated_patches_check_the_expected_root() {
     let registered_root = CodeTree::with_entries([procedure]).unwrap().root();
     registry.apply_patch(BlockNumber::ONE, &patch, registered_root).unwrap();
 
-    for unchanged in [&CodePatch::default(), &patch] {
+    for unchanged in [&BlockCodePatch::default(), &patch] {
         assert!(matches!(
             registry.apply_patch(2_u32.into(), unchanged, empty_root),
             Err(CodeRegistryError::RootMismatch { expected, actual }) if expected == empty_root && actual == registered_root

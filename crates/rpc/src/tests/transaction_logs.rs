@@ -1,3 +1,4 @@
+use miden_protocol::block::BlockCodePatch;
 use rusqlite::Connection;
 
 use super::*;
@@ -121,7 +122,7 @@ fn block_with_mixed_logs(template: &SignedBlock) -> SignedBlock {
                 InputNotes::default(),
                 vec![],
                 if index == 0 { logs.commitment() } else { Word::empty() },
-                CodePatch::default().commitment(),
+                TransactionCodePatch::default().commitment(),
             )
             .unwrap()
         })
@@ -137,6 +138,7 @@ fn block_with_mixed_logs(template: &SignedBlock) -> SignedBlock {
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(headers)],
         public,
+        BlockCodePatch::default(),
     )
     .unwrap();
     let mut wire = ProtoSignedBlock::from(template);

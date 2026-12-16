@@ -1,12 +1,15 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use miden_node_code_registry::{CodeRegistry, CodeRegistryRestoreError};
 use miden_node_db::DatabaseError;
 use miden_node_proto::domain::encryption::TransactionEncryptionKeyInfo;
 use miden_protocol::Word;
+use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::crypto::utils::Serializable;
+use miden_protocol::note::NoteId;
 use miden_protocol::transaction::TransactionId;
 use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, watch};
 
@@ -22,10 +25,12 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+mod batch_notes;
 mod block_subscription;
 mod block_validation;
 mod get_transaction_encryption_key;
 mod recovery;
+mod replay_code;
 mod sign_block;
 mod status;
 mod submit_proven_transaction;
@@ -41,6 +46,37 @@ pub enum ValidatorError {
     BlockTimestampTooFarInFuture { timestamp: u32, latest_timestamp: u64 },
     #[error("block contains unvalidated transactions {0:?}")]
     UnvalidatedTransactions(Vec<TransactionId>),
+    #[error(
+        "transaction {transaction_id} expired at block {expiration_block_num}, before proposed block {proposed_block_num}"
+    )]
+    ExpiredTransaction {
+        transaction_id: TransactionId,
+        expiration_block_num: BlockNumber,
+        proposed_block_num: BlockNumber,
+    },
+    #[error(
+        "transaction {transaction_id} has invalid reference block {ref_block_num} for this batch"
+    )]
+    InvalidTransactionReferenceBlock {
+        transaction_id: TransactionId,
+        ref_block_num: BlockNumber,
+    },
+    #[error("transaction {transaction_id} account id mismatch: expected {expected}, got {actual}")]
+    TransactionAccountIdMismatch {
+        transaction_id: TransactionId,
+        expected: AccountId,
+        actual: AccountId,
+    },
+    #[error("batch promoted unauthenticated input note {note_id} that does not exist on chain")]
+    UnknownPromotedInputNote { note_id: NoteId },
+    #[error(
+        "batch promoted unauthenticated input note {note_id} created at block {created_at}, after batch reference block {batch_ref_block_num}"
+    )]
+    PromotedInputNoteCreatedAfterReferenceBlock {
+        note_id: NoteId,
+        created_at: BlockNumber,
+        batch_ref_block_num: BlockNumber,
+    },
     #[error("failed to sign block: {0}")]
     BlockSigningFailed(String),
     #[error("validator database read failed")]
@@ -62,6 +98,8 @@ pub enum ValidatorError {
         "validator signing key {actual:?} is not a member of the validator set authorized to sign this block"
     )]
     ValidatorKeyNotInSet { actual: PublicKey },
+    #[error("failed to restore confirmed code")]
+    CodeRegistry(#[from] CodeRegistryRestoreError<DatabaseError>),
     #[error("no chain tip exists")]
     NoChainTip,
     #[error("no genesis block header exists")]
@@ -130,6 +168,7 @@ pub(crate) struct ValidatorService {
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
+    code: Arc<replay_code::ReplayCode>,
     /// Decrypter for transaction inputs sealed against the shared encryption key.
     decrypter: Arc<dyn TransactionInputDecrypter>,
     /// Commitment of the genesis block, loaded once at construction.
@@ -145,6 +184,12 @@ pub(crate) struct ValidatorService {
     encryption_key_attestation: Signature,
     /// Serializes block signing, catch-up, backup streams, and admin quorum updates.
     signing_lock: Arc<Mutex<()>>,
+    /// Test-only signal notified once the detached block commit task owns `signing_guard`.
+    #[cfg(test)]
+    block_commit_started: Arc<tokio::sync::Notify>,
+    /// Signals that transaction persistence continues independently of the submitting RPC.
+    #[cfg(test)]
+    tx_commit_started: Arc<tokio::sync::Notify>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
     signing_pause: watch::Sender<Option<SigningPause>>,
     /// Bounds concurrently executing transaction validations. Proof verification and re-execution
@@ -154,9 +199,9 @@ pub(crate) struct ValidatorService {
     /// RPC submits every transaction to every validator before it may enter the mempool, so blocks
     /// are proposed exclusively from already-validated transactions and signing never waits on
     /// validation. Validation is therefore capped below the core count to keep signing headroom.
-    tx_validation_semaphore: Semaphore,
+    tx_validation_semaphore: Arc<Semaphore>,
     /// In-memory count of validated transactions, incremented after each new insert.
-    validated_transactions_count: AtomicU64,
+    validated_transactions_count: Arc<AtomicU64>,
 }
 
 impl ValidatorService {
@@ -177,6 +222,10 @@ impl ValidatorService {
             .ok_or_else(|| tonic::Status::internal("Chain tip not found in database"))
     }
 
+    pub(super) fn confirmed_code(&self) -> watch::Receiver<Arc<CodeRegistry>> {
+        self.code.subscribe()
+    }
+
     pub(crate) async fn new(
         signer: ValidatorSigner,
         db: ValidatorDbWriter,
@@ -188,11 +237,12 @@ impl ValidatorService {
         // The chain tip's header commits to the validator set authorized to sign the next block, so
         // the signing key must be a member of that set for this validator to be useful. Reject a
         // misconfigured key here.
-        let chain_tip = db
-            .load_chain_tip()
+        let chain = db
+            .read("validator_chain_state", |tx| tx.select_chain_state())
             .await
             .map_err(ValidatorError::DatabaseError)?
             .ok_or(ValidatorError::NoChainTip)?;
+        let chain_tip = chain.pending.as_ref().unwrap_or(&chain.tip);
         let signing_key = signer.public_key();
         if !chain_tip.validator_config().keys().contains(&signing_key) {
             return Err(ValidatorError::ValidatorKeyNotInSet { actual: signing_key });
@@ -222,6 +272,7 @@ impl ValidatorService {
             .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
         Ok(Self {
             recovery: None,
+            code: Arc::new(replay_code::ReplayCode::restore(&db, &chain.tip).await?),
             signer,
             decrypter,
             genesis_commitment,
@@ -232,8 +283,14 @@ impl ValidatorService {
             signing_pause: watch::channel(None).0,
             db,
             signing_lock,
-            tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),
-            validated_transactions_count: AtomicU64::new(initial_metrics.validated_transactions),
+            #[cfg(test)]
+            block_commit_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            tx_commit_started: Arc::new(tokio::sync::Notify::new()),
+            tx_validation_semaphore: Arc::new(Semaphore::new(max_tx_concurrency())),
+            validated_transactions_count: Arc::new(AtomicU64::new(
+                initial_metrics.validated_transactions,
+            )),
         })
     }
 }

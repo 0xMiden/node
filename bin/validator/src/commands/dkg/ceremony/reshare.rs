@@ -217,14 +217,15 @@ impl Rotation {
         let zeros = select_accepted_dealers(&zero_config, zeros.values())?;
         let completion = Completion::reshared(session.id, keys.root(), zeros.root());
 
-        let fingerprint = if let Some((index, file)) = self.recipient {
+        let public_output = if let Some((index, file)) = self.recipient {
             let key =
                 key_secret.context("missing key recipient")?.complete_reshare(&keys, index)?;
             let zero =
                 zero_secret.context("missing zero recipient")?.complete_reshare(&zeros, index)?;
             let operator = self.previous.complete(&key_config, &key, &zero_config, &zero)?;
             Ceremony::persist_key(&file, &operator)?;
-            Some(operator.predecessor().fingerprint())
+            let (_, commitment) = operator.export_sealing_bundle();
+            Some((operator.predecessor().fingerprint(), commitment))
         } else {
             None
         };
@@ -233,8 +234,9 @@ impl Rotation {
             .confirm_completion(completion)
             .await
             .context("resharing completion unconfirmed, discard any new bundle")?;
-        if let Some(fingerprint) = fingerprint {
+        if let Some((fingerprint, commitment)) = public_output {
             println!("Storage public state fingerprint: {fingerprint}");
+            println!("DKG output commitment: {commitment}");
         }
         info!("Every incoming validator confirmed storage key bundle persistence");
         Ok(())

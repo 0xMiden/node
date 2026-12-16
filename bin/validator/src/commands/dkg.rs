@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 use self::ceremony::CeremonyKind;
 use self::ceremony::completion::Completion;
 use self::ceremony::reshare::{Rotation, RotationOptions};
+use super::privacy::persist_bundle;
 use super::{ValidatorSigningKey, ValidatorStorageKey};
 
 mod ceremony;
@@ -173,9 +174,9 @@ impl DkgOptions {
             DkgCommand::ExportPublic { bundle_file, output_file } => {
                 let operator = ValidatorStorageKey { file: bundle_file }.load()?;
                 let public = operator.predecessor();
-                ceremony::Ceremony::persist_bytes(&output_file, &public.to_bytes()).with_context(
-                    || format!("failed to export public state to {}", output_file.display()),
-                )?;
+                persist_bundle(&output_file, &public.to_bytes()).with_context(|| {
+                    format!("failed to export public state to {}", output_file.display())
+                })?;
                 println!("Storage public state fingerprint: {}", public.fingerprint());
                 Ok(())
             },
@@ -311,7 +312,12 @@ impl CeremonyOptions {
                 .confirm_completion(completion)
                 .await
                 .context("local bundle was written, but peer completion was not confirmed")?;
-            info!("Every validator confirmed storage key bundle persistence");
+            let commitment = completion.output_commitment();
+            info!(
+                "Every validator confirmed storage key bundle persistence",
+                dkg.output_commitment = commitment.to_string() #[nonstandard]
+            );
+            println!("DKG output commitment: {commitment}");
             Ok::<_, anyhow::Error>(())
         });
         let result = tokio::select! {

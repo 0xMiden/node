@@ -60,7 +60,14 @@ fn placeholder_fee_faucet_id() -> AccountId {
 /// blocks every transaction, including the one that unpauses the faucet.
 pub fn build_faucet(config: &GenesisToolConfig) -> Result<Account> {
     let faucet_config = &config.faucet;
-    let fee_parameters = FeeParameters::new(faucet_config.verification_base_fee);
+    let fee_faucet_id = placeholder_fee_faucet_id();
+    let fee_policy = miden_tx::NetworkNotePricer::builder()
+        .fee_parameters(FeeParameters::new(faucet_config.verification_base_fee))
+        .fee_asset_id(AssetId::new_fungible(fee_faucet_id))
+        .note_costs(miden_usdcx::note::UsdcxNote::note_costs())
+        .build()
+        .basic_constant_fee_policy(XReserveStablecoinBuilder::allowed_note_scripts())
+        .context("pricing genesis faucet notes")?;
     let min_burn_amount = faucet_config
         .min_burn_amount
         .map(AssetAmount::new)
@@ -73,8 +80,8 @@ pub fn build_faucet(config: &GenesisToolConfig) -> Result<Account> {
         .pauser_holders(config.accounts.pausers.clone())
         .unpauser_holders(config.accounts.unpausers.clone())
         .blocklist_manager_holders(config.accounts.blocklist_managers.clone())
-        .fee_parameters(fee_parameters)
-        .fee_asset_id(AssetId::new_fungible(placeholder_fee_faucet_id()))
+        .fee_faucet_id(fee_faucet_id)
+        .fee_policy(fee_policy)
         .domain(faucet_config.domain)
         .attesters(faucet_config.attesters.clone())
         .maybe_min_burn_amount(min_burn_amount)
