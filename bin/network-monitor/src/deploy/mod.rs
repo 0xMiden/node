@@ -90,6 +90,8 @@ use crate::funding::{
 };
 use crate::registration::{MonitorAccountPair, RegistrationPool};
 
+mod code_witnesses;
+pub(crate) use code_witnesses::CodeWitnessCache;
 pub mod counter;
 pub mod wallet;
 
@@ -966,8 +968,13 @@ pub(crate) async fn execute_counter_genesis_tx(
     rpc_client: RpcClient,
 ) -> Result<ProvableTransaction> {
     let reference_block = reference_header.block_num();
-    let mut data_store =
-        MonitorDataStore::new(reference_header, protocol_config, blockchain, rpc_client);
+    let mut data_store = MonitorDataStore::new(
+        reference_header,
+        protocol_config,
+        blockchain,
+        rpc_client,
+        CodeWitnessCache::default(),
+    );
     data_store.add_account(counter_account.clone());
     // Paying the fee moves the callback-enabled asset, which loads the issuing faucet.
     if let Some(faucet) = fee_faucet {
@@ -1142,6 +1149,7 @@ pub async fn deploy_counter_account(
 pub struct MonitorDataStore {
     accounts: HashMap<AccountId, Account>,
     foreign_accounts: HashMap<AccountId, ForeignAccount>,
+    code_witnesses: CodeWitnessCache,
     rpc_client: RpcClient,
     block_header: BlockHeader,
     protocol_config: ProtocolConfig,
@@ -1155,8 +1163,10 @@ impl MonitorDataStore {
         protocol_config: ProtocolConfig,
         partial_block_chain: PartialBlockchain,
         rpc_client: RpcClient,
+        code_witnesses: CodeWitnessCache,
     ) -> Self {
         Self {
+            code_witnesses,
             accounts: HashMap::new(),
             foreign_accounts: HashMap::new(),
             rpc_client,
@@ -1315,8 +1325,10 @@ impl DataStore for MonitorDataStore {
         procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
         async move {
-            self.rpc_client
-                .fetch_code_witnesses(code_tree_root, &procedure_roots)
+            self.code_witnesses
+                .get_or_fetch(code_tree_root, &procedure_roots, async |missing| {
+                    self.rpc_client.fetch_code_witnesses(code_tree_root, missing).await
+                })
                 .await
                 .map_err(|err| DataStoreError::Other {
                     error_msg: "failed to fetch code witnesses".into(),
@@ -1513,6 +1525,7 @@ mod tests {
             mismatched_protocol_config,
             blockchain,
             rpc_client,
+            super::CodeWitnessCache::default(),
         );
         data_store.add_account(account.clone());
 
