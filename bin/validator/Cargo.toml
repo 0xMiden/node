@@ -70,7 +70,7 @@ miden-node-db = { workspace = true }
 [dev-dependencies]
 iroh-relay       = { features = ["server"], version = "=1.7.0" }
 itertools        = { workspace = true }
-miden-node-store = { workspace = true }
+miden-node-store = { features = ["testing"], workspace = true }
 miden-node-utils = { features = ["testing-prover"], workspace = true }
 miden-protocol   = { default-features = true, features = ["testing"], workspace = true }
 miden-standards  = { workspace = true }

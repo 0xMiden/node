@@ -106,8 +106,51 @@ async fn reads_header_and_configuration_from_the_snapshot() {
 }
 
 #[tokio::test]
+async fn genesis_registers_agglayer_and_standard_components_without_accounts() {
+    use miden_protocol::code::ProcedureRoot;
+    use miden_standards::account::components::StandardAccountComponent;
+
+    let (_directory, state, _writer) = state().await;
+    state
+        .read(|view| -> Result<(), DatabaseError> {
+            let agglayer = miden_agglayer::agglayer_package();
+            let components = StandardAccountComponent::all_codes()
+                .iter()
+                .flat_map(|code| code.procedure_roots().map(|root| root.as_word()));
+            for digest in agglayer.mast_forest().local_procedure_digests().chain(components) {
+                let root = ProcedureRoot::from_raw(digest);
+                assert!(view.code_registry().resolve(&root).is_some(), "missing {digest}");
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn public_account_code_is_executable_after_bootstrap() {
-    let code = AccountCode::mock();
+    use miden_protocol::account::AccountProcedureRoot;
+    use miden_protocol::testing::assembler::assemble_test_package;
+
+    let package = assemble_test_package(
+        "account-code",
+        "test::account",
+        "pub proc authenticate push.11 drop end
+         pub proc helper push.22 drop end
+         pub proc entry call.helper end
+         pub proc unrelated push.33 drop end",
+    );
+    let root = |name: &str| package.get_procedure_root_by_path(name).unwrap();
+    let helper = root("test::account::helper");
+    let unrelated = root("test::account::unrelated");
+    let code = AccountCode::from_parts(
+        Arc::clone(package.mast_forest()),
+        vec![
+            AccountProcedureRoot::from_raw(root("test::account::authenticate")),
+            AccountProcedureRoot::from_raw(root("test::account::entry")),
+        ],
+    )
+    .unwrap();
     let account = Account::new_existing(
         ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE.try_into().unwrap(),
         AssetVault::default(),
@@ -120,9 +163,11 @@ async fn public_account_code_is_executable_after_bootstrap() {
         .read(move |view| -> Result<(), DatabaseError> {
             let loaded = view.executable_account_code(code.commitment())?.unwrap();
             assert_eq!(loaded.commitment(), code.commitment());
-            for root in code.procedure_roots() {
-                assert!(loaded.mast().local_procedure_digests().any(|digest| digest == root));
+            let mast = loaded.mast();
+            for root in code.procedure_roots().chain([helper]) {
+                assert!(mast.local_procedure_digests().any(|digest| digest == root));
             }
+            assert!(mast.find_procedure_root(unrelated).is_none());
             Ok(())
         })
         .await

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::ensure;
-use miden_protocol::account::{Account, AccountPatch, AccountUpdateDetails};
+use miden_protocol::account::{Account, AccountComponentCode, AccountPatch, AccountUpdateDetails};
 use miden_protocol::assembly::mast::SparseMastForest;
 use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
 use miden_protocol::block::code_tree::CodeTree;
@@ -24,6 +24,7 @@ use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{PublicTransactionLogs, TransactionKernel};
 use miden_protocol::{CoreLibrary, MastForest, ProtocolLib, Word};
 use miden_standards::StandardsLib;
+use miden_standards::account::components::StandardAccountComponent;
 
 pub mod config;
 
@@ -65,6 +66,18 @@ impl GenesisState {
     /// must be obtained from a trusted source. Its header commits to the validator set, which is
     /// required to sign every block after genesis.
     pub fn into_block(self) -> anyhow::Result<GenesisBlock> {
+        let code_patch = genesis_code_patch(&self.accounts)?;
+        self.build_block(code_patch)
+    }
+
+    /// Builds a test genesis with no accounts or registered procedures.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn into_block_with_empty_registry(self) -> anyhow::Result<GenesisBlock> {
+        ensure!(self.accounts.is_empty(), "empty registry fixture requires no accounts");
+        self.build_block(BlockCodePatch::default())
+    }
+
+    fn build_block(self, code_patch: BlockCodePatch) -> anyhow::Result<GenesisBlock> {
         let accounts: Vec<BlockAccountUpdate> = self
             .accounts
             .iter()
@@ -102,7 +115,6 @@ impl GenesisState {
         let empty_output_notes = Vec::new();
         let empty_block_note_tree = BlockNoteTree::empty();
 
-        let code_patch = genesis_code_patch(&self.accounts)?;
         let code_tree = CodeTree::with_entries(code_patch.created_procedures())?;
         let body = BlockBody::new_unchecked(
             accounts,
@@ -145,31 +157,29 @@ impl GenesisState {
 fn genesis_code_patch(accounts: &[Account]) -> anyhow::Result<BlockCodePatch> {
     let public = accounts.iter().filter(|account| !account.id().is_private());
     let forests: Vec<_> = public.clone().map(|account| account.code().mast()).collect();
-    if forests.is_empty() {
-        return Ok(BlockCodePatch::default());
-    }
 
     let libraries = [
         TransactionKernel::package(),
         CoreLibrary::default().package(),
         ProtocolLib::default().package(),
         StandardsLib::default().package(),
+        Arc::new(miden_agglayer::agglayer_package()),
         miden_usdcx::UsdcxLibrary::default().package(),
     ];
+    // Some standard components define procedures outside the standards library.
+    let components = StandardAccountComponent::all_codes()
+        .iter()
+        .map(AccountComponentCode::mast_forest);
     let (forest, _) = MastForest::merge(
         libraries
             .iter()
             .map(|library| library.mast_forest().as_ref())
+            .chain(components)
             .chain(forests.iter().map(Arc::as_ref)),
     )?;
-    let roots = forest
-        .procedure_roots()
-        .iter()
-        .copied()
-        .filter(|id| !forest[*id].is_external())
-        .collect::<Vec<_>>();
-    let selected =
-        SparseMastForest::from_procedure_roots_with_externals(&forest, &roots, |_| false)?;
+    // TODO(0xMiden/miden-vm#4338): Revisit this extraction once merging deduplicates procedure
+    // roots by digest. A block code patch can publish each digest only once.
+    let selected = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())?;
     let (forest, _) = selected.to_mast_forest_with_externals()?;
     let patch = BlockCodePatch::new(Arc::new(forest))?;
     ensure!(patch.dependencies().is_empty(), "unresolved genesis code dependencies");
@@ -207,8 +217,8 @@ mod tests {
         )
         .into_block()
         .unwrap();
-        let expected_root = CodeTree::<Smt>::default().root();
-        assert_eq!(genesis.inner().header().code_tree_root(), expected_root);
+        let expected_root = genesis.inner().header().code_tree_root();
+        assert_ne!(expected_root, CodeTree::<Smt>::default().root());
         let proposal = ProposedBlock::new(
             BlockInputs::new(
                 genesis.inner().header().clone(),
@@ -216,7 +226,7 @@ mod tests {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 BTreeMap::new(),
-                PartialCodeTree::default(),
+                PartialCodeTree::new(expected_root),
             ),
             vec![],
         )

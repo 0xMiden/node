@@ -31,8 +31,8 @@ impl ReadTransaction<'_> {
 impl ReadView<'_> {
     /// Loads the executable code for an account without returning unrelated registry procedures.
     ///
-    /// Creation patches persist only the procedure roots. Clients need the corresponding
-    /// bodies to execute transactions against the account.
+    /// The account code table maps a commitment to an ordered list of procedure roots. The
+    /// registry supplies their bodies for clients that execute without syncing the registry.
     pub fn executable_account_code(
         &self,
         commitment: Word,
@@ -51,6 +51,7 @@ impl ReadView<'_> {
         let Some(roots) = roots else {
             return Ok(Some(code));
         };
+        // Keep reachable internal procedures as roots so callers can resolve them by digest.
         let (mast, _) =
             SparseMastForest::from_procedure_roots_with_externals(&forest, &roots, |_| false)
                 .and_then(|selected| selected.to_mast_forest_with_externals())

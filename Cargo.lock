@@ -4793,6 +4793,7 @@ dependencies = [
  "hex",
  "indexmap 2.14.2",
  "libsqlite3-sys",
+ "miden-agglayer",
  "miden-crypto",
  "miden-node-code-registry",
  "miden-node-db",
