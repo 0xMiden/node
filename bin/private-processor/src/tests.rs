@@ -127,11 +127,31 @@ async fn exercise_confirmed_updates(
     let patch = update(1, root, Update::Patch(wallet));
     client.sync_confirmed_code(patch.clone()).await.unwrap();
     client.process_private_transaction(submit.clone()).await.unwrap();
-    let mut concurrent = client.clone();
-    let (older, duplicate) =
-        tokio::join!(concurrent.sync_confirmed_code(snapshot), client.sync_confirmed_code(patch));
-    assert_eq!(older.unwrap_err().code(), Code::FailedPrecondition);
-    duplicate.unwrap();
+    client.sync_confirmed_code(patch).await.unwrap();
+    let mut regression = snapshot;
+    regression.block_num = 1;
+    let error = client.sync_confirmed_code(regression.clone()).await.unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    let current = miden_protocol::block::code_tree::CodeTreeRoot::from_raw(root);
+    let requested = miden_protocol::block::code_tree::CodeTreeRoot::from_raw(base_root);
+    assert_eq!(
+        error.message(),
+        format!("conflicting code root at height 1: requested {requested}, current {current}")
+    );
+    regression.block_num = 2;
+    let error = client.sync_confirmed_code(regression).await.unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(error.message(), "snapshot drops confirmed procedures");
+    assert_eq!(
+        client
+            .status(wire::StatusRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .confirmed_code_tree_root,
+        Some(root.into())
+    );
+    client.process_private_transaction(submit.clone()).await.unwrap();
     client
         .sync_confirmed_code(update(1, root, Update::Snapshot(forest)))
         .await

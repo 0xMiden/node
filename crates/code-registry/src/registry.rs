@@ -147,6 +147,14 @@ impl CodeRegistry {
         self.tree.root()
     }
 
+    /// Whether this registry retains every procedure previously published in `earlier`.
+    pub fn contains_all(&self, earlier: &Self) -> bool {
+        earlier
+            .forest
+            .procedure_digests()
+            .all(|digest| self.tree.contains(&ProcedureRoot::from_raw(digest)))
+    }
+
     /// Returns a checkpoint that shares the current executable forest and witness history.
     pub fn checkpoint(&self) -> RegistryCheckpoint {
         RegistryCheckpoint {
