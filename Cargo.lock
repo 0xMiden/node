@@ -4608,6 +4608,7 @@ dependencies = [
  "rand_chacha 0.10.0",
  "rstest",
  "rusqlite",
+ "serde_json",
  "serial_test",
  "tempfile",
  "thiserror 2.0.21",

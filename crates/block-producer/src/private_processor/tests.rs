@@ -200,54 +200,87 @@ async fn bootstrap(directory: &tempfile::TempDir) -> Word {
     commitment
 }
 
-#[tokio::test]
-async fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
-    use miden_node_private_record::test_signed_record;
+/// Read the recovery key from the operator warning, just as the recovery procedure requires.
+fn capture_recovery_key(fail: impl FnOnce() -> anyhow::Error) -> (anyhow::Error, [Vec<u8>; 4]) {
+    use std::io::Seek;
+
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let mut log = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_max_level(miden_node_tracing::Level::WARN)
+        .with_writer(log.try_clone().unwrap())
+        .finish();
+    let guard = subscriber.set_default();
+    let error = fail();
+    drop(guard);
+    log.rewind().unwrap();
+    let event: serde_json::Value = serde_json::from_reader(log).unwrap();
+    assert_eq!(event["level"], "WARN");
+    let fields = &event["fields"];
+    assert_eq!(fields["message"], "Invalid signed processor journal entry");
+    let key = ["journal.digest", "journal.writer", "journal.epoch", "journal.setup"]
+        .map(|name| hex::decode(fields[name].as_str().unwrap()).unwrap());
+    (error, key)
+}
+
+#[test]
+fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
+    use miden_node_private_record::{
+        PrivateRecordChainId,
+        RecordVerificationError,
+        test_signed_record,
+    };
+
     let directory = tempfile::tempdir().unwrap();
-    let genesis = bootstrap(&directory).await;
-    let shutdown = CancellationToken::new();
-    let (state, writer, _proof, task) =
-        State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
-            .await
-            .unwrap()
-            .start(shutdown.clone());
+    let path = directory.path().join("results.sqlite3");
+    let genesis = Word::from([43u32; 4]);
     let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
-    let save = |signed| results::retain(&state, (&tx).into(), signed);
-    let mut invalid = test_signed_record(&tx, genesis, 1, 1);
-    invalid.signature = test_signed_record(&tx, genesis, 1, 1).signature;
-    let err = save(invalid.clone()).await.unwrap_err();
+    let save = |signed| {
+        results::retain_in_journal(
+            &path,
+            0,
+            PrivateRecordChainId::new(genesis.as_bytes()),
+            (&tx).into(),
+            signed,
+        )
+    };
+    let mut invalid = test_signed_record(&tx, genesis, 1, 3);
+    invalid.signature = test_signed_record(&tx, genesis, 1, 3).signature;
+    let err = save(invalid.clone()).unwrap_err();
     assert_eq!(
-        err.downcast_ref::<miden_node_private_record::RecordVerificationError>(),
-        Some(&miden_node_private_record::RecordVerificationError::InvalidSignature)
+        err.downcast_ref::<RecordVerificationError>(),
+        Some(&RecordVerificationError::InvalidSignature)
     );
-    let first = save(test_signed_record(&tx, genesis, 1, 1)).await.unwrap();
-    let corrected = save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap();
-    let rotated = save(test_signed_record(&tx, genesis, 2, 2)).await.unwrap();
+
+    let first = save(test_signed_record(&tx, genesis, 1, 3)).unwrap();
+    let corrected = save(test_signed_record(&tx, genesis, 1, 4)).unwrap();
+    let rotated = save(test_signed_record(&tx, genesis, 2, 4)).unwrap();
     assert_ne!(first, corrected);
     assert_ne!(corrected, rotated);
-    assert_eq!(save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap(), corrected);
-    let db = rusqlite::Connection::open(state.processor_results_path()).unwrap();
+    let original = first.result.as_ref().unwrap().encode_to_vec();
+    let db = rusqlite::Connection::open(&path).unwrap();
     for (bytes, signature_error) in [(invalid.encode_to_vec(), true), (vec![0xff], false)] {
-        let digest = miden_protocol::Hasher::hash(&miden_node_persistence::encode(&tx)).as_bytes();
-        let signed =
-            miden_node_private_record::SignedPrivateRecord::try_from(invalid.clone()).unwrap();
-        let writer = signed.processor_public_key.to_bytes();
-        let epoch = [1u8; 32];
-        let setup = [1u8; 32];
-        let changed = db.execute(
-            "UPDATE results SET signed_record = ?5 WHERE digest = ?1 AND writer = ?2 AND epoch = ?3 AND setup = ?4",
-            rusqlite::params![digest, writer, epoch, setup, bytes],
-        ).unwrap();
+        let changed = db
+            .execute(
+                "UPDATE results SET signed_record = ?1 WHERE signed_record = ?2",
+                rusqlite::params![bytes, original],
+            )
+            .unwrap();
         assert_eq!(changed, 1);
-        let error = save(test_signed_record(&tx, genesis, 1, 1)).await.unwrap_err();
+        let retry = test_signed_record(&tx, genesis, 1, 3);
+        let (error, [digest, writer, epoch, setup]) =
+            capture_recovery_key(|| save(retry).unwrap_err());
         assert_eq!(
             error.to_string(),
             format!("restore the signed processor result for transaction {} from backup", tx.id())
         );
         if signature_error {
             assert_eq!(
-                error.downcast_ref::<miden_node_private_record::RecordVerificationError>(),
-                Some(&miden_node_private_record::RecordVerificationError::InvalidSignature)
+                error.downcast_ref::<RecordVerificationError>(),
+                Some(&RecordVerificationError::InvalidSignature)
             );
         }
         let stored: Vec<u8> = db
@@ -255,11 +288,15 @@ async fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() 
                 rusqlite::params![digest, writer, epoch, setup], |row| row.get(0))
             .unwrap();
         assert_eq!(stored, bytes);
-        assert_eq!(save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap(), corrected);
-        assert_eq!(save(test_signed_record(&tx, genesis, 2, 2)).await.unwrap(), rotated);
+        let restored = db.execute(
+            "UPDATE results SET signed_record = ?5 WHERE digest = ?1 AND writer = ?2 AND epoch = ?3 AND setup = ?4",
+            rusqlite::params![digest, writer, epoch, setup, original],
+        ).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(save(test_signed_record(&tx, genesis, 1, 3)).unwrap(), first);
+        assert_eq!(save(test_signed_record(&tx, genesis, 1, 4)).unwrap(), corrected);
+        assert_eq!(save(test_signed_record(&tx, genesis, 2, 4)).unwrap(), rotated);
     }
-    shutdown.cancel();
-    writer.stop(task).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
