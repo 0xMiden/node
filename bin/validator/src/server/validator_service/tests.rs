@@ -1,6 +1,7 @@
 mod block_checks;
 mod proving_inputs;
 mod recovery;
+mod replay_code;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -72,7 +73,6 @@ use tokio::sync::OnceCell;
 use super::{ValidatorError, ValidatorService};
 use crate::db::{ValidatorDbWriter, setup};
 use crate::metrics::InitialMetrics;
-use crate::storage_key::tests::operator_keys;
 use crate::{
     LocalX25519TransactionInputDecrypter,
     PrivateRecordCombiner,
@@ -82,6 +82,7 @@ use crate::{
     StoredPrivateRecord,
     TransactionInputDecrypter,
     ValidatorSigner,
+    operator_keys,
 };
 
 // TEST HELPERS
@@ -157,6 +158,14 @@ impl TestValidator {
 
     /// Seeds the `MockChain` reference header used by a submission fixture.
     async fn seed_reference_header(&self, inputs: &TransactionInputs) {
+        // MockChain publishes wallet procedures in its genesis registry, outside the block body.
+        let mut builder = MockChainBuilder::new();
+        builder.add_existing_wallet(Auth::basic_ecdsa()).unwrap();
+        builder
+            .add_existing_wallet(Auth::BasicAuth { auth_scheme: AuthScheme::Falcon512Eidos })
+            .unwrap();
+        let chain = builder.build().unwrap();
+        self.server.code.seed_mock_genesis(chain.code_registry().mast());
         self.server
             .db
             .upsert_block_header_with_protocol_config(
@@ -559,7 +568,7 @@ async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
                 .unwrap();
 
             let context_a = chain
-                .build_transaction(account_a)
+                .build_transaction(account_a.id())
                 .authenticated_input_note(note_a.clone())
                 .tx_script(script.clone())
                 .build()
@@ -569,7 +578,7 @@ async fn proven_transaction_fixture() -> &'static ProvenTransactionFixture {
             let transaction = LocalTransactionProver::default().prove(executed_a).unwrap();
 
             let context_b = chain
-                .build_transaction(account_b)
+                .build_transaction(account_b.id())
                 .authenticated_input_note(note_b.clone())
                 .tx_script(script)
                 .build()
@@ -1044,6 +1053,7 @@ async fn unknown_transactions_rejected() {
 /// can filter validated transactions by block range.
 #[tokio::test]
 async fn sign_block_links_transactions_to_the_signed_block() {
+    use miden_node_private_record::test_private_record_sealer;
     use miden_protocol::batch::ProposedBatch;
     use miden_protocol::block::account_tree::AccountTree;
     use miden_tx_batch::{BatchExecutor, LocalBatchProver};
@@ -1051,7 +1061,6 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     use tokio_stream::StreamExt;
 
     use crate::db::{ListTransactionsParams, ValidatedTransactionMetadata};
-    use crate::private_record::test_private_record_sealer;
     use crate::{PrivateRecordChainId, PrivateRecordContext, PrivateRecordId, StorageKeyEpoch};
 
     let tv = TestValidator::new().await;
@@ -1614,52 +1623,6 @@ async fn encryption_key_available_during_backup() {
 
 // SUBMIT PATH: TRANSACTION INPUT SEALING
 // ================================================================================================
-
-#[tokio::test]
-async fn sealed_inputs_omit_builtin_dependencies_and_replay_foreign_calls() -> anyhow::Result<()> {
-    use miden_node_proto::domain::encryption::TransactionInputsSealer;
-    use miden_protocol::MastForest;
-    use miden_protocol::account::AccountCode;
-    use miden_protocol::assembly::mast::SparseMastForest;
-    use proto::transaction::transaction_inputs::Version;
-
-    let execution = crate::tx_validation::tests::captured_foreign_execution().await;
-    let inputs = execution.executed_transaction().tx_inputs();
-
-    // Model GetAccount responses with the library dependencies linked into each account.
-    let chain = MockChainBuilder::new().build()?;
-    let linked = |code: &AccountCode| -> anyhow::Result<proto::account::AccountCode> {
-        let (source, _) =
-            MastForest::merge([chain.code_registry().mast().as_ref(), code.mast().as_ref()])?;
-        let roots = code
-            .procedure_roots()
-            .map(|root| source.find_procedure_root(root).unwrap())
-            .collect::<Vec<_>>();
-        let selected =
-            SparseMastForest::from_procedure_roots_with_externals(&source, &roots, |_| false)?;
-        let (mast, _) = selected.to_mast_forest_with_externals()?;
-        Ok(AccountCode::from_parts(Arc::new(mast), code.procedures().to_vec())?.into())
-    };
-    let mut wire = proto::transaction::TransactionInputs::from(inputs);
-    let Version::V1(v1) = wire.version.as_mut().unwrap();
-    v1.account.as_mut().unwrap().code = Some(linked(inputs.account().code())?);
-    let foreign = inputs.foreign_accounts().values().next().unwrap();
-    v1.foreign_accounts[0].account.as_mut().unwrap().code = Some(linked(foreign.code())?);
-    let expanded = wire.decode_and_build_unchecked()?;
-    let tx = LocalTransactionProver::default().prove(execution)?;
-
-    let tv = TestValidator::new().await;
-    let trusted_keys = [tv.server.signer.public_key()];
-    let trusted = TrustedTransactionEncryptionState::new(tv.chain_tip.commitment(), &trusted_keys);
-    let key = tv.call_get_transaction_encryption_key().await.verify_with(trusted)?;
-    let sealed = TransactionInputsSealer::new(key).seal(tx.id(), &expanded)?;
-    let full = tv.seal(tx.id(), &miden_node_persistence::encode(&expanded));
-    assert!(sealed.encoded_len() < full.encoded_len());
-    tv.seed_reference_header(&expanded).await;
-    tv.call_submit_proven_transaction(&tx, sealed).await?;
-    assert!(tv.transaction_exists(tx.id()).await);
-    Ok(())
-}
 
 #[tokio::test]
 async fn submit_rejects_missing_submission() {

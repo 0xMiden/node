@@ -698,7 +698,7 @@ impl GoldenOperatorKey {
     }
 
     /// Issues a canonical decryption share for one encrypted content key and exact context.
-    pub(crate) fn issue_decryption_share<R>(
+    pub fn issue_decryption_share<R>(
         &self,
         rng: &mut R,
         ciphertext_bytes: &[u8],
@@ -707,6 +707,11 @@ impl GoldenOperatorKey {
     where
         R: RngCore + CryptoRng,
     {
+        // Records sealed before a rotation retain their original associated data.
+        let epoch = crate::PrivateRecordContext::try_from_bytes(context)?.key_epoch();
+        if self.public.record_setup(epoch).is_none() {
+            return Err(PrivateRecordError::KeyEpochMismatch);
+        }
         let ciphertext: Ciphertext<StorageGroup> =
             from_wire_bytes(ciphertext_bytes).map_err(PrivateRecordError::InvalidGoldenEncoding)?;
         if ciphertext.encrypted_payload.len() != CONTENT_KEY_BYTES {

@@ -39,7 +39,6 @@ use super::list_transactions::{
 };
 use super::{ISSUE_SHARE_PATH, LIST_TRANSACTIONS_PATH, ValidatorAdminService, router};
 use crate::db::{ValidatorDbReader, ValidatorDbWriter, block_with_header};
-use crate::storage_key::tests::operator_keys;
 use crate::{
     GoldenOperatorKey,
     PrivateRecordChainId,
@@ -51,6 +50,7 @@ use crate::{
     PrivateRecordShareRequest,
     StorageKeyEpoch,
     StoredPrivateRecord,
+    operator_keys,
 };
 
 fn target_record(
@@ -477,7 +477,7 @@ async fn get_transaction_returns_the_full_record() {
 #[tokio::test]
 async fn recovery_after_two_rotations_uses_the_latest_shares() -> anyhow::Result<()> {
     use crate::EncodedGoldenOperatorKey;
-    use crate::storage_key::reshare::tests::reshare_to_one;
+    use crate::reshare_to_one;
 
     let old = operator_keys();
     let middle = reshare_to_one(&old, 10)?;
@@ -911,7 +911,7 @@ async fn decrypt_classifies_record_failures(#[case] defect: &str, #[case] expect
                 StorageKeyEpoch::new([99; 32]),
                 tx,
             );
-            let sealer = crate::private_record::test_private_record_sealer(
+            let sealer = miden_node_private_record::test_private_record_sealer(
                 context.key_epoch(),
                 keys[2].setup_context_id(),
             );

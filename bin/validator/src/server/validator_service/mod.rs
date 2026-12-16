@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use miden_node_code_registry::{CodeRegistry, CodeRegistryRestoreError};
 use miden_node_db::DatabaseError;
 use miden_node_proto::domain::encryption::TransactionEncryptionKeyInfo;
 use miden_protocol::Word;
@@ -29,6 +30,7 @@ mod block_subscription;
 mod block_validation;
 mod get_transaction_encryption_key;
 mod recovery;
+mod replay_code;
 mod sign_block;
 mod status;
 mod submit_proven_transaction;
@@ -96,6 +98,8 @@ pub enum ValidatorError {
         "validator signing key {actual:?} is not a member of the validator set authorized to sign this block"
     )]
     ValidatorKeyNotInSet { actual: PublicKey },
+    #[error("failed to restore confirmed code")]
+    CodeRegistry(#[from] CodeRegistryRestoreError<DatabaseError>),
     #[error("no chain tip exists")]
     NoChainTip,
     #[error("no genesis block header exists")]
@@ -164,6 +168,7 @@ pub(crate) struct ValidatorService {
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
+    code: Arc<replay_code::ReplayCode>,
     /// Decrypter for transaction inputs sealed against the shared encryption key.
     decrypter: Arc<dyn TransactionInputDecrypter>,
     /// Commitment of the genesis block, loaded once at construction.
@@ -217,6 +222,10 @@ impl ValidatorService {
             .ok_or_else(|| tonic::Status::internal("Chain tip not found in database"))
     }
 
+    pub(super) fn confirmed_code(&self) -> watch::Receiver<Arc<CodeRegistry>> {
+        self.code.subscribe()
+    }
+
     pub(crate) async fn new(
         signer: ValidatorSigner,
         db: ValidatorDbWriter,
@@ -228,11 +237,12 @@ impl ValidatorService {
         // The chain tip's header commits to the validator set authorized to sign the next block, so
         // the signing key must be a member of that set for this validator to be useful. Reject a
         // misconfigured key here.
-        let chain_tip = db
-            .load_chain_tip()
+        let chain = db
+            .read("validator_chain_state", |tx| tx.select_chain_state())
             .await
             .map_err(ValidatorError::DatabaseError)?
             .ok_or(ValidatorError::NoChainTip)?;
+        let chain_tip = chain.pending.as_ref().unwrap_or(&chain.tip);
         let signing_key = signer.public_key();
         if !chain_tip.validator_config().keys().contains(&signing_key) {
             return Err(ValidatorError::ValidatorKeyNotInSet { actual: signing_key });
@@ -262,6 +272,7 @@ impl ValidatorService {
             .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
         Ok(Self {
             recovery: None,
+            code: Arc::new(replay_code::ReplayCode::restore(&db, &chain.tip).await?),
             signer,
             decrypter,
             genesis_commitment,

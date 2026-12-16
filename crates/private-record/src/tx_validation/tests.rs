@@ -8,11 +8,15 @@ use miden_protocol::testing::account_id::{
     ACCOUNT_ID_SENDER,
 };
 use miden_protocol::transaction::{ExecutedTransaction, TransactionCodePatch};
-use miden_testing::{Auth, MockChainBuilder};
+use miden_testing::{Auth, MockChain, MockChainBuilder};
 
 use super::*;
 
-async fn captured_execution() -> ExecutedTransaction {
+fn published_code(chain: &MockChain) -> Arc<CodeRegistry> {
+    Arc::new(CodeRegistry::from_forest(chain.code_registry().mast().as_ref().clone(), 0).unwrap())
+}
+
+async fn captured_execution() -> (ExecutedTransaction, Arc<CodeRegistry>) {
     let mut builder = MockChainBuilder::new();
     let account = builder
         .add_existing_wallet(Auth::BasicAuth { auth_scheme: AuthScheme::Falcon512Eidos })
@@ -30,23 +34,31 @@ async fn captured_execution() -> ExecutedTransaction {
         )
         .unwrap();
     let chain = builder.build().unwrap();
-    Box::pin(
+    let executed = Box::pin(
         chain
-            .build_transaction(account)
+            .build_transaction(account.id())
             .authenticated_input_note(note.clone())
             .build()
             .unwrap()
             .execute(),
     )
     .await
-    .unwrap()
+    .unwrap();
+    (executed, published_code(&chain))
 }
 
 async fn replay(
     inputs: TransactionInputs,
+    code: Arc<CodeRegistry>,
+    pending: Option<Arc<MastForest>>,
 ) -> Result<ExecutedTransaction, TransactionExecutorError> {
     let args = replay_args(&inputs);
-    let store = TransactionInputsDataStore::new(inputs.clone(), TransactionCodePatch::default());
+    let store = TransactionInputsDataStore::new(
+        inputs.clone(),
+        code,
+        pending,
+        TransactionCodePatch::default(),
+    );
     Box::pin(TransactionExecutor::<_, UnreachableAuth>::new(&store).execute_transaction(
         inputs.account().id(),
         inputs.ref_block(),
@@ -58,9 +70,9 @@ async fn replay(
 
 #[tokio::test]
 async fn replay_uses_captured_signatures_without_an_authenticator() {
-    let executed = captured_execution().await;
+    let (executed, code) = captured_execution().await;
     assert_ne!(executed.tx_inputs().signatures(), []);
-    let replayed = replay(executed.tx_inputs().clone()).await.unwrap();
+    let replayed = replay(executed.tx_inputs().clone(), code, None).await.unwrap();
     assert_eq!(replayed.id(), executed.id());
     assert_eq!(replayed.final_account(), executed.final_account());
     assert_eq!(replayed.expiration_block_num(), executed.expiration_block_num());
@@ -68,8 +80,22 @@ async fn replay_uses_captured_signatures_without_an_authenticator() {
 }
 
 #[tokio::test]
+async fn replay_resolves_account_procedures_from_a_pending_block() {
+    use miden_protocol::code::ProcedureRoot;
+
+    let (executed, published) = captured_execution().await;
+    let inputs = executed.tx_inputs();
+    let auth = ProcedureRoot::from_raw(inputs.account().code().procedures()[0].as_word());
+    let pending = published.resolve(&auth).unwrap();
+    let empty = Arc::new(CodeRegistry::default());
+    assert!(replay(inputs.clone(), Arc::clone(&empty), None).await.is_err());
+    let replayed = replay(inputs.clone(), empty, Some(pending)).await.unwrap();
+    assert_eq!(replayed.id(), executed.id());
+}
+
+#[tokio::test]
 async fn replay_rejects_missing_signatures() {
-    let executed = captured_execution().await;
+    let (executed, code) = captured_execution().await;
     let inputs = executed.tx_inputs();
     let unsigned = TransactionInputs::builder()
         .account(inputs.account().clone())
@@ -80,7 +106,7 @@ async fn replay_rejects_missing_signatures() {
         .tx_args(inputs.tx_args().clone())
         .build()
         .unwrap();
-    assert!(replay(unsigned).await.is_err());
+    assert!(replay(unsigned, code, None).await.is_err());
 }
 
 #[tokio::test]
@@ -99,7 +125,12 @@ async fn replay_store_serves_captured_code_witnesses() {
     let absent = ProcedureRoot::from_raw(Word::from([1, 2, 3, 4u32]));
     let witnesses = vec![tree.open(&procedure), tree.open(&absent)];
     inputs.add_code_witnesses(witnesses.clone()).unwrap();
-    let store = TransactionInputsDataStore::new(inputs, TransactionCodePatch::default());
+    let store = TransactionInputsDataStore::new(
+        inputs,
+        published_code(&chain),
+        None,
+        TransactionCodePatch::default(),
+    );
     assert_eq!(
         store.get_code_witnesses(tree.root(), vec![procedure, absent]).await.unwrap(),
         witnesses
@@ -119,9 +150,14 @@ async fn replay_store_reports_missing_data_and_wrong_roots() {
     use miden_protocol::Word;
     use miden_protocol::code::ProcedureRoot;
     use miden_tx::DataStore;
-    let executed = captured_execution().await;
+    let (executed, code) = captured_execution().await;
     let inputs = executed.tx_inputs();
-    let store = TransactionInputsDataStore::new(inputs.clone(), TransactionCodePatch::default());
+    let store = TransactionInputsDataStore::new(
+        inputs.clone(),
+        code,
+        None,
+        TransactionCodePatch::default(),
+    );
     assert!(
         store
             .get_mast_forest(ProcedureRoot::from_raw(Word::empty()))
@@ -169,16 +205,21 @@ async fn replay_store_serves_foreign_state_code_and_witnesses() {
         .unwrap();
     let chain = builder.build().unwrap();
     let mut inputs = chain.get_transaction_inputs(&native, &[], &[]).unwrap();
-    let (foreign, witness) = chain.get_foreign_account_inputs(foreign).unwrap();
+    let (account, witness) = chain.get_foreign_account_inputs(foreign.id()).unwrap();
     inputs
-        .add_foreign_account(AccountInputs::new((&foreign).into(), witness))
+        .add_foreign_account(AccountInputs::new((&account).into(), witness))
         .unwrap();
     inputs
-        .add_asset_witnesses(foreign.id(), [foreign.vault().open(asset.id())])
+        .add_asset_witnesses(foreign.id(), [account.vault().open(asset.id())])
         .unwrap();
     inputs.add_storage_map_witnesses(foreign.id(), [map.open(&key)]).unwrap();
     let reference = inputs.ref_block();
-    let store = TransactionInputsDataStore::new(inputs, TransactionCodePatch::default());
+    let store = TransactionInputsDataStore::new(
+        inputs,
+        published_code(&chain),
+        None,
+        TransactionCodePatch::default(),
+    );
     assert_eq!(
         store
             .get_foreign_account_inputs(foreign.id(), reference)
@@ -212,8 +253,8 @@ async fn replay_store_serves_foreign_state_code_and_witnesses() {
     assert!(store.get_storage_map_witness(foreign.id(), Word::empty(), key).await.is_err());
 }
 
-pub(crate) async fn captured_foreign_execution() -> miden_protocol::transaction::ProvableTransaction
-{
+async fn captured_foreign_execution()
+-> (miden_protocol::transaction::ProvableTransaction, Arc<CodeRegistry>) {
     use miden_protocol::account::{AccountBuilder, AccountType};
     use miden_protocol::asset::AssetAmount;
     use miden_protocol::note::{Note, PartialNote};
@@ -275,26 +316,27 @@ pub(crate) async fn captured_foreign_execution() -> miden_protocol::transaction:
     let script =
         SendNotesTransactionScript::new(&native.code_interface(), &[PartialNote::from(note)])
             .unwrap();
-    Box::pin(
+    let executed = Box::pin(
         chain
-            .build_transaction(native)
-            .foreign_accounts([chain.get_foreign_account_inputs(faucet).unwrap()])
+            .build_transaction(native.id())
+            .foreign_accounts([chain.get_foreign_account_inputs(faucet.id()).unwrap()])
             .send_notes_script(&script)
             .build()
             .unwrap()
             .execute_provable(),
     )
     .await
-    .unwrap()
+    .unwrap();
+    (executed, published_code(&chain))
 }
 
 #[tokio::test]
 async fn replay_validates_captured_foreign_state_with_a_real_proof() {
-    let executed = captured_foreign_execution().await;
+    let (executed, code) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs().clone();
     assert_eq!(inputs.foreign_accounts().len(), 1);
     let proven = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
-    let effects = validate_transaction(proven.clone(), inputs).await.unwrap();
+    let effects = validate_transaction(proven.clone(), inputs, code, None).await.unwrap();
     assert_eq!(effects.transaction_id(), proven.id());
     assert_eq!(effects.logs_commitment(), proven.log_details().commitment());
     assert_eq!(effects.code_patch(), proven.code_patch());
@@ -302,7 +344,7 @@ async fn replay_validates_captured_foreign_state_with_a_real_proof() {
 
 #[tokio::test]
 async fn replay_rejects_missing_foreign_account() {
-    let executed = captured_foreign_execution().await;
+    let (executed, code) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs();
     let incomplete = TransactionInputs::builder()
         .account(inputs.account().clone())
@@ -314,12 +356,16 @@ async fn replay_rejects_missing_foreign_account() {
         .signatures(inputs.signatures().to_vec())
         .build()
         .unwrap();
-    assert!(replay(incomplete).await.is_err());
+    assert!(replay(incomplete, code, None).await.is_err());
 }
 
-async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs) {
-    static FIXTURE: tokio::sync::OnceCell<(ProvenTransaction, TransactionInputs)> =
-        tokio::sync::OnceCell::const_new();
+async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs, Arc<CodeRegistry>)
+{
+    static FIXTURE: tokio::sync::OnceCell<(
+        ProvenTransaction,
+        TransactionInputs,
+        Arc<CodeRegistry>,
+    )> = tokio::sync::OnceCell::const_new();
     FIXTURE
         .get_or_init(|| async {
             let mut builder = MockChainBuilder::new();
@@ -327,7 +373,7 @@ async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs)
             let chain = builder.build().unwrap();
             let executed = Box::pin(
                 chain
-                    .build_transaction(account)
+                    .build_transaction(account.id())
                     .tx_script(expiration_script(5))
                     .build()
                     .unwrap()
@@ -337,7 +383,7 @@ async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs)
             .unwrap();
             let inputs = executed.executed_transaction().tx_inputs().clone();
             let proven = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
-            (proven, inputs)
+            (proven, inputs, published_code(&chain))
         })
         .await
 }
@@ -400,22 +446,26 @@ async fn validation_span_records_only_the_transaction_id() {
         }
     }
 
-    let (tx, inputs) = expiration_fixture().await;
+    let (tx, inputs, code) = expiration_fixture().await;
     let tx = with_reference(tx, tx.ref_block_num().child(), tx.ref_block_commitment());
     let expected = tx.id().to_string();
     let recorded = Arc::new(OnceLock::new());
     let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&recorded)));
     let _guard = upstream_tracing::subscriber::set_default(subscriber);
-    validate_transaction(tx, inputs.clone()).await.unwrap_err();
+    validate_transaction(tx, inputs.clone(), Arc::clone(code), None)
+        .await
+        .unwrap_err();
     assert_eq!(recorded.get(), Some(&expected));
 }
 
 #[tokio::test]
 async fn validation_rejects_reference_block_number_mismatch() {
-    let (tx, inputs) = expiration_fixture().await;
+    let (tx, inputs, code) = expiration_fixture().await;
     let number = tx.ref_block_num().child();
     let tx = with_reference(tx, number, tx.ref_block_commitment());
-    let error = validate_transaction(tx, inputs.clone()).await.unwrap_err();
+    let error = validate_transaction(tx, inputs.clone(), Arc::clone(code), None)
+        .await
+        .unwrap_err();
     assert!(matches!(error, TransactionValidationError::ReferenceBlockNumberMismatch {
         proven, inputs: actual,
     } if proven == number && actual == inputs.block_header().block_num()));
@@ -423,45 +473,33 @@ async fn validation_rejects_reference_block_number_mismatch() {
 
 #[tokio::test]
 async fn validation_rejects_reference_block_commitment_mismatch() {
-    let (tx, inputs) = expiration_fixture().await;
+    let (tx, inputs, code) = expiration_fixture().await;
     let commitment = Word::empty();
     assert_ne!(commitment, tx.ref_block_commitment());
     let tx = with_reference(tx, tx.ref_block_num(), commitment);
-    let error = validate_transaction(tx, inputs.clone()).await.unwrap_err();
+    let error = validate_transaction(tx, inputs.clone(), Arc::clone(code), None)
+        .await
+        .unwrap_err();
     assert!(matches!(error, TransactionValidationError::ReferenceBlockCommitmentMismatch {
         proven, inputs: actual,
     } if proven == commitment && actual == inputs.block_header().commitment()));
 }
 
 #[tokio::test]
-async fn validation_does_not_reuse_code_from_an_earlier_submission() {
-    use miden_node_proto::DecodeMessageExt;
-    use miden_node_proto::generated::transaction;
-    use miden_node_proto::generated::transaction::transaction_inputs::Version;
-
-    let (tx, inputs) = expiration_fixture().await;
-    validate_transaction(tx.clone(), inputs.clone()).await.unwrap();
-
-    // Minimal code has the same commitment but omits the procedure bodies needed for replay.
-    let mut wire = transaction::TransactionInputs::from(inputs);
-    let Version::V1(v1) = wire.version.as_mut().unwrap();
-    v1.account.as_mut().unwrap().code = Some(inputs.account().code().to_minimal().into());
-    let minimal = wire.decode_and_build_unchecked().unwrap();
-    let error = validate_transaction(tx.clone(), minimal).await.unwrap_err();
-    assert!(matches!(error, TransactionValidationError::ExecutionError(_)), "{error:?}");
-}
-
-#[tokio::test]
 async fn validation_rejects_replayed_expiration_mismatch() {
-    let (tx, inputs) = expiration_fixture().await;
-    validate_transaction(tx.clone(), inputs.clone()).await.unwrap();
+    let (tx, inputs, code) = expiration_fixture().await;
+    validate_transaction(tx.clone(), inputs.clone(), Arc::clone(code), None)
+        .await
+        .unwrap();
     let mut inputs = inputs.clone();
     inputs.set_tx_args(inputs.tx_args().clone().with_tx_script(expiration_script(6)));
-    let executed = replay(inputs.clone()).await.unwrap();
+    let executed = replay(inputs.clone(), Arc::clone(code), None).await.unwrap();
     assert_eq!(TransactionHeader::from(&executed), TransactionHeader::from(tx));
     assert_ne!(executed.expiration_block_num(), tx.expiration_block_num());
 
-    let error = validate_transaction(tx.clone(), inputs).await.unwrap_err();
+    let error = validate_transaction(tx.clone(), inputs, Arc::clone(code), None)
+        .await
+        .unwrap_err();
     assert!(matches!(error, TransactionValidationError::ExpirationBlockMismatch {
         proven, executed: actual,
     } if proven == tx.expiration_block_num() && actual == executed.expiration_block_num()));
@@ -501,7 +539,67 @@ async fn validation_rejects_account_code_upgrades(#[case] account_id: u128) -> a
     .await?;
     let inputs = transaction.executed_transaction().tx_inputs().clone();
     let proven = miden_tx::LocalTransactionProver::default().prove(transaction)?;
-    let error = validate_transaction(proven, inputs).await.unwrap_err();
+    let error = validate_transaction(proven, inputs, published_code(&chain), None)
+        .await
+        .unwrap_err();
     assert!(matches!(error, TransactionValidationError::CodeUpgradeUnsupported), "{error:?}");
     Ok(())
+}
+
+#[tokio::test]
+async fn processor_signature_binds_the_full_submission_and_sealed_record() {
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+
+    use crate::{
+        PrivateRecordChainId,
+        PrivateRecordContext,
+        PrivateRecordId,
+        PrivateRecordSealer,
+        RecordVerificationError,
+        SignedPrivateRecord,
+    };
+
+    let (tx, ..) = expiration_fixture().await;
+    let genesis = PrivateRecordChainId::new([7; 32]);
+    let key = crate::storage_key::tests::operator_keys().remove(0);
+    let processor_key = SigningKey::new();
+    let sealer = PrivateRecordSealer::from_operator_key(&key);
+    let epoch = key.key_epoch();
+    let setup = key.setup_context_id();
+    let record = sealer
+        .seal(
+            &mut rand_core_06::OsRng,
+            PrivateRecordId::new(tx.id(), &processor_key.public_key()),
+            PrivateRecordContext::new(genesis, epoch, tx.id()),
+            b"effects",
+        )
+        .unwrap();
+    let mut signed = SignedPrivateRecord::sign(tx, &record, &processor_key);
+    let trusted = [processor_key.public_key()];
+    assert_eq!(signed.verify(tx, &trusted, genesis, epoch, setup).unwrap(), record);
+    assert_eq!(
+        signed.verify(tx, &[], genesis, epoch, setup).unwrap_err(),
+        RecordVerificationError::UntrustedProcessor
+    );
+    let renewed = with_reference(tx, tx.ref_block_num().child(), tx.ref_block_commitment());
+    assert_eq!(renewed.id(), tx.id());
+    assert_eq!(
+        signed.verify(&renewed, &trusted, genesis, epoch, setup).unwrap_err(),
+        RecordVerificationError::InvalidSignature
+    );
+    assert_eq!(
+        signed
+            .verify(tx, &trusted, PrivateRecordChainId::new([8; 32]), epoch, setup)
+            .unwrap_err(),
+        RecordVerificationError::InvalidSignature
+    );
+    assert_eq!(
+        signed.verify(tx, &trusted, genesis, epoch, [0; 32]).unwrap_err(),
+        RecordVerificationError::ContextMismatch
+    );
+    signed.record[0] ^= 1;
+    assert_eq!(
+        signed.verify(tx, &trusted, genesis, epoch, setup).unwrap_err(),
+        RecordVerificationError::InvalidSignature
+    );
 }

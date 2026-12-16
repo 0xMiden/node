@@ -17,6 +17,7 @@ members = [
   "crates/db",
   "crates/grpc-error-macro",
   "crates/persistence",
+  "crates/private-record",
   "crates/proto",
   "crates/rpc",
   "crates/store",
@@ -54,6 +55,7 @@ miden-node-code-registry    = { path = "crates/code-registry", version = "1.0.0-
 miden-node-db               = { path = "crates/db", version = "1.0.0-alpha.2" }
 miden-node-grpc-error-macro = { path = "crates/grpc-error-macro", version = "1.0.0-alpha.2" }
 miden-node-persistence      = { path = "crates/persistence", version = "1.0.0-alpha.2" }
+miden-node-private-record   = { path = "crates/private-record", version = "1.0.0-alpha.2" }
 miden-node-proto            = { path = "crates/proto", version = "1.0.0-alpha.2" }
 miden-node-proto-build      = { path = "proto", version = "1.0.0-alpha.2" }
 miden-node-rpc              = { path = "crates/rpc", version = "1.0.0-alpha.2" }
