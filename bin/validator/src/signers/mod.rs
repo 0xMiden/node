@@ -15,6 +15,7 @@ use miden_protocol::crypto::dsa::eddsa_25519_sha512::{
 use miden_protocol::crypto::ies::SealingKey;
 use miden_protocol::crypto::ies::{SealedMessage, UnsealingKey};
 use miden_protocol::utils::serde::{Deserializable, Serializable};
+use zeroize::Zeroizing;
 
 // VALIDATOR SIGNER
 // =================================================================================================
@@ -90,7 +91,7 @@ pub trait TransactionInputDecrypter: Send + Sync {
         &self,
         ciphertext: &[u8],
         associated_data: &[u8],
-    ) -> anyhow::Result<Vec<u8>>;
+    ) -> anyhow::Result<Zeroizing<Vec<u8>>>;
 }
 
 /// [`TransactionInputDecrypter`] backed by a locally provisioned X25519 shared secret.
@@ -141,7 +142,7 @@ impl TransactionInputDecrypter for LocalX25519TransactionInputDecrypter {
         &self,
         ciphertext: &[u8],
         associated_data: &[u8],
-    ) -> anyhow::Result<Vec<u8>> {
+    ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         use anyhow::Context;
 
         let message = SealedMessage::read_from_bytes(ciphertext)
@@ -152,6 +153,7 @@ impl TransactionInputDecrypter for LocalX25519TransactionInputDecrypter {
         spawn_blocking_in_current_span(move || {
             UnsealingKey::X25519XChaCha20Poly1305(secret_key)
                 .unseal_bytes_with_associated_data(message, &associated_data)
+                .map(Zeroizing::new)
                 .context("AEAD authentication failed")
         })
         .await

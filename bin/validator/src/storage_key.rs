@@ -13,6 +13,7 @@ use golden_ehtdh1::{
     derive_context_session_id,
 };
 use golden_halo2curves::golden_group::Secp256k1GoldenGroup;
+use miden_protocol::Hasher;
 use miden_protocol::utils::serde::{
     ByteReader,
     ByteWriter,
@@ -64,14 +65,168 @@ impl Deserializable for StorageKeyEpoch {
     }
 }
 
-/// Encoded epoch, public setup, public key set, and private share for one validator.
-///
-/// Encoded values can contain inconsistent key material. [`Self::decode`] checks their consistency
-/// before constructing an operator key.
-pub struct EncodedGoldenOperatorKey {
+/// Commitment to the public Golden output confirmed by the DKG participants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DkgOutputCommitment([u8; 32]);
+
+impl DkgOutputCommitment {
+    /// Commits to the setup context and public key set in Golden wire format.
+    pub fn new(setup_context: &[u8], public_key_set: &[u8]) -> Self {
+        let mut transcript = b"miden-validator-dkg-p2p-public-output-v1".to_vec();
+        for bytes in [setup_context, public_key_set] {
+            transcript.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+            transcript.extend_from_slice(bytes);
+        }
+        Self(Hasher::hash(&transcript).as_bytes())
+    }
+
+    /// Reads the commitment from a DKG completion message.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the commitment bytes for the DKG completion message and public bundle.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for DkgOutputCommitment {
+    type Err = hex::FromHexError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let mut bytes = [0; 32];
+        hex::decode_to_slice(value, &mut bytes)?;
+        Ok(Self(bytes))
+    }
+}
+
+impl fmt::Display for DkgOutputCommitment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+/// A bundle-derived value for diagnostics. Only a trusted ceremony can supply the expected value.
+#[derive(Debug)]
+pub struct UnverifiedBundleCommitment(DkgOutputCommitment);
+
+impl fmt::Display for UnverifiedBundleCommitment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Public setup and key set in Golden wire format.
+pub struct EncodedGoldenSealingBundle {
     key_epoch: StorageKeyEpoch,
     setup_context: Vec<u8>,
     public_key_set: Vec<u8>,
+}
+
+impl EncodedGoldenSealingBundle {
+    const BUNDLE_HEADER: &[u8] = b"miden-validator-sealing-key\x01";
+
+    /// Encodes the public bundle. The joint public key determines the sealing key.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.encode_with_header(Self::BUNDLE_HEADER);
+        bytes.extend_from_slice(self.output_commitment().as_bytes());
+        bytes
+    }
+
+    fn output_commitment(&self) -> DkgOutputCommitment {
+        DkgOutputCommitment::new(&self.setup_context, &self.public_key_set)
+    }
+
+    /// Checks framing and the embedded commitment. Call [`Self::decode`] to validate the setup.
+    ///
+    /// The embedded commitment detects damaged fields. Only the independently supplied commitment
+    /// in [`Self::decode`] ties the bundle to the intended ceremony.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeserializationError> {
+        let mut source = Cursor::new(bytes);
+        let bundle = Self::read_public(&mut source, Self::BUNDLE_HEADER)?;
+        let commitment = DkgOutputCommitment::from_bytes(source.read_array()?);
+        ensure_end(&mut source)?;
+        if bundle.output_commitment() != commitment {
+            return Err(DeserializationError::InvalidValue(
+                "sealing bundle does not match its DKG output commitment".into(),
+            ));
+        }
+        Ok(bundle)
+    }
+
+    /// Checks the public output against the commitment from a trusted DKG completion.
+    pub fn decode(
+        self,
+        expected: DkgOutputCommitment,
+    ) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
+        let actual = self.output_commitment();
+        if actual != expected {
+            return Err(GoldenOperatorKeyError::OutputCommitmentMismatch {
+                expected,
+                actual: UnverifiedBundleCommitment(actual),
+            });
+        }
+        self.decode_material()
+    }
+
+    fn decode_material(self) -> Result<GoldenSealingBundle, GoldenOperatorKeyError> {
+        let setup_context = from_wire_bytes(&self.setup_context).map_err(|source| {
+            GoldenOperatorKeyError::InvalidWireValue { field: "setup context", source }
+        })?;
+        let public_key_set = from_wire_bytes(&self.public_key_set).map_err(|source| {
+            GoldenOperatorKeyError::InvalidWireValue { field: "public key set", source }
+        })?;
+        GoldenSealingBundle::new(self.key_epoch, setup_context, public_key_set)
+    }
+
+    fn encode_with_header(&self, header: &[u8]) -> Vec<u8> {
+        let mut bytes = header.to_vec();
+        bytes.extend_from_slice(self.key_epoch.as_bytes());
+        write_field(&mut bytes, &self.setup_context);
+        write_field(&mut bytes, &self.public_key_set);
+        bytes
+    }
+
+    fn read_public(
+        source: &mut impl ByteReader,
+        header: &[u8],
+    ) -> Result<Self, DeserializationError> {
+        if source.read_slice(header.len())? != header {
+            return Err(DeserializationError::InvalidValue(
+                "unsupported storage key bundle format".into(),
+            ));
+        }
+        Ok(Self {
+            key_epoch: StorageKeyEpoch::read_from(source)?,
+            setup_context: read_field(source)?,
+            public_key_set: read_field(source)?,
+        })
+    }
+}
+
+fn write_field(bytes: &mut Vec<u8>, value: &[u8]) {
+    bytes.write_u32(u32::try_from(value.len()).expect("storage key field must fit in u32"));
+    bytes.extend_from_slice(value);
+}
+
+fn read_field(source: &mut impl ByteReader) -> Result<Vec<u8>, DeserializationError> {
+    let length = source.read_u32()? as usize;
+    Ok(source.read_slice(length)?.to_vec())
+}
+
+fn ensure_end(source: &mut impl ByteReader) -> Result<(), DeserializationError> {
+    if source.has_more_bytes() {
+        return Err(DeserializationError::InvalidValue(
+            "storage key bundle contains trailing bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Encoded public setup and private share for one validator.
+pub struct EncodedGoldenOperatorKey {
+    bundle: EncodedGoldenSealingBundle,
     secret_share: Zeroizing<Vec<u8>>,
 }
 
@@ -79,9 +234,9 @@ impl fmt::Debug for EncodedGoldenOperatorKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("EncodedGoldenOperatorKey")
-            .field("key_epoch", &self.key_epoch)
-            .field("setup_context_bytes", &self.setup_context.len())
-            .field("public_key_set_bytes", &self.public_key_set.len())
+            .field("key_epoch", &self.bundle.key_epoch)
+            .field("setup_context_bytes", &self.bundle.setup_context.len())
+            .field("public_key_set_bytes", &self.bundle.public_key_set.len())
             .field("secret_share", &"<redacted>")
             .finish()
     }
@@ -95,43 +250,18 @@ impl EncodedGoldenOperatorKey {
     ///
     /// The output contains the private share, so its buffer is cleared on drop.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes.extend_from_slice(Self::BUNDLE_HEADER);
-        bytes.extend_from_slice(self.key_epoch.as_bytes());
-        for value in [&self.setup_context, &self.public_key_set, &*self.secret_share] {
-            let length = u32::try_from(value.len()).expect("storage key field must fit in u32");
-            bytes.write_u32(length);
-            bytes.extend_from_slice(value);
-        }
+        let mut bytes = Zeroizing::new(self.bundle.encode_with_header(Self::BUNDLE_HEADER));
+        write_field(&mut bytes, &self.secret_share);
         bytes
     }
 
-    /// Parses one complete versioned bundle and rejects unknown formats, truncated values, and
-    /// trailing bytes.
-    ///
-    /// Valid framing does not guarantee consistent key material. Call [`Self::decode`] before
-    /// using the bundle as an operator key.
+    /// Parses one complete operator bundle. Call [`Self::decode`] to validate the key material.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeserializationError> {
         let mut source = Cursor::new(bytes);
-        if source.read_slice(Self::BUNDLE_HEADER.len())? != Self::BUNDLE_HEADER {
-            return Err(DeserializationError::InvalidValue(
-                "unsupported storage key bundle format".into(),
-            ));
-        }
-        let key_epoch = StorageKeyEpoch::read_from(&mut source)?;
-        let mut values = [Vec::new(), Vec::new(), Vec::new()];
-        for value in &mut values {
-            let length = source.read_u32()? as usize;
-            *value = source.read_slice(length)?.to_vec();
-        }
-        let [setup_context, public_key_set, secret_share] = values;
-        let bundle = Self::new(key_epoch, setup_context, public_key_set, secret_share);
-        if source.has_more_bytes() {
-            return Err(DeserializationError::InvalidValue(
-                "storage key bundle contains trailing bytes".into(),
-            ));
-        }
-        Ok(bundle)
+        let bundle = EncodedGoldenSealingBundle::read_public(&mut source, Self::BUNDLE_HEADER)?;
+        let secret_share = Zeroizing::new(read_field(&mut source)?);
+        ensure_end(&mut source)?;
+        Ok(Self { bundle, secret_share })
     }
 
     /// Collects the epoch and encoded Golden values into a storage-key bundle.
@@ -142,63 +272,43 @@ impl EncodedGoldenOperatorKey {
         secret_share: Vec<u8>,
     ) -> Self {
         Self {
-            key_epoch,
-            setup_context,
-            public_key_set,
+            bundle: EncodedGoldenSealingBundle { key_epoch, setup_context, public_key_set },
             secret_share: Zeroizing::new(secret_share),
         }
     }
 
     /// Splits the bundle into its epoch, setup, public key set, and protected secret share.
     pub fn into_parts(self) -> (StorageKeyEpoch, Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>) {
-        (self.key_epoch, self.setup_context, self.public_key_set, self.secret_share)
+        let EncodedGoldenSealingBundle { key_epoch, setup_context, public_key_set } = self.bundle;
+        (key_epoch, setup_context, public_key_set, self.secret_share)
     }
 
     /// Decodes and validates the operator key.
     pub fn decode(self) -> Result<GoldenOperatorKey, GoldenOperatorKeyError> {
-        let setup_context = from_wire_bytes(&self.setup_context).map_err(|source| {
-            GoldenOperatorKeyError::InvalidWireValue { field: "setup context", source }
-        })?;
-        let public_key_set = from_wire_bytes(&self.public_key_set).map_err(|source| {
-            GoldenOperatorKeyError::InvalidWireValue { field: "public key set", source }
-        })?;
+        let bundle = self.bundle.decode_material()?;
         let secret_share = from_wire_bytes(&self.secret_share).map_err(|source| {
             GoldenOperatorKeyError::InvalidWireValue { field: "secret share", source }
         })?;
 
-        GoldenOperatorKey::new(self.key_epoch, setup_context, public_key_set, secret_share)
+        GoldenOperatorKey::with_share(bundle, secret_share)
     }
 }
 
-/// Validated Golden material held by one validator operator.
-pub struct GoldenOperatorKey {
+/// Validated public Golden material for sealing records in one storage epoch.
+#[derive(Debug)]
+pub struct GoldenSealingBundle {
     key_epoch: StorageKeyEpoch,
     setup_context: SetupContext,
     public_key_set: PublicKeySet<StorageGroup>,
-    secret_share: SecretShare<StorageGroup>,
     sealing_key: SealingKey<StorageGroup>,
 }
 
-impl fmt::Debug for GoldenOperatorKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("GoldenOperatorKey")
-            .field("key_epoch", &self.key_epoch)
-            .field("setup_context", &self.setup_context)
-            .field("public_key_set", &self.public_key_set)
-            .field("secret_share", &"<redacted>")
-            .field("sealing_key", &self.sealing_key)
-            .finish()
-    }
-}
-
-impl GoldenOperatorKey {
-    /// Creates an operator key after checking its public and private material.
-    pub fn new(
+impl GoldenSealingBundle {
+    /// Validates the public key set against the ceremony setup and storage epoch.
+    fn new(
         key_epoch: StorageKeyEpoch,
         setup_context: SetupContext,
         public_key_set: PublicKeySet<StorageGroup>,
-        secret_share: SecretShare<StorageGroup>,
     ) -> Result<Self, GoldenOperatorKeyError> {
         if setup_context.backend_id != StorageGroup::BACKEND_ID {
             return Err(GoldenOperatorKeyError::BackendMismatch {
@@ -232,14 +342,6 @@ impl GoldenOperatorKey {
             return Err(GoldenOperatorKeyError::ParticipantSetMismatch);
         }
 
-        let public_share = public_key_set.public_share(secret_share.participant).ok_or(
-            GoldenOperatorKeyError::UnknownLocalParticipant(secret_share.participant.get()),
-        )?;
-        if public_share.decryption != StorageGroup::mul_generator(&secret_share.decryption)
-            || public_share.context != StorageGroup::mul_generator(&secret_share.context)
-        {
-            return Err(GoldenOperatorKeyError::SecretShareMismatch);
-        }
         if setup_context.epoch != *key_epoch.as_bytes() {
             return Err(GoldenOperatorKeyError::EpochMismatch);
         }
@@ -251,19 +353,17 @@ impl GoldenOperatorKey {
             key_epoch,
             setup_context,
             public_key_set,
-            secret_share,
             sealing_key,
         })
     }
 
-    /// Returns canonical values that can restore this operator key.
-    pub fn encode(&self) -> EncodedGoldenOperatorKey {
-        EncodedGoldenOperatorKey::new(
-            self.key_epoch,
-            to_wire_bytes(&self.setup_context),
-            to_wire_bytes(&self.public_key_set),
-            to_wire_bytes(&self.secret_share),
-        )
+    /// Encodes the epoch and public Golden values for distribution to sealing nodes.
+    pub fn encode(&self) -> EncodedGoldenSealingBundle {
+        EncodedGoldenSealingBundle {
+            key_epoch: self.key_epoch,
+            setup_context: to_wire_bytes(&self.setup_context),
+            public_key_set: to_wire_bytes(&self.public_key_set),
+        }
     }
 
     /// Returns the storage key epoch.
@@ -289,6 +389,95 @@ impl GoldenOperatorKey {
     /// Returns the Golden setup context.
     pub const fn setup_context(&self) -> &SetupContext {
         &self.setup_context
+    }
+}
+
+/// Validated Golden material held by one validator operator.
+pub struct GoldenOperatorKey {
+    bundle: GoldenSealingBundle,
+    secret_share: SecretShare<StorageGroup>,
+}
+
+impl fmt::Debug for GoldenOperatorKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GoldenOperatorKey")
+            .field("bundle", &self.bundle)
+            .field("secret_share", &"<redacted>")
+            .finish()
+    }
+}
+
+impl GoldenOperatorKey {
+    /// Creates an operator key after checking its public and private material.
+    pub fn new(
+        key_epoch: StorageKeyEpoch,
+        setup_context: SetupContext,
+        public_key_set: PublicKeySet<StorageGroup>,
+        secret_share: SecretShare<StorageGroup>,
+    ) -> Result<Self, GoldenOperatorKeyError> {
+        let bundle = GoldenSealingBundle::new(key_epoch, setup_context, public_key_set)?;
+        Self::with_share(bundle, secret_share)
+    }
+
+    fn with_share(
+        bundle: GoldenSealingBundle,
+        secret_share: SecretShare<StorageGroup>,
+    ) -> Result<Self, GoldenOperatorKeyError> {
+        let public_share = bundle.public_key_set.public_share(secret_share.participant).ok_or(
+            GoldenOperatorKeyError::UnknownLocalParticipant(secret_share.participant.get()),
+        )?;
+        if public_share.decryption != StorageGroup::mul_generator(&secret_share.decryption)
+            || public_share.context != StorageGroup::mul_generator(&secret_share.context)
+        {
+            return Err(GoldenOperatorKeyError::SecretShareMismatch);
+        }
+        Ok(Self { bundle, secret_share })
+    }
+
+    /// Returns canonical values that can restore this operator key.
+    pub fn encode(&self) -> EncodedGoldenOperatorKey {
+        EncodedGoldenOperatorKey {
+            bundle: self.bundle.encode(),
+            secret_share: Zeroizing::new(to_wire_bytes(&self.secret_share)),
+        }
+    }
+
+    /// Exports the public bundle and its commitment for comparison with the ceremony output.
+    pub fn export_sealing_bundle(&self) -> (EncodedGoldenSealingBundle, DkgOutputCommitment) {
+        let bundle = self.bundle.encode();
+        let commitment = bundle.output_commitment();
+        (bundle, commitment)
+    }
+
+    /// Returns the public material shared by every participant in the ceremony.
+    pub const fn sealing_bundle(&self) -> &GoldenSealingBundle {
+        &self.bundle
+    }
+
+    /// Returns the storage key epoch.
+    pub const fn key_epoch(&self) -> StorageKeyEpoch {
+        self.bundle.key_epoch()
+    }
+
+    /// Returns the setup context identifier.
+    pub fn setup_context_id(&self) -> [u8; 32] {
+        self.bundle.setup_context_id()
+    }
+
+    /// Returns the public sealing key for this epoch.
+    pub const fn sealing_key(&self) -> &SealingKey<StorageGroup> {
+        self.bundle.sealing_key()
+    }
+
+    /// Returns the public key set used to verify decryption shares.
+    pub const fn public_key_set(&self) -> &PublicKeySet<StorageGroup> {
+        self.bundle.public_key_set()
+    }
+
+    /// Returns the Golden setup context.
+    pub const fn setup_context(&self) -> &SetupContext {
+        self.bundle.setup_context()
     }
 
     /// Returns the participant that owns this operator key.
@@ -318,7 +507,7 @@ impl GoldenOperatorKey {
         let share = UnsealingShare::new(self.secret_share.clone())
             .decrypt_share_with_associated_data(
                 rng,
-                &self.setup_context,
+                self.setup_context(),
                 &ciphertext,
                 context,
                 context,
@@ -337,14 +526,20 @@ impl GoldenOperatorKey {
     where
         R: RngCore + CryptoRng,
     {
-        record.validate_share_request(request, self.key_epoch, self.setup_context_id())?;
+        record.validate_share_request(request, self.key_epoch(), self.setup_context_id())?;
         self.issue_decryption_share(rng, record.encrypted_record_key(), request.context())
     }
 }
 
-/// Error raised while loading a Golden operator key.
+/// Error raised while loading public or private Golden key material.
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenOperatorKeyError {
+    /// The public bundle differs from the output confirmed by the intended ceremony.
+    #[error("sealing bundle DKG output commitment mismatch: expected {expected}, got {actual}")]
+    OutputCommitmentMismatch {
+        expected: DkgOutputCommitment,
+        actual: UnverifiedBundleCommitment,
+    },
     /// A canonical Golden value could not be decoded.
     #[error("invalid Golden {field}")]
     InvalidWireValue {
@@ -414,8 +609,16 @@ pub(crate) mod tests {
     fn values_for(
         local_participant: ParticipantIndex,
     ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        ceremony_values(local_participant, 11, SessionId([2; 32]))
+    }
+
+    fn ceremony_values(
+        local_participant: ParticipantIndex,
+        secret: u64,
+        decryption_session_id: SessionId,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
         let participants = [participant(1), participant(2), participant(3)];
-        let decryption_secret = scalar(11);
+        let decryption_secret = scalar(secret);
         let decryption_coefficient = scalar(7);
         let context_coefficient = scalar(13);
         let mut public_shares = BTreeMap::new();
@@ -436,7 +639,6 @@ pub(crate) mod tests {
             }
         }
 
-        let decryption_session_id = SessionId([2; 32]);
         let setup_context = SetupContext {
             backend_id: StorageGroup::BACKEND_ID.to_owned(),
             threshold: 2,
@@ -500,6 +702,76 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn sealing_bundle_is_shared_across_participants() {
+        let keys = operator_keys();
+        let bytes = keys[0].sealing_bundle().encode().to_bytes();
+        assert_eq!(bytes, keys[1].sealing_bundle().encode().to_bytes());
+        let (_, expected) = keys[1].export_sealing_bundle();
+        let bundle = EncodedGoldenSealingBundle::from_bytes(&bytes)
+            .unwrap()
+            .decode(expected)
+            .unwrap();
+        assert_eq!(bundle.key_epoch(), EPOCH);
+        assert_eq!(bundle.setup_context(), keys[0].setup_context());
+        assert_eq!(bundle.public_key_set(), keys[0].public_key_set());
+        assert_eq!(bundle.sealing_key(), keys[0].sealing_key());
+        assert_eq!(bundle.encode().to_bytes(), bytes);
+    }
+
+    #[test]
+    fn sealing_bundle_rejects_wrong_format_and_incomplete_or_extra_data() {
+        let key = operator_key();
+        let mut bytes = key.sealing_bundle().encode().to_bytes();
+        assert!(EncodedGoldenOperatorKey::from_bytes(&bytes).is_err());
+        assert!(EncodedGoldenSealingBundle::from_bytes(&key.encode().to_bytes()).is_err());
+        for length in 0..bytes.len() {
+            assert!(EncodedGoldenSealingBundle::from_bytes(&bytes[..length]).is_err());
+        }
+        bytes.push(0);
+        assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
+        bytes.pop();
+        bytes[EncodedGoldenSealingBundle::BUNDLE_HEADER.len() - 1] = 2;
+        assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn sealing_bundle_rejects_fields_from_another_ceremony() {
+        let first = operator_key();
+        let (setup, keys, share) = ceremony_values(participant(1), 12, SessionId([5; 32]));
+        let second = GoldenOperatorKey::new(EPOCH, setup, keys, share).unwrap();
+        let mut mixed = first.sealing_bundle().encode();
+        let commitment = mixed.output_commitment();
+        mixed.public_key_set = second.sealing_bundle().encode().public_key_set;
+        let mut bytes = mixed.encode_with_header(EncodedGoldenSealingBundle::BUNDLE_HEADER);
+        bytes.extend_from_slice(commitment.as_bytes());
+        assert!(EncodedGoldenSealingBundle::from_bytes(&bytes).is_err());
+
+        // Recomputing the embedded commitment cannot change the one confirmed by the ceremony.
+        let rehashed = EncodedGoldenSealingBundle::from_bytes(&mixed.to_bytes()).unwrap();
+        assert!(matches!(
+            rehashed.decode(commitment),
+            Err(GoldenOperatorKeyError::OutputCommitmentMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn sealing_bundle_rejects_corrupt_key_set_and_mismatched_epoch() {
+        let key = operator_key();
+        let mut encoded = key.sealing_bundle().encode();
+        encoded.public_key_set.pop();
+        let expected = encoded.output_commitment();
+        assert!(matches!(
+            encoded.decode(expected),
+            Err(GoldenOperatorKeyError::InvalidWireValue { field: "public key set", .. })
+        ));
+
+        let mut encoded = key.sealing_bundle().encode();
+        encoded.key_epoch = StorageKeyEpoch::new([10; 32]);
+        let expected = encoded.output_commitment();
+        assert!(matches!(encoded.decode(expected), Err(GoldenOperatorKeyError::EpochMismatch)));
     }
 
     #[test]
@@ -628,7 +900,7 @@ pub(crate) mod tests {
     #[test]
     fn rejects_malformed_restart_value() {
         let mut encoded = operator_key().encode();
-        encoded.setup_context.pop();
+        encoded.bundle.setup_context.pop();
 
         assert!(matches!(
             encoded.decode(),

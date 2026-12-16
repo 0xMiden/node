@@ -1,5 +1,9 @@
 //! Storage-key ceremonies and private-record recovery commands.
 
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
 use miden_node_utils::shutdown::CancellationToken;
 
 /// Inputs for one privacy operation.
@@ -14,6 +18,14 @@ pub struct PrivacyOptions {
 pub(super) enum PrivacyCommand {
     /// Runs peer-to-peer storage-key setup commands.
     Dkg(super::dkg::DkgOptions),
+    /// Exports a public bundle for `start --sealing-key-path` without the operator's private share.
+    ExportSealingKey {
+        #[command(flatten)]
+        storage_key: super::ValidatorStorageKey,
+        /// New file that receives the public sealing bundle.
+        #[arg(long, value_name = "FILE")]
+        output: PathBuf,
+    },
     /// Exports records, issues shares, and recovers plaintext.
     Record(RecordOptions),
 }
@@ -40,6 +52,12 @@ impl PrivacyOptions {
     pub(super) async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
         match self.command {
             PrivacyCommand::Dkg(options) => options.handle(shutdown).await,
+            PrivacyCommand::ExportSealingKey { storage_key, output } => {
+                let (bundle, commitment) = storage_key.load()?.export_sealing_bundle();
+                persist_bundle(&output, &bundle.to_bytes())?;
+                println!("DKG output commitment: {commitment}");
+                Ok(())
+            },
             PrivacyCommand::Record(options) => match options.command {
                 RecordCommand::Export(options) => {
                     super::export_private_record::export(options).await
@@ -53,4 +71,32 @@ impl PrivacyOptions {
             },
         }
     }
+}
+
+/// Publishes a complete key bundle without replacing an existing file.
+pub(super) fn persist_bundle(output_file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let parent = output_file
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix(".storage-key-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temporary.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let mut temporary = temporary
+        .tempfile_in(parent)
+        .context("failed to create temporary storage key bundle")?;
+    temporary.write_all(bytes).context("failed to write storage key bundle")?;
+    temporary.as_file().sync_all().context("failed to sync storage key bundle")?;
+    temporary
+        .persist_noclobber(output_file)
+        .context("failed to move storage key bundle into place")?;
+    #[cfg(unix)]
+    fs_err::File::open(parent)?
+        .sync_all()
+        .context("failed to sync storage key output directory")?;
+    Ok(())
 }

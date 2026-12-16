@@ -421,6 +421,44 @@ fn with_reference(
 }
 
 #[tokio::test]
+async fn validation_span_records_only_the_transaction_id() {
+    extern crate tracing as upstream_tracing;
+
+    use std::sync::{Arc, OnceLock};
+
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::{Layer, Registry};
+    use upstream_tracing::span::{Attributes, Id};
+
+    struct Capture(Arc<OnceLock<String>>);
+
+    impl Layer<Registry> for Capture {
+        fn on_new_span(&self, attrs: &Attributes<'_>, _: &Id, _: Context<'_, Registry>) {
+            if attrs.metadata().name() == "validate_transaction" {
+                let fields = attrs.metadata().fields();
+                assert_eq!(fields.len(), 1);
+                assert!(fields.field("transaction.id").is_some());
+                attrs.record(&mut |_: &upstream_tracing::field::Field,
+                                   value: &dyn std::fmt::Debug| {
+                    self.0.set(format!("{value:?}")).unwrap();
+                });
+            }
+        }
+    }
+
+    let (tx, inputs, code) = expiration_fixture().await;
+    let tx = with_reference(tx, tx.ref_block_num().child(), tx.ref_block_commitment());
+    let expected = tx.id().to_string();
+    let recorded = Arc::new(OnceLock::new());
+    let subscriber = tracing_subscriber::registry().with(Capture(Arc::clone(&recorded)));
+    let _guard = upstream_tracing::subscriber::set_default(subscriber);
+    validate_transaction(tx, inputs.clone(), Arc::clone(code), None)
+        .await
+        .unwrap_err();
+    assert_eq!(recorded.get(), Some(&expected));
+}
+
+#[tokio::test]
 async fn validation_rejects_reference_block_number_mismatch() {
     let (tx, inputs, code) = expiration_fixture().await;
     let number = tx.ref_block_num().child();

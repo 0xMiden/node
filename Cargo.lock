@@ -5444,6 +5444,8 @@ dependencies = [
  "tonic-reflection",
  "tower",
  "tower-http",
+ "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]
