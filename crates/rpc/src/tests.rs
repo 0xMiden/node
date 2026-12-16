@@ -2046,6 +2046,11 @@ async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs
     };
     let mut missing = batch.clone();
     missing.auth_inputs.clear();
+    let mut missing_nullifier = batch.clone();
+    missing_nullifier.auth_inputs[0].nullifiers.clear();
+    let mut wrong_account = batch.clone();
+    wrong_account.auth_inputs[0].account_id =
+        Some(AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap().into());
     let mut mismatched = batch.clone();
     mismatched
         .batch_proof
@@ -2065,6 +2070,8 @@ async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs
 
     for (batch, reason) in [
         (missing, "INVALID_REQUEST"),
+        (missing_nullifier, "INVALID_REQUEST"),
+        (wrong_account, "INVALID_REQUEST"),
         (mismatched, "INVALID_REQUEST"),
         (malformed, "INVALID_REQUEST"),
         (invalid, "INVALID_PROOF"),
