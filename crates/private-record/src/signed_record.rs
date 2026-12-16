@@ -1,7 +1,8 @@
 //! Signed results of private transaction replay.
 
-use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::processor::v1 as wire;
 use miden_node_proto::prost::Message;
+use miden_node_proto::{DecodeMessageExt, generated as proto};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature, SigningKey};
 use miden_protocol::transaction::ProvenTransaction;
 use miden_protocol::{Hasher, Word};
@@ -24,6 +25,35 @@ pub struct SignedPrivateRecord {
     pub record: Vec<u8>,
     pub signature: Signature,
     pub processor_public_key: PublicKey,
+}
+
+impl From<SignedPrivateRecord> for wire::SignedPrivateRecord {
+    fn from(value: SignedPrivateRecord) -> Self {
+        Self {
+            record: value.record,
+            signature: Some((&value.signature).into()),
+            processor_public_key: Some((&value.processor_public_key).into()),
+        }
+    }
+}
+
+impl TryFrom<wire::SignedPrivateRecord> for SignedPrivateRecord {
+    type Error = RecordVerificationError;
+    fn try_from(value: wire::SignedPrivateRecord) -> Result<Self, Self::Error> {
+        Ok(Self {
+            record: value.record,
+            signature: value
+                .signature
+                .ok_or(RecordVerificationError::InvalidSignature)?
+                .decode_and_verify()
+                .map_err(|_| RecordVerificationError::InvalidSignature)?,
+            processor_public_key: value
+                .processor_public_key
+                .ok_or(RecordVerificationError::UntrustedProcessor)?
+                .decode_and_verify()
+                .map_err(|_| RecordVerificationError::UntrustedProcessor)?,
+        })
+    }
 }
 
 impl ValidatedTransaction {

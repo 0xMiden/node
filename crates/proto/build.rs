@@ -8,6 +8,7 @@ use fs_err as fs;
 use miden_node_proto_build::{
     note_transport_api_descriptor,
     ntx_builder_api_descriptor,
+    private_processor_api_descriptor,
     remote_prover_api_descriptor,
     rpc_api_descriptor,
     rpc_v2_api_descriptor,
@@ -33,6 +34,7 @@ fn main() -> miette::Result<()> {
         rpc_api_descriptor(),
         rpc_v2_api_descriptor(),
         remote_prover_api_descriptor(),
+        private_processor_api_descriptor(),
         validator_api_descriptor(),
         ntx_builder_api_descriptor(),
         sequencer_v2_api_descriptor(),

@@ -330,6 +330,7 @@ pub use services::miden_node_v1_node_service::NodeServiceClient as RpcClient;
 pub use services::miden_node_v2_node_service::NodeServiceClient as RpcV2Client;
 pub use services::miden_note_transport_v1_note_transport_service::NoteTransportServiceClient as NoteTransportClient;
 pub use services::miden_ntx_builder_v1_network_transaction_builder_service::NetworkTransactionBuilderServiceClient as NtxBuilderClient;
+pub use services::miden_processor_v1_private_processor_service::PrivateProcessorServiceClient as PrivateProcessorClient;
 pub use services::miden_remote_prover_v1_prover_service::ProverServiceClient as RemoteProverClient;
 pub use services::miden_remote_prover_v1_proxy_status_service::ProxyStatusServiceClient as RemoteProverProxyStatusClient;
 pub use services::miden_sequencer_v1_sequencer_service::SequencerServiceClient as SequencerClient;

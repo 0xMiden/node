@@ -54,6 +54,14 @@ pub enum TransactionValidationError {
 // TRANSACTION VALIDATION
 // ================================================================================================
 
+impl TransactionValidationError {
+    /// A missing VM procedure may be recoverable through a global code refresh.
+    pub fn needs_code_sync(&self) -> bool {
+        matches!(self, Self::ExecutionError(TransactionExecutorError::TransactionProgramExecutionFailed(error))
+            if matches!(error.kind(),miden_processor::ProcessorError::ProcedureNotFound { .. }))
+    }
+}
+
 /// A proven transaction paired with the effects of its successful replay.
 pub struct ValidatedTransaction {
     transaction: ProvenTransaction,

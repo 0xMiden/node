@@ -1,0 +1,68 @@
+// Internal API for private replay and published code distribution.
+syntax = "proto3";
+package miden.processor.v1;
+
+import "primitives.proto";
+import "types/submission.proto";
+
+service PrivateProcessorService {
+    rpc Status(StatusRequest) returns (StatusResponse) {}
+    rpc GetTransactionEncryptionKey(GetTransactionEncryptionKeyRequest) returns (GetTransactionEncryptionKeyResponse) {}
+    rpc ProcessPrivateTransaction(ProcessPrivateTransactionRequest) returns (ProcessPrivateTransactionResponse) {}
+    rpc SyncConfirmedCode(SyncConfirmedCodeRequest) returns (SyncConfirmedCodeResponse) {}
+    rpc SetPendingCode(SetPendingCodeRequest) returns (SetPendingCodeResponse) {}
+}
+
+message StatusRequest {}
+message StatusResponse {
+    string version = 1;
+    primitives.PublicKey processor_public_key = 2;
+    primitives.Word confirmed_code_tree_root = 3;
+    optional primitives.Word pending_block_commitment = 4;
+}
+
+message GetTransactionEncryptionKeyRequest {}
+message GetTransactionEncryptionKeyResponse {
+    // The processor attests this key. Validators endorse it for the public RPC.
+    submission.TransactionEncryptionKey key = 1;
+}
+
+message ProcessPrivateTransactionRequest {
+    submission.ProvenTransactionSubmission submission = 1;
+}
+message ProcessPrivateTransactionResponse {
+    SignedPrivateRecord result = 1;
+}
+
+message SignedPrivateRecord {
+    bytes record = 1;
+    primitives.Signature signature = 2;
+    primitives.PublicKey processor_public_key = 3;
+}
+
+// Details of an UNAVAILABLE error. Never identify individual procedures.
+message CodeSyncRequired {
+    primitives.Word confirmed_code_tree_root = 1;
+    optional primitives.Word pending_block_commitment = 2;
+}
+
+message SyncConfirmedCodeRequest {
+    fixed32 block_num = 1;
+    primitives.Word code_tree_root = 2;
+    // Both variants carry a serialized dense MastForest.
+    oneof update {
+        bytes patch = 3;
+        bytes snapshot = 4;
+    }
+}
+message SyncConfirmedCodeResponse {}
+
+message SetPendingCodeRequest {
+    // Omit to discard the pending block.
+    optional PendingCode pending = 1;
+}
+message PendingCode {
+    primitives.Word block_commitment = 1;
+    bytes forest = 2;
+}
+message SetPendingCodeResponse {}
