@@ -42,4 +42,4 @@ pub use storage_key::{
     StorageKeyPublicState,
     UnverifiedBundleCommitment,
 };
-pub use tx_validation::{TransactionValidationError, validate_transaction};
+pub use tx_validation::{TransactionValidationError, ValidatedTransaction, validate_transaction};

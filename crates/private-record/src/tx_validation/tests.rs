@@ -336,7 +336,8 @@ async fn replay_validates_captured_foreign_state_with_a_real_proof() {
     let inputs = executed.executed_transaction().tx_inputs().clone();
     assert_eq!(inputs.foreign_accounts().len(), 1);
     let proven = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
-    let effects = validate_transaction(proven.clone(), inputs, code, None).await.unwrap();
+    let validated = validate_transaction(proven.clone(), inputs, code, None).await.unwrap();
+    let effects = validated.effects();
     assert_eq!(effects.transaction_id(), proven.id());
     assert_eq!(effects.logs_commitment(), proven.log_details().commitment());
     assert_eq!(effects.code_patch(), proven.code_patch());
@@ -552,41 +553,64 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
 
     use crate::{
         PrivateRecordChainId,
-        PrivateRecordContext,
-        PrivateRecordId,
         PrivateRecordSealer,
         RecordVerificationError,
-        SignedPrivateRecord,
+        StorageKeyEpoch,
     };
-
-    let (tx, ..) = expiration_fixture().await;
+    let (tx, inputs, code) = expiration_fixture().await;
     let genesis = PrivateRecordChainId::new([7; 32]);
     let key = crate::storage_key::tests::operator_keys().remove(0);
     let processor_key = SigningKey::new();
     let sealer = PrivateRecordSealer::from_operator_key(&key);
     let epoch = key.key_epoch();
     let setup = key.setup_context_id();
-    let record = sealer
-        .seal(
-            &mut rand_core_06::OsRng,
-            PrivateRecordId::new(tx.id(), &processor_key.public_key()),
-            PrivateRecordContext::new(genesis, epoch, tx.id()),
-            b"effects",
-        )
+    let validated = validate_transaction(tx.clone(), inputs.clone(), Arc::clone(code), None)
+        .await
         .unwrap();
-    let mut signed = SignedPrivateRecord::sign(tx, &record, &processor_key);
+    let mut signed = validated.seal_and_sign(genesis, &sealer, &processor_key).unwrap();
     let trusted = [processor_key.public_key()];
-    assert_eq!(signed.verify(tx, &trusted, genesis, epoch, setup).unwrap(), record);
+    let record = signed.verify(tx, &trusted, genesis, epoch, setup).unwrap();
+    assert_eq!(record.record_id().transaction_id(), tx.id());
     assert_eq!(
         signed.verify(tx, &[], genesis, epoch, setup).unwrap_err(),
         RecordVerificationError::UntrustedProcessor
     );
-    let renewed = with_reference(tx, tx.ref_block_num().child(), tx.ref_block_commitment());
-    assert_eq!(renewed.id(), tx.id());
     assert_eq!(
-        signed.verify(&renewed, &trusted, genesis, epoch, setup).unwrap_err(),
-        RecordVerificationError::InvalidSignature
+        signed
+            .verify(tx, &trusted, genesis, StorageKeyEpoch::new([42; 32]), setup)
+            .unwrap_err(),
+        RecordVerificationError::ContextMismatch
     );
+    let change = |expiry, proof| {
+        ProvenTransaction::new(
+            tx.account_update().clone(),
+            tx.input_notes().iter().cloned(),
+            tx.output_notes().iter().cloned(),
+            tx.ref_block_num(),
+            tx.ref_block_commitment(),
+            expiry,
+            proof,
+            tx.log_details().clone(),
+            tx.code_patch().clone(),
+        )
+        .unwrap()
+    };
+    for other in [
+        with_reference(tx, tx.ref_block_num().child(), tx.ref_block_commitment()),
+        change(tx.expiration_block_num().child(), tx.proof().clone()),
+        change(tx.expiration_block_num(), miden_protocol::testing::dummy_execution_proof()),
+    ] {
+        assert_eq!(other.id(), tx.id());
+        assert_eq!(
+            signed.verify(&other, &trusted, genesis, epoch, setup).unwrap_err(),
+            RecordVerificationError::InvalidSignature
+        );
+        assert!(
+            validate_transaction(other, inputs.clone(), Arc::clone(code), None)
+                .await
+                .is_err()
+        );
+    }
     assert_eq!(
         signed
             .verify(tx, &trusted, PrivateRecordChainId::new([8; 32]), epoch, setup)

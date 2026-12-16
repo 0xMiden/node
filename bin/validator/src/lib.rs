@@ -16,7 +16,28 @@ mod server;
 mod signers;
 
 pub use data_directory::DataDirectory;
-pub use miden_node_private_record::*;
+pub use miden_node_private_record::{
+    DkgOutputCommitment,
+    EncodedGoldenOperatorKey,
+    EncodedGoldenSealingBundle,
+    GoldenOperatorKey,
+    GoldenOperatorKeyError,
+    GoldenSealingBundle,
+    LocalX25519TransactionInputDecrypter,
+    PrivateRecordChainId,
+    PrivateRecordCombiner,
+    PrivateRecordContext,
+    PrivateRecordError,
+    PrivateRecordFormatVersion,
+    PrivateRecordId,
+    PrivateRecordSealer,
+    PrivateRecordShareRequest,
+    PrivateRecordStorageFields,
+    StorageKeyEpoch,
+    StoredPrivateRecord,
+    TransactionInputDecrypter,
+    UnverifiedBundleCommitment,
+};
 pub use server::{ValidatorAdminServer, ValidatorServer};
 pub use signers::{KmsSigner, ValidatorSigner, decrypt_key_material};
 

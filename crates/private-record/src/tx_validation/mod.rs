@@ -54,6 +54,30 @@ pub enum TransactionValidationError {
 // TRANSACTION VALIDATION
 // ================================================================================================
 
+/// A proven transaction paired with the effects of its successful replay.
+pub struct ValidatedTransaction {
+    transaction: ProvenTransaction,
+    effects: TransactionEffects,
+}
+
+impl std::fmt::Debug for ValidatedTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedTransaction")
+            .field("id", &self.transaction.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ValidatedTransaction {
+    pub(crate) fn transaction(&self) -> &ProvenTransaction {
+        &self.transaction
+    }
+
+    pub fn effects(&self) -> &TransactionEffects {
+        &self.effects
+    }
+}
+
 /// Validates a transaction using published code by verifying its proof and binding its re-execution
 /// and inputs to every public commitment, including the reference block and expiration.
 ///
@@ -67,7 +91,7 @@ pub async fn validate_transaction(
     tx_inputs: TransactionInputs,
     confirmed: Arc<CodeRegistry>,
     pending: Option<Arc<MastForest>>,
-) -> Result<TransactionEffects, TransactionValidationError> {
+) -> Result<ValidatedTransaction, TransactionValidationError> {
     if tx_inputs.block_header().block_num() != proven_tx.ref_block_num() {
         return Err(TransactionValidationError::ReferenceBlockNumberMismatch {
             proven: proven_tx.ref_block_num(),
@@ -139,7 +163,10 @@ pub async fn validate_transaction(
     let executed_tx_header: TransactionHeader = (&executed_tx).into();
     let proven_tx_header: TransactionHeader = (&proven_tx).into();
     if executed_tx_header == proven_tx_header {
-        Ok(TransactionEffects::from(executed_tx))
+        Ok(ValidatedTransaction {
+            transaction: proven_tx,
+            effects: TransactionEffects::from(executed_tx),
+        })
     } else {
         Err(TransactionValidationError::Mismatch {
             proven_tx_header: proven_tx_header.into(),
