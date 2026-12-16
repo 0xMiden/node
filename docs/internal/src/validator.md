@@ -58,6 +58,12 @@ Transaction validation continues during a block backup. Submissions write valida
 records, while the backup streams stored blocks, proving inputs, and protocol configurations.
 The validator skips re-execution when the transaction ID and all validation metadata match a previous submission.
 
+For new submissions the handler authenticates the reference block and checks expiration against chain state
+before decryption. `validate_transaction` verifies the proof and re-executes using only the proven transaction,
+the decrypted inputs and built-in libraries. The sealer and validator identify built-ins by procedure digest
+using the executor's default libraries, loaded once per process. The validator keeps all submitted procedures
+local to the request. Replay checks the reference header and executed expiration against the proven transaction.
+
 After the proof, re-execution, and header checks pass, the validator encrypts the effects of the
 re-executed transaction under a fresh content key. Golden EHTDH1 protects that content key with the
 validators' threshold key. The validator stores the transaction ID, the public block-validation

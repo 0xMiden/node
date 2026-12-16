@@ -37,7 +37,6 @@ golden-evrf              = { workspace = true }
 golden-halo2curves       = { workspace = true }
 hex                      = { workspace = true }
 iroh                     = { workspace = true }
-miden-node-code-registry = { workspace = true }
 miden-node-db            = { workspace = true }
 miden-node-persistence   = { workspace = true }
 miden-node-proto         = { workspace = true }
