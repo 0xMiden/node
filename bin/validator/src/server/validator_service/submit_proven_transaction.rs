@@ -10,13 +10,10 @@ use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, warn};
 use miden_protocol::MastForest;
 use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
-use rand_core_06::OsRng;
 use tonic::Status;
-use zeroize::Zeroizing;
 
 use super::{StatusResultExt, ValidatorService};
 use crate::db::{InsertValidatedTransactionResult, ValidatedTransactionMetadata};
-use crate::{PrivateRecordContext, PrivateRecordId};
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
@@ -82,38 +79,23 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .await
             .map_err(|err| Status::invalid_argument(format!("Invalid transaction: {err}")))?;
 
-        // Encode the transaction effects in their canonical Protobuf form. The effects are the
-        // forensic record of what the transaction did. They exclude the account, blockchain and
-        // witness data that execution requires, which keeps the record small.
-        let private_record_payload = Zeroizing::new(
-            grpc::transaction::TransactionEffects::from(validated.effects()).encode_to_vec(),
-        );
-        drop(validated);
-
-        // Encrypt the effects under a fresh content key. Sealing runs secp256k1 group operations,
-        // so it goes to a blocking thread rather than stalling an async worker.
-        let record_id = PrivateRecordId::new(tx_id, &self.signer.public_key());
-        let context = PrivateRecordContext::new(
-            self.private_record_chain_id,
-            self.private_record_sealer.key_epoch(),
-            tx_id,
-        );
+        let writer = self.signer.public_key();
+        let genesis = self.private_record_chain_id;
         let sealer = self.private_record_sealer.clone();
-        let private_record = spawn_blocking_in_current_span(move || {
-            sealer.seal(&mut OsRng, record_id, context, &private_record_payload)
-        })
-        .await
-        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-        .map_err(|err| {
-            // Only the top-level error describes the failed operation without cryptographic
-            // details.
-            warn!(
-                "Failed to protect transaction effects",
-                transaction.id = tx_id,
-                reason = err.to_string()
-            );
-            Status::internal("Failed to protect transaction effects")
-        })?;
+        let private_record =
+            spawn_blocking_in_current_span(move || validated.seal(genesis, &sealer, &writer))
+                .await
+                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+                .map_err(|err| {
+                    // Only the top-level error describes the failed operation without cryptographic
+                    // details.
+                    warn!(
+                        "Failed to protect transaction effects",
+                        transaction.id = tx_id,
+                        reason = err.to_string()
+                    );
+                    Status::internal("Failed to protect transaction effects")
+                })?;
 
         // Keep the validation permit until the write and status update finish, even if the
         // submitting RPC is cancelled while waiting for SQLite.
