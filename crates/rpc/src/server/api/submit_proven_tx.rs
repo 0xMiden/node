@@ -1,8 +1,8 @@
 use miden_node_block_producer::store::get_tx_inputs;
 use miden_node_block_producer::{
     MempoolSubmissionError,
-    validate_transaction_code,
     ensure_transaction_has_fee,
+    validate_transaction_code,
 };
 use miden_node_proto::clients::SequencerClient;
 use miden_node_proto::domain::sequencer::TransactionCandidate;

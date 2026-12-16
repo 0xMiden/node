@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
-use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
+use miden_node_proto::{DecodeMessage, Verify, generated as proto};
 use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadView;
 use miden_node_tracing::{instrument, miden_span_record};

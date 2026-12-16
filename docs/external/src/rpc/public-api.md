@@ -161,6 +161,10 @@ and metadata and check it against the ID in the inclusion proof. Verify the note
 each block path against the MMR with `N + 1` leaves, including the authenticated target header. Fetch public note bodies
 and missing attachment content with `GetNotesById`. Reject malformed or incomplete records.
 
+For a private note, the inclusion path returned by `GetNotesById` authenticates the note ID. To authenticate the
+metadata, recompute the ID using the private note details or their commitment and compare it with the proven ID. Both v1
+and v2 require callers to obtain those details or their commitment separately.
+
 Use `GetTransactionsById` for locally pending or unconfirmed transaction IDs. Returned IDs committed by `N`. An ID
 omitted from a successfully completed stream was not committed by `N`; omission alone does not mean expiration,
 conflict, or permanent rejection. Continue separate expiration and conflict checks. This endpoint does not add a
@@ -217,9 +221,10 @@ limit even before protobuf overhead.
 Clients built against the earlier experimental v2 schema must upgrade together with the server. Response fields 2 and 3
 now carry a snapshot and delta. Earlier clients interpreted them as a witness and snapshot respectively.
 
-`RESOURCE_EXHAUSTED` with detail `5` means the target account exceeds this limit. A client may report that the account
-is unsupported. Clients supporting large accounts use the streaming account synchronization endpoints. A pruned target
-requires a newer authenticated target; it does not select a snapshot at another block.
+`RESOURCE_EXHAUSTED` with `google.rpc.ErrorInfo.reason` set to `ACCOUNT_TOO_LARGE` means the target account exceeds this
+limit. A client may report that the account is unsupported. Clients supporting large accounts use the streaming account
+synchronization endpoints. A pruned target requires a newer authenticated target; it does not select a snapshot at
+another block.
 
 ### Resuming vault and storage-map scans
 

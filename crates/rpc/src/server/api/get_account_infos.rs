@@ -13,7 +13,6 @@ use proto::miden::node::v2::{self};
 
 use super::{RpcService, v2_error};
 
-
 pub(super) fn account_id(
     raw: Option<proto::account::AccountId>,
     field: &'static str,

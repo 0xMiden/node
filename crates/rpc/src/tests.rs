@@ -5063,10 +5063,56 @@ async fn start_rejecting_grpc_stub(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn v2_batch_submission_distinguishes_invalid_proposals_from_invalid_proofs() {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let full_node = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(source_rpc_client(), None),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let submit = |submission| {
+        v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &full_node,
+            Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(submission) }),
+        )
+    };
+    let mut duplicate = fixture.request.clone();
+    let transactions = &mut duplicate.proposed_batch.as_mut().unwrap().transactions;
+    transactions.push(transactions[0].clone());
+    duplicate.sealed_transaction_inputs.push(test_sealed_transaction_inputs());
+    let failure = submit(duplicate).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_REQUEST");
+
+    let mut invalid = fixture.request.clone();
+    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
+        Some(miden_protocol::testing::dummy_execution_proof().into());
+    let failure = submit(invalid).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_PROOF");
+
+    let mut mismatched = fixture.request.clone();
+    mismatched
+        .batch
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num -= 1;
+    let failure = submit(mismatched).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_REQUEST");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
     let fixture = build_valid_batch_fixture(false).await;
-    let store =
-        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let (address, upstream) = start_rejecting_grpc_stub(
         "/miden.node.v1.NodeService/SubmitProvenTxBatch",
         vec![
@@ -5091,25 +5137,6 @@ async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
             Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(submission) }),
         )
     };
-    let mut invalid = fixture.request.clone();
-    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
-        Some(miden_protocol::testing::dummy_execution_proof().into());
-    let failure = submit(invalid).await.unwrap_err();
-    assert_eq!(failure.code(), Code::InvalidArgument);
-    error_info(&failure, "INVALID_PROOF");
-
-    let mut mismatched = fixture.request.clone();
-    mismatched
-        .batch
-        .as_mut()
-        .unwrap()
-        .expiration_block_num
-        .as_mut()
-        .unwrap()
-        .block_num -= 1;
-    let failure = submit(mismatched).await.unwrap_err();
-    assert_eq!(failure.code(), Code::InvalidArgument);
-    error_info(&failure, "INVALID_REQUEST");
 
     let mut opaque_message = None;
     for (code, reason) in [

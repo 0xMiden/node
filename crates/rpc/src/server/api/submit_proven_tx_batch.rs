@@ -1,8 +1,5 @@
 use miden_node_block_producer::store::get_tx_inputs;
-use miden_node_block_producer::{
-    MAX_TRANSACTION_CODE_PATCH_BYTES,
-    validate_transaction_code,
-};
+use miden_node_block_producer::{MAX_TRANSACTION_CODE_PATCH_BYTES, validate_transaction_code};
 use miden_node_proto::clients::SequencerClient;
 use miden_node_proto::domain::submission::BatchSubmissionError;
 use miden_node_proto::{

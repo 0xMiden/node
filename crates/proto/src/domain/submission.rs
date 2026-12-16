@@ -1,6 +1,9 @@
+use std::error::Error;
+
 use miden_protobuf::{BuildUnchecked, ConversionResultExt, Verify, VerifyWith};
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
+use miden_protocol::errors::ProposedBatchError;
 use miden_protocol::transaction::ProvenTransaction;
 
 use crate::errors::ConversionError;
@@ -64,6 +67,28 @@ pub enum BatchSubmissionError {
     InvalidProof(ConversionError),
 }
 
+/// Verifies proposal structure and transaction proofs for both submission APIs.
+///
+/// The protocol verifier preserves the underlying domain error. Only a failed transaction
+/// verification warrants asking the client to replace a proof.
+pub(crate) fn verify_proposal(
+    proposal: proto::transaction::DecodedProposedBatch,
+    security_level: u32,
+) -> Result<ProposedBatch, BatchSubmissionError> {
+    proposal.verify_with(security_level).map_err(|err| {
+        let invalid_proof = matches!(
+            err.source().and_then(|source| source.downcast_ref::<ProposedBatchError>()),
+            Some(ProposedBatchError::TransactionVerificationFailed { .. })
+        );
+        let err = ConversionError::new(err).context("proposed_batch");
+        if invalid_proof {
+            BatchSubmissionError::InvalidProof(err)
+        } else {
+            BatchSubmissionError::InvalidRequest(err)
+        }
+    })
+}
+
 impl TransactionBatchSubmission {
     /// Verifies the decoded proposal and batch and checks that every transaction has sealed inputs.
     ///
@@ -71,7 +96,7 @@ impl TransactionBatchSubmission {
     pub fn verify_decoded(
         decoded: proto::submission::DecodedTransactionBatch,
     ) -> Result<Self, BatchSubmissionError> {
-        use BatchSubmissionError::{InvalidProof, InvalidRequest};
+        use BatchSubmissionError::InvalidRequest;
 
         let batch_reference_num = decoded.batch.reference_block_num.block_num;
         let proposed_reference_num =
@@ -82,11 +107,7 @@ impl TransactionBatchSubmission {
             )));
         }
 
-        let proposed_batch = decoded
-            .proposed_batch
-            .verify_with(MIN_PROOF_SECURITY_LEVEL)
-            .context("proposed_batch")
-            .map_err(InvalidProof)?;
+        let proposed_batch = verify_proposal(decoded.proposed_batch, MIN_PROOF_SECURITY_LEVEL)?;
         let batch = decoded
             .batch
             .verify_with(&proposed_batch)
