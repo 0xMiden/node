@@ -3,7 +3,6 @@ extern crate miden_node_tracing as tracing;
 
 miden_node_tracing::declare_targets! {
     default: "miden::validation",
-    "miden_validator::tx_validation" => "miden::validation::transactions",
     "miden_validator::db" => "miden::storage::sqlite",
     "miden_validator::server" => "miden::rpc::server",
     "miden_validator::server::validator_service::block_validation" => "miden::validation::blocks",
@@ -13,42 +12,31 @@ miden_node_tracing::declare_targets! {
 pub mod data_directory;
 pub mod db;
 pub(crate) mod metrics;
-mod private_record;
 mod server;
 mod signers;
-mod storage_key;
-mod tx_validation;
 
 pub use data_directory::DataDirectory;
-pub use private_record::{
-    PrivateRecordChainId,
-    PrivateRecordCombiner,
-    PrivateRecordContext,
-    PrivateRecordError,
-    PrivateRecordFormatVersion,
-    PrivateRecordId,
-    PrivateRecordSealer,
-    PrivateRecordShareRequest,
-    PrivateRecordStorageFields,
-    StoredPrivateRecord,
-};
+pub use miden_node_private_record::*;
 pub use server::{ValidatorAdminServer, ValidatorServer};
-pub use signers::{
-    KmsSigner,
-    LocalX25519TransactionInputDecrypter,
-    TransactionInputDecrypter,
-    ValidatorSigner,
-    decrypt_key_material,
-};
-pub use storage_key::{
-    DkgOutputCommitment,
-    EncodedGoldenOperatorKey,
-    EncodedGoldenSealingBundle,
-    GoldenOperatorKey,
-    GoldenOperatorKeyError,
-    GoldenSealingBundle,
-    StorageKeyEpoch,
-    StorageKeyHistoryError,
-    StorageKeyPublicState,
-    UnverifiedBundleCommitment,
-};
+pub use signers::{KmsSigner, ValidatorSigner, decrypt_key_material};
+
+#[cfg(test)]
+fn operator_keys() -> Vec<GoldenOperatorKey> {
+    [
+        include_bytes!(
+            "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../scripts/testdata/insecure-storage-key/validator-2/storage-key.bundle"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../scripts/testdata/insecure-storage-key/validator-3/storage-key.bundle"
+        )
+        .as_slice(),
+    ]
+    .into_iter()
+    .map(|bytes| EncodedGoldenOperatorKey::from_bytes(bytes).unwrap().decode().unwrap())
+    .collect()
+}

@@ -19,6 +19,7 @@ use crate::db::migrations::{bootstrap_database, migrate_database, verify_latest_
 use crate::metrics::InitialMetrics;
 use crate::{StorageKeyEpoch, StoredPrivateRecord};
 
+mod code_patches;
 mod migrations;
 mod queries;
 mod transaction;
@@ -309,6 +310,7 @@ impl ValidatorDbReader {
 #[derive(Clone)]
 pub struct ValidatorDbWriter {
     writer: Arc<DbWriter>,
+    pub(crate) code_checkpoint_path: PathBuf,
     proving_input_retention_blocks: NonZeroU32,
     reader: ValidatorDbReader,
 }
@@ -634,6 +636,7 @@ fn open_with_pool_size(
     );
     Ok(ValidatorDbWriter {
         writer: Arc::new(writer),
+        code_checkpoint_path: database_filepath.with_added_extension("code-registry.checkpoint"),
         proving_input_retention_blocks: DEFAULT_PROVING_INPUT_RETENTION_BLOCKS,
         reader: ValidatorDbReader { reader },
     })
@@ -657,6 +660,7 @@ mod tests {
     mod protocol_config_history;
     mod proving_inputs;
 
+    use miden_node_private_record::test_private_record_sealer;
     use miden_node_utils::fee::{test_fee_params, test_protocol_config};
     use miden_protocol::Word;
     use miden_protocol::asset::AssetId;
@@ -669,8 +673,6 @@ mod tests {
     use rand_chacha_03::rand_core::SeedableRng;
 
     use super::*;
-    use crate::private_record::test_private_record_sealer;
-    use crate::storage_key::tests::operator_keys;
     use crate::{
         PrivateRecordChainId,
         PrivateRecordCombiner,
@@ -679,6 +681,7 @@ mod tests {
         PrivateRecordId,
         PrivateRecordSealer,
         PrivateRecordShareRequest,
+        operator_keys,
     };
 
     const CHAIN_ID: PrivateRecordChainId = PrivateRecordChainId::new([1; 32]);

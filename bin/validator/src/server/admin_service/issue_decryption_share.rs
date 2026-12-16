@@ -5,9 +5,9 @@ use axum::extract::State;
 use rand_core_06::OsRng;
 use serde::{Deserialize, Serialize};
 
+use crate::PrivateRecordError;
 use crate::server::admin_service::error::ApiError;
 use crate::server::admin_service::{ValidatorAdminService, decode_hex};
-use crate::{PrivateRecordContext, PrivateRecordError};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct IssueDecryptionShareRequest {
@@ -26,13 +26,6 @@ pub(super) async fn issue_decryption_share(
 ) -> Result<Json<IssueDecryptionShareResponse>, ApiError> {
     let ciphertext = decode_hex("ciphertext", &request.ciphertext)?;
     let decryption_context = decode_hex("decryption_context", &request.decryption_context)?;
-
-    let context = PrivateRecordContext::try_from_bytes(&decryption_context)
-        .map_err(|error| map_share_error(&error))?;
-    // Retain the original associated data when issuing a share after resharing.
-    if service.operator_key.public_state().record_setup(context.key_epoch()).is_none() {
-        return Err(map_share_error(&PrivateRecordError::KeyEpochMismatch));
-    }
 
     let decryption_share = service
         .operator_key
@@ -54,7 +47,7 @@ pub(super) async fn issue_decryption_share(
 /// The bad-request arm holds the failures that a request can cause. `issue_decryption_share`
 /// rejects a ciphertext that does not decode, a wrapped content key of the wrong size, and a
 /// ciphertext that is not bound to the supplied context. `MalformedDecryptionContext` and
-/// `KeyEpochMismatch` come from the checks that this endpoint makes on the context. The internal
+/// `KeyEpochMismatch` come from the checks that the operator key makes on the context. The internal
 /// arm holds `ShareGeneration`, which a request that passes these checks does not cause, and the
 /// failures of sealing, share combination, and stored record decoding, which this endpoint does
 /// not do.

@@ -4679,6 +4679,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "miden-node-private-record"
+version = "1.0.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "chacha20poly1305",
+ "fs-err",
+ "golden-core",
+ "golden-ehtdh1",
+ "golden-halo2curves",
+ "golden-vess",
+ "hex",
+ "miden-node-code-registry",
+ "miden-node-persistence",
+ "miden-node-proto",
+ "miden-node-tracing",
+ "miden-protocol",
+ "miden-standards",
+ "miden-testing",
+ "miden-tx",
+ "rand 0.10.5",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "rstest",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "miden-node-proto"
 version = "1.0.0-alpha.3"
 dependencies = [
@@ -5412,8 +5444,10 @@ dependencies = [
  "iroh",
  "iroh-relay",
  "itertools 0.14.0",
+ "miden-node-code-registry",
  "miden-node-db",
  "miden-node-persistence",
+ "miden-node-private-record",
  "miden-node-proto",
  "miden-node-proto-build",
  "miden-node-store",
@@ -5439,8 +5473,6 @@ dependencies = [
  "tonic-reflection",
  "tower",
  "tower-http",
- "tracing",
- "tracing-subscriber",
  "url",
  "zeroize",
 ]

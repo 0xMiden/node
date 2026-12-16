@@ -392,8 +392,8 @@ impl PrivateRecordCombiner {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_private_record_sealer(
+#[cfg(any(test, feature = "testing"))]
+pub fn test_private_record_sealer(
     key_epoch: StorageKeyEpoch,
     setup_context_id: [u8; 32],
 ) -> PrivateRecordSealer {

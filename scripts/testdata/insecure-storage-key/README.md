@@ -23,11 +23,11 @@ commitments before it reports success.
 
 ## Regenerating
 
-The fixture is derived deterministically by `bin/validator/src/storage_key.rs` (`tests::values_for`). Regenerate it
-with:
+The fixture is derived deterministically by `crates/private-record/src/storage_key.rs` (`tests::values_for`). Regenerate
+it with:
 
 ```sh
-cargo test -p miden-validator --lib \
+cargo test -p miden-node-private-record --lib \
   storage_key::tests::write_insecure_storage_key_fixture -- --ignored
 ```
 
