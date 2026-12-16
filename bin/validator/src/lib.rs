@@ -23,7 +23,6 @@ pub use miden_node_private_record::{
     GoldenOperatorKey,
     GoldenOperatorKeyError,
     GoldenSealingBundle,
-    LocalX25519TransactionInputDecrypter,
     PrivateRecordChainId,
     PrivateRecordCombiner,
     PrivateRecordContext,
@@ -35,11 +34,10 @@ pub use miden_node_private_record::{
     PrivateRecordStorageFields,
     StorageKeyEpoch,
     StoredPrivateRecord,
-    TransactionInputDecrypter,
     UnverifiedBundleCommitment,
 };
-pub use server::{ValidatorAdminServer, ValidatorServer};
-pub use signers::{KmsSigner, ValidatorSigner, decrypt_key_material};
+pub use server::{PrivateRecordPolicy, ValidatorAdminServer, ValidatorServer};
+pub use signers::{KmsSigner, ValidatorSigner};
 
 #[cfg(test)]
 fn operator_keys() -> Vec<GoldenOperatorKey> {

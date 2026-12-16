@@ -9,11 +9,8 @@ use miden_node_utils::fee::{test_fee_params, test_protocol_config};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::ValidatorConfig;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
 use miden_validator::{
     EncodedGoldenOperatorKey,
-    LocalX25519TransactionInputDecrypter,
-    PrivateRecordSealer,
     ValidatorAdminServer,
     ValidatorServer,
     ValidatorSigner,
@@ -43,8 +40,10 @@ async fn admin_server(
         address,
         grpc_options: GrpcOptions::default(),
         signer: ValidatorSigner::new_local(signer),
-        decrypter: Arc::new(LocalX25519TransactionInputDecrypter::new(KeyExchangeKey::new())),
-        private_record_sealer: PrivateRecordSealer::from_operator_key(&operator),
+        private_records: miden_validator::PrivateRecordPolicy::new(
+            vec![SigningKey::new().public_key()],
+            operator.sealing_bundle(),
+        ),
         db: db::load(path.into()).await?,
         signing_lock: Arc::default(),
     };

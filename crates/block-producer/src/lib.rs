@@ -26,10 +26,12 @@ mod block_prover;
 mod domain;
 mod fee_collector;
 mod mempool;
+mod private_processor;
 mod proof_scheduler;
 mod rpc_sync;
 pub mod store;
 mod transaction_validation;
+pub use private_processor::Processor;
 pub mod validator_config;
 
 #[cfg(feature = "testing")]
@@ -109,8 +111,7 @@ pub const DEFAULT_VALIDATOR_BLOCK_REQUEST_TIMEOUT: Duration = Duration::from_mil
 
 /// The default deadline for one transaction-validation request to a validator.
 ///
-/// Validators verify the proof and re-execute the transaction before responding, possibly after
-/// queueing behind other validations, so a request can take much longer than a block signature.
+/// Validators authenticate the signed result and commit the private record before responding.
 pub const DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT: Duration = DEFAULT_VALIDATOR_TIMEOUT;
 
 /// The default transaction capacity of the mempool.

@@ -1,6 +1,5 @@
 //! Catch-up from the configured full node's committed block stream.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -23,7 +22,6 @@ use super::{SigningPauseGuard, ValidatorService};
 use crate::db::ValidatorDbWriter;
 
 pub(super) struct Recovery {
-    code: Arc<super::replay_code::ReplayCode>,
     client: RpcClient,
     timeout: Duration,
     stop: CancellationToken,
@@ -55,7 +53,6 @@ impl ValidatorService {
             .with_otel_context_injection()
             .connect_lazy();
         self.recovery = Some(Recovery {
-            code: Arc::clone(&self.code),
             client,
             timeout: grpc.request_timeout.into(),
             stop,
@@ -76,17 +73,10 @@ impl Recovery {
         let client = self.client.clone();
         let stop = self.stop.clone();
         let timeout = self.timeout;
-        let code = Arc::clone(&self.code);
         self.tasks.spawn(async move {
             let _guard = guard;
             if let Err(error) = catch_up(client, &db, parent, stop, timeout).await {
                 warn!(error, "Validator catch-up interrupted");
-            }
-            // Interrupted catch-up also retains its verified prefix.
-            match db.read("recovered_chain_state", |tx| tx.select_chain_state()).await {
-                Ok(Some(chain)) => code.on_confirmation(&db, &chain.tip).await,
-                Ok(None) => warn!("Missing validator chain state after catch-up"),
-                Err(err) => warn!(err, "Failed to read confirmed tip after catch-up"),
             }
         });
     }

@@ -166,9 +166,14 @@ impl RpcService {
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
-                submit_tx_to_validators(validators, &request, self.state.validator_quorum())
-                    .await
-                    .map_err(SubmissionError::Validator)?;
+                submit_tx_to_validators(
+                    &self.state,
+                    validators,
+                    &request,
+                    self.state.validator_quorum(),
+                )
+                .await
+                .map_err(SubmissionError::Validator)?;
                 block_producer
                     .submit_proven_tx(rebuilt_tx)
                     .await
@@ -228,7 +233,7 @@ impl RpcService {
 
     /// Pre-authenticated transaction submission path for a single transaction.
     ///
-    /// Requires a validator quorum to re-execute the transaction, authenticates it against the local
+    /// Requires a validator quorum to accept the transaction, authenticates it against the local
     /// (replica) store, then submits the authenticated transaction to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_to_sequencer(
@@ -244,7 +249,7 @@ impl RpcService {
         let authenticated_tx = TransactionCandidate::new_unchecked(rebuilt_tx.into(), tx_inputs)
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
-        submit_tx_to_validators(validators, &request, self.state.validator_quorum())
+        submit_tx_to_validators(&self.state, validators, &request, self.state.validator_quorum())
             .await
             .map_err(SubmissionError::Validator)?;
 

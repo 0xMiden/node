@@ -22,16 +22,10 @@ async fn acknowledged_block_retains_inputs_after_restart() {
     let backup = db.load_block_backup(expected.block_num()).await.unwrap().unwrap();
     assert_eq!(backup.block.header(), &expected);
     backup.proving_inputs.unwrap().validate_against(&backup.block).unwrap();
-    let service = ValidatorService::new(
-        signer,
-        db,
-        std::sync::Arc::new(test_decrypter()),
-        PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
-        Arc::default(),
-        InitialMetrics::default(),
-    )
-    .await
-    .unwrap();
+    let service =
+        ValidatorService::new(signer, db, test_policy(), Arc::default(), InitialMetrics::default())
+            .await
+            .unwrap();
     let mut stream = miden_validator_v1_validator_service::BlockSubscription::full(
         &service,
         tonic::Request::new(proto::miden::validator::v1::BlockSubscriptionRequest {
@@ -201,6 +195,8 @@ async fn restart_with_retention(tv: TestValidator, retention: u32) -> TestValida
         ValidatorSigner::Kms(_) => unreachable!("fixture uses a local signer"),
     };
     let TestValidator {
+        processor,
+        encryption_key_info,
         server,
         chain,
         chain_tip,
@@ -215,17 +211,13 @@ async fn restart_with_retention(tv: TestValidator, retention: u32) -> TestValida
     )
     .await
     .unwrap();
-    let server = ValidatorService::new(
-        signer,
-        db,
-        std::sync::Arc::new(test_decrypter()),
-        PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
-        Arc::default(),
-        InitialMetrics::default(),
-    )
-    .await
-    .unwrap();
+    let server =
+        ValidatorService::new(signer, db, test_policy(), Arc::default(), InitialMetrics::default())
+            .await
+            .unwrap();
     TestValidator {
+        processor,
+        encryption_key_info,
         server,
         chain,
         chain_tip,

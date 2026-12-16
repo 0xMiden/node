@@ -91,6 +91,12 @@ async fn signing_a_transition_requires_the_parent_quorum() {
 
     let error = BlockBuilder::build_and_validate_block(
         &state,
+        &crate::Processor::new(
+            "http://127.0.0.1:1".parse().unwrap(),
+            crate::DEFAULT_VALIDATOR_TIMEOUT,
+            1024,
+        )
+        .unwrap(),
         &[],
         ProposedBlockAndInputs {
             proposed_block: proposed,

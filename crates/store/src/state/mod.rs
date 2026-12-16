@@ -77,6 +77,25 @@ pub struct State {
 }
 
 impl State {
+    /// Returns a consistent height, commitment and executable code for processor hydration.
+    pub fn code_snapshot(&self) -> (BlockNumber, CodeTreeRoot, Arc<MastForest>) {
+        let snapshot = self.snapshots.latest();
+        (
+            snapshot.latest_block_num(),
+            snapshot.code_registry.root(),
+            snapshot.code_registry.forest(),
+        )
+    }
+
+    /// Reads the next page of published code. Callers bound it by their observed committed tip.
+    pub async fn code_patches(
+        &self,
+        next: u64,
+    ) -> Result<Vec<miden_node_code_registry::CommittedCodePatch>, crate::DatabaseError> {
+        use miden_node_code_registry::CodePatchReader;
+        self.db.next_patch_chunk(next, 32).await
+    }
+
     /// Returns presence or absence proofs at a root retained by the latest published snapshot.
     pub fn code_witnesses(
         &self,

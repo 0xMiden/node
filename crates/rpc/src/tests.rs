@@ -149,8 +149,8 @@ pub(crate) fn new_tempdir() -> std::path::PathBuf {
 }
 
 /// A wrapper around the loaded store state and its backing data directory.
-struct TestStore {
-    state: Arc<State>,
+pub(crate) struct TestStore {
+    pub(crate) state: Arc<State>,
     writer: miden_node_store::state::BlockWriter,
     proof_writer: miden_node_store::state::ProofWriter,
     genesis_commitment: Word,
@@ -207,7 +207,7 @@ impl TestStore {
         &self.data_directory
     }
 
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with_base_fee(0).await
     }
 
@@ -1347,6 +1347,12 @@ async fn start_ntx_builder(
 /// Creates a validator set that allows the default time for each transaction request.
 fn validator_clients(validators: Vec<ValidatorClient>) -> ValidatorClients {
     ValidatorClients::new(
+        miden_node_block_producer::Processor::new(
+            validators.last().unwrap().endpoint().parse().unwrap(),
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
         validators,
         miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
     )
@@ -1360,6 +1366,12 @@ fn pre_auth_submission(
     sequencer: SequencerClient,
 ) -> PreAuthSubmission {
     PreAuthSubmission::new(
+        miden_node_block_producer::Processor::new(
+            validators.last().unwrap().endpoint().parse().unwrap(),
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
         validators,
         miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
         sequencer,
@@ -1474,20 +1486,22 @@ struct FixedValidator {
 }
 
 #[tonic::async_trait]
-impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for FixedValidator {
+impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for FixedValidator {
     type Input = ();
     type Output = proto::submission::TransactionEncryptionKey;
 
     fn decode(
-        _request: proto::miden::validator::v1::GetTransactionEncryptionKeyRequest,
+        _request: proto::miden::validator::v1::EndorseTransactionEncryptionKeyRequest,
     ) -> tonic::Result<Self::Input> {
         Ok(())
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::GetTransactionEncryptionKeyResponse> {
-        Ok(proto::miden::validator::v1::GetTransactionEncryptionKeyResponse { key: Some(output) })
+    ) -> tonic::Result<proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse> {
+        Ok(proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse {
+            key: Some(output),
+        })
     }
 
     async fn handle(
@@ -1531,22 +1545,18 @@ impl miden_validator_v1_validator_service::Status for FixedValidator {
 }
 
 #[tonic::async_trait]
-impl miden_validator_v1_validator_service::SubmitProvenTransaction for FixedValidator {
-    type Input = proto::submission::ProvenTransactionSubmission;
+impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for FixedValidator {
+    type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
     type Output = ();
 
-    fn decode(
-        request: proto::miden::validator::v1::SubmitProvenTransactionRequest,
-    ) -> tonic::Result<Self::Input> {
-        request
-            .submission
-            .ok_or_else(|| tonic::Status::invalid_argument("missing submission"))
+    fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
+        Ok(request)
     }
 
     fn encode(
         (): Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::SubmitProvenTransactionResponse> {
-        Ok(proto::miden::validator::v1::SubmitProvenTransactionResponse {})
+    ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
+        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {})
     }
 
     async fn handle(
@@ -1555,8 +1565,8 @@ impl miden_validator_v1_validator_service::SubmitProvenTransaction for FixedVali
         _metadata: &MetadataMap,
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
-        if let Some(submissions) = &self.submissions {
-            submissions.lock().unwrap().push(input);
+        assert!(input.result.is_some());
+        if self.submissions.is_some() {
             return Err(tonic::Status::unimplemented("not supported by the stub validator"));
         }
         Ok(())
@@ -1620,6 +1630,7 @@ impl miden_validator_v1_validator_service::BlockSubscription for FixedValidator 
 
 /// Serves a [`FixedValidator`] on an ephemeral port and returns a connected client together with
 /// the stub's call counter and the last ACCEPT header it observed.
+#[expect(deprecated, reason = "Transport tests use the raw processor service.")]
 async fn start_validator(
     encryption_key: proto::submission::TransactionEncryptionKey,
     submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
@@ -1645,6 +1656,11 @@ async fn start_validator(
         let shutdown = shutdown.clone();
         async move {
             tonic::transport::Server::builder()
+                .add_service(
+                    wire::private_processor_service_server::PrivateProcessorServiceServer::new(
+                        service.clone(),
+                    ),
+                )
                 .add_service(miden_validator_v1_validator_service::service(service))
                 .serve_with_incoming_shutdown(
                     TcpListenerStream::new(listener),
@@ -5571,7 +5587,7 @@ async fn v2_sequencer_classifies_validator_batch_rejections() {
     let fixture = build_valid_batch_fixture(false).await;
     let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let (address, validator) = start_rejecting_grpc_stub(
-        "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
+        "/miden.validator.v1.ValidatorService/StoreValidatedPrivateRecord",
         vec![
             tonic::Status::failed_precondition("private key diagnostic"),
             tonic::Status::invalid_argument("sealed input failed to authenticate"),
@@ -5579,6 +5595,18 @@ async fn v2_sequencer_classifies_validator_batch_rejections() {
         ],
     )
     .await;
+    let (processor, _, _, _guard) = start_validator(test_encryption_key(), None).await;
+    let validators = ValidatorClients::new(
+        miden_node_block_producer::Processor::new(
+            processor.endpoint().parse().unwrap(),
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
+        vec![connect_rpc(address).await],
+        miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
+    )
+    .unwrap();
     let sequencer = RpcService::new(
         Arc::clone(&store.state),
         RpcBackend::sequencer(
@@ -5588,7 +5616,7 @@ async fn v2_sequencer_classifies_validator_batch_rejections() {
                 BlockProducerApiConfig::default(),
                 CancellationToken::new(),
             ),
-            validator_clients(vec![connect_rpc(address).await]),
+            validators,
             AccountAdmission::disabled(store.bootstrap_allowlist()),
         ),
         None,
@@ -5679,4 +5707,48 @@ async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_ver
     assert_eq!(failure.details(), expected.details());
     assert_eq!(failure.metadata().get("test-context"), expected.metadata().get("test-context"));
     upstream.abort();
+}
+
+use proto::miden::processor::v1 as wire;
+
+#[tonic::async_trait]
+impl wire::private_processor_service_server::PrivateProcessorService for FixedValidator {
+    async fn get_transaction_encryption_key(
+        &self,
+        _: tonic::Request<wire::GetTransactionEncryptionKeyRequest>,
+    ) -> tonic::Result<tonic::Response<wire::GetTransactionEncryptionKeyResponse>> {
+        Ok(tonic::Response::new(wire::GetTransactionEncryptionKeyResponse {
+            key: Some(self.encryption_key.clone()),
+        }))
+    }
+    async fn process_private_transaction(
+        &self,
+        request: tonic::Request<wire::ProcessPrivateTransactionRequest>,
+    ) -> tonic::Result<tonic::Response<wire::ProcessPrivateTransactionResponse>> {
+        if let Some(submissions) = &self.submissions {
+            submissions.lock().unwrap().push(request.into_inner().submission.unwrap());
+        }
+
+        Ok(tonic::Response::new(wire::ProcessPrivateTransactionResponse {
+            result: Some(wire::SignedPrivateRecord::default()),
+        }))
+    }
+    async fn sync_confirmed_code(
+        &self,
+        _: tonic::Request<wire::SyncConfirmedCodeRequest>,
+    ) -> tonic::Result<tonic::Response<wire::SyncConfirmedCodeResponse>> {
+        Ok(tonic::Response::new(wire::SyncConfirmedCodeResponse {}))
+    }
+    async fn set_pending_code(
+        &self,
+        _: tonic::Request<wire::SetPendingCodeRequest>,
+    ) -> tonic::Result<tonic::Response<wire::SetPendingCodeResponse>> {
+        Ok(tonic::Response::new(wire::SetPendingCodeResponse {}))
+    }
+    async fn status(
+        &self,
+        _: tonic::Request<wire::StatusRequest>,
+    ) -> tonic::Result<tonic::Response<wire::StatusResponse>> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }

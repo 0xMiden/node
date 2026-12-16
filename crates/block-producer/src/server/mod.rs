@@ -106,6 +106,7 @@ pub struct Sequencer {
     /// The store's proof-write capability, handed to the proof scheduler.
     pub proof_writer: ProofWriter,
     /// The addresses of the validator components.
+    pub processor: crate::Processor,
     pub validator_urls: Vec<Url>,
     /// The deadlines for calls to the validator components.
     pub validator_timeouts: ValidatorTimeouts,
@@ -164,6 +165,7 @@ impl Sequencer {
         let block_builder = BlockBuilder::new(
             Arc::clone(&state),
             self.block_writer,
+            self.processor.clone(),
             validators.clone(),
             self.block_interval,
             self.signature_collection_window,
@@ -181,6 +183,7 @@ impl Sequencer {
             batch_prover,
             self.builder_account_id,
             fee_collector_account,
+            self.processor,
             validators,
             self.validator_timeouts.transaction_request,
         )?;

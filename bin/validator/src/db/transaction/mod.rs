@@ -24,13 +24,32 @@ impl<'tx> ReadTransaction<'tx> {
         Self { inner }
     }
 
-    /// Loads the code published at this height from the same snapshot as its header.
-    pub(crate) fn select_code_patch(
+    /// Check the exact signed result before considering expiration, including on the writer.
+    pub(crate) fn existing_record(
         &self,
-        block_num: BlockNumber,
-    ) -> Result<Option<miden_protocol::block::BlockCodePatch>, DatabaseError> {
-        Ok(super::queries::load_block(self.inner, block_num)?
-            .map(|block| block.body().code_patch().clone()))
+        id: miden_protocol::transaction::TransactionId,
+        metadata: super::ValidatedTransactionMetadata,
+        hash: miden_protocol::Word,
+    ) -> Result<Option<super::InsertValidatedTransactionResult>, DatabaseError> {
+        use super::InsertValidatedTransactionResult::{Conflict, Stored};
+        let rows = self.inner.query(
+            include_str!("../queries/insert_validated_private_transaction/record_hash.sql"),
+            &[
+                &id,
+                &metadata.ref_block_num,
+                &metadata.ref_block_commitment,
+                &metadata.account_id,
+                &metadata.expiration_block_num,
+            ],
+            |row| row.get::<miden_protocol::Word>(0),
+        )?;
+        Ok(rows.first().map(|stored| {
+            if *stored == hash {
+                Stored { inserted_count: 0 }
+            } else {
+                Conflict
+            }
+        }))
     }
 
     /// Loads the header stored at the given height from this snapshot.

@@ -3,7 +3,7 @@ CREATE TABLE validated_transactions (
     insertion_sequence    INTEGER PRIMARY KEY AUTOINCREMENT,
     -- Transaction ID, unique within this validator's database.
     id                    BLOB NOT NULL UNIQUE,
-    -- Signing public key of the validator that produced this record.
+    -- Signing public key of the private processor that produced this record.
     validator_id          BLOB NOT NULL,
     -- Genesis commitment of the network that produced the transaction.
     chain_id              BLOB NOT NULL,
@@ -44,6 +44,8 @@ CREATE TABLE validated_transaction_metadata (
     ref_block_commitment BLOB   NOT NULL CHECK (length(ref_block_commitment) = 32),
     account_id           BLOB   NOT NULL CHECK (length(account_id) = 15),
     expiration_block_num BIGINT NOT NULL CHECK (expiration_block_num BETWEEN 0 AND 0xFFFFFFFF),
+    -- Each renewal can carry fresh ciphertext. Keep its digest for exact retries.
+    record_hash          BLOB   NOT NULL CHECK (length(record_hash) = 32),
     PRIMARY KEY (transaction_id, ref_block_num, ref_block_commitment, expiration_block_num)
 ) WITHOUT ROWID;
 

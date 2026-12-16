@@ -19,7 +19,6 @@ use crate::db::migrations::{bootstrap_database, migrate_database, verify_latest_
 use crate::metrics::InitialMetrics;
 use crate::{StorageKeyEpoch, StoredPrivateRecord};
 
-mod code_patches;
 mod migrations;
 mod queries;
 mod transaction;
@@ -310,7 +309,6 @@ impl ValidatorDbReader {
 #[derive(Clone)]
 pub struct ValidatorDbWriter {
     writer: Arc<DbWriter>,
-    pub(crate) code_checkpoint_path: PathBuf,
     proving_input_retention_blocks: NonZeroU32,
     reader: ValidatorDbReader,
 }
@@ -636,7 +634,6 @@ fn open_with_pool_size(
     );
     Ok(ValidatorDbWriter {
         writer: Arc::new(writer),
-        code_checkpoint_path: database_filepath.with_added_extension("code-registry.checkpoint"),
         proving_input_retention_blocks: DEFAULT_PROVING_INPUT_RETENTION_BLOCKS,
         reader: ValidatorDbReader { reader },
     })
@@ -1110,6 +1107,10 @@ mod tests {
         assert_ne!(duplicate_record, valid_record);
         assert_eq!(
             db.insert_validated_transaction(duplicate_record, valid_meta).await.unwrap(),
+            InsertValidatedTransactionResult::Conflict,
+        );
+        assert_eq!(
+            db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
             InsertValidatedTransactionResult::Stored { inserted_count: 0 },
         );
         assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
