@@ -169,7 +169,7 @@ participants and new output paths, reusing the endpoint secrets.
 
 Run `privacy dkg reshare` before retiring validators. It gives the incoming set fresh shares of the same joint key. The
 new threshold applies to recovery of both earlier and future records. Resharing does not copy records between databases.
-Arrange to retain or export any records held only by departing validators.
+Before a validator leaves, retain its database or [export the records](#recover-a-record-offline) you need from it.
 
 Coordinate the storage ceremony separately from the signing quorum change. Verify both lists of signing public keys
 through a trusted channel against the accepted storage ceremony and the intended validator change. The command
@@ -219,10 +219,16 @@ Each incoming validator also prints the DKG output commitment for the new epoch.
 commitment separately and [export a new sealing bundle](#start) from `next.bundle`. Use the new commitment to verify
 that bundle at startup. The public state fingerprint is for the next rotation.
 
-At the agreed handover, start each incoming validator with its new public bundle or its own
-`--storage-key.file next.bundle`. Check recovery of an earlier record with shares from the new set. Once the transition
-is final and recovery is verified, securely retire all old shares, including backups and offline copies. The command
-never deletes them. Anyone who retains an old threshold of shares can still recover the joint secret.
+At the agreed handover, start each incoming validator with its new public sealing bundle or its own
+`--storage-key.file next.bundle`. Keep your private `next.bundle` for recovery even if you use public sealing.
+
+Verify that the new set can recover a record sealed before the handover. In the example above, D and E each issue a
+share for a record exported by A. D can then [decrypt it offline](#recover-a-record-offline) using both shares and D's
+own `next.bundle`.
+
+Once the transition is final and recovery is verified, securely retire all old shares, including backups and offline
+copies. The command never deletes them. Anyone who retains an old threshold of shares can still recover the joint
+secret.
 
 ## Start
 
@@ -393,19 +399,20 @@ a transaction that is not in a signed block.
 
 ### Issue a Decryption Share
 
-Read the stored record from one validator. Send its `encrypted_record_key` as `ciphertext`, together with its
-`decryption_context`, to a threshold of distinct validators from the same key setup and epoch. Use the same record for
-every request because each share is bound to its ciphertext. Validators that missed the transaction can contribute
-shares.
+Read the stored record from one validator. Send its `encrypted_record_key` as `ciphertext` and its original
+`decryption_context` to distinct validators in the current set. Use the same record for every request because each share
+is bound to its ciphertext. Validators that missed the transaction can contribute shares.
 
-After resharing, keep the record's original context and collect all shares from the new setup. The endpoint returns
-`400` for a malformed context, an epoch outside the bundle's history, or a ciphertext that does not match the context.
+After resharing, leave the original epoch in the context. Request fresh shares from validators using the new bundles,
+even for older records. The endpoint returns `400` for a malformed context, an epoch the bundle does not recognize, or a
+ciphertext that does not match the context.
 
 ### Decrypt a Stored Record
 
-Decryption recovers the authenticated bytes stored for a validated transaction. Collect shares from exactly the
-configured threshold number of distinct validators, all for the same record's `encrypted_record_key` and
-`decryption_context`. Do not combine shares requested for different validators' copies of the transaction.
+Decryption recovers the authenticated bytes stored for a validated transaction.
+[Request shares](#issue-a-decryption-share) for one validator's copy of the record. If the current decryption threshold
+is `t`, submit exactly `t` shares from distinct validators. Do not mix shares from different ceremonies or different
+copies of the transaction.
 
 Send the collected shares to the validator from which you retrieved the record. Its active bundle must match the share
 issuers' setup and recognize the record's original epoch and setup. If the owner has left, use
@@ -430,20 +437,24 @@ A `200` response contains `{"plaintext":"<hex>"}`. Decode the hexadecimal string
 `TransactionEffects` message. Success verifies the shares and authenticates the decrypted bytes. The stored record
 remains unchanged and the validator issues no additional share. Protect the response as private transaction data.
 
-A `400` response means the identifier or shares are invalid, the share count is not exactly the threshold, or the record
-does not match the active storage-key setup. Check that every share targets the selected record and comes from a
-distinct participant. A `404` means the receiving validator has no such record; check the transaction ID and record
-owner. A `500` indicates a database, configuration, or stored-record failure; consult the validator's logs before
-retrying. No plaintext is returned on failure.
+A `400` response means the identifier or shares are invalid, the share count differs from the current threshold, or the
+active bundle does not recognize the record's original epoch and setup. Check that all participants used the same record
+and bundles from the same ceremony. A `404` means the receiving validator has no such record. Check the transaction ID
+and record owner. A `500` indicates a database, configuration, or stored-record failure. Consult the validator's logs
+before retrying. No plaintext is returned on failure.
 
 ### Recover a Record Offline
 
-Offline recovery uses an exported record bundle and binary share files. Operators need the transaction ID, the signing
-public key of the validator that stores the selected record, and storage-key bundles from the same epoch and setup.
-Coordinate a threshold of distinct participants before starting. The operator doing the final combination also needs a
-matching storage-key bundle; the combination uses only its public setup information.
+Offline recovery lets the current validators decrypt an exported record even if its owner has left. After resharing, the
+record keeps its original epoch and setup. Use the new decryption threshold even for records sealed before the handover.
 
-Export the record once on its owning validator:
+For both `issue-share` and `decrypt`, use your own current private operator bundle (`next.bundle` in the
+[resharing example](#reshare-the-storage-key)). Neither the public sealing bundle nor `previous.public` works with
+`--storage-key.file`.
+
+If you already have `record.bin`, use it unchanged. Otherwise, export it from the original validator's database. Set
+`TRANSACTION_ID` to the 64-digit hexadecimal transaction ID and `VALIDATOR_ID` to the original validator's `0x`-prefixed
+signing public key.
 
 ```bash
 miden-validator privacy record export \
@@ -452,19 +463,21 @@ miden-validator privacy record export \
   --output record.bin
 ```
 
-Distribute that exact `record.bin` to each participating operator. Each operator issues a share with their own bundle:
+Distribute the same `record.bin` to each participating operator. Each operator issues a share and sends only `share.bin`
+to the operator who will decrypt the record.
 
 ```bash
 miden-validator privacy record issue-share \
-  --record record.bin --storage-key.file /secure/operator.bundle --output share.bin
+  --record record.bin --storage-key.file /secure/next.bundle --output share.bin
 ```
 
-Collect exactly the threshold number of share files from distinct participants. For a threshold of two:
+For a threshold of `t`, pass exactly `t` share files from distinct validators to `decrypt`. This example uses two shares
+saved as `share-1.bin` and `share-2.bin`.
 
 ```bash
 miden-validator privacy record decrypt \
   --record record.bin --share share-1.bin --share share-2.bin \
-  --storage-key.file /secure/operator.bundle --output plaintext.bin
+  --storage-key.file /secure/next.bundle --output plaintext.bin
 ```
 
 Share files contain raw canonical share bytes. The HTTP API returns those bytes as hexadecimal strings. A successful
