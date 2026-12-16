@@ -1,10 +1,11 @@
 use miden_node_proto::domain::sequencer::TransactionInputs;
+use miden_node_proto::domain::submission::BatchSubmissionError;
 use miden_node_proto::generated::miden::sequencer::{v1, v2};
 use miden_node_proto::generated::server::{
     miden_sequencer_v1_sequencer_service as v1_service,
     miden_sequencer_v2_sequencer_service as v2_service,
 };
-use miden_node_proto::{DecodeExecution, DecodeMessage, VerifyWith, generated as proto};
+use miden_node_proto::{DecodeExecution, DecodeMessage, generated as proto};
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 
@@ -28,8 +29,15 @@ macro_rules! impl_submit_authenticated_tx_batch {
                     .map_err(|err| $version.invalid("batch", || err.into_status()))?;
                 request
                     .batch
-                    .verify_with(MIN_PROOF_SECURITY_LEVEL)
-                    .map_err(|err| $version.invalid_proof(|| err.into_status()))
+                    .verify_submission(MIN_PROOF_SECURITY_LEVEL)
+                    .map_err(|err| match err {
+                        BatchSubmissionError::InvalidRequest(err) => {
+                            $version.invalid("batch", || err.into_status())
+                        },
+                        BatchSubmissionError::InvalidProof(err) => {
+                            $version.invalid_proof(|| err.into_status())
+                        },
+                    })
             }
 
             fn encode(

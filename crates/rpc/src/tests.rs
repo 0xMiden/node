@@ -2027,6 +2027,59 @@ async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs() {
+    use proto::miden::sequencer::{v1, v2};
+
+    let fixture = build_valid_batch_fixture(false).await;
+    let store =
+        TestStore::start_from_mock_genesis(&fixture.genesis_block, &fixture.protocol_config).await;
+    let (client, _guard) = start_test_sequencer(&store).await;
+    let inputs = get_tx_inputs(&store.state, &fixture.proposed_batch.transactions()[0])
+        .await
+        .unwrap();
+    let batch = v1::AuthenticatedTransactionBatch {
+        proposed_batch: fixture.request.proposed_batch,
+        batch_proof: fixture.request.batch,
+        auth_inputs: vec![inputs.into()],
+    };
+    let mut missing = batch.clone();
+    missing.auth_inputs.clear();
+    let mut mismatched = batch.clone();
+    mismatched
+        .batch_proof
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num -= 1;
+    let mut malformed = batch.clone();
+    malformed.auth_inputs[0]
+        .nullifiers
+        .push(batch.auth_inputs[0].nullifiers[0].clone());
+    let mut invalid = batch;
+    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
+        Some(miden_protocol::testing::dummy_execution_proof().into());
+
+    for (batch, reason) in [
+        (missing, "INVALID_REQUEST"),
+        (mismatched, "INVALID_REQUEST"),
+        (malformed, "INVALID_REQUEST"),
+        (invalid, "INVALID_PROOF"),
+    ] {
+        let status = client
+            .v2()
+            .submit_authenticated_tx_batch(v2::SubmitAuthenticatedTxBatchRequest {
+                batch: Some(batch),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        error_info(&status, reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     let fixture = build_valid_batch_fixture(true).await;
     let store =
