@@ -471,8 +471,9 @@ miden-validator privacy record issue-share \
   --record record.bin --storage-key.file /secure/next.bundle --output share.bin
 ```
 
-For a threshold of `t`, pass exactly `t` share files from distinct validators to `decrypt`. This example uses two shares
-saved as `share-1.bin` and `share-2.bin`.
+As the receiving operator, save each incoming `share.bin` under a distinct name before receiving the next file. For a
+threshold of `t`, pass exactly `t` share files from distinct validators to `decrypt`. This example uses `share-1.bin`
+and `share-2.bin` for a threshold of two.
 
 ```bash
 miden-validator privacy record decrypt \
