@@ -53,6 +53,7 @@ use crate::current_unix_timestamp_secs;
 use crate::deploy::counter::COUNTER_SLOT_NAME;
 use crate::deploy::wallet::WALLET_COUNTER_SLOT_NAME;
 use crate::deploy::{
+    CodeWitnessCache,
     CounterAnchor,
     DeployedMonitorAccounts,
     MonitorDataStore,
@@ -108,6 +109,7 @@ struct TxBuilder {
     secret_key: SecretKey,
     increment_script: NoteScript,
     counter_anchor: Arc<CounterAnchor>,
+    code_witnesses: CodeWitnessCache,
     rng: EidosRandomCoin,
 }
 
@@ -343,6 +345,7 @@ impl IncrementService {
         let secret_key = self.tx.secret_key.clone();
         let prover = self.prover.clone();
         let rpc_client = self.rpc_client.clone();
+        let code_witnesses = self.tx.code_witnesses.clone();
         let (proven_tx, tx_inputs, account_patch) = spawn_blocking_in_current_span(move || {
             let account_id = wallet_account.id();
             let block_num = anchor.block_header.block_num();
@@ -351,6 +354,7 @@ impl IncrementService {
                 anchor.protocol_config.clone(),
                 anchor.blockchain.clone(),
                 rpc_client,
+                code_witnesses,
             );
             data_store.add_account(wallet_account);
             data_store.add_foreign_account(ForeignAccount::from_account(
@@ -728,6 +732,7 @@ fn setup_increment_task(
         secret_key,
         increment_script,
         counter_anchor: Arc::new(counter_anchor),
+        code_witnesses: CodeWitnessCache::default(),
         rng: EidosRandomCoin::new(Word::from(rand::random::<[u32; 4]>())),
     };
 
@@ -1243,6 +1248,7 @@ mod tests {
             chain.protocol_config().clone(),
             chain.latest_partial_blockchain(),
             rpc_client(&chain).await,
+            super::CodeWitnessCache::default(),
         );
         data_store.add_account(wallet.clone());
         data_store.add_foreign_account(ForeignAccount::from_account(committed_counter, witness));
@@ -1449,6 +1455,7 @@ mod tests {
             chain.protocol_config().clone(),
             chain.latest_partial_blockchain(),
             rpc_client(&chain).await,
+            super::CodeWitnessCache::default(),
         );
         data_store.add_account(wallet.clone());
         data_store.add_foreign_account(ForeignAccount::from_account(committed_counter, witness));
