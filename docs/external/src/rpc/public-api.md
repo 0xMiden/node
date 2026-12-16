@@ -108,12 +108,26 @@ codes returned in gRPC status details.
 
 ## State Synchronization
 
-Call `SyncChainMmr` on v2. Omit `target_block_num` to select the committed or proven tip, or supply a block number at or
-below that tip. Zero selects genesis. Authenticate the `SyncChainMmr` target header and its MMR delta first. Keep its
-block number `N` fixed within each request, and reconcile all results to one common target before committing
-synchronization. Delta streams take `SyncRange`: `from_block_exclusive = C` and `to_block_inclusive = N` request
-`(C, N]`. Omit the lower bound to include genesis during bootstrap. An omitted target selects genesis. Equal bounds
-return an empty delta after target validation.
+Call v2 `SyncChainMmr` from your last authenticated block. Set `target_block_num` to a height at or below the selected
+committed or proven tip, or omit it and use the first response's `chain_tip` as your fixed target. Zero selects genesis.
+
+Each response stops at the first validator configuration change after your starting block or at the target, whichever
+comes first. The previous quorum signs the block that introduces the new configuration.
+
+1. Check that the returned range starts at your current height and ends at the returned header's height, no later than
+   your target. If you are already at the target, check that the returned header matches your authenticated header and
+   stop without changing your state. Otherwise, require the response to advance your height.
+2. Verify the header signatures against your trusted validator configuration. Apply the MMR delta and check the
+   resulting root against the header's chain commitment. If supplied, verify the protocol configuration against its
+   commitment in the header.
+3. Once verified, append the header commitment to your MMR and adopt the header's validator configuration. If
+   `block_range.block_to` is below your target, call `SyncChainMmr` again from that height with the same finality level
+   and the fixed `target_block_num`.
+
+After authenticating the target header, use its height `N` for all state synchronization requests. Delta streams take
+`SyncRange`. Set `from_block_exclusive = C` and `to_block_inclusive = N` to request `(C, N]`. Omit the lower bound to
+include genesis during bootstrap. An omitted target selects genesis. Equal bounds return an empty delta after target
+validation.
 
 | Method                   | Purpose                                                                           |
 | ------------------------ | --------------------------------------------------------------------------------- |
