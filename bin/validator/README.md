@@ -6,9 +6,10 @@ layout.
 
 ## Role
 
-The validator is separate from `node` so that block construction and block validation can be operated as distinct
-services. It verifies submitted transactions, validates proposed blocks, and signs blocks that satisfy the validator's
-checks.
+The validator checks the private processor's signed transaction results against local chain state. It persists the
+encrypted effects for threshold recovery and checks proposed blocks before signing them. The processor alone holds the
+submission decryption key. See the [operator guide](../../docs/external/src/network-operator/validator.md#start) for
+startup options and key distribution.
 
 The genesis block is built by the separate [`miden-genesis`](../genesis/README.md) binary. It is not signed; it commits
 to the validator set that must sign every subsequent block. Each validator seeds its database from it with the

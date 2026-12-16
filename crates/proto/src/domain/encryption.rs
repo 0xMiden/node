@@ -1,4 +1,4 @@
-//! Sealing of transaction inputs against the validator set's shared encryption key.
+//! Sealing of transaction inputs against the private processor's encryption key.
 //!
 //! This module is the single definition of the associated-data transcript, so the sealing side
 //! (clients and the node's own submitters) and the unsealing side (the validator) cannot drift.
@@ -423,7 +423,7 @@ fn extend_with_length_prefixed(payload: &mut Vec<u8>, field: &[u8], name: &str) 
 // SEALER
 // ================================================================================================
 
-/// Seals transaction inputs against the validator set's shared encryption key.
+/// Seals transaction inputs against the private processor's encryption key.
 ///
 /// Built from a verified transaction encryption key and reusable for any number of transactions.
 /// Holding one avoids re-fetching the key per submission; callers should discard it when the

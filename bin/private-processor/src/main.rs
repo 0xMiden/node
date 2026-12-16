@@ -19,8 +19,16 @@ struct Options {
     #[arg(long, default_value = "127.0.0.1:50055")]
     address: SocketAddr,
     /// Hex commitment of the genesis header.
-    #[arg(long, env = "MIDEN_PROCESSOR_GENESIS_COMMITMENT")]
-    genesis_commitment: String,
+    #[arg(
+        long,
+        env = "MIDEN_PROCESSOR_GENESIS_COMMITMENT",
+        required_unless_present = "genesis",
+        conflicts_with = "genesis"
+    )]
+    genesis_commitment: Option<String>,
+    /// Read the commitment from a trusted local genesis file.
+    #[arg(long)]
+    genesis: Option<PathBuf>,
     /// Public Golden bundle exported by a DKG participant.
     #[arg(long, env = "MIDEN_PROCESSOR_SEALING_KEY_PATH")]
     sealing_key_path: PathBuf,
@@ -63,8 +71,16 @@ async fn main() -> anyhow::Result<()> {
     let decrypter = KeyExchangeKey::read_from_bytes(encryption.as_slice())
         .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
     drop((signing, encryption));
-    let genesis = Word::try_from(options.genesis_commitment.as_str())
-        .context("invalid genesis commitment")?;
+    let genesis = match options.genesis {
+        Some(path) => miden_node_utils::genesis::read_genesis_block(&path)?
+            .inner()
+            .header()
+            .commitment(),
+        None => Word::try_from(
+            options.genesis_commitment.as_deref().context("missing genesis commitment")?,
+        )
+        .context("invalid genesis commitment")?,
+    };
     let encoded = fs_err::read(options.sealing_key_path).context("reading public Golden bundle")?;
     let bundle =
         EncodedGoldenSealingBundle::from_bytes(&encoded)?.decode(options.sealing_key_commitment)?;

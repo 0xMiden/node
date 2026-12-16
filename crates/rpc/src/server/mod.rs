@@ -70,7 +70,7 @@ pub(crate) struct NetworkTxAuth(pub(crate) AsciiMetadataValue);
 /// which must not be duplicated. Per-request handlers never need those, so they read through
 /// [`RpcBackend`] instead — the `Clone`-able subset [`Self::backend`] derives from this.
 pub enum RpcMode {
-    /// Sequencer RPC validates submissions locally, re-executes them through every validator, then
+    /// Sequencer RPC validates submissions locally, sends processor results to validators, then
     /// forwards them to the block producer.
     ///
     /// Every validator must observe every transaction: a validator only signs blocks whose
@@ -87,7 +87,7 @@ pub enum RpcMode {
     /// configuring this client with any request metadata the source RPC requires).
     ///
     /// When the pre-authenticated submission clients are set, the full-node will, instead of
-    /// forwarding, re-execute submissions through every validator and authenticate them against its
+    /// forwarding, send processor results to validators and authenticate them against its
     /// store, then submit the authenticated result directly to the sequencer's internal API.
     FullNode {
         source_rpc: Box<SourceRpcClient>,
@@ -216,8 +216,12 @@ impl PreAuthSubmission {
         transaction_request_timeout: Duration,
         sequencer: SequencerClient,
     ) -> anyhow::Result<Self> {
-        let validators = ValidatorClients::new(processor, validators, transaction_request_timeout)
-            .context("pre-authenticated submission requires at least one validator")?;
+        let validators = ValidatorClients::new(
+            processor.confirmed_only(),
+            validators,
+            transaction_request_timeout,
+        )
+        .context("pre-authenticated submission requires at least one validator")?;
         Ok(Self {
             validators,
             sequencer: Box::new(sequencer),

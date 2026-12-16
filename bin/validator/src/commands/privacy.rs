@@ -41,7 +41,7 @@ pub(super) struct RecordOptions {
 /// Offline operations on private-record bundles and shares.
 #[derive(clap::Subcommand)]
 enum RecordCommand {
-    /// Exports one validator-qualified private-record bundle.
+    /// Exports one processor-qualified private-record bundle.
     Export(super::PrivateRecordExportOptions),
     /// Issues this validator's share for an exported record.
     IssueShare(super::PrivateRecordShareOptions),

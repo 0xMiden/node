@@ -252,6 +252,18 @@ impl ValidatorDbReader {
             .await
     }
 
+    /// Exports the canonical record only when the requested processor produced it.
+    pub async fn export_private_record(
+        &self,
+        id: crate::PrivateRecordId,
+    ) -> Result<Option<Vec<u8>>, DatabaseError> {
+        Ok(self
+            .load_private_record(id.transaction_id())
+            .await?
+            .filter(|record| record.record_id() == id)
+            .map(|record| miden_node_persistence::encode(&record)))
+    }
+
     /// Loads one encrypted private record by transaction id.
     pub async fn load_private_record(
         &self,

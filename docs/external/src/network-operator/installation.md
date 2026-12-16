@@ -57,6 +57,7 @@ docker run --rm ghcr.io/0xmiden/<component>:<release-tag> <component> --help
 
 - `miden-node`
 - `miden-validator`
+- `miden-private-processor`
 - `miden-ntx-builder`
 - `miden-remote-prover`
 - `miden-network-monitor`

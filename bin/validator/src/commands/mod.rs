@@ -87,10 +87,9 @@ pub struct PrivateRecordExportOptions {
     #[arg(long, value_name = "TRANSACTION_ID")]
     transaction_id: String,
 
-    /// `0x`-prefixed signing public key of the validator that produced the record, as printed by
-    /// `pubkey`.
-    #[arg(long, value_name = "VALIDATOR_ID")]
-    validator_id: String,
+    /// `0x`-prefixed signing public key of the processor that produced the record.
+    #[arg(long, value_name = "PROCESSOR_ID")]
+    processor_id: String,
 
     /// File that receives the canonical private-record bundle.
     #[arg(long, value_name = "FILE")]
@@ -659,13 +658,13 @@ mod tests {
     async fn export_record_file(
         data_directory: &Path,
         encoded_transaction_id: &str,
-        encoded_validator_id: &str,
+        encoded_processor_id: &str,
         output: &Path,
     ) {
         export_private_record::export(PrivateRecordExportOptions {
             data_directory: data_directory.to_path_buf(),
             transaction_id: encoded_transaction_id.to_owned(),
-            validator_id: encoded_validator_id.to_owned(),
+            processor_id: encoded_processor_id.to_owned(),
             output: output.to_path_buf(),
         })
         .await
@@ -928,7 +927,7 @@ mod tests {
                 "validator",
                 "--transaction-id",
                 "00",
-                "--validator-id",
+                "--processor-id",
                 "00",
                 "--output",
                 "record.bin",
@@ -1085,20 +1084,20 @@ mod tests {
         }
     }
 
-    /// Two participants recover a third validator's exported record through offline commands.
+    /// Two participants recover an exported processor record through offline commands.
     #[tokio::test]
-    async fn two_validators_issue_shares_for_third_validator_record() {
+    async fn two_validators_issue_shares_for_processor_record() {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("validator.sqlite3");
         let _writer = miden_validator::db::setup(db_path.clone()).await.unwrap();
         let operator_keys = test_operator_keys(9, 3);
-        let validator_signers = [7u8, 8, 9].map(|seed| {
+        let processor_signers = [7u8, 8, 9].map(|seed| {
             SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key should decode")
         });
         let transaction_id = TransactionId::from_raw(Word::from([1u32, 2, 3, 4]));
         let inputs = transaction_inputs();
         let mut records = Vec::new();
-        for (index, signer) in validator_signers.iter().enumerate() {
+        for (index, signer) in processor_signers.iter().enumerate() {
             let record_id =
                 miden_validator::PrivateRecordId::new(transaction_id, &signer.public_key());
             let context = miden_validator::PrivateRecordContext::new(
@@ -1122,11 +1121,11 @@ mod tests {
         store_private_record(&db_path, &target);
         let target_file = directory.path().join("target-record.bin");
         let encoded_transaction_id = hex::encode(transaction_id.as_word().to_bytes());
-        let encoded_validator_id = format!("0x{}", hex::encode(target.record_id().validator_id()));
+        let encoded_processor_id = format!("0x{}", hex::encode(target.record_id().validator_id()));
         export_record_file(
             directory.path(),
             &encoded_transaction_id,
-            &encoded_validator_id,
+            &encoded_processor_id,
             &target_file,
         )
         .await;
@@ -1184,11 +1183,11 @@ mod tests {
         let wrong_setup = test_operator_keys(9, 7).remove(0);
         assert_issue_error(&target_file, &first_output, &wrong_setup, "setup does not match");
 
-        let missing_validator_id = validator_signers[0].public_key().to_string();
+        let missing_processor_id = processor_signers[0].public_key().to_string();
         let error = export_private_record::export(PrivateRecordExportOptions {
             data_directory: directory.path().to_path_buf(),
             transaction_id: encoded_transaction_id,
-            validator_id: missing_validator_id,
+            processor_id: missing_processor_id,
             output: target_file,
         })
         .await;

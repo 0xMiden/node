@@ -99,7 +99,7 @@ impl PrivateRecordId {
         self.transaction_id
     }
 
-    /// Returns the canonical validator signing public key bytes.
+    /// Returns the processor signing public key stored in the validator ID field.
     pub const fn validator_id(&self) -> &[u8; VALIDATOR_ID_BYTES] {
         &self.validator_id
     }

@@ -2225,8 +2225,12 @@ mod proven_fixture_tests {
         two.unwrap();
         let bytes = signed.result.unwrap().record;
         for validator in [&first, &second] {
-            let stored = validator.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
-            assert_eq!(miden_node_persistence::encode(&stored), bytes);
+            let id = crate::PrivateRecordId::new(tx.id(), &processor_key().public_key());
+            let exported = validator.server.db.export_private_record(id).await.unwrap().unwrap();
+            assert_eq!(exported, bytes);
+            let other = crate::PrivateRecordId::new(tx.id(), &SigningKey::new().public_key());
+            assert!(validator.server.db.export_private_record(other).await.unwrap().is_none());
+            let stored = miden_node_persistence::decode(&exported).unwrap();
             assert_eq!(open_transaction_effects(&stored).transaction_id(), tx.id());
         }
     }

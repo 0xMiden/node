@@ -1479,6 +1479,9 @@ async fn start_source_rpc_with_store(
 /// submission recorder is set, records each submission and rejects it. Rejects all other RPCs.
 #[derive(Clone)]
 struct FixedValidator {
+    replays: Arc<AtomicUsize>,
+    records:
+        Arc<std::sync::Mutex<Vec<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest>>>,
     encryption_key: proto::submission::TransactionEncryptionKey,
     call_count: Arc<AtomicUsize>,
     last_accept: Arc<std::sync::Mutex<Option<String>>>,
@@ -1566,6 +1569,14 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Fixed
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
         assert!(input.result.is_some());
+        let mut stored = self.records.lock().unwrap();
+        if stored
+            .iter()
+            .any(|old| old.transaction == input.transaction && old.result != input.result)
+        {
+            return Err(tonic::Status::already_exists("conflicting signed record"));
+        }
+        stored.push(input);
         if self.submissions.is_some() {
             return Err(tonic::Status::unimplemented("not supported by the stub validator"));
         }
@@ -1645,6 +1656,8 @@ async fn start_validator(
     let call_count = Arc::new(AtomicUsize::new(0));
     let last_accept = Arc::new(std::sync::Mutex::new(None));
     let service = FixedValidator {
+        replays: Arc::default(),
+        records: Arc::default(),
         encryption_key,
         submissions,
         call_count: Arc::clone(&call_count),
@@ -1971,12 +1984,25 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
         validators.push(validator);
         validator_servers.push(server);
     }
-    let (source_rpc, _source_store, _source_server) = start_source_rpc_with_genesis(
+    let previous = validator_clients(validators.clone());
+    let (source_rpc, source_store, _source_server) = start_source_rpc_with_genesis(
         dummy_client::<NtxBuilderClient>(),
         validators,
         Some(&fixture.chain),
     )
     .await;
+    // Interrupt after validator persistence, before mempool admission. The RPC retry uses another
+    // processor client and must recover the original bytes from the node journal.
+    crate::server::api::submit_batch_to_validators(
+        &source_store.state,
+        &previous,
+        &fixture.proposed_batch,
+        &fixture.request.sealed_transaction_inputs,
+        source_store.state.validator_quorum(),
+    )
+    .await
+    .unwrap();
+    drop(previous);
     let local_store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
@@ -5730,7 +5756,13 @@ impl wire::private_processor_service_server::PrivateProcessorService for FixedVa
         }
 
         Ok(tonic::Response::new(wire::ProcessPrivateTransactionResponse {
-            result: Some(wire::SignedPrivateRecord::default()),
+            result: Some(wire::SignedPrivateRecord {
+                processor_public_key: Some(
+                    miden_node_proto::generated::primitives::PublicKey::default(),
+                ),
+                record: self.replays.fetch_add(1, Ordering::SeqCst).to_le_bytes().to_vec(),
+                ..Default::default()
+            }),
         }))
     }
     async fn sync_confirmed_code(

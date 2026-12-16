@@ -137,6 +137,7 @@ jobs:
               [
                 "node",
                 "validator",
+                "private-processor",
                 "ntx-builder",
                 "remote-prover",
                 "network-monitor",
@@ -350,6 +351,7 @@ jobs:
             *.args.COMMIT=${{ needs.preflight.outputs.commit }}
             node.tags=${{ env.REGISTRY_PREFIX }}/miden-node:${{ env.IMAGE_TAG }}
             validator.tags=${{ env.REGISTRY_PREFIX }}/miden-validator:${{ env.IMAGE_TAG }}
+            private-processor.tags=${{ env.REGISTRY_PREFIX }}/miden-private-processor:${{ env.IMAGE_TAG }}
             note-transport.tags=${{ env.REGISTRY_PREFIX }}/miden-note-transport:${{ env.IMAGE_TAG }}
             ntx-builder.tags=${{ env.REGISTRY_PREFIX }}/miden-ntx-builder:${{ env.IMAGE_TAG }}
             remote-prover.tags=${{ env.REGISTRY_PREFIX }}/miden-remote-prover:${{ env.IMAGE_TAG }}
@@ -418,6 +420,7 @@ jobs:
           MIDEN_NOTE_TRANSPORT_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-note-transport:${{ needs.preflight.outputs.tag }}
           MIDEN_NODE_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-node:${{ needs.preflight.outputs.tag }}
           MIDEN_VALIDATOR_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-validator:${{ needs.preflight.outputs.tag }}
+          MIDEN_PRIVATE_PROCESSOR_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-private-processor:${{ needs.preflight.outputs.tag }}
           MIDEN_NTX_BUILDER_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-ntx-builder:${{ needs.preflight.outputs.tag }}
           MIDEN_REMOTE_PROVER_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-remote-prover:${{ needs.preflight.outputs.tag }}
           MIDEN_NETWORK_MONITOR_IMAGE: >-
@@ -517,6 +520,7 @@ jobs:
             ${{ env.REGISTRY_PREFIX }}/miden-note-transport:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_NODE_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-node:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_VALIDATOR_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-validator:${{ needs.preflight.outputs.immutable_tag }}
+          MIDEN_PRIVATE_PROCESSOR_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-private-processor:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_NTX_BUILDER_IMAGE: >-
             ${{ env.REGISTRY_PREFIX }}/miden-ntx-builder:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_REMOTE_PROVER_IMAGE: >-
