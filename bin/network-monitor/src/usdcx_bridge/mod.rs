@@ -20,7 +20,7 @@ use miden_node_proto::DecodeMessageExt;
 use miden_node_proto::clients::{RpcClient, UsdcxFaucet};
 use miden_node_proto::domain::protocol_config::ensure_protocol_config_is_present_and_matches_header;
 use miden_node_proto::generated::miden::node::v1::GetBlockHeaderByNumberRequest;
-use miden_node_tracing::instrument;
+use miden_node_tracing::Span;
 use miden_protocol::Word;
 use miden_protocol::account::{AccountId, AccountStorageHeader, StorageSlotName, StorageSlotType};
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -31,7 +31,7 @@ use url::Url;
 
 use self::activity::ActivityTracker;
 use self::xreserve::XReserveClient;
-use crate::service::{Service, build_tls_client};
+use crate::service::{Service, build_tls_client, check_span};
 use crate::status::{
     ServiceDetails,
     ServiceStatus,
@@ -146,7 +146,10 @@ impl Service for UsdcxBridgeService {
         )
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), self.xreserve.address())
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let tip = self.fetch_tip().await;
         let faucet = match &tip {

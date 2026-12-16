@@ -107,6 +107,7 @@ struct VerifyArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    miden_node_utils::install_tls_provider()?;
     match Cli::parse().command {
         Command::Seed(args) => seed(&args),
         Command::Verify(args) => Box::pin(verify(&args)).await,

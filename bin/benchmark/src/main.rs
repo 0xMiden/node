@@ -114,6 +114,7 @@ pub enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    miden_node_utils::install_tls_provider()?;
     let cli = Cli::parse();
     cli.run().await
 }

@@ -10,12 +10,12 @@
 use std::time::Duration;
 
 use miden_node_proto::clients::{Builder as ClientBuilder, GrpcClient};
-use miden_node_tracing::debug;
+use miden_node_tracing::{ErrorSpanExt, Instrument, Span, debug};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
-use url::Url;
+use url::{Position, Url};
 
-use crate::service_status::ServiceStatus;
+use crate::service_status::{ServiceStatus, Status};
 
 /// Build a lazily-connected gRPC client using the network monitor's standard settings (TLS enabled,
 /// no metadata, no OTEL propagation).
@@ -35,6 +35,30 @@ pub fn build_tls_client<C: GrpcClient>(
         .connect_lazy::<C>()
 }
 
+/// Identifies a network endpoint without including credentials, paths or query parameters.
+pub(crate) fn endpoint(url: &Url) -> &str {
+    &url[Position::BeforeHost..Position::AfterPort]
+}
+
+/// Creates a `check_status` root span for one health check.
+///
+/// Tracing resolves the target from the module that creates the span. Expanding this macro in
+/// each checker keeps filters such as `miden::monitor::validator` scoped to that service.
+/// A shared function in this module would give every check the target `miden::monitor`.
+macro_rules! check_span {
+    ($target:expr, $endpoint:expr $(, $field:ident = $value:expr)*) => {
+        miden_node_tracing::info_span!(
+            parent: None,
+            "check_status",
+            check.target = $target,
+            check.endpoint = %$endpoint,
+            check.status = miden_node_tracing::field::Empty,
+            $($field = $value,)*
+        )
+    };
+}
+pub(crate) use check_span;
+
 /// A monitor checker that periodically produces [`ServiceStatus`] updates.
 pub trait Service: Send + 'static {
     /// Human-readable service name.
@@ -45,6 +69,9 @@ pub trait Service: Send + 'static {
 
     /// Value used to seed the `watch::channel` at spawn time.
     fn initial_status(&self) -> ServiceStatus;
+
+    /// Identifies the target of a single check before any requests are made.
+    fn check_span(&self) -> Span;
 
     /// Runs a single check iteration.
     fn check(&mut self) -> impl std::future::Future<Output = ServiceStatus> + Send;
@@ -64,7 +91,9 @@ pub trait Service: Send + 'static {
             interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let status = self.check().await;
+                let span = self.check_span();
+                let status = self.check().instrument(span.clone()).await;
+                record_status(&span, &status);
                 if tx.send(status).is_err() {
                     debug!("No receivers; shutting down service", service.name = self.name());
                     return;
@@ -72,4 +101,18 @@ pub trait Service: Send + 'static {
             }
         }
     }
+}
+
+/// Records the same health decision that the monitor publishes to the dashboard.
+fn record_status(span: &Span, status: &ServiceStatus) {
+    let outcome = match status.status {
+        Status::Healthy => "healthy",
+        Status::Unknown => "unknown",
+        Status::Unhealthy => {
+            let message = status.error.as_deref().unwrap_or("unhealthy");
+            span.set_error(anyhow::anyhow!("{message}").as_ref());
+            "unhealthy"
+        },
+    };
+    span.record("check.status", outcome);
 }
