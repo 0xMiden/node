@@ -7,6 +7,7 @@ use miden_protocol::account::{
     StorageSlot,
     StorageSlotName,
 };
+use miden_protocol::block::ProvenBlock;
 use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_standards::code_builder::CodeBuilder;
 use v2::node_service_server::NodeService as V2Api;
@@ -50,7 +51,7 @@ async fn fixture(account: &Account) -> (TestStore, ProvenBlock, ProtocolConfig) 
     let chain = builder.build().unwrap();
     let genesis = chain.latest_block();
     let config = chain.protocol_config().clone();
-    (TestStore::start_from_mock_genesis(&genesis, &config).await, genesis, config)
+    (TestStore::start_from_mock_genesis(&chain).await, genesis, config)
 }
 
 fn service(store: &TestStore) -> RpcService {
@@ -61,6 +62,38 @@ fn service(store: &TestStore) -> RpcService {
         NonZeroUsize::MIN,
         None,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_infos_enforces_retention_for_an_unchanged_account() {
+    use v2::get_account_infos_request::AccountQuery;
+    use v2::get_account_infos_response::account_info::Result as Info;
+
+    let initial = account(1, 0, 1);
+    let (mut store, _, config) = fixture(&initial).await;
+    // The genesis row remains live even after genesis leaves the 50-block history window.
+    for _ in 0..51 {
+        let block = next_block_with_protocol_config(&store, &config).await;
+        store.writer.apply_block(block, None).await.unwrap();
+    }
+    let rpc = service(&store);
+    let read = |block_num| {
+        rpc.get_account_infos(Request::new(v2::GetAccountInfosRequest {
+            block_num,
+            accounts: vec![AccountQuery {
+                account_id: Some(initial.id().into()),
+                known_commitment: None,
+            }],
+        }))
+    };
+    let response = read(1).await.unwrap().into_inner();
+    let Some(Info::Headers(headers)) = &response.accounts[0].result else {
+        panic!("expected headers at the oldest retained height");
+    };
+    assert_eq!(headers.account_header, Some(AccountHeader::from(&initial).into()));
+    let status = read(0).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.details(), [4]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
