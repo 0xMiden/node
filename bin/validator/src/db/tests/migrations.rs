@@ -4,6 +4,17 @@ mod migration_010_block_validation_metadata;
 
 use super::*;
 
+/// Opens a populated database at the last version that supports migrating its history.
+fn migrate_to_v9(path: &Path) -> ValidatorDbWriter {
+    crate::db::migrations::migrator()
+        .unwrap()
+        .open_database(path)
+        .unwrap()
+        .migrate_to(9)
+        .unwrap();
+    open_with_pool_size(path, NonZeroUsize::new(2).unwrap()).unwrap()
+}
+
 #[test]
 fn migrate_rejects_missing_database() {
     let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
@@ -56,10 +67,7 @@ async fn migration_preserves_headers_and_private_records() {
     drop(db);
 
     assert!(load(db_path.clone()).await.is_err(), "the old schema requires migration");
-    migrate(&db_path).unwrap();
-    migrate(&db_path).expect("migration should also accept the latest schema");
-
-    let db = load(db_path).await.unwrap();
+    let db = migrate_to_v9(&db_path);
     assert_eq!(db.load_chain_tip().await.unwrap(), Some(header.clone()));
     assert_eq!(db.load_private_record(transaction_id).await.unwrap(), Some(record));
     let migrated = db.load_private_record(transaction_id).await.unwrap().unwrap();

@@ -1,14 +1,21 @@
-use anyhow::Context;
+use anyhow::ensure;
 use miden_node_db::Transaction;
-use miden_protocol::block::SignedBlock;
-use miden_protocol::crypto::utils::Serializable;
 
-/// Adds the transaction validation metadata table and flat block note index.
+/// Adds transaction validation metadata and the block note index to an empty validator database.
 ///
-/// Existing rows in `validated_transactions` have no rows in `validated_transaction_metadata`, so
-/// blocks referencing them remain accepted. Existing rows in `blocks` are scanned to backfill
-/// `block_notes`.
+/// Both tables must cover the full history used for block validation.
 pub fn migrate(tx: &Transaction<'_>) -> anyhow::Result<()> {
+    let has_data: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM blocks) OR EXISTS (SELECT 1 FROM validated_transactions)",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(
+        !has_data,
+        "cannot migrate a validator database containing blocks or validated transactions. \
+         Bootstrap the validator in a new data directory."
+    );
+
     tx.execute_batch(
         "CREATE TABLE validated_transaction_metadata (
              transaction_id       BLOB   NOT NULL REFERENCES validated_transactions(id) ON DELETE CASCADE,
@@ -29,26 +36,5 @@ pub fn migrate(tx: &Transaction<'_>) -> anyhow::Result<()> {
          ON block_notes(block_num);",
     )?;
 
-    backfill_block_notes(tx)?;
-    Ok(())
-}
-
-/// Populates `block_notes` from every block already persisted in `blocks`.
-fn backfill_block_notes(tx: &Transaction<'_>) -> anyhow::Result<()> {
-    let mut select_blocks =
-        tx.prepare("SELECT block_num, block_data FROM blocks ORDER BY block_num")?;
-    let mut insert_note =
-        tx.prepare("INSERT OR IGNORE INTO block_notes (block_num, note_id) VALUES (?1, ?2)")?;
-    let mut rows = select_blocks.query([])?;
-    while let Some(row) = rows.next()? {
-        let block_num: i64 = row.get(0)?;
-        let block_bytes: Vec<u8> = row.get(1)?;
-        let block: SignedBlock = miden_node_persistence::decode(&block_bytes)
-            .with_context(|| format!("failed to decode block {block_num}"))?;
-        for (_, note) in block.body().output_notes() {
-            let note_id = note.id().to_bytes();
-            insert_note.execute((block_num, note_id))?;
-        }
-    }
     Ok(())
 }

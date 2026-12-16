@@ -28,7 +28,6 @@ mod batch_notes;
 mod block_subscription;
 mod block_validation;
 mod get_transaction_encryption_key;
-mod index;
 mod recovery;
 mod sign_block;
 mod status;
@@ -53,7 +52,9 @@ pub enum ValidatorError {
         expiration_block_num: BlockNumber,
         proposed_block_num: BlockNumber,
     },
-    #[error("transaction {transaction_id} references unknown or replaced block {ref_block_num}")]
+    #[error(
+        "transaction {transaction_id} has invalid reference block {ref_block_num} for this batch"
+    )]
     InvalidTransactionReferenceBlock {
         transaction_id: TransactionId,
         ref_block_num: BlockNumber,
@@ -163,8 +164,6 @@ pub(crate) struct ValidatorService {
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
-    /// In-memory incremental indexes updated after transaction and block commits.
-    index: Arc<index::ValidatorIndex>,
     /// Decrypter for transaction inputs sealed against the shared encryption key.
     decrypter: Arc<dyn TransactionInputDecrypter>,
     /// Commitment of the genesis block, loaded once at construction.
@@ -180,26 +179,12 @@ pub(crate) struct ValidatorService {
     encryption_key_attestation: Signature,
     /// Serializes block signing, catch-up, backup streams, and admin quorum updates.
     signing_lock: Arc<Mutex<()>>,
-    /// Serializes transaction metadata persistence and in-memory publication so commit order
-    /// matches cache order across concurrent submissions for the same transaction ID.
-    tx_commit_lock: Arc<Mutex<()>>,
     /// Test-only signal notified once the detached block commit task owns `signing_guard`.
     #[cfg(test)]
     block_commit_started: Arc<tokio::sync::Notify>,
-    /// Test-only signal notified just before a submission awaits `tx_commit_lock`.
-    #[cfg(test)]
-    tx_commit_waiting: Arc<tokio::sync::Notify>,
-    /// Test-only signal notified once the detached transaction commit task owns `tx_commit_lock`
-    /// and has invalidated any stale cached metadata for the transaction.
+    /// Signals that transaction persistence continues independently of the submitting RPC.
     #[cfg(test)]
     tx_commit_started: Arc<tokio::sync::Notify>,
-    /// Test-only signal notified after `insert_validated_transaction` commits in SQLite and before
-    /// the detached task publishes the updated variants into `index`.
-    #[cfg(test)]
-    tx_commit_db_committed: Arc<tokio::sync::Notify>,
-    /// Test-only gate held to pause cache publication after SQLite commit.
-    #[cfg(test)]
-    tx_commit_publish_lock: Arc<Mutex<()>>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
     signing_pause: watch::Sender<Option<SigningPause>>,
     /// Bounds concurrently executing transaction validations. Proof verification and re-execution
@@ -209,7 +194,7 @@ pub(crate) struct ValidatorService {
     /// RPC submits every transaction to every validator before it may enter the mempool, so blocks
     /// are proposed exclusively from already-validated transactions and signing never waits on
     /// validation. Validation is therefore capped below the core count to keep signing headroom.
-    tx_validation_semaphore: Semaphore,
+    tx_validation_semaphore: Arc<Semaphore>,
     /// In-memory count of validated transactions, incremented after each new insert.
     validated_transactions_count: Arc<AtomicU64>,
 }
@@ -275,12 +260,6 @@ impl ValidatorService {
             .sign_commitment(encryption_key_info.attestation_commitment(genesis_commitment))
             .await
             .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
-        let index = Arc::new(
-            index::ValidatorIndex::load(&db)
-                .await
-                .map_err(ValidatorError::DatabaseError)?
-                .ok_or(ValidatorError::NoChainTip)?,
-        );
         Ok(Self {
             recovery: None,
             signer,
@@ -292,20 +271,12 @@ impl ValidatorService {
             encryption_key_attestation,
             signing_pause: watch::channel(None).0,
             db,
-            index,
             signing_lock,
-            tx_commit_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             block_commit_started: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
-            tx_commit_waiting: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(test)]
             tx_commit_started: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(test)]
-            tx_commit_db_committed: Arc::new(tokio::sync::Notify::new()),
-            #[cfg(test)]
-            tx_commit_publish_lock: Arc::new(Mutex::new(())),
-            tx_validation_semaphore: Semaphore::new(max_tx_concurrency()),
+            tx_validation_semaphore: Arc::new(Semaphore::new(max_tx_concurrency())),
             validated_transactions_count: Arc::new(AtomicU64::new(
                 initial_metrics.validated_transactions,
             )),

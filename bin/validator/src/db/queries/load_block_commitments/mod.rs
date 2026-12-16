@@ -1,6 +1,6 @@
 //! Loads block commitments for a batch of block heights.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{InList, ReadTx};
@@ -12,7 +12,7 @@ const SQL: &str = include_str!("load_block_commitments.sql");
 /// Returns the header commitment for every requested block height present in `blocks`.
 pub fn load_block_commitments(
     tx: &ReadTx<'_>,
-    block_nums: &[BlockNumber],
+    block_nums: &BTreeSet<BlockNumber>,
 ) -> Result<HashMap<BlockNumber, Word>, DatabaseError> {
     if block_nums.is_empty() {
         return Ok(HashMap::new());
