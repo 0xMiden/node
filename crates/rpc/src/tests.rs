@@ -2838,6 +2838,56 @@ async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig)
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn v2_chain_checkpoints_authenticate_successive_quorums() {
+    use miden_protocol::crypto::merkle::mmr::PartialMmr;
+
+    let (mut client, _, mut store, _guard) = start_rpc_v2().await;
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    commit_sync_checkpoints(&mut store, &config).await;
+
+    let mut trusted = genesis.validator_config().clone();
+    let mut mmr = PartialMmr::default();
+    mmr.add(genesis.commitment(), false).unwrap();
+    let mut pinned = None;
+    for (start, end, tip) in [(0, 2, 5), (2, 3, 6), (3, 5, 6)] {
+        let response = client
+            .sync_chain_mmr(v2::SyncChainMmrRequest {
+                current_client_block_height: start,
+                target_block_num: pinned,
+                finality_level: v2::FinalityLevel::Committed.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let range = response.block_range.unwrap();
+        assert_eq!((range.block_from, range.block_to), (start, end));
+        assert_eq!(response.chain_tip, tip);
+        pinned.get_or_insert(response.chain_tip);
+        let header = store.block_header(Some(end.into())).await;
+        assert_eq!(response.block_header, Some(header.clone().into()));
+        let signatures = response
+            .block_signatures
+            .into_iter()
+            .map(|sig| sig.decode_fields().unwrap().verify().unwrap())
+            .collect();
+        BlockSignatures::new(signatures)
+            .unwrap()
+            .verify_against(header.commitment(), &trusted)
+            .unwrap();
+        mmr.apply(response.mmr_delta.unwrap().decode_fields().unwrap().verify().unwrap())
+            .unwrap();
+        assert_eq!(mmr.peaks().hash_peaks(), header.chain_commitment());
+        mmr.add(header.commitment(), false).unwrap();
+        trusted = header.validator_config().clone();
+        if start == 0 {
+            let later = next_sync_test_block(&store, &config, None, vec![]).await;
+            store.writer.apply_block(later, None).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     use miden_protocol::block::BlockHeader;
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
@@ -2847,6 +2897,13 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
     let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     commit_sync_checkpoints(&mut store, &config).await;
+    let legacy = client
+        .sync_chain_mmr(proto::miden::node::v1::SyncChainMmrRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(legacy.block_range.unwrap().block_to, 5);
+
     let request = |start, target, finality: FinalityLevel| SyncChainMmrV2Request {
         current_client_block_height: start,
         target_height: target,
@@ -4681,6 +4738,7 @@ async fn v2_chain_target() {
         (Some(1), Committed, 1),
     ] {
         let response = client.sync_chain_mmr(request(0, target, level)).await.unwrap().into_inner();
+        assert_eq!(response.chain_tip, if level == Proven { 2 } else { 3 });
         let expected_header = store.block_header(Some(expected.into())).await;
         if expected > 0 {
             assert_eq!(response.block_signatures, [signatures[expected as usize - 1].clone()]);

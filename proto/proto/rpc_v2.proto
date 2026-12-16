@@ -13,11 +13,16 @@ import "types/submission.proto";
 import "transaction.proto";
 
 service NodeService {
-    // Returns the chain MMR delta from the client's current height through the target block,
-    // together with the target header and validator signatures.
+    // Returns a chain MMR checkpoint at the first validator configuration change after the
+    // starting height, or at the target if no change occurs before it.
     //
-    // Omit target_block_num to use the selected finality tip. Authenticate the target before using
-    // its height for subsequent synchronization requests.
+    // If already at the target, check that the returned header matches the trusted header.
+    // Otherwise, verify the checkpoint with the trusted quorum before adopting the validator
+    // configuration in its header.
+    //
+    // Continue from block_range.block_to until it equals the target.
+    // If target_block_num was omitted, pin the first response's chain_tip as the target for
+    // subsequent requests.
     rpc SyncChainMmr(SyncChainMmrRequest) returns (SyncChainMmrResponse) {}
 
     // Returns the node's version, genesis commitment, chain tip, and component status.
@@ -604,22 +609,24 @@ message SyncChainMmrRequest {
 }
 
 message SyncChainMmrResponse {
-    // For which block range the MMR delta is returned.
+    // The client's starting height and the returned checkpoint height.
     BlockRange block_range = 1;
 
-    // Data needed to update the partial MMR from `request.current_client_block_height + 1` to
-    // the sync target.
+    // Data needed to advance the client's MMR to the checkpoint's chain commitment.
     primitives.MmrDelta mmr_delta = 2;
 
-    // Block header for the sync target.
+    // Block header at block_range.block_to.
     blockchain.BlockHeader block_header = 3;
 
-    // Validator signatures for the sync target, each with the public key of the validator that
-    // produced it.
+    // Validator signatures for the checkpoint, each with the public key of its signer.
     repeated blockchain.ValidatorSignature block_signatures = 4;
 
-    // The target header's active configuration. Included when the client starts at genesis or
-    // the starting and target headers have different configuration commitments.
-    // Verify its commitment against the target header.
+    // The checkpoint's active protocol configuration. Included when the client starts at genesis
+    // or the starting and checkpoint headers have different configuration commitments.
+    // Verify its commitment against the checkpoint header.
     optional protocol_config.ProtocolConfig protocol_config = 5;
+
+    // The selected finality tip when processing the request. This may exceed both the
+    // checkpoint height and an explicit target_block_num.
+    fixed32 chain_tip = 6;
 }

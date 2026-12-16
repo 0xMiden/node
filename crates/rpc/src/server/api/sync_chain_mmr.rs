@@ -47,30 +47,22 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmr for RpcService {
             proto::miden::node::v1::FinalityLevel::Proven => self.state.proven_tip(),
         };
 
-        self.chain_mmr_at(current_client_block_height, sync_target).await
+        self.chain_mmr_at(current_client_block_height, sync_target, SyncMode::Exact)
+            .await
     }
 }
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncChainMmr for RpcService {
     type Input = v2::SyncChainMmrRequest;
-    type Output = v1::SyncChainMmrResponse;
+    type Output = v2::SyncChainMmrResponse;
 
     fn decode(request: v2::SyncChainMmrRequest) -> tonic::Result<Self::Input> {
         Ok(request)
     }
 
     fn encode(output: Self::Output) -> tonic::Result<v2::SyncChainMmrResponse> {
-        Ok(v2::SyncChainMmrResponse {
-            block_range: output.block_range.map(|range| v2::BlockRange {
-                block_from: range.block_from,
-                block_to: range.block_to,
-            }),
-            mmr_delta: output.mmr_delta,
-            block_header: output.block_header,
-            block_signatures: output.block_signatures,
-            protocol_config: output.protocol_config,
-        })
+        Ok(output)
     }
 
     #[instrument(
@@ -90,20 +82,39 @@ impl proto::server::miden_node_v2_node_service::SyncChainMmr for RpcService {
     ) -> tonic::Result<Self::Output> {
         let finality = v2::FinalityLevel::try_from(request.finality_level)
             .map_err(|_| tonic::Status::invalid_argument("unknown finality level"))?;
-        let ceiling = match finality {
+        let tip = match finality {
             v2::FinalityLevel::Proven => self.state.proven_tip(),
             v2::FinalityLevel::Unspecified | v2::FinalityLevel::Committed => {
                 self.state.committed_tip()
             },
         };
-        let target = request.target_block_num.map_or(ceiling, BlockNumber::from);
-        if target > ceiling {
+        let target = request.target_block_num.map_or(tip, BlockNumber::from);
+        if target > tip {
             return Err(tonic::Status::out_of_range(format!(
-                "target block {target} exceeds selected tip {ceiling}"
+                "target block {target} exceeds selected tip {tip}"
             )));
         }
-        self.chain_mmr_at(request.current_client_block_height.into(), target).await
+        let start = BlockNumber::from(request.current_client_block_height);
+        let output = self.chain_mmr_at(start, target, SyncMode::Checkpoint).await?;
+        Ok(v2::SyncChainMmrResponse {
+            block_range: output.block_range.map(|range| v2::BlockRange {
+                block_from: range.block_from,
+                block_to: range.block_to,
+            }),
+            mmr_delta: output.mmr_delta,
+            block_header: output.block_header,
+            block_signatures: output.block_signatures,
+            protocol_config: output.protocol_config,
+            chain_tip: tip.as_u32(),
+        })
     }
+}
+
+enum SyncMode {
+    /// The original v1 method always returns the selected tip.
+    Exact,
+    /// Stop at the first validator change so the trusted quorum can verify the header.
+    Checkpoint,
 }
 
 impl RpcService {
@@ -111,6 +122,7 @@ impl RpcService {
         &self,
         current_client_block_height: BlockNumber,
         sync_target: BlockNumber,
+        mode: SyncMode,
     ) -> tonic::Result<v1::SyncChainMmrResponse> {
         if current_client_block_height > sync_target {
             return Err(SyncChainMmrErrorCode::FutureBlock.invalid_argument(format!(
@@ -125,6 +137,14 @@ impl RpcService {
                 if sync_target > chain_tip {
                     return Err(RangeBeyondTip { chain_tip, block_to: sync_target }.into());
                 }
+                let sync_target = match mode {
+                    SyncMode::Exact => sync_target,
+                    SyncMode::Checkpoint => view
+                        .select_first_validator_transition(
+                            current_client_block_height..=sync_target,
+                        )?
+                        .unwrap_or(sync_target),
+                };
                 let (block_header, block_signatures) =
                     view.select_block_header_and_signatures(sync_target)?.expect(
                         "the sync target is at or below the chain tip, so its header is stored",
@@ -179,7 +199,7 @@ impl RpcService {
             protocol_config: protocol_config.map(Into::into),
             block_range: Some(proto::miden::node::v1::BlockRange {
                 block_from: current_client_block_height.as_u32(),
-                block_to: sync_target.as_u32(),
+                block_to: block_header.block_num().as_u32(),
             }),
             mmr_delta: Some(mmr_delta.into()),
             block_header: Some(block_header.into()),
@@ -256,13 +276,7 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
                 "expected start <= target <= selected tip, got {start}, {target}, {tip}"
             )));
         }
-        let checkpoint = self
-            .state
-            .read(move |view| view.select_first_validator_transition(start..=target))
-            .await
-            .map_err(|err| log_internal_error(&err))?
-            .unwrap_or(target);
-        let response = self.chain_mmr_at(start, checkpoint).await?;
+        let response = self.chain_mmr_at(start, target, SyncMode::Checkpoint).await?;
         Ok(v1::SyncChainMmrV2Response {
             block_range: response.block_range,
             mmr_delta: response.mmr_delta,
