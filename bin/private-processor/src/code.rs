@@ -123,19 +123,45 @@ impl api::SyncConfirmedCode for PrivateProcessor {
         _: &MetadataMap,
         _: &Extensions,
     ) -> tonic::Result<()> {
-        let mut current = Arc::clone(&self.code.height).lock_owned().await;
-        if current.is_some_and(|tip| {
-            height < tip || (height == tip && self.code.confirmed.borrow().root() != expected)
-        }) {
-            return Err(Status::failed_precondition("stale or conflicting confirmed code update"));
+        self.code.install(height, expected, update).await
+    }
+}
+
+impl ProcessorCodeCache {
+    async fn install(
+        &self,
+        height: BlockNumber,
+        expected: CodeTreeRoot,
+        update: ConfirmedCode,
+    ) -> tonic::Result<()> {
+        let mut current = Arc::clone(&self.height).lock_owned().await;
+        if let Some(tip) = *current {
+            if height < tip {
+                return Err(Status::failed_precondition(format!(
+                    "confirmed code height {height} is older than current height {tip}"
+                )));
+            }
+            let root = self.confirmed.borrow().root();
+            if height == tip && root != expected {
+                return Err(Status::failed_precondition(format!(
+                    "conflicting code root at height {height}: requested {expected}, current {root}"
+                )));
+            }
         }
-        let sender = self.code.confirmed.clone();
+        let sender = self.confirmed.clone();
         miden_node_tracing::spawn::spawn_blocking_in_current_span(move || {
             let registry = match update {
-                ConfirmedCode::Snapshot(forest) => Arc::new(
-                    CodeRegistry::from_forest(forest, 0)
-                        .map_err(|_| Status::invalid_argument("invalid code tree"))?,
-                ),
+                ConfirmedCode::Snapshot(forest) => {
+                    let next = CodeRegistry::from_forest(forest, 0)
+                        .map_err(|_| Status::invalid_argument("invalid code tree"))?;
+                    let previous = Arc::clone(&sender.borrow());
+                    if !next.contains_all(&previous) {
+                        return Err(Status::failed_precondition(
+                            "snapshot drops confirmed procedures",
+                        ));
+                    }
+                    Arc::new(next)
+                },
                 ConfirmedCode::Patch(patch) => {
                     let mut next = Arc::clone(&sender.borrow());
                     next.apply_patch(height, &patch, expected).map_err(|_| {
@@ -181,5 +207,49 @@ impl api::SetPendingCode for PrivateProcessor {
     ) -> tonic::Result<()> {
         *self.code.pending.write().await = pending;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_snapshot_cannot_undo_a_patch() {
+        let cache = ProcessorCodeCache::default();
+        let package = miden_protocol::testing::assembler::assemble_test_package(
+            "processor-test",
+            "test::registry",
+            "pub proc entry push.1 drop end",
+        );
+        let patch = BlockCodePatch::new(package.mast_forest().clone()).unwrap();
+        let expected =
+            miden_protocol::block::code_tree::CodeTree::with_entries(patch.created_procedures())
+                .unwrap()
+                .root();
+        let empty = cache.confirmed.borrow().root();
+        // Queue both writes before either can publish. Tokio's mutex admits them in FIFO order.
+        let guard = cache.height.lock().await;
+        let newer = cache.install(BlockNumber::ONE, expected, ConfirmedCode::Patch(patch));
+        let older = cache.install(
+            BlockNumber::GENESIS,
+            empty,
+            ConfirmedCode::Snapshot(MastForest::default()),
+        );
+        tokio::pin!(newer, older);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(newer.as_mut().poll(&mut cx).is_pending());
+        assert!(older.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+        let (newer, older) = tokio::join!(newer, older);
+        newer.unwrap();
+        let error = older.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(error.message(), "confirmed code height 0 is older than current height 1");
+        assert_eq!(cache.confirmed.borrow().root(), expected);
+        assert_eq!(*cache.height.lock().await, Some(BlockNumber::ONE));
     }
 }
