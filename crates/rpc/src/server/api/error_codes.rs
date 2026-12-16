@@ -125,7 +125,6 @@ error_codes!(SyncTransactionsV2ErrorCode {
 
 error_codes!(AccountReadErrorCode {
     DeserializationFailed = 1,
-    MissingTarget = 2,
     FutureTarget = 3,
     HistoryUnavailable = 4,
     AccountNotPublic = 6,

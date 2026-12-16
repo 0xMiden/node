@@ -686,7 +686,8 @@ message GetAccountWitnessesResponse {
 
 message GetAccountVaultWitnessesRequest {
     account.AccountId account_id = 1;
-    optional fixed32 block_num = 2;
+    // The block height at which to open the witnesses. Zero selects genesis.
+    fixed32 block_num = 2;
     // Distinct asset IDs. Duplicate IDs fail the request with INVALID_ARGUMENT.
     repeated asset.AssetId asset_ids = 3;
 }

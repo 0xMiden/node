@@ -386,7 +386,7 @@ async fn v2_entry_witnesses() {
         let vault = |assets: Vec<AssetId>| {
             rpc.get_account_vault_witnesses(Request::new(v2::GetAccountVaultWitnessesRequest {
                 account_id: Some(account.id().into()),
-                block_num: Some(0),
+                block_num: 0,
                 asset_ids: assets.into_iter().map(Into::into).collect(),
             }))
         };
@@ -417,12 +417,8 @@ async fn v2_entry_witnesses() {
         // Each rejected request carries its account-read detail code.
         let missing = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap();
         let private = AccountId::try_from(ACCOUNT_ID_PRIVATE_SENDER).unwrap();
-        for (account_id, height, detail) in [
-            (account.id(), None, 2),
-            (account.id(), Some(2), 3),
-            (private, Some(0), 6),
-            (missing, Some(0), 7),
-        ] {
+        for (account_id, height, detail) in [(account.id(), 2, 3), (private, 0, 6), (missing, 0, 7)]
+        {
             let status = rpc
                 .get_account_vault_witnesses(Request::new(v2::GetAccountVaultWitnessesRequest {
                     account_id: Some(account_id.into()),

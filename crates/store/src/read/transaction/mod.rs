@@ -1,6 +1,5 @@
 use miden_node_db::sqlite::ReadTx;
 
-mod account;
 mod account_history;
 mod account_storage_map_updates;
 mod account_vault_updates;

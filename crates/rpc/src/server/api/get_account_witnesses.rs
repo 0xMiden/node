@@ -118,7 +118,7 @@ pub(super) fn witness_headers(
         .root_at(target)
         .ok_or(GetAccountError::BlockPruned(target))?;
     let (_, storage) = view
-        .select_account_headers(account, target)?
+        .select_account_header_with_storage_header(account, target)?
         .ok_or(GetAccountError::AccountNotFound(account, target))?;
     Ok(storage)
 }

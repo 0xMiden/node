@@ -150,11 +150,11 @@ authenticated block and repeat all account reads there.
 Historical account reads report request and height failures as `INVALID_ARGUMENT` with the following detail codes. Code
 `4` is the pruned-history case described above.
 
-| Method                     | Codes with `INVALID_ARGUMENT`                                                                                              |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `GetAccountInfos`          | `1` malformed input, `3` future height, `4` unavailable history, `6` private ID                                            |
-| `GetAccountWitnesses`      | `1` malformed input, `3` future height, `4` unavailable history                                                            |
-| `GetAccountVaultWitnesses` | `1` malformed input, `2` missing height, `3` future height, `4` unavailable history, `6` private ID, `7` account not found |
+| Method                     | Codes with `INVALID_ARGUMENT`                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `GetAccountInfos`          | `1` malformed input, `3` future height, `4` unavailable history, `6` private ID                        |
+| `GetAccountWitnesses`      | `1` malformed input, `3` future height, `4` unavailable history                                        |
+| `GetAccountVaultWitnesses` | `1` malformed input, `3` future height, `4` unavailable history, `6` private ID, `7` account not found |
 
 ## Finite synchronization stream errors
 

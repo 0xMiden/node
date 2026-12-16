@@ -11,7 +11,6 @@ use proto::miden::node::v2;
 
 use super::error_codes::AccountReadErrorCode as ErrorCode;
 use super::get_account::GetAccountError;
-use super::get_account_infos::required_height;
 use super::get_account_witnesses::account_witness_error_to_status;
 use super::{RpcService, check};
 
@@ -21,7 +20,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountVaultWitnesses for Rpc
     type Output = v2::GetAccountVaultWitnessesResponse;
 
     fn decode(request: v2::GetAccountVaultWitnessesRequest) -> tonic::Result<Self::Input> {
-        let target = required_height(request.block_num)?;
+        let target = request.block_num.into();
         check::<QueryParamVaultAssetLimit>(request.asset_ids.len())?;
         let request = request
             .decode_fields()
