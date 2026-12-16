@@ -4751,6 +4751,7 @@ dependencies = [
  "http",
  "mediatype",
  "miden-node-block-producer",
+ "miden-node-code-registry",
  "miden-node-persistence",
  "miden-node-proto",
  "miden-node-proto-build",

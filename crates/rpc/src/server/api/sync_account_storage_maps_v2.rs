@@ -10,27 +10,28 @@ use proto::miden::node::v2::sync_account_storage_maps_response::{Change, EntryUp
 
 use super::stream_settings::{DB_PAGE_SIZE, SEND_TIMEOUT, STREAM_BUFFER_SIZE};
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, v2_error};
+use super::{RpcService, SyncError};
 
 type RequestInput = (AccountId, SyncRange);
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncAccountStorageMaps for RpcService {
+    type Error = SyncError;
     type Input = RequestInput;
     type Item = StorageMapValue;
     type ItemStream = SyncResponseStream<Self::Item>;
 
     fn decode(
         request: proto::miden::node::v2::SyncAccountStorageMapsRequest,
-    ) -> tonic::Result<Self::Input> {
-        let account_id = super::get_account_infos::account_id(request.account_id, "account_id")?;
-        let range = v2_error::sync_range(request.range)?;
+    ) -> Result<Self::Input, Self::Error> {
+        let account_id = super::account_id(request.account_id, "account_id")?;
+        let range = super::sync_range(request.range)?;
         Ok((account_id, range))
     }
 
     fn encode(
         item: Self::Item,
-    ) -> tonic::Result<proto::miden::node::v2::SyncAccountStorageMapsResponse> {
+    ) -> Result<proto::miden::node::v2::SyncAccountStorageMapsResponse, Self::Error> {
         Ok(proto::miden::node::v2::SyncAccountStorageMapsResponse {
             slot_name: item.slot_name.to_string(),
             change: Some(Change::EntryUpdate(EntryUpdate {
@@ -47,7 +48,7 @@ impl proto::server::miden_node_v2_node_service::SyncAccountStorageMaps for RpcSe
         (account_id, block_range): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::ItemStream> {
+    ) -> Result<Self::ItemStream, Self::Error> {
         miden_span_record!(
             account.id = account_id,
             block_range.from = block_range.from_exclusive.map(|block| block.as_u32()),
@@ -57,7 +58,7 @@ impl proto::server::miden_node_v2_node_service::SyncAccountStorageMaps for RpcSe
         tracing::debug!("Streaming account storage-map updates");
 
         if !account_id.is_public() {
-            return Err(v2_error::account_not_public(account_id));
+            return Err(SyncError::AccountNotPublic(account_id));
         }
 
         let source = StorageMapPageSource {
@@ -83,7 +84,7 @@ impl PageSource for StorageMapPageSource {
     async fn fetch_page(
         &self,
         cursor: Option<Self::Cursor>,
-    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+    ) -> Result<Page<Self::Item, Self::Cursor>, SyncError> {
         let account = self.account_id;
         let range = self.block_range;
         self.state
@@ -103,7 +104,7 @@ impl PageSource for StorageMapPageSource {
                 )
             })
             .await
-            .map_err(|err| v2_error::database(&err))
+            .map_err(Into::into)
     }
 }
 

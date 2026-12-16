@@ -375,6 +375,7 @@ fn build_test_proven_tx_with_fee(
 fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
     use std::fmt::Write;
 
+    use miden_node_proto::errors::IntoV1Status;
     use miden_node_proto::generated::server::miden_node_v1_node_service::SubmitProvenTxBatch;
     use miden_protocol::testing::assembler::assemble_test_package;
 
@@ -400,7 +401,9 @@ fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
             ..Default::default()
         }),
     };
-    let error = <RpcService as SubmitProvenTxBatch>::decode(request).unwrap_err();
+    let error = <RpcService as SubmitProvenTxBatch>::decode(request)
+        .unwrap_err()
+        .into_v1_status();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert!(error.message().contains("exceeding the 32768 byte limit"));
 }
@@ -5030,25 +5033,53 @@ async fn code_witnesses_prove_absence_at_the_requested_root() {
         tree.open(&key).unwrap().verify_unset(&key, &root.as_word()).unwrap();
     }
 
-    let empty = v2::GetCodeWitnessesRequest {
-        procedure_roots: vec![],
-        ..request.clone()
-    };
+    let empty = v2::GetCodeWitnessesRequest { procedure_roots: vec![], ..request };
     let response = client.get_code_witnesses(empty).await.unwrap().into_inner();
     let tree = response.partial_smt.unwrap().decode_fields().unwrap().verify().unwrap();
     assert_eq!(tree.root(), root.as_word());
+}
 
-    let unknown = v2::GetCodeWitnessesRequest {
-        code_tree_root: Some(Word::from([42u32; 4]).into()),
-        ..request.clone()
+#[tokio::test]
+async fn code_witness_errors_identify_the_unavailable_root_and_request_limits() {
+    let (mut client, _, _store, _guard) = start_rpc_v2().await;
+    let root = Word::from([42u32; 4]);
+    let request = v2::GetCodeWitnessesRequest {
+        code_tree_root: Some(root.into()),
+        procedure_roots: vec![Word::empty().into()],
     };
-    assert_eq!(client.get_code_witnesses(unknown).await.unwrap_err().code(), Code::NotFound);
+    let status = client.get_code_witnesses(request.clone()).await.unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    let info = error_info(&status, "CODE_TREE_ROOT_UNAVAILABLE");
+    assert_eq!(info.metadata["codeTreeRoot"], root.to_hex());
 
+    let limit = QueryParamProcedureRootLimit::LIMIT;
     let oversized = v2::GetCodeWitnessesRequest {
-        procedure_roots: vec![keys[0].into(); QueryParamProcedureRootLimit::LIMIT + 1],
+        procedure_roots: vec![Word::empty().into(); limit + 1],
         ..request
     };
-    assert_eq!(client.get_code_witnesses(oversized).await.unwrap_err().code(), Code::OutOfRange);
+    let status = client.get_code_witnesses(oversized).await.unwrap_err();
+    assert_eq!(status.code(), Code::OutOfRange);
+    let info = error_info(&status, "REQUEST_LIMIT_EXCEEDED");
+    assert_eq!(info.metadata["field"], "procedure_roots");
+    assert_eq!(info.metadata["limit"], limit.to_string());
+    assert_eq!(info.metadata["actualCount"], (limit + 1).to_string());
+}
+
+#[rstest::rstest]
+#[case::missing_root(None, vec![], "code_tree_root")]
+#[case::malformed_root(Some(proto::primitives::Word::default()), vec![], "code_tree_root")]
+#[case::malformed_procedure(Some(Word::empty().into()), vec![proto::primitives::Word::default()], "procedure_roots")]
+#[tokio::test]
+async fn code_witness_errors_identify_invalid_fields(
+    #[case] code_tree_root: Option<proto::primitives::Word>,
+    #[case] procedure_roots: Vec<proto::primitives::Word>,
+    #[case] field: &str,
+) {
+    let (mut client, _, _store, _guard) = start_rpc_v2().await;
+    let request = v2::GetCodeWitnessesRequest { code_tree_root, procedure_roots };
+    let status = client.get_code_witnesses(request).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(error_info(&status, "INVALID_REQUEST").metadata["field"], field);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5189,6 +5220,30 @@ pub(crate) fn error_info(status: &tonic::Status, reason: &str) -> tonic_types::p
     assert_eq!(info.domain, "miden.node.v2.NodeService");
     assert_eq!(info.reason, reason);
     info
+}
+
+/// The same subscription failure has a plain v1 status and a structured v2 status.
+#[tokio::test]
+async fn subscription_start_error_uses_the_requested_api_version() {
+    let (mut legacy, address, _store, _guard) = start_rpc().await;
+    let mut current = connect_rpc::<RpcV2Client>(address).await;
+    let block_from = u32::MAX;
+
+    let error = legacy
+        .block_subscription(BlockSubscriptionRequest { block_from })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert_eq!(error.details(), b"");
+
+    let error = current
+        .block_subscription(v2::BlockSubscriptionRequest { block_from })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange);
+    let info = error_info(&error, "SUBSCRIPTION_START_TOO_FAR_AHEAD");
+    assert_eq!(info.metadata["startBlock"], block_from.to_string());
+    assert_eq!(info.metadata["chainTip"], "0");
 }
 
 #[tokio::test]

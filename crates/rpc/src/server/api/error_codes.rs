@@ -2,8 +2,11 @@
 //!
 //! These values are part of the client API. Do not renumber or reuse them.
 
+use miden_node_proto::errors::IntoV1Status;
 use miden_node_tracing::error;
 use tonic::{Code, Status};
+
+use super::{HeaderReadError, SubmissionError};
 
 macro_rules! error_codes {
     ($name:ident { $($variant:ident = $value:literal),* $(,)? }) => {
@@ -83,4 +86,33 @@ pub(super) fn internal_error(message: impl Into<String>) -> Status {
 pub(crate) fn log_internal_error<E: std::error::Error + 'static>(err: &E) -> Status {
     error!(err, "Internal error");
     internal_error(err.to_string())
+}
+
+impl IntoV1Status for HeaderReadError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::Database(err) => super::database_error_to_status(&err),
+            Self::Unknown(_) => Status::invalid_argument(self.to_string()),
+        }
+    }
+}
+
+impl IntoV1Status for SubmissionError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::Mempool(err) => err.into(),
+            Self::Database(err) => super::database_error_to_status(&err),
+            Self::Header(err) => err.into_v1_status(),
+            Self::Admission(err) => log_internal_error(&err),
+            Self::Unregistered(_) => Status::permission_denied(self.to_string()),
+            Self::Decode { source, .. } | Self::ProofDecode(source) => source.into_status(),
+            Self::VerificationTask { .. } => Status::internal(self.to_string()),
+            Self::Validator(err) | Self::Forwarded(err) => err,
+            Self::Invalid { .. }
+            | Self::InvalidProof(_)
+            | Self::InvalidSealedInputs
+            | Self::NetworkAccount
+            | Self::ReferenceMismatch { .. } => Status::invalid_argument(self.to_string()),
+        }
+    }
 }

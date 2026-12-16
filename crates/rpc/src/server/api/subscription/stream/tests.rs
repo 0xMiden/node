@@ -35,11 +35,11 @@ impl TestSubscription {
         &self,
         from: BlockNumber,
         chain_tip: watch::Receiver<BlockNumber>,
-    ) -> tonic::Result<SubscriptionStream> {
+    ) -> Result<SubscriptionStream, StreamError> {
         let fetch_count = Arc::clone(&self.fetch_count);
         let fail_at = self.fail_at;
 
-        SubscriptionStream::create(from, chain_tip, Version::V1, move |block| {
+        SubscriptionStream::create(from, chain_tip, move |block| {
             fetch_count.fetch_add(1, Ordering::Relaxed);
             let result = if Some(block) == fail_at {
                 Ok(None)
@@ -239,12 +239,12 @@ async fn wait_for_fetch_count(fetch_count: &AtomicUsize, expected: usize) {
     .expect("stream must fetch events promptly");
 }
 
-fn assert_stream_status(item: tonic::Result<StreamItem>, code: tonic::Code) {
+fn assert_stream_status(item: Result<StreamItem, StreamError>, code: tonic::Code) {
     let Err(err) = item else {
         panic!("stream item must be an error");
     };
 
-    assert_eq!(err.code(), code);
+    assert_eq!(err.into_v1_status().code(), code);
 }
 
 async fn assert_subscription_start_ok(block_from: u32, chain_tip: u32) {
@@ -265,7 +265,7 @@ fn assert_subscription_start_err(
 ) {
     match source.stream(block_from, chain_tip) {
         Ok(_) => panic!("subscription start should be rejected"),
-        Err(err) => assert_eq!(err.code(), code),
+        Err(err) => assert_eq!(err.into_v1_status().code(), code),
     }
 }
 

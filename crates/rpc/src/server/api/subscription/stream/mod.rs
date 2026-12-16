@@ -3,18 +3,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::DatabaseError;
 use miden_node_tracing::error;
 use miden_protocol::block::BlockNumber;
+use miden_protocol::utils::serde::DeserializationError;
 use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 
-use super::super::RpcService;
 use super::super::stream_settings::{SEND_TIMEOUT, STREAM_BUFFER_SIZE};
-use super::super::v2_error::{self, Version};
+use super::super::{RpcService, v2_error};
 
 #[cfg(test)]
 mod tests;
@@ -28,11 +29,11 @@ const MAX_FUTURE_GAP_IN_SUBSCRIPTIONS: u32 = 100u32;
 
 /// A stream of either block or block proofs.
 pub struct SubscriptionStream {
-    inner: ReceiverStream<tonic::Result<StreamItem>>,
+    inner: ReceiverStream<Result<StreamItem, StreamError>>,
 }
 
 impl tokio_stream::Stream for SubscriptionStream {
-    type Item = tonic::Result<StreamItem>;
+    type Item = Result<StreamItem, StreamError>;
 
     /// Polls the underlying receiver for the next subscription event or terminal status.
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -55,11 +56,10 @@ impl SubscriptionStream {
     pub(super) fn blocks(
         rpc: &RpcService,
         from: BlockNumber,
-        version: Version,
-    ) -> tonic::Result<SubscriptionStream> {
+    ) -> Result<SubscriptionStream, StreamError> {
         let store = Arc::clone(&rpc.state);
 
-        Self::create(from, rpc.state.subscribe_committed_tip(), version, move |block| {
+        Self::create(from, rpc.state.subscribe_committed_tip(), move |block| {
             let store = Arc::clone(&store);
             async move { store.load_block(block).await }
         })
@@ -69,11 +69,10 @@ impl SubscriptionStream {
     pub(super) fn proofs(
         rpc: &RpcService,
         from: BlockNumber,
-        version: Version,
-    ) -> tonic::Result<SubscriptionStream> {
+    ) -> Result<SubscriptionStream, StreamError> {
         let store = Arc::clone(&rpc.state);
 
-        Self::create(from, rpc.state.subscribe_proven_tip(), version, move |block| {
+        Self::create(from, rpc.state.subscribe_proven_tip(), move |block| {
             let store = Arc::clone(&store);
             async move { store.load_proof(block).await }
         })
@@ -83,14 +82,13 @@ impl SubscriptionStream {
     fn create<GetData, Fut>(
         from: BlockNumber,
         chain_tip: watch::Receiver<BlockNumber>,
-        version: Version,
         get_data: GetData,
-    ) -> tonic::Result<SubscriptionStream>
+    ) -> Result<SubscriptionStream, StreamError>
     where
         GetData: Fn(BlockNumber) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<Vec<u8>>, DatabaseError>> + Send + 'static,
     {
-        Self::validate_start(from, &chain_tip, version)?;
+        Self::validate_start(from, &chain_tip)?;
 
         // Keep one channel slot reserved for the terminal status. This prevents a full data buffer
         // from causing the terminal status to be dropped as well.
@@ -101,7 +99,6 @@ impl SubscriptionStream {
             .expect("a newly created subscription channel must have capacity");
         let producer = SubscriptionProducer {
             next: from,
-            version,
             chain_tip,
             tx,
             terminal_permit,
@@ -117,27 +114,11 @@ impl SubscriptionStream {
     fn validate_start(
         from: BlockNumber,
         chain_tip: &watch::Receiver<BlockNumber>,
-        version: Version,
-    ) -> tonic::Result<()> {
+    ) -> Result<(), StreamError> {
         let tip = *chain_tip.borrow();
         let max_start = tip.as_u32().saturating_add(MAX_FUTURE_GAP_IN_SUBSCRIPTIONS);
         if from.as_u32() > max_start {
-            return Err(match version {
-                Version::V1 => Status::out_of_range(
-                    "subscription starting block is too far ahead of chain tip",
-                ),
-                Version::V2 => v2_error::status(
-                    tonic::Code::OutOfRange,
-                    ErrorReason::SubscriptionStartTooFarAhead,
-                    "Choose a subscription start closer to the chain tip.",
-                    [
-                        ("startBlock", from.to_string()),
-                        ("chainTip", tip.to_string()),
-                        ("maxStartBlock", max_start.to_string()),
-                    ],
-                    None,
-                ),
-            });
+            return Err(StreamError::StartTooFarAhead { from, tip, max_start });
         }
 
         Ok(())
@@ -149,11 +130,10 @@ impl SubscriptionStream {
 
 /// Background task state that produces subscription events for one client.
 struct SubscriptionProducer<GetData> {
-    version: Version,
     next: BlockNumber,
     chain_tip: watch::Receiver<BlockNumber>,
-    tx: mpsc::Sender<tonic::Result<StreamItem>>,
-    terminal_permit: mpsc::OwnedPermit<tonic::Result<StreamItem>>,
+    tx: mpsc::Sender<Result<StreamItem, StreamError>>,
+    terminal_permit: mpsc::OwnedPermit<Result<StreamItem, StreamError>>,
     get_data: GetData,
     lag_tracker: SubscriberLagTracker,
 }
@@ -172,7 +152,7 @@ where
     async fn run(mut self) {
         let err = self.produce_until_error().await;
 
-        self.terminal_permit.send(Err(err.into_status(self.version)));
+        self.terminal_permit.send(Err(err));
     }
 
     /// Produces stream items until a terminal stream error occurs.
@@ -254,48 +234,80 @@ where
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamError {
+#[derive(Debug)]
+pub enum StreamError {
+    StartTooFarAhead {
+        from: BlockNumber,
+        tip: BlockNumber,
+        max_start: u32,
+    },
+    CorruptBlock(BlockNumber),
+    CorruptProof(DeserializationError),
+    ProtocolConfig(DatabaseError),
     ServerShutdown,
     ConnectionClosed,
     SlowSubscriber,
     Internal,
 }
 
-impl StreamError {
-    /// Converts a terminal stream error into the gRPC status sent to the client.
-    fn into_status(self, version: Version) -> tonic::Status {
-        if let Version::V2 = version {
-            use tonic::Code;
-            let (code, reason, message) = match self {
-                Self::ServerShutdown => (
-                    Code::Unavailable,
-                    ErrorReason::ServerShuttingDown,
-                    "The server is shutting down. Reconnect to resume the subscription.",
-                ),
-                Self::ConnectionClosed => {
-                    (Code::Aborted, ErrorReason::StreamAborted, "The client closed the stream.")
-                },
-                Self::SlowSubscriber => (
-                    Code::ResourceExhausted,
-                    ErrorReason::SubscriberTooSlow,
-                    "The subscriber fell behind. Reconnect from the first missing block.",
-                ),
-                Self::Internal => (
-                    Code::Internal,
-                    ErrorReason::InternalError,
-                    "The node could not continue the subscription.",
-                ),
-            };
-            return v2_error::simple(code, reason, message);
-        }
+impl IntoV2Status for StreamError {
+    fn into_v2_status(self) -> Status {
+        use tonic::Code;
         match self {
-            StreamError::ServerShutdown => tonic::Status::unavailable("server is shutting down"),
-            StreamError::ConnectionClosed => tonic::Status::aborted("client closed the stream"),
-            StreamError::SlowSubscriber => {
-                tonic::Status::resource_exhausted("client is too slow to keep up with the chain")
+            Self::StartTooFarAhead { from, tip, max_start } => v2_error::status(
+                Code::OutOfRange,
+                ErrorReason::SubscriptionStartTooFarAhead,
+                "Choose a subscription start closer to the chain tip.",
+                [
+                    ("startBlock", from.to_string()),
+                    ("chainTip", tip.to_string()),
+                    ("maxStartBlock", max_start.to_string()),
+                ],
+                None,
+            ),
+            Self::CorruptBlock(_) => {
+                v2_error::internal("The node could not decode a stored block.")
             },
-            StreamError::Internal => tonic::Status::internal("internal error"),
+            Self::CorruptProof(err) => v2_error::log_internal(&err),
+            Self::ProtocolConfig(err) => v2_error::database(&err),
+            Self::ServerShutdown => v2_error::simple(
+                Code::Unavailable,
+                ErrorReason::ServerShuttingDown,
+                "The server is shutting down. Reconnect to resume the subscription.",
+            ),
+            Self::ConnectionClosed => v2_error::simple(
+                Code::Aborted,
+                ErrorReason::StreamAborted,
+                "The client closed the stream.",
+            ),
+            Self::SlowSubscriber => v2_error::simple(
+                Code::ResourceExhausted,
+                ErrorReason::SubscriberTooSlow,
+                "The subscriber fell behind. Reconnect from the first missing block.",
+            ),
+            Self::Internal => v2_error::internal("The node could not continue the subscription."),
+        }
+        .into_v2_status()
+    }
+}
+
+impl IntoV1Status for StreamError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::StartTooFarAhead { .. } => {
+                Status::out_of_range("subscription starting block is too far ahead of chain tip")
+            },
+            Self::CorruptBlock(block) => {
+                Status::internal(format!("Failed to decode stored block {block}."))
+            },
+            Self::CorruptProof(err) => super::super::log_internal_error(&err),
+            Self::ProtocolConfig(err) => super::super::database_error_to_status(&err),
+            Self::ServerShutdown => Status::unavailable("server is shutting down"),
+            Self::ConnectionClosed => Status::aborted("client closed the stream"),
+            Self::SlowSubscriber => {
+                Status::resource_exhausted("client is too slow to keep up with the chain")
+            },
+            Self::Internal => Status::internal("internal error"),
         }
     }
 }

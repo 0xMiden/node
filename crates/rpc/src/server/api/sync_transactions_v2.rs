@@ -14,30 +14,33 @@ use super::stream_settings::{
     TRANSACTION_STREAM_BUFFER_SIZE,
 };
 use super::sync_stream::{PageSource, SyncResponseStream, SyncStream};
-use super::{RpcService, v2_error};
+use super::{RpcService, SyncError};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncTransactions for RpcService {
+    type Error = SyncError;
     type Input = (SyncRange, Vec<AccountId>);
     type Item = TransactionRecord;
     type ItemStream = SyncResponseStream<Self::Item>;
 
     fn decode(
         request: proto::miden::node::v2::SyncTransactionsRequest,
-    ) -> tonic::Result<Self::Input> {
-        v2_error::check::<QueryParamAccountIdLimit>("account_ids", request.account_ids.len())?;
-        let range = v2_error::sync_range(request.range)?;
+    ) -> Result<Self::Input, Self::Error> {
+        super::check_limit::<QueryParamAccountIdLimit>("account_ids", request.account_ids.len())?;
+        let range = super::sync_range(request.range)?;
         let mut ids = request
             .account_ids
             .into_iter()
-            .map(|account| super::get_account_infos::account_id(Some(account), "account_ids"))
+            .map(|account| super::account_id(Some(account), "account_ids"))
             .collect::<Result<Vec<_>, _>>()?;
         ids.sort_unstable();
         ids.dedup();
         Ok((range, ids))
     }
 
-    fn encode(item: Self::Item) -> tonic::Result<proto::miden::node::v2::SyncTransactionsResponse> {
+    fn encode(
+        item: Self::Item,
+    ) -> Result<proto::miden::node::v2::SyncTransactionsResponse, Self::Error> {
         Ok(proto::miden::node::v2::SyncTransactionsResponse {
             transaction: Some(super::transaction_stream::encode(item)?),
         })
@@ -49,7 +52,7 @@ impl proto::server::miden_node_v2_node_service::SyncTransactions for RpcService 
         (target, ids): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::ItemStream> {
+    ) -> Result<Self::ItemStream, Self::Error> {
         miden_span_record!(
             block_range.from = target.from_exclusive,
             block_range.to = target.target,
@@ -81,7 +84,7 @@ impl PageSource for TransactionHistoryPageSource {
     async fn fetch_page(
         &self,
         cursor: Option<Self::Cursor>,
-    ) -> tonic::Result<Page<Self::Item, Self::Cursor>> {
+    ) -> Result<Page<Self::Item, Self::Cursor>, SyncError> {
         let range = self.block_range.database_range();
         let target = self.block_range.target;
         let query_accounts = if range.is_some() { self.accounts.clone() } else { vec![] };
@@ -97,6 +100,6 @@ impl PageSource for TransactionHistoryPageSource {
                 )
             })
             .await
-            .map_err(|err| v2_error::database(&err))
+            .map_err(Into::into)
     }
 }

@@ -3,23 +3,23 @@ use miden_node_store::DatabaseError;
 use miden_node_tracing::{debug, instrument};
 use miden_protocol::block::BlockNumber;
 
-use super::v2_error::{self, Version};
 use super::{GetBlockHeaderError, RpcService};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcService {
+    type Error = GetBlockHeaderError;
     type Input = proto::miden::node::v1::GetBlockHeaderByNumberRequest;
     type Output = proto::miden::node::v1::GetBlockHeaderByNumberResponse;
 
     fn decode(
         request: proto::miden::node::v1::GetBlockHeaderByNumberRequest,
-    ) -> tonic::Result<Self::Input> {
+    ) -> Result<Self::Input, Self::Error> {
         Ok(request)
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::node::v1::GetBlockHeaderByNumberResponse> {
+    ) -> Result<proto::miden::node::v1::GetBlockHeaderByNumberResponse, Self::Error> {
         Ok(output)
     }
 
@@ -35,18 +35,7 @@ impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcSe
         request: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
-        self.handle_get_block_header_by_number(request, _metadata, Version::V1).await
-    }
-}
-
-impl RpcService {
-    pub(super) async fn handle_get_block_header_by_number(
-        &self,
-        request: proto::miden::node::v1::GetBlockHeaderByNumberRequest,
-        _metadata: &tonic::metadata::MetadataMap,
-        version: Version,
-    ) -> tonic::Result<proto::miden::node::v1::GetBlockHeaderByNumberResponse> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!(
             "Getting block header by number",
             block.number = request.block_num(),
@@ -79,14 +68,7 @@ impl RpcService {
                 };
                 Ok((Some(header), proof, config))
             })
-            .await
-            .map_err(|err| match version {
-                Version::V1 => super::get_block_header_error_to_status(err),
-                Version::V2 => match err {
-                    GetBlockHeaderError::DatabaseError(err) => v2_error::database(&err),
-                    GetBlockHeaderError::MmrError(err) => v2_error::log_internal(&err),
-                },
-            })?;
+            .await?;
 
         Ok(proto::miden::node::v1::GetBlockHeaderByNumberResponse {
             protocol_config: protocol_config.map(Into::into),

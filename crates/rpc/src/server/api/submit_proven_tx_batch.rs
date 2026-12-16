@@ -14,29 +14,29 @@ use miden_node_tracing::{ErrorReport, debug, instrument, miden_span_record, trac
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_tx_batch::BatchVerifier;
-use tonic::{Request, Status};
+use tonic::Request;
 
 use super::submit_proven_tx::ensure_not_expired;
-use super::v2_error::Version;
-use super::{RpcBackend, RpcService, submit_batch_to_validators};
+use super::{RpcBackend, RpcService, SubmissionApi, SubmissionError, submit_batch_to_validators};
 use crate::server::ValidatorClients;
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcService {
     const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
+    type Error = SubmissionError;
     type Input = TransactionBatchSubmission;
     type Output = proto::blockchain::BlockNumber;
 
     fn decode(
         request: proto::miden::node::v1::SubmitProvenTxBatchRequest,
-    ) -> tonic::Result<Self::Input> {
-        Self::decode_submit_proven_tx_batch(request, Version::V1)
+    ) -> Result<Self::Input, Self::Error> {
+        Self::decode_submit_proven_tx_batch(request, SubmissionApi::V1)
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::node::v1::SubmitProvenTxBatchResponse> {
+    ) -> Result<proto::miden::node::v1::SubmitProvenTxBatchResponse, Self::Error> {
         Ok(proto::miden::node::v1::SubmitProvenTxBatchResponse { block_num: output.block_num })
     }
 
@@ -46,26 +46,28 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
         submission: Self::Input,
         metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
-        self.handle_submit_proven_tx_batch(submission, metadata, Version::V1).await
+    ) -> Result<Self::Output, Self::Error> {
+        self.handle_submit_proven_tx_batch(submission, metadata, SubmissionApi::V1)
+            .await
     }
 }
 
 impl RpcService {
     pub(super) fn decode_submit_proven_tx_batch(
         request: proto::miden::node::v1::SubmitProvenTxBatchRequest,
-        version: Version,
-    ) -> tonic::Result<TransactionBatchSubmission> {
-        let submission = request.submission.ok_or_else(|| {
-            version.invalid("submission", || Status::invalid_argument("missing submission"))
+        api: SubmissionApi,
+    ) -> Result<TransactionBatchSubmission, SubmissionError> {
+        let submission = request.submission.ok_or_else(|| SubmissionError::Invalid {
+            field: "submission",
+            message: "missing submission".into(),
         })?;
-        if matches!(version, Version::V2)
+        if matches!(api, SubmissionApi::V2)
             && submission
                 .sealed_transaction_inputs
                 .iter()
                 .any(|inputs| inputs.ciphertext.is_empty())
         {
-            return Err(super::v2_error::invalid_sealed_inputs());
+            return Err(SubmissionError::InvalidSealedInputs);
         }
         for transaction in submission.proposed_batch.iter().flat_map(|batch| &batch.transactions) {
             let encoded_forest =
@@ -78,19 +80,18 @@ impl RpcService {
                 let transaction = transaction
                     .clone()
                     .decode_and_build_unchecked()
-                    .map_err(|err| version.invalid("submission", || err.into_status()))?;
-                validate_transaction_code(&transaction)
-                    .map_err(|err| version.invalid("code_patch", || err.into()))?;
+                    .map_err(|source| SubmissionError::Decode { field: "submission", source })?;
+                validate_transaction_code(&transaction)?;
             }
         }
         let decoded = submission
             .decode_fields()
-            .map_err(|err| version.invalid("submission", || err.into_status()))?;
+            .map_err(|err| SubmissionError::Decode { field: "submission", source: err })?;
         TransactionBatchSubmission::verify_decoded(decoded).map_err(|err| match err {
             BatchSubmissionError::InvalidRequest(err) => {
-                version.invalid("submission", || err.into_status())
+                SubmissionError::Decode { field: "submission", source: err }
             },
-            BatchSubmissionError::InvalidProof(err) => version.invalid_proof(|| err.into_status()),
+            BatchSubmissionError::InvalidProof(err) => SubmissionError::ProofDecode(err),
         })
     }
 
@@ -99,11 +100,10 @@ impl RpcService {
         &self,
         submission: TransactionBatchSubmission,
         metadata: &tonic::metadata::MetadataMap,
-        version: Version,
-    ) -> tonic::Result<proto::blockchain::BlockNumber> {
-        for tx in submission.proposed_batch.transactions() {
-            validate_transaction_code(tx)
-                .map_err(|err| version.invalid("code_patch", || err.into()))?;
+        api: SubmissionApi,
+    ) -> Result<proto::blockchain::BlockNumber, SubmissionError> {
+        for transaction in submission.proposed_batch.transactions() {
+            validate_transaction_code(transaction)?;
         }
         let is_authorized_network_tx = self.is_authorized_network_tx(metadata);
         let original_accept_header = metadata.get(http::header::ACCEPT.as_str()).cloned();
@@ -123,7 +123,7 @@ impl RpcService {
 
         if let RpcBackend::Sequencer { account_admission, .. } = &self.backend {
             for tx in submission.proposed_batch.transactions() {
-                account_admission.check_for_version(tx.account_update(), version).await?;
+                account_admission.check(tx.account_update()).await?;
             }
         }
 
@@ -131,7 +131,6 @@ impl RpcService {
         self.verify_reference_commitment(
             submission.batch.reference_block_num(),
             submission.batch.reference_block_commitment(),
-            version,
         )
         .await?;
 
@@ -150,13 +149,13 @@ impl RpcService {
                         && tx.account_id().is_public()
                 })
                 .map(|tx| tx.account_id());
-            self.reject_if_any_network_accounts(non_deployment_ids, version).await?;
+            self.reject_if_any_network_accounts(non_deployment_ids).await?;
         }
 
         // Verify batch transaction proofs.
-        verify_batch_proof(&submission.batch, &submission.proposed_batch, version).await?;
+        verify_batch_proof(&submission.batch, &submission.proposed_batch).await?;
 
-        ensure_not_expired(&self.state, submission.batch.batch_expiration_block_num(), version)?;
+        ensure_not_expired(&self.state, submission.batch.batch_expiration_block_num())?;
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
@@ -167,12 +166,12 @@ impl RpcService {
                     self.state.validator_quorum(),
                 )
                 .await
-                .map_err(|err| version.validator(err))?;
+                .map_err(SubmissionError::Validator)?;
                 block_producer
                     .submit_proven_tx_batch(submission.batch, submission.proposed_batch)
                     .await
                     .map(Into::into)
-                    .map_err(|err| version.mempool(err))
+                    .map_err(SubmissionError::from)
             },
             RpcBackend::FullNode { pre_auth: Some(pre_auth), .. } => {
                 // Pre-authenticated transactions: validate and authenticate locally, then submit
@@ -183,7 +182,7 @@ impl RpcService {
                     submission.batch,
                     submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
-                    version,
+                    api,
                 )
                 .await
             },
@@ -193,7 +192,7 @@ impl RpcService {
                 if let Some(accept) = original_accept_header {
                     forwarded_request.metadata_mut().insert(http::header::ACCEPT.as_str(), accept);
                 }
-                if let Version::V2 = version {
+                if let SubmissionApi::V2 = api {
                     return source_rpc
                         .v2()
                         .submit_proven_tx_batch(forwarded_request.map(|submission| {
@@ -204,7 +203,8 @@ impl RpcService {
                         .await
                         .map(|response| proto::blockchain::BlockNumber {
                             block_num: response.into_inner().block_num,
-                        });
+                        })
+                        .map_err(SubmissionError::Forwarded);
                 }
                 source_rpc
                     .as_ref()
@@ -218,6 +218,7 @@ impl RpcService {
                     .map(|response| proto::blockchain::BlockNumber {
                         block_num: response.into_inner().block_num,
                     })
+                    .map_err(SubmissionError::Forwarded)
             },
         }
     }
@@ -234,8 +235,8 @@ impl RpcService {
         proven_batch: ProvenBatch,
         proposed_batch: ProposedBatch,
         sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
-        version: Version,
-    ) -> tonic::Result<proto::blockchain::BlockNumber> {
+        api: SubmissionApi,
+    ) -> Result<proto::blockchain::BlockNumber, SubmissionError> {
         submit_batch_to_validators(
             validators,
             &proposed_batch,
@@ -243,12 +244,11 @@ impl RpcService {
             self.state.validator_quorum(),
         )
         .await
-        .map_err(|err| version.validator(err))?;
+        .map_err(SubmissionError::Validator)?;
 
         let mut auth_inputs = Vec::with_capacity(proposed_batch.transactions().len());
         for tx in proposed_batch.transactions() {
-            let inputs =
-                get_tx_inputs(&self.state, tx).await.map_err(|err| version.mempool(err))?;
+            let inputs = get_tx_inputs(&self.state, tx).await?;
             auth_inputs.push(inputs.into());
         }
 
@@ -258,23 +258,25 @@ impl RpcService {
             batch_proof: Some((&proven_batch).into()),
         };
         let batch = Some(authenticated_batch);
-        let block_num = match version {
-            Version::V1 => {
+        let block_num = match api {
+            SubmissionApi::V1 => {
                 sequencer
                     .submit_authenticated_tx_batch(
                         proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch },
                     )
-                    .await?
+                    .await
+                    .map_err(SubmissionError::Forwarded)?
                     .into_inner()
                     .block_num
             },
-            Version::V2 => {
+            SubmissionApi::V2 => {
                 sequencer
                     .v2()
                     .submit_authenticated_tx_batch(
                         proto::miden::sequencer::v2::SubmitAuthenticatedTxBatchRequest { batch },
                     )
-                    .await?
+                    .await
+                    .map_err(SubmissionError::Forwarded)?
                     .into_inner()
                     .block_num
             },
@@ -289,15 +291,14 @@ impl RpcService {
 async fn verify_batch_proof(
     proven_batch: &ProvenBatch,
     proposed_batch: &ProposedBatch,
-    version: Version,
-) -> tonic::Result<()> {
+) -> Result<(), SubmissionError> {
     if proven_batch.id() != proposed_batch.id() {
-        return Err(version.invalid_proof(|| Status::invalid_argument(format!(
+        return Err(SubmissionError::InvalidProof(format!(
             "batch proof did not match proposed batch in block commitment {}: proven id={}, proposed id={}",
             proposed_batch.reference_block_header().commitment(),
             proven_batch.id(),
             proposed_batch.id()
-        ))));
+        )));
     }
 
     let proven_batch = proven_batch.clone();
@@ -306,21 +307,15 @@ async fn verify_batch_proof(
         BatchVerifier::new(MIN_PROOF_SECURITY_LEVEL)
             .verify(&proven_batch)
             .map_err(|err| {
-                version.invalid_proof(|| {
-                    Status::invalid_argument(format!(
-                        "Invalid proof for batch {}: {}",
-                        batch_id,
-                        err.as_report()
-                    ))
-                })
+                SubmissionError::InvalidProof(format!(
+                    "Invalid proof for batch {}: {}",
+                    batch_id,
+                    err.as_report()
+                ))
             })
     })
     .await
-    .map_err(|err| {
-        version.internal(&err, || {
-            Status::internal(format!("batch proof verification task failed: {err}"))
-        })
-    })??;
+    .map_err(|source| SubmissionError::VerificationTask { kind: "batch", source })??;
 
     Ok(())
 }

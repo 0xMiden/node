@@ -3,22 +3,26 @@ use std::sync::Arc;
 
 use anyhow::Context as AnyhowContext;
 use futures::FutureExt;
-use miden_node_block_producer::BlockProducerApi;
+use miden_node_block_producer::{BlockProducerApi, MempoolSubmissionError};
+use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::clients::NtxBuilderClient;
-use miden_node_proto::domain::block::InvalidBlockRange;
+use miden_node_proto::domain::block::{InvalidBlockRange, InvalidSyncRange, SyncRange};
+use miden_node_proto::errors::{ConversionError, IntoV1Status, IntoV2Status};
 use miden_node_proto::generated::miden::node::v1::MempoolStats as ProtoMempoolStats;
-use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_proto::generated::{self as proto};
-use miden_node_store::DatabaseError;
+use miden_node_proto::{DecodeMessage, DecodeMessageExt, Verify};
 use miden_node_store::read::ReadTransaction;
 use miden_node_store::state::State;
+use miden_node_store::{DatabaseError, NoteSyncError};
 use miden_node_tracing::{debug, instrument, warn};
 use miden_node_utils::limiter::QueryParamLimiter;
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::mmr::MmrError;
+use miden_protocol::errors::AssetError;
 use miden_protocol::protocol_config::ProtocolConfig;
 use tokio::sync::Semaphore;
 use tonic::metadata::MetadataMap;
@@ -281,13 +285,12 @@ impl RpcService {
         &self,
         block: BlockNumber,
         commitment: Word,
-        version: v2_error::Version,
-    ) -> Result<BlockHeader, Status> {
-        let header = self.get_block_header(block).await.map_err(|err| err.into_status(version))?;
+    ) -> Result<BlockHeader, SubmissionError> {
+        let header = self.get_block_header(block).await?;
         let onchain = header.commitment();
 
         if onchain != commitment {
-            return Err(reference_commitment_mismatch(version, block, commitment, onchain));
+            return Err(SubmissionError::ReferenceMismatch { block, commitment, onchain });
         }
 
         Ok(header)
@@ -298,29 +301,17 @@ impl RpcService {
     async fn reject_if_any_network_accounts(
         &self,
         candidate_ids: impl IntoIterator<Item = AccountId>,
-        version: v2_error::Version,
-    ) -> Result<(), Status> {
+    ) -> Result<(), SubmissionError> {
         let account_ids: Vec<AccountId> = candidate_ids.into_iter().collect();
         if account_ids.is_empty() {
             return Ok(());
         }
 
-        let network_accounts = self
-            .state
-            .read(move |view| view.filter_network_accounts(&account_ids))
-            .await
-            .map_err(|err| version.database(&err))?;
+        let network_accounts =
+            self.state.read(move |view| view.filter_network_accounts(&account_ids)).await?;
 
         if !network_accounts.is_empty() {
-            let message = "Network transactions may not be submitted by users yet";
-            return Err(match version {
-                v2_error::Version::V1 => Status::invalid_argument(message),
-                v2_error::Version::V2 => v2_error::simple(
-                    tonic::Code::PermissionDenied,
-                    ErrorReason::SubmissionNotAuthorized,
-                    message,
-                ),
-            });
+            return Err(SubmissionError::NetworkAccount);
         }
 
         Ok(())
@@ -348,63 +339,162 @@ pub(crate) struct SequencerInternalService {
 // HELPERS
 // ================================================================================================
 
-fn reference_commitment_mismatch(
-    version: v2_error::Version,
-    block: BlockNumber,
-    commitment: Word,
-    onchain: Word,
-) -> Status {
-    match version {
-        v2_error::Version::V1 => Status::invalid_argument(format!(
-            "reference block's commitment {commitment} at block {block} does not match the chain's commitment of {onchain}",
-        )),
-        v2_error::Version::V2 => v2_error::status(
-            tonic::Code::InvalidArgument,
-            ErrorReason::ReferenceCommitmentMismatch,
-            "Use the reference block commitment for this chain.",
-            [("referenceBlock", block.to_string())],
-            None,
-        ),
-    }
+/// Failures when reading state, opening witnesses or streaming history.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error("missing or invalid field {0}")]
+    InvalidRequest(&'static str),
+    #[error("missing target block")]
+    MissingTarget,
+    #[error(transparent)]
+    InvalidRange(#[from] InvalidSyncRange),
+    #[error("expected 16-bit nullifier prefixes, got {0}")]
+    InvalidPrefixLength(u32),
+    #[error("{field} contains {count} entries, limit is {limit}")]
+    LimitExceeded {
+        field: &'static str,
+        count: usize,
+        limit: usize,
+    },
+    #[error("account {0} is not public")]
+    AccountNotPublic(AccountId),
+    #[error("account has {count} entries, limit is {limit}")]
+    AccountTooLarge { count: u64, limit: u32 },
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+    #[error(transparent)]
+    Account(#[from] get_account::GetAccountError),
+    #[error(transparent)]
+    Note(#[from] NoteSyncError),
+    #[error(transparent)]
+    Asset(#[from] AssetError),
+    #[error(transparent)]
+    CodeRegistry(#[from] CodeRegistryError),
+    #[error(transparent)]
+    Merkle(#[from] MerkleError),
+    #[error("missing requested storage map proof")]
+    MissingStorageMapProof,
+    #[error("missing requested vault proof")]
+    MissingVaultProof,
+    #[error("stored transaction exceeds protocol record limits")]
+    InvalidTransactionRecord,
+    #[error("stored transaction exceeds the stream message limit")]
+    TransactionTooLarge,
+    #[error("expected a nonempty page for a continuation cursor")]
+    UnexpectedEmptyPage,
+    #[error("timed out sending a synchronization update")]
+    SendTimeout,
 }
 
-#[derive(Clone, Debug)]
-enum HeaderReadError {
+fn check_limit<Q: QueryParamLimiter>(field: &'static str, count: usize) -> Result<(), SyncError> {
+    Q::check(count).map_err(|_| SyncError::LimitExceeded { field, count, limit: Q::LIMIT })
+}
+
+fn account_id(
+    raw: Option<proto::account::AccountId>,
+    field: &'static str,
+) -> Result<AccountId, SyncError> {
+    raw.ok_or(SyncError::InvalidRequest(field))?
+        .decode_and_verify()
+        .map_err(|_| SyncError::InvalidRequest(field))
+}
+
+fn sync_range(range: Option<proto::miden::node::v2::SyncRange>) -> Result<SyncRange, SyncError> {
+    range
+        .ok_or(SyncError::InvalidRequest("range"))?
+        .decode_fields()
+        .map_err(|_| SyncError::InvalidRequest("range"))?
+        .verify()
+        .map_err(Into::into)
+}
+
+/// Selects the upstream submission endpoint so forwarded responses retain their wire format.
+#[derive(Clone, Copy)]
+enum SubmissionApi {
+    V1,
+    V2,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum HeaderReadError {
+    #[error(transparent)]
     Database(Arc<DatabaseError>),
+    #[error("unknown block {0}")]
     Unknown(BlockNumber),
 }
 
-impl HeaderReadError {
-    fn into_status(self, version: v2_error::Version) -> Status {
-        match (self, version) {
-            (Self::Database(err), _) => version.database(&err),
-            (Self::Unknown(block), v2_error::Version::V1) => {
-                Status::invalid_argument(format!("unknown block {block}"))
-            },
-            (Self::Unknown(block), v2_error::Version::V2) => v2_error::status(
-                tonic::Code::NotFound,
-                ErrorReason::ReferenceBlockNotFound,
-                "Specify a reference block available on this node.",
-                [("referenceBlock", block.to_string())],
-                None,
-            ),
-        }
-    }
+/// Failures shared by public submissions and the internal sequencer.
+#[derive(Debug, thiserror::Error)]
+pub enum SubmissionError {
+    #[error(transparent)]
+    Mempool(#[from] MempoolSubmissionError),
+    #[error(transparent)]
+    Database(#[from] DatabaseError),
+    #[error(transparent)]
+    Header(#[from] HeaderReadError),
+    #[error(
+        "reference block's commitment {commitment} at block {block} does not match the chain's commitment of {onchain}"
+    )]
+    ReferenceMismatch {
+        block: BlockNumber,
+        commitment: Word,
+        onchain: Word,
+    },
+    #[error("Network transactions may not be submitted by users yet")]
+    NetworkAccount,
+    #[error("account {0} is not registered")]
+    Unregistered(AccountId),
+    #[error("account admission failed")]
+    Admission(#[source] DatabaseError),
+    #[error("{message}")]
+    Invalid { field: &'static str, message: String },
+    #[error("{source}")]
+    Decode {
+        field: &'static str,
+        source: ConversionError,
+    },
+    #[error("missing or empty sealed inputs")]
+    InvalidSealedInputs,
+    #[error("{0}")]
+    InvalidProof(String),
+    #[error(transparent)]
+    ProofDecode(ConversionError),
+    #[error("{kind} proof verification task failed: {source}")]
+    VerificationTask {
+        kind: &'static str,
+        source: tokio::task::JoinError,
+    },
+    #[error("validator rejected submission")]
+    Validator(#[source] Status),
+    #[error("upstream submission failed")]
+    Forwarded(#[source] Status),
 }
 
 /// An error from reading a block header together with its inclusion proof.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum GetBlockHeaderError {
+pub enum GetBlockHeaderError {
     #[error("database error")]
     DatabaseError(#[from] DatabaseError),
     #[error("error retrieving the merkle proof for the block")]
     MmrError(#[from] MmrError),
 }
 
-fn get_block_header_error_to_status(err: GetBlockHeaderError) -> Status {
-    match err {
-        GetBlockHeaderError::DatabaseError(err) => database_error_to_status(&err),
-        GetBlockHeaderError::MmrError(err) => log_internal_error(&err),
+impl IntoV1Status for GetBlockHeaderError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::DatabaseError(err) => database_error_to_status(&err),
+            Self::MmrError(err) => log_internal_error(&err),
+        }
+    }
+}
+
+impl IntoV2Status for GetBlockHeaderError {
+    fn into_v2_status(self) -> Status {
+        match self {
+            Self::DatabaseError(err) => v2_error::database(&err),
+            Self::MmrError(err) => v2_error::log_internal(&err),
+        }
+        .into_v2_status()
     }
 }
 
@@ -433,13 +523,9 @@ fn invalid_block_range_to_status(err: InvalidBlockRange) -> Status {
 async fn load_protocol_config(
     state: &State,
     header: &BlockHeader,
-    version: v2_error::Version,
-) -> tonic::Result<ProtocolConfig> {
+) -> Result<ProtocolConfig, DatabaseError> {
     let commitment = header.protocol_config_commitment();
-    state
-        .read(move |view| require_protocol_config(&view, commitment))
-        .await
-        .map_err(|err| version.database(&err))
+    state.read(move |view| require_protocol_config(&view, commitment)).await
 }
 
 /// Returns the stored configuration with `commitment`.
@@ -487,23 +573,23 @@ mod tests {
             <RpcService as miden_node_v1_node_service::SubmitProvenTx>::decode(proto::miden::node::v1::SubmitProvenTxRequest {
                 submission: None,
             })
-            .expect_err("submission is required"),
+            .expect_err("submission is required").into_v1_status(),
             <RpcService as miden_node_v1_node_service::SubmitProvenTxBatch>::decode(
                 proto::miden::node::v1::SubmitProvenTxBatchRequest { submission: None },
             )
-            .expect_err("submission is required"),
+            .expect_err("submission is required").into_v1_status(),
             <SequencerInternalService as miden_sequencer_v1_sequencer_service::SubmitAuthenticatedTx>::decode(
                 proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction: None },
             )
-            .expect_err("transaction is required"),
+            .expect_err("transaction is required").into_v1_status(),
             <SequencerInternalService as miden_sequencer_v1_sequencer_service::SubmitAuthenticatedTxBatch>::decode(
                 proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch: None },
             )
-            .expect_err("batch is required"),
+            .expect_err("batch is required").into_v1_status(),
             <RpcService as miden_node_v1_node_service::GetNetworkNoteStatus>::decode(
                 proto::miden::node::v1::GetNetworkNoteStatusRequest { note_id: None },
             )
-            .expect_err("note ID is required"),
+            .expect_err("note ID is required").into_v1_status(),
         ];
         for error in errors {
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
@@ -512,9 +598,8 @@ mod tests {
 
     #[test]
     fn snapshot_acquisition_failure_is_retryable() {
-        let status = get_block_header_error_to_status(GetBlockHeaderError::DatabaseError(
-            DatabaseError::ReadSnapshotUnavailable,
-        ));
+        let status = GetBlockHeaderError::DatabaseError(DatabaseError::ReadSnapshotUnavailable)
+            .into_v1_status();
         assert_eq!(status.code(), tonic::Code::Unavailable);
         assert!(miden_node_utils::retry::is_retryable_grpc_error(&status));
     }
@@ -526,7 +611,7 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.details(), &[0]);
 
-        let status = get_block_header_error_to_status(GetBlockHeaderError::DatabaseError(error));
+        let status = GetBlockHeaderError::DatabaseError(error).into_v1_status();
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.details(), &[0]);
     }

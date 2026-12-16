@@ -1,34 +1,35 @@
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use miden_node_proto::domain::account::{AccountSyncState, AccountSyncUpdate, SyncAccountResponse};
 use miden_node_proto::domain::block::SyncRange;
 use miden_node_proto::generated as proto;
-use miden_node_proto::generated::miden::node::v2::ErrorReason;
+use miden_node_store::DatabaseError;
 use miden_node_store::read::ReadTransaction;
-use miden_node_store::{AccountSize, DatabaseError};
 use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::Word;
 use miden_protocol::account::{AccountHeader, AccountId, AccountStorageHeader};
 use miden_protocol::block::BlockNumber;
-use tonic::{Code, Status};
 
-use super::{RpcService, v2_error};
+use super::{RpcService, SyncError};
 
 type Input = (AccountId, SyncRange);
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
+    type Error = SyncError;
     type Input = Input;
     type Output = SyncAccountResponse;
 
-    fn decode(request: proto::miden::node::v2::SyncAccountRequest) -> tonic::Result<Input> {
-        let account = super::get_account_infos::account_id(request.account_id, "account_id")?;
-        let range = v2_error::sync_range(request.range)?;
+    fn decode(request: proto::miden::node::v2::SyncAccountRequest) -> Result<Input, Self::Error> {
+        let account = super::account_id(request.account_id, "account_id")?;
+        let range = super::sync_range(request.range)?;
         Ok((account, range))
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<proto::miden::node::v2::SyncAccountResponse> {
-        output.try_into().map_err(|err| v2_error::log_internal(&err))
+    fn encode(
+        output: Self::Output,
+    ) -> Result<proto::miden::node::v2::SyncAccountResponse, Self::Error> {
+        output.try_into().map_err(Into::into)
     }
 
     #[instrument(name = "sync_account", err)]
@@ -37,7 +38,7 @@ impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
         (account, range): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         miden_span_record!(
             account.id = account,
             block_range.from = range.from_exclusive,
@@ -54,7 +55,10 @@ impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
                 let from = range.from_exclusive;
                 let size = view.account_size(account, target)?;
                 if size.total() > u64::from(config.limit.get()) {
-                    return Err(SyncAccountError::AccountTooLarge { size, limit: config.limit });
+                    return Err(SyncError::AccountTooLarge {
+                        count: size.total(),
+                        limit: config.limit.get(),
+                    });
                 }
                 let update = read_account_update(
                     &view,
@@ -67,33 +71,6 @@ impl proto::server::miden_node_v2_node_service::SyncAccount for RpcService {
                 Ok(SyncAccountResponse { block_num: range.target, update })
             })
             .await
-            .map_err(SyncAccountError::into_status)
-    }
-}
-
-enum SyncAccountError {
-    Database(DatabaseError),
-    AccountTooLarge { size: AccountSize, limit: NonZeroU32 },
-}
-
-impl From<DatabaseError> for SyncAccountError {
-    fn from(err: DatabaseError) -> Self {
-        Self::Database(err)
-    }
-}
-
-impl SyncAccountError {
-    fn into_status(self) -> Status {
-        match self {
-            Self::Database(err) => v2_error::database(&err),
-            Self::AccountTooLarge { size, limit } => v2_error::status(
-                Code::ResourceExhausted,
-                ErrorReason::AccountTooLarge,
-                "The account exceeds the entry limit. Use the streaming account synchronization endpoints.",
-                [("entryCount", size.total().to_string()), ("limit", limit.to_string())],
-                None,
-            ),
-        }
     }
 }
 

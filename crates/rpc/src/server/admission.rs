@@ -1,18 +1,15 @@
 use std::sync::Arc;
 
 use miden_node_proto::domain::account::InvitationCodeValidity;
-use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::DatabaseError;
 use miden_node_store::allowlist::{AccountAllowlist, InvitationCode, InvitationStatus};
 use miden_node_tracing::instrument;
 use miden_protocol::account::{AccountId, AccountUpdateDetails};
 use miden_protocol::transaction::TxAccountUpdate;
 use miden_standards::account::auth::NetworkAccount;
-use tonic::Status;
 
 use crate::FundingClient;
-use crate::server::api::log_internal_error;
-use crate::server::api::v2_error::{self, Version};
+use crate::server::api::SubmissionError;
 
 /// Account creation policy shared by the public and internal sequencer APIs.
 #[derive(Clone)]
@@ -77,18 +74,9 @@ impl AccountAdmission {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn check(&self, update: &TxAccountUpdate) -> tonic::Result<()> {
-        self.check_for_version(update, Version::V1).await
-    }
-
     /// Rejects the submission if it creates an unregistered, non-network account.
     #[instrument(name = "check", fields(account.id = update.account_id()))]
-    pub(super) async fn check_for_version(
-        &self,
-        update: &TxAccountUpdate,
-        version: Version,
-    ) -> tonic::Result<()> {
+    pub(crate) async fn check(&self, update: &TxAccountUpdate) -> Result<(), SubmissionError> {
         if self.disabled || !update.initial_state_commitment().is_empty() {
             return Ok(());
         }
@@ -96,8 +84,9 @@ impl AccountAdmission {
         // New public accounts include their full state. Use the store's network-account
         // classification rule before the account exists on chain.
         if let AccountUpdateDetails::Public(patch) = update.details() {
-            let account = patch.try_to_new_account().map_err(|error| {
-                version.invalid("submission", || Status::invalid_argument(error.to_string()))
+            let account = patch.try_to_new_account().map_err(|error| SubmissionError::Invalid {
+                field: "submission",
+                message: error.to_string(),
             })?;
             if NetworkAccount::new(account).is_ok() {
                 return Ok(());
@@ -105,23 +94,10 @@ impl AccountAdmission {
         }
 
         let account_id = update.account_id();
-        let allowed = self
-            .is_account_allowed(account_id)
-            .await
-            .map_err(|err| version.internal(&err, || log_internal_error(&err)))?;
+        let allowed =
+            self.is_account_allowed(account_id).await.map_err(SubmissionError::Admission)?;
         if !allowed {
-            return Err(match version {
-                Version::V1 => {
-                    Status::permission_denied(format!("account {account_id} is not registered"))
-                },
-                Version::V2 => v2_error::status(
-                    tonic::Code::PermissionDenied,
-                    ErrorReason::SubmissionNotAuthorized,
-                    "This account is not authorized to submit transactions.",
-                    [],
-                    None,
-                ),
-            });
+            return Err(SubmissionError::Unregistered(account_id));
         }
 
         Ok(())

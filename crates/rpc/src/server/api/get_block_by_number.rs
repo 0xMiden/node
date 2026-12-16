@@ -1,26 +1,28 @@
+use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
 use miden_node_proto::generated as proto;
 use miden_node_tracing::{debug, error, instrument};
 use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::vm::ExecutionProof;
+use tonic::Status;
 
 use super::error_codes::internal_error;
-use super::v2_error::{self, Version};
-use super::{RpcService, log_internal_error};
+use super::{RpcService, log_internal_error, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetBlockByNumber for RpcService {
+    type Error = BlockReadError;
     type Input = proto::miden::node::v1::GetBlockByNumberRequest;
     type Output = proto::miden::node::v1::GetBlockByNumberResponse;
 
     fn decode(
         request: proto::miden::node::v1::GetBlockByNumberRequest,
-    ) -> tonic::Result<Self::Input> {
+    ) -> Result<Self::Input, Self::Error> {
         Ok(request)
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::node::v1::GetBlockByNumberResponse> {
+    ) -> Result<proto::miden::node::v1::GetBlockByNumberResponse, Self::Error> {
         Ok(output)
     }
 
@@ -36,18 +38,7 @@ impl proto::server::miden_node_v1_node_service::GetBlockByNumber for RpcService 
         request: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
-        self.handle_get_block_by_number(request, _metadata, Version::V1).await
-    }
-}
-
-impl RpcService {
-    pub(super) async fn handle_get_block_by_number(
-        &self,
-        request: proto::miden::node::v1::GetBlockByNumberRequest,
-        _metadata: &tonic::metadata::MetadataMap,
-        version: Version,
-    ) -> tonic::Result<proto::miden::node::v1::GetBlockByNumberResponse> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!(
             "Getting block by number",
             block.number = request.block_num,
@@ -58,20 +49,12 @@ impl RpcService {
         let block = self
             .state
             .load_block(block_num)
-            .await
-            .map_err(|err| version.database(&err))?
+            .await?
             .map(|bytes| {
                 miden_node_persistence::decode::<SignedBlock>(&bytes).map(Into::into).map_err(
                     |err| {
                         error!(err, "Failed to decode stored block", block.number = block_num);
-                        match version {
-                            Version::V1 => internal_error(format!(
-                                "Failed to decode stored block {block_num}."
-                            )),
-                            Version::V2 => {
-                                v2_error::internal("The node could not decode the requested block.")
-                            },
-                        }
+                        BlockReadError::CorruptBlock(block_num)
                     },
                 )
             })
@@ -79,15 +62,11 @@ impl RpcService {
         let proof = if request.include_proof.unwrap_or_default() {
             self.state
                 .load_proof(block_num)
-                .await
-                .map_err(|err| version.database(&err))?
+                .await?
                 .map(|bytes| {
-                    ExecutionProof::read_from_bytes(&bytes).map(Into::into).map_err(|err| {
-                        match version {
-                            Version::V1 => log_internal_error(&err),
-                            Version::V2 => v2_error::log_internal(&err),
-                        }
-                    })
+                    ExecutionProof::read_from_bytes(&bytes)
+                        .map(Into::into)
+                        .map_err(BlockReadError::CorruptProof)
                 })
                 .transpose()?
         } else {
@@ -95,5 +74,38 @@ impl RpcService {
         };
 
         Ok(proto::miden::node::v1::GetBlockByNumberResponse { block, proof })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BlockReadError {
+    #[error(transparent)]
+    Database(#[from] miden_node_store::DatabaseError),
+    #[error("Failed to decode stored block {0}.")]
+    CorruptBlock(BlockNumber),
+    #[error(transparent)]
+    CorruptProof(miden_protocol::utils::serde::DeserializationError),
+}
+
+impl IntoV1Status for BlockReadError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::Database(err) => super::database_error_to_status(&err),
+            Self::CorruptBlock(_) => internal_error(self.to_string()),
+            Self::CorruptProof(err) => log_internal_error(&err),
+        }
+    }
+}
+
+impl IntoV2Status for BlockReadError {
+    fn into_v2_status(self) -> Status {
+        match self {
+            Self::Database(err) => v2_error::database(&err),
+            Self::CorruptBlock(_) => {
+                v2_error::internal("The node could not decode the requested block.")
+            },
+            Self::CorruptProof(err) => v2_error::log_internal(&err),
+        }
+        .into_v2_status()
     }
 }

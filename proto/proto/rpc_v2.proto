@@ -93,6 +93,9 @@ enum ErrorReason {
 
     // A submitted transaction ID is already pending. This does not imply the entire batch is pending.
     TRANSACTION_ALREADY_PENDING = 42;
+
+    // Metadata keys: codeTreeRoot.
+    CODE_TREE_ROOT_UNAVAILABLE = 43;
 }
 
 service NodeService {

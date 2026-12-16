@@ -5,6 +5,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::header::{ACCEPT, ToStrError};
 use mediatype::{Name, ReadParams};
+use miden_node_proto::errors::IntoV2Status;
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::ErrorReport;
 use miden_protocol::{Word, WordError};
@@ -92,7 +93,7 @@ impl AcceptHeaderError {
                 "Provide a valid Accept header.",
             ),
         };
-        v2_error::status(code, reason, message, [], None)
+        v2_error::status(code, reason, message, [], None).into_v2_status()
     }
 }
 

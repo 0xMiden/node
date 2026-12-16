@@ -7,31 +7,30 @@ use miden_node_utils::limiter::{QueryParamStorageMapKeyTotalLimit, QueryParamSto
 use miden_protocol::account::{AccountId, StorageMapKey, StorageSlotName};
 use miden_protocol::block::BlockNumber;
 use proto::miden::node::v2;
-use tonic::Status;
 
 use super::get_account::GetAccountError;
-use super::get_account_witnesses::account_witness_error_to_status;
-use super::{RpcService, v2_error};
+use super::{RpcService, SyncError};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for RpcService {
+    type Error = SyncError;
     type Input = (AccountId, BlockNumber, Vec<(StorageSlotName, Vec<StorageMapKey>)>);
     type Output = v2::GetAccountStorageWitnessesResponse;
 
-    fn decode(request: v2::GetAccountStorageWitnessesRequest) -> tonic::Result<Self::Input> {
+    fn decode(request: v2::GetAccountStorageWitnessesRequest) -> Result<Self::Input, Self::Error> {
         let target = request.block_num.into();
-        v2_error::check::<QueryParamStorageMapSlotLimit>("maps", request.maps.len())?;
-        v2_error::check::<QueryParamStorageMapKeyTotalLimit>(
+        super::check_limit::<QueryParamStorageMapSlotLimit>("maps", request.maps.len())?;
+        super::check_limit::<QueryParamStorageMapKeyTotalLimit>(
             "maps.keys",
             request.maps.iter().map(|query| query.keys.len()).sum(),
         )?;
-        let request = request.decode_fields().map_err(|_| v2_error::invalid_request("request"))?;
+        let request = request.decode_fields().map_err(|_| SyncError::InvalidRequest("request"))?;
         let account = request
             .account_id
             .verify()
-            .map_err(|_| v2_error::invalid_request("account_id"))?;
+            .map_err(|_| SyncError::InvalidRequest("account_id"))?;
         if !account.is_public() {
-            return Err(v2_error::account_not_public(account));
+            return Err(SyncError::AccountNotPublic(account));
         }
         let mut names = HashSet::new();
         let entries = request
@@ -40,23 +39,23 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
             .into_iter()
             .map(|query| {
                 let slot_name = StorageSlotName::new(query.slot_name)
-                    .map_err(|_| v2_error::invalid_request("maps"))?;
+                    .map_err(|_| SyncError::InvalidRequest("maps"))?;
                 if !names.insert(slot_name.clone()) {
-                    return Err(v2_error::invalid_request("maps.slot_name"));
+                    return Err(SyncError::InvalidRequest("maps.slot_name"));
                 }
                 let keys =
                     query.keys.into_inner().into_iter().map(StorageMapKey::new).collect::<Vec<_>>();
                 if keys.iter().collect::<HashSet<_>>().len() != keys.len() {
-                    return Err(v2_error::invalid_request("maps.keys"));
+                    return Err(SyncError::InvalidRequest("maps.keys"));
                 }
                 Ok((slot_name, keys))
             })
-            .collect::<Result<Vec<_>, Status>>()?;
+            .collect::<Result<Vec<_>, SyncError>>()?;
 
         Ok((account, target, entries))
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::GetAccountStorageWitnessesResponse> {
+    fn encode(output: Self::Output) -> Result<v2::GetAccountStorageWitnessesResponse, Self::Error> {
         Ok(output)
     }
 
@@ -66,7 +65,7 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
         (account, target, entries): Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         if miden_node_tracing::enabled!(tracing::Level::INFO) {
             let keys = entries.iter().flat_map(|(_, keys)| keys);
             miden_span_record!(
@@ -99,14 +98,13 @@ impl proto::server::miden_node_v2_node_service::GetAccountStorageWitnesses for R
                     })
                     .collect::<Result<Vec<_>, _>>()
             })
-            .await
-            .map_err(account_witness_error_to_status)?;
+            .await?;
 
         let maps = details
             .into_iter()
             .map(|slot| {
                 let StorageMapEntries::PartialMap { partial_smt, .. } = slot.entries else {
-                    return Err(v2_error::internal("missing requested storage map proof"));
+                    return Err(SyncError::MissingStorageMapProof);
                 };
                 Ok(v2::get_account_storage_witnesses_response::MapWitness {
                     slot_name: slot.slot_name.to_string(),

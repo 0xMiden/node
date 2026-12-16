@@ -63,6 +63,7 @@ pub(crate) enum GetAccountError {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetAccount for RpcService {
+    type Error = tonic::Status;
     type Input = GetAccountRequest;
     type Output = GetAccountResponse;
 
