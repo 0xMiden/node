@@ -25,7 +25,7 @@ use miden_validator::{GoldenOperatorKey, StorageKeyPublicState};
 use rand_core_06::OsRng;
 
 use super::super::wire::WireCodec;
-use super::super::{ValidatorStorageKey, check_output_file};
+use super::super::{CeremonyAttempt, ValidatorStorageKey, check_output_file};
 use super::completion::ReshareCompletion;
 use super::{Ceremony, Session, StorageGroup};
 
@@ -173,6 +173,7 @@ impl Rotation {
         self,
         ceremony: &Ceremony,
         mut session: Session,
+        attempt: &CeremonyAttempt,
     ) -> anyhow::Result<()> {
         let mut transcript = TranscriptBuilder::with_prefix(DOMAIN, b"transition");
         transcript.bytes(b"session", &session.id.encode());
@@ -223,6 +224,7 @@ impl Rotation {
             let zero =
                 zero_secret.context("missing zero recipient")?.complete_reshare(&zeros, index)?;
             let operator = self.previous.complete(&key_config, &key, &zero_config, &zero)?;
+            attempt.checkpoint().await?;
             Ceremony::persist_key(&file, &operator)?;
             let (_, commitment) = operator.export_sealing_bundle();
             Some((operator.public_state().fingerprint(), commitment))
@@ -230,11 +232,12 @@ impl Rotation {
             None
         };
 
+        attempt.checkpoint().await?;
         let completion = ReshareCompletion::new(session.id, &keys, &zeros);
         session
             .confirm_completion(&completion)
             .await
-            .context("resharing completion unconfirmed, discard any new bundle")?;
+            .context("resharing completion unconfirmed")?;
         if let Some((fingerprint, commitment)) = public_output {
             println!("Storage public state fingerprint: {fingerprint}");
             println!("DKG output commitment: {commitment}");

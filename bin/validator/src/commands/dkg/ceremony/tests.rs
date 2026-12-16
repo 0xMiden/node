@@ -107,6 +107,84 @@ async fn bind_test_endpoint(secret_key: IrohSecretKey) -> TestResultWith<(Endpoi
     Ok((endpoint, address_lookup))
 }
 
+#[rstest::rstest]
+#[case::cancel(true, "storage key ceremony cancelled")]
+#[case::timeout(false, "storage key ceremony timed out after 2m")]
+#[tokio::test]
+async fn interruption_while_waiting_for_peer_completion(
+    #[case] cancel: bool,
+    #[case] expected: &str,
+) -> TestResult {
+    use std::time::Duration;
+
+    use miden_node_utils::shutdown::CancellationToken;
+
+    use crate::commands::ValidatorStorageKey;
+    use crate::commands::dkg::ParticipateOptions;
+
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("local.bundle");
+    let secret_file = root.path().join("local.secret");
+    let mut secrets = [IrohSecretKey::generate(), IrohSecretKey::generate()];
+    secrets.sort_by_key(IrohSecretKey::public);
+    let [local, remote] = secrets;
+    fs_err::write(&secret_file, local.to_bytes())?;
+    let local_key = SigningKey::new();
+    let remote_key = SigningKey::new();
+    let peer =
+        test_ceremony(&remote_key, remote.clone(), vec![(local.public(), local_key.public_key())]);
+    let (endpoint, _) = bind_test_endpoint(remote).await?;
+    let addr = endpoint.bound_sockets()[0];
+    let mut options = ParticipateOptions::for_tests(
+        &file,
+        &local_key,
+        &secret_file,
+        vec![(remote_key.public_key(), endpoint.id())],
+        2,
+    );
+    options.ceremony.peers[1] = format!("{}@{addr}", endpoint.id());
+    let timeout = Duration::from_secs(120);
+    options.ceremony.timeout = timeout.into();
+    let shutdown = CancellationToken::new();
+
+    // Withhold the peer's confirmation after it receives the local persistence announcement.
+    let receive_completion = async {
+        let peers = peer.authenticate_peers(&endpoint).await?;
+        let peers = peer.exchange_configs(peers).await?;
+        let session = peer.exchange_nonces(peers).await?;
+        let session = peer.confirm_session(session).await?;
+        let registry = peer.exchange_dkg_public_keys(session).await?;
+        let mut participants = peer.confirm_dkg_registry(registry).await?;
+        let dealings = peer.create_dealings(&participants)?;
+        let dealings = peer.exchange_dealings(&mut participants, dealings).await?;
+        peer.confirm_dealings(&mut participants, dealings).await?;
+        let (connection, send, mut receive) =
+            participants.session.authenticated_peers.pop().unwrap().into_streams();
+        receive.read_exact(&mut [0; 96]).await?;
+        Ok::<_, anyhow::Error>((connection, send, receive))
+    };
+    let command = options.handle(shutdown.clone());
+    tokio::pin!(command);
+    let _streams = tokio::select! {
+        result = &mut command => panic!("command finished before peer confirmation: {result:?}"),
+        streams = receive_completion => streams?,
+    };
+    let written = zeroize::Zeroizing::new(fs_err::read(&file)?);
+    if cancel {
+        shutdown.cancel();
+    } else {
+        tokio::time::pause();
+        tokio::time::advance(timeout).await;
+        tokio::time::resume();
+    }
+    let error = tokio::time::timeout(Duration::from_secs(5), command).await?.unwrap_err();
+    assert_eq!(error.to_string(), expected);
+    let key = ValidatorStorageKey { file }.load()?;
+    assert!(key.encode().to_bytes() == written);
+    endpoint.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn registry_confirmation_rejects_different_registry_roots() -> TestResult {
     let endpoint_secret_a = IrohSecretKey::from_bytes(&[31; 32]);

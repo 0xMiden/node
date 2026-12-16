@@ -115,7 +115,7 @@ async fn rotate_storage_key_over_direct_connections(
                 let expected = if index >= 2 && index != publisher as usize {
                     &conflict
                 } else {
-                    "resharing completion unconfirmed, discard any new bundle"
+                    "resharing completion unconfirmed"
                 };
                 assert_eq!(result.unwrap_err().to_string(), expected, "validator {index}");
             }

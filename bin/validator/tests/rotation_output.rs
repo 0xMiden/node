@@ -17,6 +17,57 @@ fn validator(root: &Path) -> Command {
     command
 }
 
+#[rstest::rstest]
+#[case::initial_dkg("participate")]
+#[case::resharing("reshare")]
+fn expired_ceremony_never_publishes_a_single_validator_bundle(
+    #[case] command: &str,
+) -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let signing_key = SigningKey::new();
+    fs_err::write(root.path().join("endpoint.secret"), SecretKey::generate().to_bytes())?;
+    let mut cli = validator(root.path());
+    cli.arg(command);
+    if command == "reshare" {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let validator = signing_key.public_key().to_string();
+        cli.arg("--previous-public")
+            .arg(fixture.join("rotation-v3.public"))
+            .arg("--old-bundle")
+            .arg(fixture.join("rotation-v4.bundle"))
+            .args(["--old-validator", &validator, "--new-validator", &validator]);
+    }
+    let output = cli
+        .args([
+            "--endpoint-secret",
+            "endpoint.secret",
+            "--signing-key.hex",
+            &hex::encode(signing_key.to_bytes()),
+            "--bind-address",
+            "127.0.0.1:0",
+            "--epoch",
+            &"0d".repeat(32),
+            "--threshold",
+            "1",
+            "--output-file",
+            "new.bundle",
+            "--timeout",
+            "0",
+        ])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8(output.stdout)?, "");
+    assert!(stderr.contains("storage key ceremony timed out"), "{stderr}");
+    assert!(
+        stderr
+            .contains("Discard all new bundles from this attempt. Retry with fresh output paths."),
+        "{stderr}"
+    );
+    assert!(!root.path().join("new.bundle").exists());
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Scenario {
     Success,
@@ -200,10 +251,16 @@ fn recipients_print_a_common_fingerprint_only_after_success(
             let stderr = String::from_utf8(output.stderr)?;
             assert_eq!(output.status.code(), Some(1), "{stderr}");
             assert_eq!(String::from_utf8(output.stdout)?, "");
+            assert!(
+                stderr.contains(
+                    "Discard all new bundles from this attempt. Retry with fresh output paths."
+                ),
+                "{stderr}"
+            );
             let published = (i + 1 == publisher).then_some("shared.bundle");
             assert_rotation_progress(&stderr, 2, published, false);
             let expected = if i + 1 == publisher {
-                "Error: resharing completion unconfirmed, discard any new bundle"
+                "Error: resharing completion unconfirmed"
             } else {
                 "Error: storage key output already exists: shared.bundle"
             };

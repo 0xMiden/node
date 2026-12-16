@@ -24,7 +24,7 @@ fn write_endpoint_secret(root: &Path, seed: u8) -> TestResultWith<(PathBuf, Endp
 }
 
 impl ParticipateOptions {
-    fn for_tests(
+    pub(in crate::commands::dkg) fn for_tests(
         output_file: &Path,
         signing_key: &SigningKey,
         endpoint_secret: &Path,
@@ -292,7 +292,7 @@ async fn cancellation_releases_listening_socket(#[case] local_is_dialer: bool) -
 
     assert_eq!(
         result.expect_err("cancellation must abort the ceremony").to_string(),
-        "DKG ceremony cancelled"
+        "storage key ceremony cancelled"
     );
     // Iroh releases its last socket references in background tasks. Let those tasks finish before
     // checking that cancellation released the port.
@@ -372,7 +372,7 @@ async fn ceremony_times_out_waiting_for_a_peer(#[case] local_is_dialer: bool) ->
             .await?
             .expect_err("a missing peer must not keep the ceremony running indefinitely");
     assert!(started.elapsed() >= Duration::from_millis(100));
-    assert_eq!(error.to_string(), "DKG ceremony timed out after 100ms");
+    assert_eq!(error.to_string(), "storage key ceremony timed out after 100ms");
     assert!(!output_file.exists());
     Ok(())
 }

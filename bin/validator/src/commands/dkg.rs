@@ -9,6 +9,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 
 use anyhow::{Context, ensure};
 use fs_err::PathExt;
@@ -17,6 +18,7 @@ use iroh::{EndpointAddr, EndpointId, SecretKey as IrohSecretKey};
 use miden_node_tracing::info;
 use miden_node_utils::clap::HumanDuration;
 use miden_node_utils::shutdown::CancellationToken;
+use tokio::time::{Instant, sleep_until};
 use zeroize::Zeroizing;
 
 use self::ceremony::CeremonyKind;
@@ -130,7 +132,7 @@ struct CeremonyOptions {
     #[arg(long = "peer", num_args = 2, value_names = ["PUBLIC_KEY", "ENDPOINT_ID[@IP:PORT]"])]
     peers: Vec<String>,
 
-    /// Maximum duration of peer authentication and all subsequent ceremony steps.
+    /// Maximum duration of the ceremony, including local setup and peer confirmation.
     #[arg(long, value_name = "DURATION", default_value = "30m")]
     timeout: HumanDuration,
 
@@ -208,6 +210,48 @@ impl ParticipateOptions {
     }
 }
 
+/// One deadline and shutdown signal cover setup, key generation and peer confirmation.
+struct CeremonyAttempt {
+    shutdown: CancellationToken,
+    deadline: Instant,
+    timeout: HumanDuration,
+}
+
+impl CeremonyAttempt {
+    fn new(shutdown: CancellationToken, timeout: HumanDuration) -> anyhow::Result<Self> {
+        let deadline = Instant::now()
+            .checked_add(timeout.into())
+            .context("ceremony timeout is too large")?;
+        Ok(Self { shutdown, deadline, timeout })
+    }
+
+    async fn wait_for<T>(
+        &self,
+        step: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::select! {
+            biased;
+            () = self.shutdown.cancelled() => anyhow::bail!("storage key ceremony cancelled"),
+            () = sleep_until(self.deadline) => anyhow::bail!("storage key ceremony timed out after {}", self.timeout),
+            result = step => result,
+        }
+    }
+
+    /// Give the shutdown handler a chance to run after synchronous proof generation or disk I/O.
+    ///
+    /// A single validator can reach publication and completion without waiting for a peer.
+    async fn checkpoint(&self) -> anyhow::Result<()> {
+        tokio::task::yield_now().await;
+        ensure!(!self.shutdown.is_cancelled(), "storage key ceremony cancelled");
+        ensure!(
+            Instant::now() < self.deadline,
+            "storage key ceremony timed out after {}",
+            self.timeout
+        );
+        Ok(())
+    }
+}
+
 impl CeremonyOptions {
     /// Parses a peer identity and its optional direct UDP address.
     fn parse_peer_endpoint(value: &str) -> anyhow::Result<EndpointAddr> {
@@ -237,28 +281,36 @@ impl CeremonyOptions {
         shutdown: CancellationToken,
         input: CeremonyInput<RotationOptions>,
     ) -> anyhow::Result<()> {
-        let timeout = self.timeout;
-        let (ceremony, input, endpoint) = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => anyhow::bail!("DKG ceremony cancelled"),
-            result = async {
-                let (ceremony, input) = match input {
-                    CeremonyInput::Participate(path) => {
-                        check_output_file(&path)?;
-                        let ceremony = self.validate(CeremonyKind::Participate).await?;
-                        (ceremony, CeremonyInput::Participate(path))
-                    },
-                    CeremonyInput::Reshare(options) => {
-                        let ceremony = self.validate(CeremonyKind::Reshare).await?;
-                        let rotation = Rotation::new(&ceremony, *options)?;
-                        (ceremony, CeremonyInput::Reshare(Box::new(rotation)))
-                    },
-                };
-                let endpoint = ceremony.bind_endpoint().await?;
-                Ok::<_, anyhow::Error>((ceremony, input, endpoint))
-            } => result?,
+        self.run_attempt(shutdown, input).await.inspect_err(|_| {
+            eprintln!("Discard all new bundles from this attempt. Retry with fresh output paths.");
+        })
+    }
+
+    async fn run_attempt(
+        self,
+        shutdown: CancellationToken,
+        input: CeremonyInput<RotationOptions>,
+    ) -> anyhow::Result<()> {
+        let attempt = CeremonyAttempt::new(shutdown, self.timeout)?;
+        let setup = async {
+            let (ceremony, input) = match input {
+                CeremonyInput::Participate(path) => {
+                    check_output_file(&path)?;
+                    let ceremony = self.validate(CeremonyKind::Participate).await?;
+                    (ceremony, CeremonyInput::Participate(path))
+                },
+                CeremonyInput::Reshare(options) => {
+                    let ceremony = self.validate(CeremonyKind::Reshare).await?;
+                    let rotation = Rotation::new(&ceremony, *options)?;
+                    (ceremony, CeremonyInput::Reshare(Box::new(rotation)))
+                },
+            };
+            let endpoint = ceremony.bind_endpoint().await?;
+            Ok::<_, anyhow::Error>((ceremony, input, endpoint))
         };
-        let attempt = tokio::time::timeout(timeout.into(), async {
+        let (ceremony, input, endpoint) = attempt.wait_for(pin!(setup)).await?;
+
+        let protocol = async {
             let peers = ceremony.authenticate_peers(&endpoint).await?;
             let peers = ceremony.exchange_configs(peers).await?;
             let session = ceremony.exchange_nonces(peers).await?;
@@ -269,7 +321,9 @@ impl CeremonyOptions {
             );
             let output_file = match input {
                 CeremonyInput::Participate(path) => path,
-                CeremonyInput::Reshare(rotation) => return rotation.run(&ceremony, session).await,
+                CeremonyInput::Reshare(rotation) => {
+                    return rotation.run(&ceremony, session, &attempt).await;
+                },
             };
             let participants = ceremony.exchange_dkg_public_keys(session).await?;
             let mut participants = ceremony.confirm_dkg_registry(participants).await?;
@@ -303,11 +357,9 @@ impl CeremonyOptions {
                 dkg.setup_context_root = hex::encode(output.setup_context.root()) #[nonstandard]
             );
             let completion = DkgCompletion::new(&participants, dealings_commitment, &output);
-            // Save the local bundle before announcing completion to peers.
-            //
-            // A file on disk is not proof of ceremony success. If peer confirmation fails, the
-            // bundle remains on disk but must not be used.
+            attempt.checkpoint().await?;
             ceremony.persist(&output_file, output)?;
+            attempt.checkpoint().await?;
             participants
                 .confirm_completion(completion)
                 .await
@@ -319,15 +371,8 @@ impl CeremonyOptions {
             );
             println!("DKG output commitment: {commitment}");
             Ok::<_, anyhow::Error>(())
-        });
-        let result = tokio::select! {
-            biased;
-            () = shutdown.cancelled() => Err(anyhow::anyhow!("DKG ceremony cancelled")),
-            result = attempt => result.with_context(|| {
-                format!("DKG ceremony timed out after {timeout}")
-            }).and_then(|result| result),
         };
-
+        let result = attempt.wait_for(pin!(protocol)).await;
         endpoint.close().await;
         result
     }
