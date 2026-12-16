@@ -40,8 +40,8 @@ mod errors;
 pub mod server;
 pub use domain::transaction::{
     MAX_TRANSACTION_CODE_PATCH_BYTES,
-    ensure_transaction_code_patch_size,
     ensure_transaction_has_fee,
+    validate_transaction_code,
 };
 pub use errors::MempoolSubmissionError;
 pub use fee_collector::deploy_fee_collector;

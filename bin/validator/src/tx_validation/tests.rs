@@ -1,7 +1,12 @@
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::asset::{Asset, FungibleAsset};
 use miden_protocol::note::NoteType;
-use miden_protocol::testing::account_id::{ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET, ACCOUNT_ID_SENDER};
+use miden_protocol::testing::account_id::{
+    ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
+    ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
+    ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE,
+    ACCOUNT_ID_SENDER,
+};
 use miden_protocol::transaction::{ExecutedTransaction, TransactionCodePatch};
 use miden_testing::{Auth, MockChain, MockChainBuilder};
 
@@ -460,4 +465,45 @@ async fn validation_rejects_replayed_expiration_mismatch() {
     assert!(matches!(error, TransactionValidationError::ExpirationBlockMismatch {
         proven, executed: actual,
     } if proven == tx.expiration_block_num() && actual == executed.expiration_block_num()));
+}
+
+#[rstest::rstest]
+#[case::public(ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE)]
+#[case::private(ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE)]
+#[tokio::test]
+async fn validation_rejects_account_code_upgrades(#[case] account_id: u128) -> anyhow::Result<()> {
+    use miden_protocol::account::{Account, AccountCode, AccountCodeUpgrade};
+    use miden_standards::code_builder::CodeBuilder;
+    use miden_standards::testing::account_component::IncrNonceAuthComponent;
+    use miden_standards::testing::mock_account::MockAccountExt;
+
+    let account = Account::mock(account_id, [IncrNonceAuthComponent]);
+    let mut builder = MockChainBuilder::new();
+    builder.add_account(account.clone())?;
+    let chain = builder.build()?;
+    let upgrade = AccountCodeUpgrade::new(AccountCode::mock());
+    let script = CodeBuilder::with_mock_packages().compile_tx_script(format!(
+        "use mock::account as mock_account
+         @transaction_script
+         pub proc main
+             padw push.{} call.mock_account::upgrade dropw dropw
+         end",
+        upgrade.commitment()
+    ))?;
+    let transaction = Box::pin(
+        chain
+            .build_transaction(account)
+            .tx_script(script)
+            .account_code_upgrade(upgrade)
+            .build()?
+            .execute_provable(),
+    )
+    .await?;
+    let inputs = transaction.executed_transaction().tx_inputs().clone();
+    let proven = miden_tx::LocalTransactionProver::default().prove(transaction)?;
+    let error = validate_transaction(proven, inputs, published_code(&chain), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, TransactionValidationError::CodeUpgradeUnsupported), "{error:?}");
+    Ok(())
 }

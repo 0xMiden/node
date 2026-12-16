@@ -59,11 +59,14 @@ use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::account::{
     Account,
     AccountBuilder,
+    AccountCodePatch,
     AccountId,
     AccountIdVersion,
     AccountPatch,
+    AccountStoragePatch,
     AccountType,
     AccountUpdateDetails,
+    AccountVaultPatch,
     AssetCallbackFlag,
 };
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset};
@@ -290,7 +293,7 @@ impl TestStore {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Creates a minimal account and its patch for testing proven transaction building.
+/// Creates an existing wallet and an update that increments its nonce.
 fn build_test_account(seed: [u8; 32]) -> (Account, AccountPatch) {
     let account = AccountBuilder::new(seed)
         .account_type(AccountType::Public)
@@ -300,7 +303,14 @@ fn build_test_account(seed: [u8; 32]) -> (Account, AccountPatch) {
         .build_existing()
         .unwrap();
 
-    let patch = AccountPatch::try_from(account.clone()).unwrap();
+    let patch = AccountPatch::new(
+        account.id(),
+        AccountStoragePatch::default(),
+        AccountVaultPatch::default(),
+        AccountCodePatch::default(),
+        Some(account.nonce() + miden_protocol::ONE),
+    )
+    .unwrap();
     (account, patch)
 }
 
@@ -329,17 +339,13 @@ fn build_test_proven_tx_with_fee(
     genesis: Word,
     fee: Option<FungibleAsset>,
 ) -> ProvenTransaction {
-    let account_id = AccountId::dummy(
-        [0; 15],
-        AccountIdVersion::Version1,
-        AccountType::Public,
-        AssetCallbackFlag::Disabled,
-    );
-
+    let account_id = account.id();
+    let mut updated = account.clone();
+    updated.apply_patch(patch).unwrap();
     let account_update = TxAccountUpdate::new(
         account_id,
-        [8; 32].try_into().unwrap(),
         account.to_commitment(),
+        updated.to_commitment(),
         patch.to_commitment(),
         AccountUpdateDetails::Public(patch.clone()),
     )

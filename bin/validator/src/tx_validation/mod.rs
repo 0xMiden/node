@@ -37,6 +37,8 @@ pub enum TransactionValidationError {
         proven: BlockNumber,
         executed: BlockNumber,
     },
+    #[error("account code upgrades are not supported")]
+    CodeUpgradeUnsupported,
     #[error("failed to re-executed the transaction")]
     ExecutionError(#[from] TransactionExecutorError),
     #[error("re-executed transaction did not match the provided proven transaction")]
@@ -119,6 +121,12 @@ pub async fn validate_transaction(
     })
     .await
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
+
+    // Upgrades can introduce procedures that the protocol does not publish to the registry. Check
+    // the replayed patch so the same rule applies to private accounts.
+    if !executed_tx.initial_account().is_new() && !executed_tx.account_patch().code().is_empty() {
+        return Err(TransactionValidationError::CodeUpgradeUnsupported);
+    }
 
     // Validate that the executed transaction matches the submitted transaction.
     if executed_tx.expiration_block_num() != proven_tx.expiration_block_num() {

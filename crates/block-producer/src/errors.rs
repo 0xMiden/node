@@ -102,6 +102,11 @@ pub enum MempoolSubmissionError {
         size: usize,
         limit: usize,
     },
+
+    #[error(
+        "transaction {transaction_id} attempts to upgrade account code, which is not supported"
+    )]
+    CodeUpgradeUnsupported { transaction_id: TransactionId },
 }
 
 // Mempool submission conflicts with current state
