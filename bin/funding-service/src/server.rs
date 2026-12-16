@@ -7,7 +7,7 @@ use anyhow::Context;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use miden_node_tracing::http::http_trace_layer;
+use miden_node_tracing::http::{HttpMakeSpan, http_trace_layer};
 use miden_node_tracing::info;
 use miden_node_utils::shutdown::CancellationToken;
 use tokio::net::TcpListener;
@@ -40,6 +40,7 @@ pub(crate) struct FundingState {
 pub struct FundingServer {
     state: FundingState,
     request_timeout: Duration,
+    trust_trace_context: bool,
 }
 
 impl FundingServer {
@@ -47,10 +48,12 @@ impl FundingServer {
         database: Arc<FundingDatabase>,
         status: StatusSnapshot,
         request_timeout: Duration,
+        trust_trace_context: bool,
     ) -> Self {
         Self {
             state: FundingState { database, status },
             request_timeout,
+            trust_trace_context,
         }
     }
 
@@ -87,7 +90,9 @@ impl FundingServer {
                 StatusCode::REQUEST_TIMEOUT,
                 self.request_timeout,
             ))
-            .layer(http_trace_layer())
+            .layer(http_trace_layer().make_span_with(HttpMakeSpan {
+                trust_trace_context: self.trust_trace_context,
+            }))
             .with_state(self.state)
     }
 }
@@ -104,6 +109,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::test_utils::telemetry::{Telemetry, attribute};
+
+    const TRACEPARENT: &str = "00-11111111111111111111111111111111-2222222222222222-01";
 
     /// Builds handler state backed by a temporary database.
     pub(crate) async fn test_state(max_amount: u64) -> (tempfile::TempDir, FundingState) {
@@ -126,25 +133,36 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_router(state: FundingState) -> Router {
-        FundingServer {
-            state,
-            request_timeout: Duration::from_secs(1),
-        }
-        .router()
+        test_server(state, false).router()
     }
 
+    fn test_server(state: FundingState, trust_trace_context: bool) -> FundingServer {
+        FundingServer::new(
+            state.database,
+            state.status,
+            Duration::from_secs(1),
+            trust_trace_context,
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::untrusted(false, TRACEPARENT, false)]
+    #[case::trusted(true, TRACEPARENT, true)]
+    #[case::malformed(true, "invalid", false)]
     #[tokio::test]
-    async fn status_is_served_as_json_on_its_route() {
+    async fn status_is_served_as_json_on_its_route(
+        #[case] trust_trace_context: bool,
+        #[case] traceparent: &str,
+        #[case] remote_parent: bool,
+    ) {
         let (telemetry, _guard) = Telemetry::capture();
         let (_directory, state) = test_state(500).await;
 
-        let response = test_router(state)
+        let response = test_server(state, trust_trace_context)
+            .router()
             .oneshot(
                 Request::get(STATUS_PATH)
-                    .header(
-                        "traceparent",
-                        "00-11111111111111111111111111111111-2222222222222222-01",
-                    )
+                    .header("traceparent", traceparent)
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -156,7 +174,14 @@ pub(crate) mod tests {
         drop(response);
         let server = telemetry.span("GET /status");
         assert_eq!(server.span_kind, SpanKind::Server);
-        assert!(!server.parent_span_is_remote);
+        assert_eq!(server.parent_span_is_remote, remote_parent);
+        if remote_parent {
+            assert_eq!(
+                server.span_context.trace_id().to_string(),
+                "11111111111111111111111111111111"
+            );
+            assert_eq!(server.parent_span_id.to_string(), "2222222222222222");
+        }
         assert_eq!(attribute(&server, "http.response.status_code"), Some(200_i64.into()));
     }
 

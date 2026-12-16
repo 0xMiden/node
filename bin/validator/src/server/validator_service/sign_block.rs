@@ -4,7 +4,7 @@ use miden_node_db::DatabaseError;
 use miden_node_proto::domain::sign_block_request::BlockSigningInputs;
 use miden_node_proto::errors::{ConversionError, ConversionResultExt};
 use miden_node_proto::{DecodeExecution, DecodeMessage, generated as grpc};
-use miden_node_tracing::{Instrument, info_span, instrument};
+use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record};
 use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
@@ -57,6 +57,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         })
     }
 
+    #[instrument(name = "sign_block")]
     async fn handle(
         &self,
         BlockSigningInputs {
@@ -67,6 +68,12 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
+        let header = &proving_inputs.block_header;
+        miden_span_record!(
+            block.number = header.block_num(),
+            block.commitment = header.commitment()
+        );
+
         let lock = Arc::clone(&self.signing_lock)
             .lock_owned()
             .instrument(info_span!("acquire_signing_lock"));
@@ -78,7 +85,6 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             }
             guard = lock => guard,
         };
-        let header = &proving_inputs.block_header;
         super::block_validation::validate_timestamp(header.timestamp())
             .map_err(ValidatorError::into_validation_status)?;
         let chain = self
@@ -161,13 +167,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
 
 impl ValidatorService {
     /// Signs a block header using the validator's signer.
-    #[instrument(
-        name = "sign_block",
-        err,
-        fields(
-            block.number = header.block_num(),
-        ),
-    )]
+    #[instrument(err, fields(block.number = header.block_num()))]
     async fn sign_header(&self, header: &BlockHeader) -> Result<Signature, ValidatorError> {
         self.signer
             .sign_commitment(header.commitment())

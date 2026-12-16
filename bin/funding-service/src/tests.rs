@@ -92,6 +92,7 @@ async fn startup_serves_the_loaded_balance_and_accepts_requests_while_recovery_w
         },
         max_amount: balance,
         http_timeout: DEFAULT_HTTP_TIMEOUT,
+        trust_trace_context: false,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

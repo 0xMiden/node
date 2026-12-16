@@ -29,6 +29,7 @@ use url::Url;
 const ENV_LISTEN: &str = "MIDEN_FUNDING_LISTEN";
 const ENV_DATA_DIRECTORY: &str = "MIDEN_FUNDING_DATA_DIRECTORY";
 const ENV_HTTP_TIMEOUT: &str = "MIDEN_FUNDING_HTTP_TIMEOUT";
+const ENV_HTTP_TRUST_TRACE_CONTEXT: &str = "MIDEN_FUNDING_HTTP_TRUST_TRACE_CONTEXT";
 const ENV_RPC_URL: &str = "MIDEN_FUNDING_RPC_URL";
 const ENV_RPC_TIMEOUT: &str = "MIDEN_FUNDING_RPC_TIMEOUT";
 const ENV_TX_PROVER_URL: &str = "MIDEN_FUNDING_TX_PROVER_URL";
@@ -103,6 +104,10 @@ pub enum FundingServiceCommand {
             value_name = "DURATION"
         )]
         http_timeout: HumanDuration,
+
+        /// Continue incoming HTTP traces. Enable only for trusted callers.
+        #[arg(long = "http.trust-trace-context", env = ENV_HTTP_TRUST_TRACE_CONTEXT)]
+        trust_trace_context: bool,
 
         /// The node RPC service gRPC url.
         #[arg(long = "rpc.url", env = ENV_RPC_URL, value_name = "URL")]
@@ -234,6 +239,7 @@ impl FundingServiceCommand {
             data_directory,
             listen,
             http_timeout,
+            trust_trace_context,
             rpc_url,
             rpc_timeout,
             tx_prover_url,
@@ -278,6 +284,7 @@ impl FundingServiceCommand {
         .with_max_decoding_message_size(grpc_message_size.max_decoding_message_size.get())
         .with_tx_prover_url(tx_prover_url)
         .with_http_timeout(http_timeout.into())
+        .with_trusted_http_trace_context(trust_trace_context)
         .with_rpc_timeout(rpc_timeout.into())
         .with_tx_prover_timeout(tx_prover_timeout.into())
         .with_max_amount(max_amount)

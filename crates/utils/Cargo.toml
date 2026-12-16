@@ -23,34 +23,44 @@ testing        = ["miden-protocol/testing"]
 testing-prover = ["dep:miden-testing", "dep:miden-tx", "testing"]
 
 [dependencies]
-anyhow                 = { workspace = true }
-axum                   = { workspace = true }
-backon                 = { workspace = true }
-clap                   = { features = ["env"], workspace = true }
-fs-err                 = { workspace = true }
-http                   = { workspace = true }
-itertools              = { workspace = true }
-jiff                   = { default-features = false, features = ["std"], version = "0.2.42" }
-lru                    = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+backon = { workspace = true }
+clap = { features = ["env"], workspace = true }
+fs-err = { workspace = true }
+http = { workspace = true }
+itertools = { workspace = true }
+jiff = { default-features = false, features = ["std"], version = "0.2.42" }
+lru = { workspace = true }
 miden-node-persistence = { workspace = true }
-miden-node-tracing     = { workspace = true }
-miden-protocol         = { workspace = true }
-miden-standards        = { workspace = true }
-miden-testing          = { optional = true, workspace = true }
-miden-tx               = { optional = true, workspace = true }
-reqwest                = { features = ["json"], version = "0.13" }
-serde                  = { workspace = true }
-thiserror              = { workspace = true }
-tokio                  = { features = ["macros", "net", "rt", "signal", "time"], workspace = true }
-tokio-util             = { workspace = true }
-tonic                  = { default-features = true, workspace = true }
-tower-http             = { workspace = true }
-url                    = { workspace = true }
+miden-node-tracing = { workspace = true }
+miden-protocol = { workspace = true }
+miden-standards = { workspace = true }
+miden-testing = { optional = true, workspace = true }
+miden-tx = { optional = true, workspace = true }
+noq-proto = { default-features = false, features = ["ring-ml-kem"], version = "1.7" }
+reqwest = { default-features = false, features = [
+  "charset",
+  "http2",
+  "json",
+  "rustls-no-provider",
+  "system-proxy",
+], version = "0.13" }
+rustls = { default-features = false, features = ["ring", "std"], version = "0.23" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { features = ["macros", "net", "rt", "signal", "time"], workspace = true }
+tokio-util = { workspace = true }
+tonic = { default-features = true, workspace = true }
+tower-http = { workspace = true }
+url = { workspace = true }
 
 # RocksDbConfig is needed due to orphan rules
 miden-crypto = { features = ["rocksdb"], workspace = true }
 
 [dev-dependencies]
 miden-protocol = { features = ["testing"], workspace = true }
+rcgen          = "0.14"
 rstest         = { workspace = true }
 tempfile       = { workspace = true }
+tokio-rustls   = { default-features = false, features = ["aws-lc-rs"], version = "0.26" }

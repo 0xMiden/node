@@ -139,6 +139,7 @@ impl BlockBuilder {
         let pending = *validator_config_guard;
         let selected = Self::select_block(mempool)?;
         let block_num = selected.block_number;
+        miden_span_record!(block.number = block_num);
         async {
             let block = Self::prepare_block(
                 &self.state,

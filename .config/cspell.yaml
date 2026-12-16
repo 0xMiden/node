@@ -20,6 +20,7 @@ words:
   - Iroh
   - Merkle
   - Miden
+  - MLKEM
   - Midenscan
   - RocksDB
   - USDCx
@@ -32,3 +33,4 @@ words:
   - unpauser
   - blocklist
   - undeployed
+  - tracestate

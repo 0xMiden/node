@@ -3,10 +3,34 @@ use aws_sdk_kms::error::SdkError;
 use aws_sdk_kms::operation::sign::SignError;
 use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::SigningAlgorithmSpec;
+use aws_smithy_http_client::proxy::ProxyConfig;
+use aws_smithy_http_client::tls::Provider;
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use aws_smithy_http_client::{Builder, ConnectorBuilder};
 use miden_protocol::Word;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::crypto::hash::keccak::Keccak256;
 use miden_protocol::utils::serde::{DeserializationError, Serializable};
+
+/// Configures the ring-backed AWS client for KMS requests and credential discovery.
+async fn kms_client() -> aws_sdk_kms::Client {
+    let http_client = Builder::new().build_with_connector_fn(|settings, runtime_components| {
+        let mut connector =
+            ConnectorBuilder::default().tls_provider(Provider::Rustls(CryptoMode::Ring));
+        connector
+            .set_connector_settings(settings.cloned())
+            .set_sleep_impl(
+                runtime_components.and_then(aws_sdk_kms::config::RuntimeComponents::sleep_impl),
+            )
+            .set_proxy_config(Some(ProxyConfig::from_env()));
+        connector.build()
+    });
+    let config = aws_config::defaults(aws_config::BehaviorVersion::v2026_11_17())
+        .http_client(http_client)
+        .load()
+        .await;
+    aws_sdk_kms::Client::new(&config)
+}
 
 // KMS SIGNER ERROR
 // ================================================================================================
@@ -62,9 +86,7 @@ impl KmsSigner {
     /// },
     /// ```
     pub async fn new(key_id: impl Into<String>) -> anyhow::Result<Self> {
-        let version = aws_config::BehaviorVersion::v2026_11_17();
-        let config = aws_config::load_defaults(version).await;
-        let client = aws_sdk_kms::Client::new(&config);
+        let client = kms_client().await;
         let key_id = key_id.into();
 
         // Retrieve DER-encoded SPKI.
@@ -130,9 +152,7 @@ impl KmsSigner {
 /// Note that unlike [`KmsSigner`], where the private key never leaves KMS, the decrypted key
 /// material is returned to and held by the calling process.
 pub async fn decrypt_key_material(ciphertext: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    let version = aws_config::BehaviorVersion::v2026_11_17();
-    let config = aws_config::load_defaults(version).await;
-    let client = aws_sdk_kms::Client::new(&config);
+    let client = kms_client().await;
 
     let output = client
         .decrypt()
