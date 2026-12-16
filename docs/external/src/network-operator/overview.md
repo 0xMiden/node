@@ -80,6 +80,12 @@ the sequencer from public traffic.
 Full nodes also support block and proof subscriptions. These streams are useful for indexers, explorers, monitoring
 systems, and downstream full-node fan out.
 
+### Private processor
+
+The [private processor](./validator.md#run-the-private-processor) runs `miden-private-processor` on a trusted host. It
+decrypts transaction inputs and replays each transaction. The sequencer and pre-authenticated full nodes send the
+resulting signed, encrypted records to validators.
+
 ### Validator
 
 The validator runs `miden-validator`. It independently verifies proposed blocks before they can be committed and signs

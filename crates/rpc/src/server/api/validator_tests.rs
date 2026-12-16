@@ -545,6 +545,7 @@ use miden_node_proto::generated::miden::processor::v1 as wire;
 struct ReplayProbe {
     events: Arc<Mutex<Vec<&'static str>>>,
     cold: Arc<AtomicBool>,
+    fail: Arc<AtomicBool>,
 }
 
 #[tonic::async_trait]
@@ -557,6 +558,9 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         let sealed = submission.sealed_transaction_inputs.unwrap();
         let mut events = self.events.lock().unwrap();
         events.push("process");
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("connection interrupted"));
+        }
         if self.cold.swap(false, Ordering::SeqCst) {
             let details = wire::CodeSyncRequired {
                 confirmed_code_tree_root: Some(Word::empty().into()),
@@ -570,6 +574,9 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         }
         Ok(Response::new(wire::ProcessPrivateTransactionResponse {
             result: Some(wire::SignedPrivateRecord {
+                processor_public_key: Some(
+                    miden_node_proto::generated::primitives::PublicKey::default(),
+                ),
                 record: vec![sealed.key_id[0], u8::try_from(events.len()).unwrap()],
                 ..Default::default()
             }),
@@ -667,6 +674,25 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "pending", "process"]);
     assert_eq!(first.calls().len(), 4);
     assert_eq!(first.calls(), second.calls());
+    assert_eq!(first.calls()[0], first.calls()[1]);
+    assert_eq!(first.calls()[2], first.calls()[3]);
+    let replica = clients.processor.clone().confirmed_only();
+    probe.events.lock().unwrap().clear();
+    probe.cold.store(true, Ordering::SeqCst);
+    replica.process(&store.state, submission.transaction(0)).await.unwrap();
+    assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "process"]);
+    probe.events.lock().unwrap().clear();
+    let fresh_store = crate::tests::TestStore::start().await;
+    let (a, b) = tokio::join!(
+        replica.process(&fresh_store.state, submission.transaction(0)),
+        replica.process(&fresh_store.state, submission.transaction(0)),
+    );
+    assert_eq!(a.unwrap(), b.unwrap());
+    probe.events.lock().unwrap().clear();
+    probe.fail.store(true, Ordering::SeqCst);
+    let failure = replica.process(&store.state, submission.transaction(0)).await.unwrap_err();
+    assert_eq!(failure.code(), Code::Unavailable);
+    assert_eq!(*probe.events.lock().unwrap(), ["process"]);
     stop.cancel();
     server.await.unwrap().unwrap();
     first.stop().await;

@@ -2,6 +2,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+mod results;
+#[cfg(test)]
+mod tests;
+
+use miden_node_code_registry::CommittedCodePatch;
 use miden_node_proto::clients::{Builder, PrivateProcessorClient};
 use miden_node_proto::generated::miden::processor::v1::sync_confirmed_code_request::Update;
 use miden_node_proto::generated::miden::processor::v1::{self as wire};
@@ -35,6 +40,7 @@ pub struct Processor {
     client: PrivateProcessorClient,
     synced: Arc<Mutex<Option<BlockNumber>>>,
     pending: watch::Sender<Option<Pending>>,
+    publish_pending: bool,
 }
 
 impl Processor {
@@ -51,7 +57,15 @@ impl Processor {
             client,
             synced: Arc::default(),
             pending: watch::channel(None).0,
+            publish_pending: true,
         })
+    }
+
+    /// Replicas can hydrate confirmed code, but only the sequencer owns the pending overlay.
+    #[must_use]
+    pub fn confirmed_only(mut self) -> Self {
+        self.publish_pending = false;
+        self
     }
 
     pub async fn encryption_key(&self) -> tonic::Result<TransactionEncryptionKey> {
@@ -87,7 +101,13 @@ impl Processor {
             .into_inner()
             .result
             .ok_or_else(|| Status::internal("missing processor result"))?;
-        Ok(StoreValidatedPrivateRecordRequest { transaction, result: Some(result) })
+        let transaction =
+            transaction.ok_or_else(|| Status::invalid_argument("missing transaction"))?;
+        let result = results::retain(state, transaction, result).await.map_err(|error| {
+            warn!(error, "Could not retain signed processor result");
+            Status::internal("Could not retain signed processor result")
+        })?;
+        Ok(result)
     }
 
     pub(crate) fn propose(&self, height: BlockNumber, commitment: Word, forest: Arc<MastForest>) {
@@ -102,7 +122,9 @@ impl Processor {
             loop {
                 let through = *tip.borrow_and_update();
                 pending.mark_unchanged();
-                if let Err(error) = self.sync(&state, through).await {
+                if let Err(error) =
+                    self.sync(&state, through, |next| state.code_patches(next)).await
+                {
                     warn!(error, "Private processor code push failed");
                 }
                 tokio::select! {
@@ -117,14 +139,21 @@ impl Processor {
         }
     }
 
-    async fn sync(&self, state: &State, through: BlockNumber) -> anyhow::Result<()> {
+    async fn sync<
+        F: Future<Output = Result<Vec<CommittedCodePatch>, miden_node_store::DatabaseError>>,
+    >(
+        &self,
+        state: &State,
+        through: BlockNumber,
+        read_page: impl Fn(u64) -> F,
+    ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
         let Some(start) = *synced else {
             return self.snapshot(state, &mut synced).await;
         };
         let mut next = u64::from(start.as_u32()) + 1;
         'pages: while next <= u64::from(through.as_u32()) {
-            let patches = state.code_patches(next).await?;
+            let patches = read_page(next).await?;
             if patches.is_empty() {
                 break;
             }
@@ -180,6 +209,9 @@ impl Processor {
     }
 
     async fn push_pending(&self, state: &State) -> anyhow::Result<()> {
+        if !self.publish_pending {
+            return Ok(());
+        }
         let pending = self
             .pending
             .borrow()

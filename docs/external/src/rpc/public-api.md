@@ -84,18 +84,11 @@ Fetching the encryption key is a **required first step** before submitting. Both
 transaction inputs sealed against that key, and a submission with missing or unsealable inputs is rejected. For a batch,
 each transaction's inputs are sealed independently against that transaction's own id.
 
-Include the executable code needed to replay each transaction in its sealed inputs. For native and foreign accounts,
-procedure roots alone are insufficient unless the built-in libraries or the transaction's code patch supply the bodies.
-Use the executable account code returned by `GetAccount` when preparing public account inputs. The Rust
-`TransactionInputsSealer` replaces built-in procedure bodies with references before encryption. Validators reject
-transactions they cannot replay.
-
-The public key returned by `GetTransactionEncryptionKey` is shared across the whole validator set, while each
-attestation is specific to one validator (currently the response carries a single attestation). Clients verify an
-attestation against a validator signing key they already trust from the chain and reconstruct the encryption key with
-miden-crypto. The exact attestation payload, and the associated data that binds a sealed submission to one key, one
-network and one transaction, are documented on the `TransactionEncryptionKey` and `SealedTransactionInputs` proto
-messages.
+The private processor holds the submission encryption key. A validator verifies the processor's signature and attests to
+the public key returned by `GetTransactionEncryptionKey`. Clients verify that attestation against a validator signing
+key they already trust from the chain and reconstruct the encryption key with miden-crypto. The exact attestation
+payload, and the associated data that binds a sealed submission to one key, one network and one transaction, are
+documented on the `TransactionEncryptionKey` and `SealedTransactionInputs` proto messages.
 
 Write requests must identify the target network with the `genesis` parameter in the `Accept` header:
 

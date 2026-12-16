@@ -73,8 +73,7 @@ Upload `genesis-data/genesis.dat` so it is served at:
 https://genesis.<network>.miden.io
 ```
 
-Every validator operator — including the one that built the genesis block — seeds their own database from the genesis
-block:
+Each validator operator seeds their database from the genesis block, including the operator who built it.
 
 ```bash
 miden-validator bootstrap \
@@ -126,8 +125,7 @@ miden-genesis build \
   --validator.quorum 2
 ```
 
-Distribute `genesis-data/genesis.dat` to the validator operators, who each seed their own database from it — including
-the operator who built the genesis block:
+Distribute `genesis-data/genesis.dat` to all validator operators. Each operator uses that file to seed their database.
 
 ```bash
 miden-validator bootstrap \
@@ -158,16 +156,15 @@ The key each validator operator starts their validator with must match the publi
 
 ## Storage Key Ceremony
 
-All validators must take part in a distributed key generation (DKG) ceremony to protect stored private inputs. The
-ceremony produces a private bundle for each validator, required to start its validator service. All validators must
-participate, even when fewer are needed to decrypt stored data.
+All validators take part in a distributed key generation (DKG) ceremony to protect stored transaction effects. Each
+validator receives a private bundle for issuing decryption shares. A validator running without the admin API can start
+with the public bundle and a trusted DKG commitment.
 
 The ceremony uses the validators' public keys directly and can run before genesis is built. The ceremony and database
 bootstrap must both finish before the validator starts. Follow [storage key setup](./validator.md#storage-key-setup) to
 coordinate with the other operators, run the ceremony, and handle its results.
 
-Bootstrap takes no transaction encryption key: that key is configured separately when the validator is started, and
-nothing cross-checks it against the genesis block. Every validator must be started with the same encryption key; the
-validator refuses to start without one. See [Validator](./validator.md) for how to provision it.
+Configure the submission encryption key on the [private processor](./validator.md#run-the-private-processor). Each
+validator needs the processor's signing public key to verify its results and endorse its encryption key.
 
 <!-- markdownlint-enable MD033 MD041 -->

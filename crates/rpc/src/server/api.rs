@@ -131,7 +131,12 @@ fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> to
         .iter()
         .filter_map(|response| response.as_ref().err())
         .filter(|error| {
-            matches!(error.code(), tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition)
+            matches!(
+                error.code(),
+                tonic::Code::InvalidArgument
+                    | tonic::Code::FailedPrecondition
+                    | tonic::Code::AlreadyExists
+            )
         })
         .collect();
     if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {

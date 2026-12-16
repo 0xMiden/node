@@ -77,6 +77,11 @@ pub struct State {
 }
 
 impl State {
+    /// Node-local retry journal, separate from the read-only chain database.
+    pub fn processor_results_path(&self) -> std::path::PathBuf {
+        self.data_directory.processor_results_path()
+    }
+
     /// Returns a consistent height, commitment and executable code for processor hydration.
     pub fn code_snapshot(&self) -> (BlockNumber, CodeTreeRoot, Arc<MastForest>) {
         let snapshot = self.snapshots.latest();
