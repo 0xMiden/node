@@ -548,6 +548,59 @@ async fn validation_rejects_account_code_upgrades(#[case] account_id: u128) -> a
 }
 
 #[tokio::test]
+async fn two_operators_recover_the_signed_replay_effects() {
+    use miden_node_proto::prost::Message;
+    use miden_node_proto::{DecodeMessageExt, generated as proto};
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+
+    use crate::{
+        PrivateRecordChainId,
+        PrivateRecordCombiner,
+        PrivateRecordSealer,
+        PrivateRecordShareRequest,
+    };
+
+    let (tx, inputs, code) = expiration_fixture().await;
+    let genesis = PrivateRecordChainId::new([7; 32]);
+    let keys = crate::storage_key::tests::operator_keys();
+    let processor = SigningKey::new();
+    let sealer = PrivateRecordSealer::from_sealing_key(keys[0].sealing_bundle());
+    let validated = validate_transaction(tx.clone(), inputs.clone(), Arc::clone(code), None)
+        .await
+        .unwrap();
+    let expected = validated.effects().clone();
+    let result = validated.seal_and_sign(genesis, &sealer, &processor).unwrap();
+    let record = result
+        .verify(
+            tx,
+            &[processor.public_key()],
+            genesis,
+            keys[0].key_epoch(),
+            keys[0].setup_context_id(),
+        )
+        .unwrap();
+    let request = PrivateRecordShareRequest::for_record(&record);
+    let shares = [0, 1].map(|i| {
+        keys[i]
+            .issue_private_record_share(&mut rand_core_06::OsRng, &request, &record)
+            .unwrap()
+    });
+    let plaintext = PrivateRecordCombiner::from_operator_key(&keys[2])
+        .unwrap()
+        .open(&request, &record, &shares)
+        .unwrap();
+    let actual: TransactionEffects =
+        proto::transaction::TransactionEffects::decode(plaintext.as_slice())
+            .unwrap()
+            .decode_and_verify()
+            .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(actual.ref_block_number(), tx.ref_block_num());
+    assert_eq!(actual.ref_block_commitment(), tx.ref_block_commitment());
+    assert_eq!(actual.expiration_block_num(), tx.expiration_block_num());
+}
+
+#[tokio::test]
 async fn processor_signature_binds_the_full_submission_and_sealed_record() {
     use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 
@@ -605,11 +658,23 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
             signed.verify(&other, &trusted, genesis, epoch, setup).unwrap_err(),
             RecordVerificationError::InvalidSignature
         );
-        assert!(
-            validate_transaction(other, inputs.clone(), Arc::clone(code), None)
-                .await
-                .is_err()
-        );
+        let reference = other.ref_block_num();
+        let error = validate_transaction(other, inputs.clone(), Arc::clone(code), None)
+            .await
+            .unwrap_err();
+        if reference == tx.ref_block_num() {
+            assert!(
+                matches!(error, TransactionValidationError::ProofVerificationFailed(_)),
+                "{error:?}"
+            );
+        } else {
+            let TransactionValidationError::ReferenceBlockNumberMismatch { proven, inputs } = error
+            else {
+                panic!("unexpected error {error:?}");
+            };
+            assert_eq!(proven, reference);
+            assert_eq!(inputs, tx.ref_block_num());
+        }
     }
     assert_eq!(
         signed

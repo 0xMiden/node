@@ -36,18 +36,29 @@ impl ValidatedTransaction {
     ) -> Result<SignedPrivateRecord, PrivateRecordError> {
         let tx = self.transaction();
         let processor_public_key = signer.public_key();
-        let payload = Zeroizing::new(
-            proto::transaction::TransactionEffects::from(self.effects()).encode_to_vec(),
-        );
-        let record = sealer.seal(
-            &mut rand_core_06::OsRng,
-            PrivateRecordId::new(tx.id(), &processor_public_key),
-            PrivateRecordContext::new(genesis, sealer.key_epoch(), tx.id()),
-            &payload,
-        )?;
+        let record = self.seal(genesis, sealer, &processor_public_key)?;
         let record = miden_node_persistence::encode(&record);
         let signature = signer.sign(commitment(genesis, tx, &record));
         Ok(SignedPrivateRecord { record, signature, processor_public_key })
+    }
+
+    /// Encodes the replayed effects without the account, blockchain or witness inputs.
+    pub fn seal(
+        &self,
+        genesis: PrivateRecordChainId,
+        sealer: &PrivateRecordSealer,
+        writer: &PublicKey,
+    ) -> Result<StoredPrivateRecord, PrivateRecordError> {
+        let tx = self.transaction();
+        let payload = Zeroizing::new(
+            proto::transaction::TransactionEffects::from(self.effects()).encode_to_vec(),
+        );
+        sealer.seal(
+            &mut rand_core_06::OsRng,
+            PrivateRecordId::new(tx.id(), writer),
+            PrivateRecordContext::new(genesis, sealer.key_epoch(), tx.id()),
+            &payload,
+        )
     }
 }
 
