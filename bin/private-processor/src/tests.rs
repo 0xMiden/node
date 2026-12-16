@@ -104,6 +104,24 @@ async fn reject_invalid_submissions(
     );
 }
 
+fn empty_root() -> Word {
+    use miden_protocol::block::code_tree::CodeTree;
+    let tree: CodeTree = CodeTree::default();
+    tree.root().as_word()
+}
+
+fn assert_sync_required(error: &Status, root: Word, pending: Option<Word>) {
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "CodeSyncRequired");
+    assert_eq!(
+        wire::CodeSyncRequired::decode(error.details()).unwrap(),
+        wire::CodeSyncRequired {
+            confirmed_code_tree_root: Some(root.into()),
+            pending_block_commitment: pending.map(Into::into),
+        }
+    );
+}
+
 async fn exercise_confirmed_updates(
     client: &mut PrivateProcessorClient,
     submit: &wire::ProcessPrivateTransactionRequest,
@@ -121,14 +139,7 @@ async fn exercise_confirmed_updates(
     let snapshot = update(0, base_root, Update::Snapshot(base.code_registry().mast().to_bytes()));
     client.sync_confirmed_code(snapshot.clone()).await.unwrap();
     let miss = client.process_private_transaction(submit.clone()).await.unwrap_err();
-    assert_eq!(miss.code(), Code::Unavailable);
-    assert_eq!(miss.message(), "CodeSyncRequired");
-    assert!(
-        wire::CodeSyncRequired::decode(miss.details())
-            .unwrap()
-            .confirmed_code_tree_root
-            .is_some()
-    );
+    assert_sync_required(&miss, base_root, None);
     let patch = update(1, root, Update::Patch(wallet));
     client.sync_confirmed_code(patch.clone()).await.unwrap();
     client.process_private_transaction(submit.clone()).await.unwrap();
@@ -268,7 +279,6 @@ async fn exercise_pending(
             forest: forest.to_vec(),
         }),
     };
-    let empty = client.status(wire::StatusRequest {}).await.unwrap().into_inner();
     client.set_pending_code(pending(tx.ref_block_commitment())).await.unwrap();
     verify(client.process_private_transaction(submit.clone()).await.unwrap().into_inner());
     // At the same commitment, replace the wallet with a forest lacking its procedures.
@@ -277,22 +287,12 @@ async fn exercise_pending(
         MockChainBuilder::new().build().unwrap().code_registry().mast().to_bytes();
     client.set_pending_code(replaced).await.unwrap();
     let miss = client.process_private_transaction(submit.clone()).await.unwrap_err();
-    assert_eq!(miss.code(), Code::Unavailable);
-    assert_eq!(miss.message(), "CodeSyncRequired");
-    assert!(
-        wire::CodeSyncRequired::decode(miss.details())
-            .unwrap()
-            .confirmed_code_tree_root
-            .is_some()
-    );
+    assert_sync_required(&miss, empty_root(), Some(tx.ref_block_commitment()));
     client.set_pending_code(pending(tx.ref_block_commitment())).await.unwrap();
     verify(client.process_private_transaction(submit.clone()).await.unwrap().into_inner());
     client.set_pending_code(pending(Word::empty())).await.unwrap();
     let missing = client.process_private_transaction(submit.clone()).await.unwrap_err();
-    assert_eq!(missing.code(), Code::Unavailable, "{missing}");
-    let details = wire::CodeSyncRequired::decode(missing.details()).unwrap();
-    assert_eq!(details.confirmed_code_tree_root, empty.confirmed_code_tree_root);
-    assert_eq!(details.pending_block_commitment, Some(Word::empty().into()));
+    assert_sync_required(&missing, empty_root(), Some(Word::empty()));
     client
         .set_pending_code(wire::SetPendingCodeRequest { pending: None })
         .await
@@ -303,13 +303,7 @@ async fn exercise_pending(
         .await
         .unwrap();
     let cleared = client.process_private_transaction(submit.clone()).await.unwrap_err();
-    assert_eq!(cleared.code(), Code::Unavailable);
-    assert_eq!(
-        wire::CodeSyncRequired::decode(cleared.details())
-            .unwrap()
-            .pending_block_commitment,
-        None
-    );
+    assert_sync_required(&cleared, empty_root(), None);
 }
 
 #[tokio::test]
@@ -387,14 +381,7 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
         .unwrap();
     let (mut client, stop, task) = start(fresh).await;
     let miss = client.process_private_transaction(submit.clone()).await.unwrap_err();
-    assert_eq!(miss.code(), Code::Unavailable);
-    assert_eq!(miss.message(), "CodeSyncRequired");
-    assert!(
-        wire::CodeSyncRequired::decode(miss.details())
-            .unwrap()
-            .confirmed_code_tree_root
-            .is_some()
-    );
+    assert_sync_required(&miss, empty_root(), None);
     client
         .sync_confirmed_code(wire::SyncConfirmedCodeRequest {
             block_num: 1,
