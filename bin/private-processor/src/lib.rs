@@ -7,6 +7,7 @@ mod tests;
 use std::future::Future;
 use std::sync::Arc;
 
+use anyhow::Context;
 use code::ProcessorCodeCache;
 use miden_node_private_record::{
     GoldenSealingBundle,
@@ -40,7 +41,7 @@ use tonic::metadata::MetadataMap;
 pub struct PrivateProcessor {
     genesis: Word,
     signer: Arc<SigningKey>,
-    decrypter: LocalX25519TransactionInputDecrypter,
+    decrypter: Arc<LocalX25519TransactionInputDecrypter>,
     info: TransactionEncryptionKeyInfo,
     sealer: PrivateRecordSealer,
     code: ProcessorCodeCache,
@@ -56,12 +57,15 @@ impl PrivateProcessor {
     ) -> anyhow::Result<Self> {
         let decrypter = LocalX25519TransactionInputDecrypter::new(encryption_key);
         let info = decrypter.encryption_key().await?;
-        let concurrency =
-            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(2).max(1));
+        let concurrency = std::thread::available_parallelism()
+            .context("determining private replay concurrency")?
+            .get()
+            .saturating_sub(2)
+            .max(1);
         Ok(Self {
             genesis,
             signer: Arc::new(signer),
-            decrypter,
+            decrypter: Arc::new(decrypter),
             info,
             sealer: PrivateRecordSealer::from_sealing_key(bundle),
             code: ProcessorCodeCache::default(),
@@ -113,11 +117,7 @@ impl PrivateProcessor {
             self.genesis,
             tx.id(),
         );
-        let plaintext = self
-            .decrypter
-            .decrypt_transaction_inputs(&sealed.ciphertext, &ad)
-            .await
-            .map_err(|_| Status::invalid_argument("Failed to unseal the transaction inputs"))?;
+        let decrypter = Arc::clone(&self.decrypter);
         let permit = Arc::clone(&self.permits)
             .acquire_owned()
             .await
@@ -129,6 +129,11 @@ impl PrivateProcessor {
         // Keep the permit while the blocking verifier and VM run, even if the RPC is cancelled.
         let result = tokio::spawn(async move {
             let _permit = permit;
+            let plaintext = decrypter
+                .decrypt_transaction_inputs(&sealed.ciphertext, &ad)
+                .await
+                .map_err(|_| Status::invalid_argument("Failed to unseal the transaction inputs"))?;
+
             let inputs = miden_node_tracing::spawn::spawn_blocking_in_current_span(move || {
                 proto::transaction::TransactionInputs::decode(plaintext.as_slice())
                     .map_err(|_| Status::invalid_argument("Invalid transaction inputs"))?

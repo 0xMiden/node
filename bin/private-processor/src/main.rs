@@ -74,10 +74,9 @@ async fn main() -> anyhow::Result<()> {
         listener.local_addr()?,
         hex::encode(signer.public_key().to_bytes())
     );
-    PrivateProcessor::new(genesis, signer, decrypter, &bundle)
-        .await?
-        .serve(listener, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    let processor = PrivateProcessor::new(genesis, signer, decrypter, &bundle).await?;
+    miden_node_utils::shutdown::run_with_shutdown("private-processor", |shutdown| {
+        processor.serve(listener, shutdown.cancelled_owned())
+    })
+    .await
 }

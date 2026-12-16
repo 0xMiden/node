@@ -26,7 +26,7 @@ use super::{
 pub(super) struct ProcessorCodeCache {
     confirmed: watch::Sender<Arc<CodeRegistry>>,
     pending: RwLock<Option<(Word, Arc<MastForest>)>>,
-    update: Arc<Mutex<()>>,
+    height: Arc<Mutex<Option<BlockNumber>>>,
 }
 
 impl Default for ProcessorCodeCache {
@@ -34,7 +34,7 @@ impl Default for ProcessorCodeCache {
         Self {
             confirmed: watch::channel(Arc::new(CodeRegistry::with_history(0))).0,
             pending: RwLock::new(None),
-            update: Arc::default(),
+            height: Arc::default(),
         }
     }
 }
@@ -86,47 +86,57 @@ fn decode_forest(bytes: &[u8]) -> tonic::Result<MastForest> {
 
 pub enum ConfirmedCode {
     Snapshot(MastForest),
-    Patch(BlockNumber, BlockCodePatch),
+    Patch(BlockCodePatch),
 }
 
 #[tonic::async_trait]
 impl api::SyncConfirmedCode for PrivateProcessor {
     const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
-    type Input = (CodeTreeRoot, ConfirmedCode);
+    type Input = (BlockNumber, CodeTreeRoot, ConfirmedCode);
     type Output = ();
     fn decode(request: wire::SyncConfirmedCodeRequest) -> tonic::Result<Self::Input> {
         use wire::sync_confirmed_code_request::Update;
         let expected = CodeTreeRoot::from_raw(decode_word(request.code_tree_root)?);
         let update =
             match request.update.ok_or_else(|| Status::invalid_argument("missing code update"))? {
-                Update::Snapshot(bytes) => ConfirmedCode::Snapshot(decode_forest(&bytes)?),
+                Update::Snapshot(bytes) => {
+                    let forest = decode_forest(&bytes)?;
+                    if forest.nodes().iter().any(miden_core::mast::MastNode::is_external) {
+                        return Err(Status::invalid_argument("incomplete confirmed snapshot"));
+                    }
+                    ConfirmedCode::Snapshot(forest)
+                },
                 Update::Patch(bytes) => {
                     let patch = BlockCodePatch::new(Arc::new(decode_forest(&bytes)?))
                         .map_err(|_| Status::invalid_argument("invalid block code patch"))?;
-                    ConfirmedCode::Patch(request.block_num.into(), patch)
+                    ConfirmedCode::Patch(patch)
                 },
             };
-        Ok((expected, update))
+        Ok((request.block_num.into(), expected, update))
     }
     fn encode((): ()) -> tonic::Result<wire::SyncConfirmedCodeResponse> {
         Ok(wire::SyncConfirmedCodeResponse {})
     }
     async fn handle(
         &self,
-        (expected, update): Self::Input,
+        (height, expected, update): Self::Input,
         _: &MetadataMap,
         _: &Extensions,
     ) -> tonic::Result<()> {
-        let lock = Arc::clone(&self.code.update).lock_owned().await;
+        let mut current = Arc::clone(&self.code.height).lock_owned().await;
+        if current.is_some_and(|tip| {
+            height < tip || (height == tip && self.code.confirmed.borrow().root() != expected)
+        }) {
+            return Err(Status::failed_precondition("stale or conflicting confirmed code update"));
+        }
         let sender = self.code.confirmed.clone();
         miden_node_tracing::spawn::spawn_blocking_in_current_span(move || {
-            let _guard = lock;
             let registry = match update {
                 ConfirmedCode::Snapshot(forest) => Arc::new(
                     CodeRegistry::from_forest(forest, 0)
                         .map_err(|_| Status::invalid_argument("invalid code tree"))?,
                 ),
-                ConfirmedCode::Patch(height, patch) => {
+                ConfirmedCode::Patch(patch) => {
                     let mut next = Arc::clone(&sender.borrow());
                     next.apply_patch(height, &patch, expected).map_err(|_| {
                         Status::failed_precondition("confirmed code patch does not match registry")
@@ -138,6 +148,7 @@ impl api::SyncConfirmedCode for PrivateProcessor {
                 return Err(Status::failed_precondition("confirmed code root mismatch"));
             }
             sender.send_replace(registry);
+            *current = Some(height);
             Ok(())
         })
         .await

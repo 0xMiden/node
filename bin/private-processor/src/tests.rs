@@ -16,7 +16,7 @@ use wire::sync_confirmed_code_request::Update;
 
 use super::*;
 
-async fn transaction() -> (ProvenTransaction, TransactionInputs, Word, Vec<u8>) {
+async fn transaction() -> (ProvenTransaction, TransactionInputs, Word, Vec<u8>, Vec<u8>) {
     let mut builder = MockChainBuilder::new();
     let account = builder.add_existing_wallet(Auth::basic_ecdsa()).unwrap();
     let asset =
@@ -43,7 +43,37 @@ async fn transaction() -> (ProvenTransaction, TransactionInputs, Word, Vec<u8>) 
     let inputs = executed.executed_transaction().tx_inputs().clone();
     let tx = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
     let genesis = chain.genesis_block_header().commitment();
-    (tx, inputs, genesis, chain.code_registry().mast().to_bytes())
+    (
+        tx,
+        inputs,
+        genesis,
+        chain.code_registry().mast().to_bytes(),
+        wallet_patch(chain.code_registry().mast()),
+    )
+}
+
+// Build the incremental patch by leaving already published library procedures external.
+fn wallet_patch(forest: &miden_protocol::MastForest) -> Vec<u8> {
+    use miden_core::mast::{MastNodeExt, SparseMastForest};
+    let base = MockChainBuilder::new().build().unwrap();
+    let published = base.code_registry().procedure_roots();
+    let present =
+        |digest| published.contains(&miden_protocol::code::ProcedureRoot::from_raw(digest));
+    let roots = forest
+        .procedure_roots()
+        .iter()
+        .copied()
+        .filter(|id| !present(forest[*id].digest()))
+        .collect::<Vec<_>>();
+    let patch = SparseMastForest::from_procedure_roots_with_externals(forest, &roots, present)
+        .unwrap()
+        .to_mast_forest_with_externals()
+        .unwrap()
+        .0;
+    miden_protocol::block::BlockCodePatch::new(Arc::new(patch))
+        .unwrap()
+        .mast()
+        .to_bytes()
 }
 
 async fn reject_invalid_submissions(
@@ -74,31 +104,95 @@ async fn reject_invalid_submissions(
     );
 }
 
-async fn apply_patch(client: &mut PrivateProcessorClient) {
+async fn exercise_confirmed_updates(
+    client: &mut PrivateProcessorClient,
+    submit: &wire::ProcessPrivateTransactionRequest,
+    forest: Vec<u8>,
+    wallet: Vec<u8>,
+    root: Word,
+) {
+    let update = |block_num, root: Word, update| wire::SyncConfirmedCodeRequest {
+        block_num,
+        code_tree_root: Some(root.into()),
+        update: Some(update),
+    };
+    let base = MockChainBuilder::new().build().unwrap();
+    let base_root = base.genesis_block_header().code_tree_root().as_word();
+    let snapshot = update(0, base_root, Update::Snapshot(base.code_registry().mast().to_bytes()));
+    client.sync_confirmed_code(snapshot.clone()).await.unwrap();
+    assert_eq!(
+        client.process_private_transaction(submit.clone()).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    let patch = update(1, root, Update::Patch(wallet));
+    client.sync_confirmed_code(patch.clone()).await.unwrap();
+    client.process_private_transaction(submit.clone()).await.unwrap();
+    let mut concurrent = client.clone();
+    let (older, duplicate) =
+        tokio::join!(concurrent.sync_confirmed_code(snapshot), client.sync_confirmed_code(patch));
+    assert_eq!(older.unwrap_err().code(), Code::FailedPrecondition);
+    duplicate.unwrap();
+    client
+        .sync_confirmed_code(update(1, root, Update::Snapshot(forest)))
+        .await
+        .unwrap();
+
+    let missing = miden_protocol::code::ProcedureRoot::from_raw(Word::from([13u32; 4]));
     let package = miden_protocol::testing::assembler::assemble_test_package(
         "processor-test",
         "test::registry",
-        "pub proc entry push.1 drop end",
+        &format!("pub proc entry call.{missing} end"),
     );
-    let patch = miden_protocol::block::BlockCodePatch::new(package.mast_forest().clone()).unwrap();
-    let root = miden_protocol::block::code_tree::CodeTree::with_entries(patch.created_procedures())
-        .unwrap()
-        .root();
-    let incremental = wire::SyncConfirmedCodeRequest {
-        block_num: 1,
-        update: Some(Update::Patch(patch.mast().to_bytes())),
-        code_tree_root: Some(root.as_word().into()),
-    };
-    client.sync_confirmed_code(incremental).await.unwrap();
-    assert_eq!(
-        client
-            .status(wire::StatusRequest {})
-            .await
+    let incomplete =
+        miden_protocol::block::BlockCodePatch::new(package.mast_forest().clone()).unwrap();
+    let incomplete_root =
+        miden_protocol::block::code_tree::CodeTree::with_entries(incomplete.created_procedures())
             .unwrap()
-            .into_inner()
-            .confirmed_code_tree_root,
-        Some(root.as_word().into())
+            .root()
+            .as_word();
+    for (payload, expected) in [
+        (Update::Patch(incomplete.mast().to_bytes()), Code::FailedPrecondition),
+        (Update::Snapshot(incomplete.mast().to_bytes()), Code::InvalidArgument),
+        (Update::Snapshot(vec![0]), Code::InvalidArgument),
+        (
+            Update::Snapshot(miden_protocol::MastForest::default().to_bytes()),
+            Code::FailedPrecondition,
+        ),
+    ] {
+        assert_eq!(
+            client
+                .sync_confirmed_code(update(2, incomplete_root, payload))
+                .await
+                .unwrap_err()
+                .code(),
+            expected
+        );
+    }
+    client.process_private_transaction(submit.clone()).await.unwrap();
+}
+
+async fn check_permit(processor: &PrivateProcessor, tx: &ProvenTransaction) {
+    let permits = processor
+        .permits
+        .acquire_many(u32::try_from(processor.permits.available_permits()).unwrap())
+        .await
+        .unwrap();
+    let invalid = ProvenTransactionSubmission {
+        transaction: tx.clone(),
+        sealed_transaction_inputs: proto::submission::SealedTransactionInputs {
+            key_id: processor.info.key_id.clone(),
+            ciphertext: vec![0],
+        },
+    };
+    let queued = processor.process(invalid);
+    tokio::pin!(queued);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut queued)
+            .await
+            .is_err()
     );
+    drop(permits);
+    assert_eq!(queued.await.unwrap_err().code(), Code::InvalidArgument);
 }
 
 async fn start(
@@ -138,7 +232,7 @@ fn without_signatures(inputs: &TransactionInputs) -> TransactionInputs {
 
 #[tokio::test]
 async fn replay_uses_only_matching_pending_or_confirmed_code() {
-    let (tx, inputs, genesis, forest) = transaction().await;
+    let (tx, inputs, genesis, forest, wallet) = transaction().await;
     let signer = SigningKey::new();
     let trusted = [signer.public_key()];
     let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
@@ -151,6 +245,7 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
         PrivateProcessor::new(genesis, signer, KeyExchangeKey::new(), operator.sealing_bundle())
             .await
             .unwrap();
+    check_permit(&processor, &tx).await;
     let (mut client, stop, task) = start(processor).await;
     let key = client
         .get_transaction_encryption_key(wire::GetTransactionEncryptionKeyRequest {})
@@ -202,34 +297,32 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
         .set_pending_code(wire::SetPendingCodeRequest { pending: None })
         .await
         .unwrap();
-    let update = |update| wire::SyncConfirmedCodeRequest {
-        block_num: tx.ref_block_num().as_u32(),
-        code_tree_root: Some(inputs.block_header().code_tree_root().as_word().into()),
-        update: Some(update),
-    };
+    client.set_pending_code(pending(tx.ref_block_commitment())).await.unwrap();
     client
-        .sync_confirmed_code(update(Update::Snapshot(forest.clone())))
+        .set_pending_code(wire::SetPendingCodeRequest { pending: None })
         .await
         .unwrap();
+    let cleared = client.process_private_transaction(submit.clone()).await.unwrap_err();
+    assert_eq!(cleared.code(), Code::Unavailable);
+    assert_eq!(
+        wire::CodeSyncRequired::decode(cleared.details())
+            .unwrap()
+            .pending_block_commitment,
+        None
+    );
+    exercise_confirmed_updates(
+        &mut client,
+        &submit,
+        forest,
+        wallet,
+        inputs.block_header().code_tree_root().as_word(),
+    )
+    .await;
     verify(client.process_private_transaction(submit.clone()).await.unwrap().into_inner());
     let unsigned = request(input_key.seal(tx.id(), &without_signatures(&inputs)).unwrap());
     let error = client.process_private_transaction(unsigned).await.unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert_eq!(error.details(), b"");
-    let corrupt = update(Update::Snapshot(vec![0]));
-    assert_eq!(
-        client.sync_confirmed_code(corrupt).await.unwrap_err().code(),
-        Code::InvalidArgument
-    );
-    let mut reset = update(Update::Snapshot(miden_protocol::MastForest::default().to_bytes()));
-    assert_eq!(
-        client.sync_confirmed_code(reset.clone()).await.unwrap_err().code(),
-        Code::FailedPrecondition
-    );
-    verify(client.process_private_transaction(submit.clone()).await.unwrap().into_inner());
-    reset.code_tree_root = empty.confirmed_code_tree_root;
-    client.sync_confirmed_code(reset).await.unwrap();
-    apply_patch(&mut client).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
