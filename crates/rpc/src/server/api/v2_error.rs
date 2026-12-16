@@ -396,6 +396,9 @@ fn mempool(err: &MempoolSubmissionError) -> GoogleRpcStatus {
         Rejection::StateConflict(StateConflict::TransactionAlreadyPending) => {
             (Code::Aborted, ErrorReason::TransactionAlreadyPending)
         },
+        Rejection::StateConflict(StateConflict::InvalidAuthenticationInputs(_)) => {
+            return invalid_request("batch");
+        },
         Rejection::AuthenticationFailed(StateConflict::NullifiersAlreadyExist(_))
         | Rejection::StateConflict(_) => (Code::Aborted, ErrorReason::TransactionStateConflict),
         Rejection::CapacityExceeded => {
