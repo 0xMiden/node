@@ -26,7 +26,6 @@ aws-config                = { default-features = false, features = ["credentials
 aws-sdk-kms               = { default-features = false, features = ["rt-tokio"], version = "1.100" }
 aws-smithy-http-client    = { default-features = false, features = ["rustls-ring"], version = "1.5.3" }
 axum                      = { workspace = true }
-base64                    = { version = "0.22" }
 clap                      = { features = ["env", "string"], workspace = true }
 fs-err                    = { workspace = true }
 futures                   = { workspace = true }
@@ -37,7 +36,6 @@ golden-halo2curves        = { workspace = true }
 golden-vess               = { workspace = true }
 hex                       = { workspace = true }
 iroh                      = { workspace = true }
-miden-node-code-registry  = { workspace = true }
 miden-node-db             = { workspace = true }
 miden-node-persistence    = { workspace = true }
 miden-node-private-record = { workspace = true }
@@ -72,6 +70,7 @@ itertools                 = { workspace = true }
 miden-node-private-record = { features = ["testing"], workspace = true }
 miden-node-store          = { features = ["testing"], workspace = true }
 miden-node-utils          = { features = ["testing-prover"], workspace = true }
+miden-private-processor   = { path = "../private-processor" }
 miden-protocol            = { default-features = true, features = ["testing"], workspace = true }
 miden-standards           = { workspace = true }
 miden-testing             = { workspace = true }

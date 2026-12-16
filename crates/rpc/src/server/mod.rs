@@ -149,10 +149,11 @@ impl RpcBackend {
 
 /// A non-empty set of validator clients.
 ///
-/// Submissions are sent to every validator and require a quorum of acknowledgements. Shared
-/// state, such as the transaction encryption key, can be served by any member.
+/// Submissions are sent to every validator and require a quorum of acknowledgements. Any member
+/// may endorse the processor’s public encryption key.
 #[derive(Clone, Debug)]
 pub struct ValidatorClients {
+    pub(crate) processor: miden_node_block_producer::Processor,
     clients: Vec<ValidatorClient>,
     transaction_request_timeout: Duration,
 }
@@ -165,14 +166,20 @@ impl ValidatorClients {
     ///
     /// Fails if `validators` is empty.
     pub fn new(
+        processor: miden_node_block_producer::Processor,
         validators: Vec<ValidatorClient>,
         transaction_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!validators.is_empty(), "at least one validator is required");
         Ok(Self {
+            processor,
             clients: validators,
             transaction_request_timeout,
         })
+    }
+
+    pub fn processor(&self) -> &miden_node_block_producer::Processor {
+        &self.processor
     }
 
     pub(crate) fn as_slice(&self) -> &[ValidatorClient] {
@@ -187,7 +194,7 @@ impl ValidatorClients {
 
 /// Validator and sequencer clients for the full-node pre-authenticated submission path.
 ///
-/// The two are only meaningful together: submissions are re-executed by a validator quorum and
+/// The two are only meaningful together: a validator quorum accepts the processor result and
 /// the authenticated result is submitted to the sequencer's internal API, so a full node is
 /// configured with both or neither.
 #[derive(Clone, Debug)]
@@ -202,13 +209,14 @@ impl PreAuthSubmission {
     ///
     /// # Errors
     ///
-    /// Fails if `validators` is empty; every submission must be re-executed by the validator set.
+    /// Fails if `validators` is empty; every submission requires a validator quorum.
     pub fn new(
+        processor: miden_node_block_producer::Processor,
         validators: Vec<ValidatorClient>,
         transaction_request_timeout: Duration,
         sequencer: SequencerClient,
     ) -> anyhow::Result<Self> {
-        let validators = ValidatorClients::new(validators, transaction_request_timeout)
+        let validators = ValidatorClients::new(processor, validators, transaction_request_timeout)
             .context("pre-authenticated submission requires at least one validator")?;
         Ok(Self {
             validators,
@@ -226,6 +234,13 @@ impl PreAuthSubmission {
 }
 
 impl RpcMode {
+    fn validators(&self) -> Option<&ValidatorClients> {
+        match self {
+            Self::Sequencer { validators, .. } => Some(validators),
+            Self::FullNode { pre_auth, .. } => pre_auth.as_ref().map(PreAuthSubmission::validators),
+        }
+    }
+
     pub fn sequencer(
         block_producer: BlockProducerApi,
         validators: ValidatorClients,
@@ -324,6 +339,13 @@ impl Rpc {
             .max_decoding_message_size(max_decoding_message_size);
 
         let mut tasks = Tasks::new();
+
+        if let Some(validators) = self.mode.validators() {
+            tasks.spawn(
+                "private processor code sync",
+                validators.processor.clone().run(Arc::clone(&self.state), shutdown.clone()),
+            );
+        }
 
         // Initialize health reporter and sync service based on the RPC mode.
         let (health_reporter, health_service) = tonic_health::server::health_reporter();

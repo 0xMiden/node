@@ -1,5 +1,5 @@
-//! Records a transaction that this validator has re-executed and validated, together with its
-//! encrypted private record and block-validation metadata.
+//! Records a transaction that a trusted processor validated, together with its encrypted private
+//! record and block-validation metadata.
 
 use std::io;
 
@@ -13,7 +13,7 @@ const SQL_INSERT_RECORD: &str = include_str!("insert_validated_private_transacti
 const SQL_UPSERT_METADATA: &str = include_str!("upsert_validated_transaction_metadata.sql");
 
 /// Outcome of persisting a validated transaction and its block-validation metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InsertValidatedTransactionResult {
     /// Persisted the transaction record (if new) and recorded the exact metadata variant.
     ///
@@ -25,6 +25,8 @@ pub enum InsertValidatedTransactionResult {
     StaleReferenceBlock,
     /// The submission expired relative to the confirmed chain tip before the write committed.
     Expired,
+    /// Different record bytes for an already accepted metadata tuple.
+    Conflict,
 }
 
 /// Stores the first encrypted private record for a transaction ID.
@@ -69,6 +71,12 @@ pub fn insert_validated_transaction(
     metadata: ValidatedTransactionMetadata,
 ) -> Result<InsertValidatedTransactionResult, DatabaseError> {
     let transaction_id = record.context().transaction_id();
+    let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(record));
+    if let Some(previous) =
+        ReadTransaction::new(tx).existing_record(transaction_id, metadata, hash)?
+    {
+        return Ok(previous);
+    }
     let Some(chain) = ReadTransaction::new(tx).select_chain_state()? else {
         return Err(DatabaseError::deserialization(
             "ChainState",
@@ -96,15 +104,11 @@ pub fn insert_validated_transaction(
             &metadata.ref_block_commitment,
             &metadata.account_id,
             &metadata.expiration_block_num,
+            &hash,
         ],
     )?;
 
-    // Only an exact duplicate can legitimately leave the metadata table unchanged.
-    if metadata_inserted == 0
-        && !queries::load_validated_transactions(tx, &[transaction_id])?
-            .get(&transaction_id)
-            .is_some_and(|variants| variants.contains(&metadata))
-    {
+    if metadata_inserted == 0 {
         return Err(DatabaseError::deserialization(
             "ValidatedTransactionMetadata",
             io::Error::new(

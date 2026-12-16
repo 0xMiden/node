@@ -38,14 +38,8 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
     let directory = tempfile::tempdir().unwrap();
     let signer = SigningKey::new();
     let genesis = genesis_with_faucet(std::slice::from_ref(&signer), 1);
-    let validator = Validator {
-        signer,
-        genesis: genesis.inner().header().commitment(),
-        encryption_secret: KeyExchangeKey::read_from_bytes(&[7; 32]).unwrap(),
-        transactions: Arc::new(Mutex::new(BTreeSet::new())),
-        reject_transaction: Arc::new(AtomicBool::new(true)),
-        unavailable: false,
-    };
+    let validator = Validator::new(signer, genesis.inner().header().commitment());
+    validator.reject_transaction.store(true, Ordering::SeqCst);
     State::bootstrap(genesis, directory.path()).await.unwrap();
     let shutdown = CancellationToken::new();
     let (state, mut writer, mut proof_writer, writer_task) =
@@ -66,6 +60,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
             &mut writer,
             &mut proof_writer,
             account_file.clone(),
+            validator_urls[0].clone(),
             validator_urls.clone(),
             validator_timeouts(Duration::from_secs(30)),
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE
@@ -82,6 +77,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         &mut writer,
         &mut proof_writer,
         account_file.clone(),
+        validator_urls[0].clone(),
         validator_urls.clone(),
         validator_timeouts(Duration::from_secs(30)),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
@@ -101,6 +97,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         &mut writer,
         &mut proof_writer,
         account_file,
+        validator_urls[0].clone(),
         validator_urls.clone(),
         validator_timeouts(Duration::from_secs(30)),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
@@ -118,6 +115,7 @@ async fn collector_deployment_proves_the_block_and_supports_a_new_collector() {
         &mut writer,
         &mut proof_writer,
         replacement.clone(),
+        validator_urls[0].clone(),
         validator_urls,
         validator_timeouts(Duration::from_secs(30)),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
@@ -171,6 +169,7 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
             &mut writer,
             &mut proof_writer,
             mock_collection_account(),
+            urls[1].clone(),
             urls,
             validator_timeouts(Duration::from_secs(1)),
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
@@ -242,11 +241,17 @@ impl Validator {
         }
     }
 
+    #[expect(deprecated, reason = "Transport tests use the raw processor service.")]
     async fn serve(self, shutdown: CancellationToken) -> (Url, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             tonic::transport::Server::builder()
+                .add_service(
+                    wire::private_processor_service_server::PrivateProcessorServiceServer::new(
+                        self.clone(),
+                    ),
+                )
                 .add_service(miden_validator_v1_validator_service::service(self))
                 .serve_with_incoming_shutdown(
                     TcpListenerStream::new(listener),
@@ -260,20 +265,22 @@ impl Validator {
 }
 
 #[tonic::async_trait]
-impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for Validator {
+impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for Validator {
     type Input = ();
     type Output = proto::submission::TransactionEncryptionKey;
 
     fn decode(
-        _request: proto::miden::validator::v1::GetTransactionEncryptionKeyRequest,
+        _request: proto::miden::validator::v1::EndorseTransactionEncryptionKeyRequest,
     ) -> tonic::Result<Self::Input> {
         Ok(())
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::GetTransactionEncryptionKeyResponse> {
-        Ok(proto::miden::validator::v1::GetTransactionEncryptionKeyResponse { key: Some(output) })
+    ) -> tonic::Result<proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse> {
+        Ok(proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse {
+            key: Some(output),
+        })
     }
 
     async fn handle(
@@ -307,22 +314,18 @@ impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for Valid
 }
 
 #[tonic::async_trait]
-impl miden_validator_v1_validator_service::SubmitProvenTransaction for Validator {
-    type Input = proto::submission::ProvenTransactionSubmission;
+impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Validator {
+    type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
     type Output = ();
 
-    fn decode(
-        request: proto::miden::validator::v1::SubmitProvenTransactionRequest,
-    ) -> tonic::Result<Self::Input> {
-        request
-            .submission
-            .ok_or_else(|| tonic::Status::invalid_argument("missing submission"))
+    fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
+        Ok(request)
     }
 
     fn encode(
         (): Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::SubmitProvenTransactionResponse> {
-        Ok(proto::miden::validator::v1::SubmitProvenTransactionResponse {})
+    ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
+        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {})
     }
 
     async fn handle(
@@ -337,29 +340,9 @@ impl miden_validator_v1_validator_service::SubmitProvenTransaction for Validator
         if self.reject_transaction.load(Ordering::SeqCst) {
             return Err(tonic::Status::invalid_argument("transaction rejected"));
         }
-        let submission = input.decode_fields().unwrap().build_unchecked().unwrap();
-        let transaction = submission.transaction;
-        let sealed = submission.sealed_transaction_inputs;
-        let associated_data = transaction_inputs_associated_data(
-            TransactionEncryptionScheme::X25519XChaCha20Poly1305.as_u32(),
-            &sealed.key_id,
-            self.genesis,
-            transaction.id(),
-        );
-        let plaintext = UnsealingKey::X25519XChaCha20Poly1305(self.encryption_secret.clone())
-            .unseal_bytes_with_associated_data(
-                SealedMessage::read_from_bytes(&sealed.ciphertext).unwrap(),
-                &associated_data,
-            )
-            .unwrap();
-        let inputs = miden_node_persistence::decode::<TransactionInputs>(&plaintext).unwrap();
-        assert!(inputs.account().is_new());
-        assert_eq!(inputs.account().id(), transaction.account_id());
-        assert!(transaction.input_notes().is_empty());
-        assert!(transaction.output_notes().is_empty());
-        // Batch proving settles any remaining precompile work.
-        let _outcome =
-            TransactionVerifier::new(MIN_PROOF_SECURITY_LEVEL).verify(&transaction).unwrap();
+        assert!(input.result.is_some());
+        let transaction =
+            input.transaction.unwrap().decode_fields().unwrap().build_unchecked().unwrap();
         self.transactions.lock().unwrap().insert(transaction.id());
         Ok(())
     }
@@ -449,6 +432,79 @@ impl miden_validator_v1_validator_service::BlockSubscription for Validator {
         _metadata: &MetadataMap,
         _extensions: &Extensions,
     ) -> tonic::Result<Self::ItemStream> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+}
+
+use proto::miden::processor::v1 as wire;
+
+#[tonic::async_trait]
+impl wire::private_processor_service_server::PrivateProcessorService for Validator {
+    async fn get_transaction_encryption_key(
+        &self,
+        _: tonic::Request<wire::GetTransactionEncryptionKeyRequest>,
+    ) -> tonic::Result<tonic::Response<wire::GetTransactionEncryptionKeyResponse>> {
+        Ok(tonic::Response::new(wire::GetTransactionEncryptionKeyResponse {
+            key: Some(
+                miden_validator_v1_validator_service::EndorseTransactionEncryptionKey::handle(
+                    self,
+                    (),
+                    &MetadataMap::new(),
+                    &Extensions::new(),
+                )
+                .await?,
+            ),
+        }))
+    }
+    async fn process_private_transaction(
+        &self,
+        request: tonic::Request<wire::ProcessPrivateTransactionRequest>,
+    ) -> tonic::Result<tonic::Response<wire::ProcessPrivateTransactionResponse>> {
+        let input = request.into_inner().submission.unwrap();
+        let submission = input.decode_fields().unwrap().build_unchecked().unwrap();
+        let transaction = submission.transaction;
+        let sealed = submission.sealed_transaction_inputs;
+        let associated_data = transaction_inputs_associated_data(
+            TransactionEncryptionScheme::X25519XChaCha20Poly1305.as_u32(),
+            &sealed.key_id,
+            self.genesis,
+            transaction.id(),
+        );
+        let plaintext = UnsealingKey::X25519XChaCha20Poly1305(self.encryption_secret.clone())
+            .unseal_bytes_with_associated_data(
+                SealedMessage::read_from_bytes(&sealed.ciphertext).unwrap(),
+                &associated_data,
+            )
+            .unwrap();
+        let inputs = miden_node_persistence::decode::<TransactionInputs>(&plaintext).unwrap();
+        assert!(inputs.account().is_new());
+        assert_eq!(inputs.account().id(), transaction.account_id());
+        assert!(transaction.input_notes().is_empty());
+        assert!(transaction.output_notes().is_empty());
+        // Batch proving settles any remaining precompile work.
+        let _outcome =
+            TransactionVerifier::new(MIN_PROOF_SECURITY_LEVEL).verify(&transaction).unwrap();
+
+        Ok(tonic::Response::new(wire::ProcessPrivateTransactionResponse {
+            result: Some(wire::SignedPrivateRecord::default()),
+        }))
+    }
+    async fn sync_confirmed_code(
+        &self,
+        _: tonic::Request<wire::SyncConfirmedCodeRequest>,
+    ) -> tonic::Result<tonic::Response<wire::SyncConfirmedCodeResponse>> {
+        Ok(tonic::Response::new(wire::SyncConfirmedCodeResponse {}))
+    }
+    async fn set_pending_code(
+        &self,
+        _: tonic::Request<wire::SetPendingCodeRequest>,
+    ) -> tonic::Result<tonic::Response<wire::SetPendingCodeResponse>> {
+        Ok(tonic::Response::new(wire::SetPendingCodeResponse {}))
+    }
+    async fn status(
+        &self,
+        _: tonic::Request<wire::StatusRequest>,
+    ) -> tonic::Result<tonic::Response<wire::StatusResponse>> {
         Err(tonic::Status::unimplemented("unused"))
     }
 }

@@ -160,6 +160,7 @@ impl RpcService {
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
                 submit_batch_to_validators(
+                    &self.state,
                     validators,
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
@@ -225,7 +226,7 @@ impl RpcService {
 
     /// Pre-authenticated transaction submission path for a batch.
     ///
-    /// Requires a validator quorum to re-execute every transaction, authenticates each against the
+    /// Requires a validator quorum to accept every transaction, authenticates each against the
     /// local (replica) store, then submits the authenticated batch to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_batch_to_sequencer(
@@ -238,6 +239,7 @@ impl RpcService {
         api: SubmissionApi,
     ) -> Result<proto::blockchain::BlockNumber, SubmissionError> {
         submit_batch_to_validators(
+            &self.state,
             validators,
             &proposed_batch,
             sealed_transaction_inputs,

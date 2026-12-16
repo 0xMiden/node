@@ -28,7 +28,7 @@ use miden_protocol::transaction::{
 };
 use tonic::{Code, Request, Response, Status};
 
-use super::{submit_batch_to_validators, submit_tx_to_validators};
+use super::store_records;
 use crate::server::ValidatorClients;
 
 /// Deadline for one transaction-validation request unless a test overrides it.
@@ -47,10 +47,10 @@ struct Service {
 impl ValidatorService for Service {
     type BlockSubscriptionStream = tokio_stream::Empty<Result<BlockSubscriptionResponse, Status>>;
 
-    async fn submit_proven_transaction(
+    async fn store_validated_private_record(
         &self,
-        request: Request<SubmitProvenTransactionRequest>,
-    ) -> Result<Response<SubmitProvenTransactionResponse>, Status> {
+        request: Request<StoreValidatedPrivateRecordRequest>,
+    ) -> Result<Response<StoreValidatedPrivateRecordResponse>, Status> {
         self.calls.lock().unwrap().push(request.into_inner().encode_to_vec());
         if self.stalled.load(Ordering::SeqCst) {
             futures::future::pending::<()>().await;
@@ -66,17 +66,17 @@ impl ValidatorService for Service {
             };
             return Err(Status::new(code, message));
         }
-        Ok(Response::new(SubmitProvenTransactionResponse {}))
+        Ok(Response::new(StoreValidatedPrivateRecordResponse {}))
     }
 
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
-    async fn get_transaction_encryption_key(
+    async fn endorse_transaction_encryption_key(
         &self,
-        _: Request<GetTransactionEncryptionKeyRequest>,
-    ) -> Result<Response<GetTransactionEncryptionKeyResponse>, Status> {
+        _: Request<EndorseTransactionEncryptionKeyRequest>,
+    ) -> Result<Response<EndorseTransactionEncryptionKeyResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -213,11 +213,18 @@ impl Submission {
         }
     }
 
-    fn encoded(&self, index: usize) -> Vec<u8> {
-        SubmitProvenTransactionRequest {
-            submission: Some(self.transaction(index)),
+    fn record(&self, index: usize) -> StoreValidatedPrivateRecordRequest {
+        StoreValidatedPrivateRecordRequest {
+            transaction: self.transaction(index).transaction,
+            result: Some(miden_node_proto::generated::miden::processor::v1::SignedPrivateRecord {
+                record: vec![u8::try_from(index).unwrap()],
+                ..Default::default()
+            }),
         }
-        .encode_to_vec()
+    }
+
+    fn encoded(&self, index: usize) -> Vec<u8> {
+        self.record(index).encode_to_vec()
     }
 
     async fn submit(&self, clients: &[ValidatorClient], batch: bool) -> Result<(), Status> {
@@ -240,12 +247,20 @@ impl Submission {
         quorum: u16,
         request_timeout: Duration,
     ) -> Result<(), Status> {
-        let validators = ValidatorClients::new(clients.to_vec(), request_timeout).unwrap();
-        if batch {
-            submit_batch_to_validators(&validators, &self.batch, &self.sealed, quorum).await
+        let processor = miden_node_block_producer::Processor::new(
+            "http://127.0.0.1:0".parse().unwrap(),
+            REQUEST_TIMEOUT,
+            1024,
+        )
+        .unwrap();
+        let validators =
+            ValidatorClients::new(processor, clients.to_vec(), request_timeout).unwrap();
+        let records = if batch {
+            vec![self.record(0), self.record(1)]
         } else {
-            submit_tx_to_validators(&validators, &self.transaction(0), quorum).await
-        }
+            vec![self.record(0)]
+        };
+        store_records(&validators, &records, quorum).await
     }
 }
 
@@ -523,4 +538,137 @@ async fn a_rejection_does_not_override_a_possible_or_successful_quorum() {
             other.task.abort();
         }
     }
+}
+use miden_node_proto::generated::miden::processor::v1 as wire;
+
+#[derive(Clone, Default)]
+struct ReplayProbe {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    cold: Arc<AtomicBool>,
+}
+
+#[tonic::async_trait]
+impl wire::private_processor_service_server::PrivateProcessorService for ReplayProbe {
+    async fn process_private_transaction(
+        &self,
+        request: Request<wire::ProcessPrivateTransactionRequest>,
+    ) -> tonic::Result<Response<wire::ProcessPrivateTransactionResponse>> {
+        let submission = request.into_inner().submission.unwrap();
+        let sealed = submission.sealed_transaction_inputs.unwrap();
+        let mut events = self.events.lock().unwrap();
+        events.push("process");
+        if self.cold.swap(false, Ordering::SeqCst) {
+            let details = wire::CodeSyncRequired {
+                confirmed_code_tree_root: Some(Word::empty().into()),
+                pending_block_commitment: None,
+            };
+            return Err(Status::with_details(
+                Code::Unavailable,
+                "CodeSyncRequired",
+                details.encode_to_vec().into(),
+            ));
+        }
+        Ok(Response::new(wire::ProcessPrivateTransactionResponse {
+            result: Some(wire::SignedPrivateRecord {
+                record: vec![sealed.key_id[0], u8::try_from(events.len()).unwrap()],
+                ..Default::default()
+            }),
+        }))
+    }
+
+    async fn sync_confirmed_code(
+        &self,
+        request: Request<wire::SyncConfirmedCodeRequest>,
+    ) -> tonic::Result<Response<wire::SyncConfirmedCodeResponse>> {
+        let request = request.into_inner();
+        assert!(request.code_tree_root.is_some());
+        assert!(
+            matches!(request.update,Some(wire::sync_confirmed_code_request::Update::Snapshot(bytes)) if !bytes.is_empty())
+        );
+        self.events.lock().unwrap().push("snapshot");
+        Ok(Response::new(wire::SyncConfirmedCodeResponse {}))
+    }
+
+    async fn set_pending_code(
+        &self,
+        request: Request<wire::SetPendingCodeRequest>,
+    ) -> tonic::Result<Response<wire::SetPendingCodeResponse>> {
+        assert!(request.into_inner().pending.is_none());
+        self.events.lock().unwrap().push("pending");
+        Ok(Response::new(wire::SetPendingCodeResponse {}))
+    }
+
+    async fn status(
+        &self,
+        _: Request<wire::StatusRequest>,
+    ) -> tonic::Result<Response<wire::StatusResponse>> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_transaction_encryption_key(
+        &self,
+        _: Request<wire::GetTransactionEncryptionKeyRequest>,
+    ) -> tonic::Result<Response<wire::GetTransactionEncryptionKeyResponse>> {
+        Err(Status::unimplemented("unused"))
+    }
+}
+
+#[expect(deprecated, reason = "Transport tests use the raw processor service.")]
+#[tokio::test]
+async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
+    let store = crate::tests::TestStore::start().await;
+    let first = Server::new(vec![], None).await;
+    let second = Server::new(vec![], None).await;
+    let probe = ReplayProbe::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(
+                wire::private_processor_service_server::PrivateProcessorServiceServer::new(
+                    probe.clone(),
+                ),
+            )
+            .serve_with_incoming_shutdown(
+                miden_node_utils::grpc::tcp_incoming(listener),
+                stop.clone().cancelled_owned(),
+            ),
+    );
+    let processor =
+        miden_node_block_producer::Processor::new(url, Duration::from_secs(5), 1024).unwrap();
+    let clients = ValidatorClients::new(
+        processor,
+        vec![first.client.clone(), second.client.clone()],
+        REQUEST_TIMEOUT,
+    )
+    .unwrap();
+    let submission = Submission::new();
+    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), 2)
+        .await
+        .unwrap();
+    super::submit_batch_to_validators(
+        &store.state,
+        &clients,
+        &submission.batch,
+        &submission.sealed,
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(*probe.events.lock().unwrap(), ["process"; 3]);
+    assert_eq!(first.calls().len(), 3);
+    assert_eq!(first.calls(), second.calls());
+    probe.events.lock().unwrap().clear();
+    probe.cold.store(true, Ordering::SeqCst);
+    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(1), 2)
+        .await
+        .unwrap();
+    assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "pending", "process"]);
+    assert_eq!(first.calls().len(), 4);
+    assert_eq!(first.calls(), second.calls());
+    stop.cancel();
+    server.await.unwrap().unwrap();
+    first.stop().await;
+    second.stop().await;
 }

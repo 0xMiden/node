@@ -10,16 +10,13 @@ mod validator_config;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use anyhow::Context;
-use base64::Engine;
 use clap::Parser;
 use miden_node_tracing::{OpenTelemetry, info};
 use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use miden_validator::{
     DataDirectory,
@@ -27,9 +24,7 @@ use miden_validator::{
     EncodedGoldenOperatorKey,
     EncodedGoldenSealingBundle,
     GoldenOperatorKey,
-    LocalX25519TransactionInputDecrypter,
-    PrivateRecordSealer,
-    TransactionInputDecrypter,
+    PrivateRecordPolicy,
     ValidatorSigner,
 };
 use zeroize::Zeroizing;
@@ -38,8 +33,6 @@ const ENV_DATA_DIRECTORY: &str = "MIDEN_VALIDATOR_DATA_DIRECTORY";
 const ENV_LISTEN: &str = "MIDEN_VALIDATOR_LISTEN";
 const ENV_SIGNING_KEY: &str = "MIDEN_VALIDATOR_SIGNING_KEY";
 const ENV_SIGNING_KEY_KMS_ID: &str = "MIDEN_VALIDATOR_SIGNING_KEY_KMS_ID";
-const ENV_ENCRYPTION_KEY: &str = "MIDEN_VALIDATOR_ENCRYPTION_KEY";
-const ENV_ENCRYPTION_KEY_KMS_CIPHERTEXT: &str = "MIDEN_VALIDATOR_ENCRYPTION_KEY_KMS_CIPHERTEXT";
 const ENV_SQLITE_CONNECTION_POOL_SIZE: &str = "MIDEN_VALIDATOR_SQLITE_CONNECTION_POOL_SIZE";
 const ENV_STORAGE_KEY_FILE: &str = "MIDEN_VALIDATOR_STORAGE_KEY_FILE";
 const ENV_PROVING_INPUT_RETENTION_BLOCKS: &str = "MIDEN_VALIDATOR_PROVING_INPUT_RETENTION_BLOCKS";
@@ -139,15 +132,7 @@ pub enum ValidatorCommand {
         signing_key: ValidatorSigningKey,
     },
 
-    /// Generates a validator signing key-pair and a shared transaction encryption key.
-    ///
-    /// Prints hex-encoded key material to stdout: the signing secret key (`start
-    /// --signing-key.hex`), its `0x`-prefixed public key (`miden-genesis build --validator.key`),
-    /// and a transaction encryption key (`start --encryption-key.hex`), which must be shared by
-    /// every validator in the set.
-    ///
-    /// Intended for local networks; production deployments should prefer KMS-backed keys
-    /// (`--signing-key.kms-id`, `--encryption-key.kms-ciphertext`).
+    /// Generates a local block signing key and prints the secret and public keys in hex.
     Keygen,
 
     /// Applies pending validator database migrations.
@@ -215,9 +200,11 @@ pub enum ValidatorCommand {
         #[command(flatten)]
         signing_key: ValidatorSigningKey,
 
-        /// Shared transaction encryption key.
-        #[command(flatten)]
-        encryption_key: ValidatorEncryptionKey,
+        /// Compressed secp256k1 processor public key. Repeat to trust multiple processors.
+        #[arg(long = "private-processor-public-key", required = true,
+            env = "MIDEN_VALIDATOR_PRIVATE_PROCESSOR_PUBLIC_KEY", value_delimiter = ',',
+            value_parser = parse_processor_key)]
+        processors: Vec<miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey>,
 
         /// Operator bundle with this validator's private share. Required for the admin API.
         #[arg(
@@ -271,10 +258,8 @@ impl ValidatorCommand {
             },
             Self::Keygen => {
                 let signing_key = SigningKey::new();
-                let encryption_key = KeyExchangeKey::new();
                 println!("signing-key: {}", hex::encode(signing_key.to_bytes()));
                 println!("validator-key: {}", signing_key.public_key());
-                println!("encryption-key: {}", hex::encode(encryption_key.to_bytes()));
                 Ok(())
             },
             Self::Migrate { data_directory } => {
@@ -295,13 +280,14 @@ impl ValidatorCommand {
                 data_directory,
                 sqlite_connection_pool_size,
                 proving_input_retention_blocks,
-                encryption_key,
+                processors,
                 storage_key_path,
                 sealing_key_path,
                 sealing_key_commitment,
             } => {
                 let address = listen;
-                let (sealer, admin) = load_storage_keys(
+                let (private_records, admin) = load_storage_keys(
+                    processors,
                     storage_key_path,
                     sealing_key_path,
                     sealing_key_commitment,
@@ -327,15 +313,13 @@ impl ValidatorCommand {
                 let data_directory = DataDirectory::load(data_directory)
                     .context("failed to load validator data directory")?;
 
-                let decrypter = encryption_key.into_decrypter().await?;
-
                 let signer = signing_key.into_signer().await?;
 
                 start::start(
                     address,
                     *recovery_url,
                     grpc_options,
-                    start::ValidatorKeys { signer, decrypter, sealer, admin },
+                    start::ValidatorKeys { signer, private_records, admin },
                     start::ValidatorDatabaseOptions {
                         data_directory,
                         connection_pool_size: sqlite_connection_pool_size,
@@ -361,79 +345,38 @@ impl ValidatorCommand {
     }
 }
 
-/// Configuration for the shared transaction encryption key.
-#[derive(clap::Args)]
-#[group(required = true, multiple = false)]
-pub struct ValidatorEncryptionKey {
-    /// Hex-encoded shared secret of the transaction encryption key.
-    ///
-    /// Unlike the per-validator signing key, this value must be identical across every
-    /// validator in the set. `keygen` generates a fresh key for local networks.
-    ///
-    /// Cannot be used with `encryption-key.kms-ciphertext`.
-    #[arg(
-        long = "encryption-key.hex",
-        env = ENV_ENCRYPTION_KEY,
-        value_name = "VALIDATOR_ENCRYPTION_KEY"
-    )]
-    encryption_key: Option<String>,
-    /// Base64-encoded KMS ciphertext of the shared transaction encryption key, as returned
-    /// by `kms:Encrypt`.
-    ///
-    /// The wrapped key material is recovered at startup with `kms:Decrypt`. The ciphertext
-    /// must have been produced by `kms:Encrypt` under a symmetric KMS key, whose ID is
-    /// embedded in the ciphertext blob.
-    ///
-    /// Cannot be used with `encryption-key.hex`.
-    #[arg(
-        long = "encryption-key.kms-ciphertext",
-        env = ENV_ENCRYPTION_KEY_KMS_CIPHERTEXT,
-        value_name = "VALIDATOR_ENCRYPTION_KEY_KMS_CIPHERTEXT"
-    )]
-    encryption_key_kms_ciphertext: Option<String>,
+fn parse_processor_key(
+    value: &str,
+) -> anyhow::Result<miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey> {
+    let bytes = hex::decode(value.strip_prefix("0x").unwrap_or(value))?;
+    anyhow::ensure!(bytes.len() == 33, "expected a compressed processor public key");
+    Ok(miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey::read_from_bytes(
+        &bytes,
+    )?)
 }
 
-impl ValidatorEncryptionKey {
-    /// Builds the transaction input decrypter from the configured shared encryption key: either the
-    /// KMS-wrapped ciphertext, or the hex-encoded key material.
-    async fn into_decrypter(self) -> anyhow::Result<Arc<dyn TransactionInputDecrypter>> {
-        let encryption_key_bytes = if let Some(ciphertext) = self.encryption_key_kms_ciphertext {
-            let ciphertext = base64::engine::general_purpose::STANDARD
-                .decode(ciphertext)
-                .context("failed to decode the encryption key KMS ciphertext base64")?;
-            miden_validator::decrypt_key_material(ciphertext)
-                .await
-                .context("failed to decrypt the encryption key with KMS")?
-        } else {
-            let encryption_key = self
-                .encryption_key
-                .expect("clap guarantees exactly one encryption key source is set");
-            hex::decode(encryption_key).context("failed to decode the encryption key hex")?
-        };
-        let encryption_key = KeyExchangeKey::read_from_bytes(&encryption_key_bytes)
-            .context("failed to construct the encryption key")?;
-        Ok(Arc::new(LocalX25519TransactionInputDecrypter::new(encryption_key)))
-    }
-}
-
-/// Loads the public sealer and retains the private share only for a configured admin listener.
+/// Retains the private share only for a configured admin listener.
 fn load_storage_keys(
+    processors: Vec<miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey>,
     storage_key_path: Option<PathBuf>,
     sealing_key_path: Option<PathBuf>,
     sealing_key_commitment: Option<DkgOutputCommitment>,
     admin_address: Option<SocketAddr>,
-) -> anyhow::Result<(PrivateRecordSealer, Option<(SocketAddr, GoldenOperatorKey)>)> {
+) -> anyhow::Result<(PrivateRecordPolicy, Option<(SocketAddr, GoldenOperatorKey)>)> {
     match (storage_key_path, sealing_key_path, sealing_key_commitment, admin_address) {
         (Some(file), None, None, address) => {
             let key = ValidatorStorageKey { file }.load()?;
-            Ok((PrivateRecordSealer::from_operator_key(&key), address.map(|addr| (addr, key))))
+            Ok((
+                PrivateRecordPolicy::new(processors, key.sealing_bundle()),
+                address.map(|addr| (addr, key)),
+            ))
         },
         (None, Some(file), Some(expected), None) => {
             let bytes = Zeroizing::new(fs_err::read(file)?);
             let encoded = EncodedGoldenSealingBundle::from_bytes(&bytes)
                 .context("failed to decode sealing bundle")?;
             let bundle = encoded.decode(expected).context("failed to validate sealing bundle")?;
-            Ok((PrivateRecordSealer::from_sealing_key(&bundle), None))
+            Ok((PrivateRecordPolicy::new(processors, &bundle), None))
         },
         _ => {
             anyhow::bail!("choose one storage bundle and use --storage-key-path for the admin API")
@@ -545,8 +488,8 @@ mod tests {
 
     const TEST_SIGNING_KEY_HEX: &str =
         "0101010101010101010101010101010101010101010101010101010101010101";
-    const TEST_ENCRYPTION_KEY_HEX: &str =
-        "0202020202020202020202020202020202020202020202020202020202020202";
+    const TEST_PROCESSOR_KEY_HEX: &str =
+        "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 
     const BASE_START_ARGS: [&str; 8] = [
         "miden-validator",
@@ -559,7 +502,8 @@ mod tests {
         TEST_SIGNING_KEY_HEX,
     ];
     const RECOVERY_URL_ARGS: [&str; 2] = ["--recovery.url", "http://127.0.0.1:57291"];
-    const ENCRYPTION_KEY_ARGS: [&str; 2] = ["--encryption-key.hex", TEST_ENCRYPTION_KEY_HEX];
+    const PROCESSOR_KEY_ARGS: [&str; 2] =
+        ["--private-processor-public-key", TEST_PROCESSOR_KEY_HEX];
 
     // Keep argument tests independent of the operator's shell. The binary tests exercise env vars.
     fn parse_start_args<'a>(
@@ -578,7 +522,7 @@ mod tests {
             BASE_START_ARGS
                 .into_iter()
                 .chain(RECOVERY_URL_ARGS)
-                .chain(ENCRYPTION_KEY_ARGS)
+                .chain(PROCESSOR_KEY_ARGS)
                 .chain(extra.iter().copied()),
         )
     }
@@ -600,7 +544,7 @@ mod tests {
             (vec!["--grpc.max-decoding-message-size", "16777216"], 16_777_216),
         ] {
             let command =
-                parse_start(&ENCRYPTION_KEY_ARGS.into_iter().chain(extra).collect::<Vec<_>>())
+                parse_start(&PROCESSOR_KEY_ARGS.into_iter().chain(extra).collect::<Vec<_>>())
                     .unwrap();
             let ValidatorCommand::Start { grpc_options, .. } = command else {
                 panic!("expected start")
@@ -729,9 +673,9 @@ mod tests {
     }
 
     #[test]
-    fn encryption_key_is_required() {
+    fn processor_key_is_required() {
         let Err(error) = parse_start(&[]) else {
-            panic!("start without an encryption key must be rejected");
+            panic!("start without a processor public key must be rejected");
         };
         assert_eq!(error.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
@@ -744,7 +688,7 @@ mod tests {
                 .chain(RECOVERY_URL_ARGS)
                 .chain(["--data-directory", "/tmp/validator-data"])
                 .chain(["--storage-key.file", "/tmp/storage-key.bundle"])
-                .chain(ENCRYPTION_KEY_ARGS),
+                .chain(PROCESSOR_KEY_ARGS),
         ) else {
             panic!("start without a signing key must be rejected");
         };
@@ -814,8 +758,14 @@ mod tests {
         assert_eq!(fs_err::read_dir(root.path())?.count(), 2);
         fs_err::remove_file(operator)?;
         let (_, expected) = key.export_sealing_bundle();
-        let (sealer, admin) = load_storage_keys(None, Some(public), Some(expected), None)?;
-        assert_eq!(sealer.key_epoch(), key.key_epoch());
+        let (policy, admin) = load_storage_keys(
+            vec![SigningKey::new().public_key()],
+            None,
+            Some(public),
+            Some(expected),
+            None,
+        )?;
+        assert_eq!(policy.key_epoch(), key.key_epoch());
         assert!(admin.is_none());
         Ok(())
     }
@@ -823,14 +773,14 @@ mod tests {
     #[test]
     fn admin_listener_is_opt_in() {
         let command =
-            parse_start(&ENCRYPTION_KEY_ARGS).expect("start without an admin listener must parse");
+            parse_start(&PROCESSOR_KEY_ARGS).expect("start without an admin listener must parse");
         let ValidatorCommand::Start { admin_address, .. } = command else {
             panic!("expected the start command");
         };
         assert_eq!(admin_address, None);
 
         let command = parse_start(
-            &[ENCRYPTION_KEY_ARGS.as_slice(), &["--admin.listen", "127.0.0.1:50102"]].concat(),
+            &[PROCESSOR_KEY_ARGS.as_slice(), &["--admin.listen", "127.0.0.1:50102"]].concat(),
         )
         .expect("start with an admin listener must parse");
         let ValidatorCommand::Start { admin_address, .. } = command else {
@@ -840,28 +790,8 @@ mod tests {
     }
 
     #[test]
-    fn encryption_key_kms_ciphertext_parses_alone() {
-        let command = parse_start(&["--encryption-key.kms-ciphertext", "deadbeef"])
-            .expect("KMS ciphertext without a hex key must parse");
-        let ValidatorCommand::Start { encryption_key, .. } = command else {
-            panic!("expected the start command");
-        };
-        assert_eq!(encryption_key.encryption_key_kms_ciphertext.as_deref(), Some("deadbeef"));
-        assert_eq!(encryption_key.encryption_key, None);
-    }
-
-    #[test]
-    fn encryption_key_hex_and_kms_ciphertext_conflict() {
-        let result = parse_start(&[
-            "--encryption-key.hex",
-            TEST_ENCRYPTION_KEY_HEX,
-            "--encryption-key.kms-ciphertext",
-            "deadbeef",
-        ]);
-        let Err(error) = result else {
-            panic!("hex key and KMS ciphertext together must be rejected");
-        };
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    fn processor_key_must_be_compressed() {
+        assert!(parse_start(&["--private-processor-public-key", "deadbeef"]).is_err());
     }
 
     #[tokio::test]
@@ -879,8 +809,8 @@ mod tests {
             root.path().to_str().unwrap(),
             "--signing-key.hex",
             TEST_SIGNING_KEY_HEX,
-            "--encryption-key.hex",
-            TEST_ENCRYPTION_KEY_HEX,
+            "--private-processor-public-key",
+            TEST_PROCESSOR_KEY_HEX,
             "--storage-key.file",
             bundle_file.to_str().unwrap(),
         ])?;

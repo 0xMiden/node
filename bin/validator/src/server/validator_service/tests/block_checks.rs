@@ -48,11 +48,10 @@ fn private_record_for(tv: &TestValidator, tx_id: TransactionId) -> crate::Stored
     let record_id = crate::PrivateRecordId::new(tx_id, &tv.server.signer.public_key());
     let context = crate::PrivateRecordContext::new(
         tv.server.private_record_chain_id,
-        tv.server.private_record_sealer.key_epoch(),
+        tv.server.private_records.epoch,
         tx_id,
     );
-    tv.server
-        .private_record_sealer
+    PrivateRecordSealer::from_operator_key(&operator_keys().remove(0))
         .seal(&mut rand_core_06::OsRng, record_id, context, b"effects")
         .unwrap()
 }
@@ -487,7 +486,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
     let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
-        .insert_validated_transaction(renewed_record, extended_meta)
+        .insert_validated_transaction(renewed_record.clone(), extended_meta)
         .await
         .unwrap()
     else {
@@ -497,6 +496,23 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
     assert_eq!(
         tv.server.db.load_private_record(tx_id).await.unwrap(),
         Some(initial_record.clone()),
+    );
+
+    assert_eq!(
+        tv.server
+            .db
+            .insert_validated_transaction(renewed_record, extended_meta)
+            .await
+            .unwrap(),
+        InsertValidatedTransactionResult::Stored { inserted_count: 0 },
+    );
+    assert_eq!(
+        tv.server
+            .db
+            .insert_validated_transaction(initial_record.clone(), extended_meta)
+            .await
+            .unwrap(),
+        InsertValidatedTransactionResult::Conflict,
     );
 
     // Replaying a shorter-expiration variant for the same reference block preserves the longer
@@ -887,7 +903,7 @@ mod proven_fixture_tests {
         let cancelled = {
             let commit_started = tv.server.tx_commit_started.notified();
             tokio::pin!(commit_started);
-            let submit_future = tv.call_submit_proven_transaction(tx, sealed);
+            let submit_future = tv.submit(tx, sealed);
             tokio::pin!(submit_future);
 
             tokio::select! {
@@ -943,7 +959,7 @@ mod proven_fixture_tests {
         // A longer-lived variant must not bypass input verification for a shorter submission.
         let bad_sealed =
             tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
-        let err = tv.call_submit_proven_transaction(tx, bad_sealed).await.unwrap_err();
+        let err = tv.submit(tx, bad_sealed).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(
             err.message().contains("re-executed transaction did not match"),
@@ -958,7 +974,8 @@ mod proven_fixture_tests {
         // record its exact metadata alongside the longer-lived variant so retries survive even
         // after expiration.
         let good_sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
-        tv.call_submit_proven_transaction(tx, good_sealed).await.unwrap();
+        let signed = tv.process(tx, good_sealed).await.unwrap();
+        tv.store(signed.clone()).await.unwrap();
 
         let exact_meta = ValidatedTransactionMetadata {
             account_id: tx.account_id(),
@@ -986,7 +1003,11 @@ mod proven_fixture_tests {
                 .unwrap();
         }
         let retry_sealed = tv.seal(tx.id(), b"not valid transaction inputs");
-        tv.call_submit_proven_transaction(tx, retry_sealed)
+        assert_eq!(
+            tv.submit(tx, retry_sealed).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        tv.store(signed)
             .await
             .expect("retry of previously validated shorter expiration should survive expiration");
     }
@@ -1027,7 +1048,7 @@ mod proven_fixture_tests {
             .await
             .unwrap();
 
-        let err = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
+        let err = tv.submit(tx, sealed).await.unwrap_err();
         assert_eq!(err.code(), tonic::Code::Internal);
 
         tv.server.db.execute_raw_sql("DROP TRIGGER fail_meta_upsert;").await.unwrap();

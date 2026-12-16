@@ -1,5 +1,5 @@
 mod kms;
-pub use kms::{KmsSigner, decrypt_key_material};
+pub use kms::KmsSigner;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_protocol::Word;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature, SigningKey};

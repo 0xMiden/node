@@ -52,7 +52,7 @@ mod tests {
     use super::*;
 
     const EXPECTED_SCHEMA_HASHES: [SchemaHash; 1] = [SchemaHash::from_hex(
-        "47ba830ec1ee1a2c718363f372051bac443330c5989e229a83b229688f5ed495",
+        "b311a02b9bebe4ac11527e317cbf0c6c5d55a281440f6b575baab703fbdb04e1",
     )];
 
     #[test]

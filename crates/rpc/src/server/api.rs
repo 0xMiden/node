@@ -37,40 +37,62 @@ use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend, ValidatorClient
 // VALIDATOR FAN-OUT
 // ================================================================================================
 
-/// Submits a transaction to every validator and waits for every result. Admission requires
-/// successful validation by at least `quorum` validators.
 pub(crate) async fn submit_tx_to_validators(
+    state: &State,
     validators: &ValidatorClients,
     request: &proto::submission::ProvenTransactionSubmission,
     quorum: u16,
 ) -> tonic::Result<()> {
-    let request_timeout = validators.transaction_request_timeout();
-    let responses =
-        futures::future::join_all(validators.as_slice().iter().map(async |validator| {
-            validator
-                .submit_transaction_submission(request, request_timeout)
-                .inspect(|response| log_validator_response(validator.endpoint(), response))
-                .await
-        }))
-        .await;
-    check_validator_responses(quorum, &responses)
+    let record = validators.processor.process(state, request.clone()).await?;
+    store_records(validators, &[record], quorum).await
 }
 
-/// Submits a batch to every validator and waits for every result. At least `quorum` validators must
-/// each validate the entire batch.
 pub(crate) async fn submit_batch_to_validators(
+    state: &State,
     validators: &ValidatorClients,
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
     quorum: u16,
 ) -> tonic::Result<()> {
+    if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
+        return Err(Status::invalid_argument(
+            "transaction inputs do not match the batch's transactions",
+        ));
+    }
+    let records =
+        futures::future::try_join_all(
+            proposed_batch.transactions().iter().zip(sealed_transaction_inputs).map(
+                |(tx, inputs)| {
+                    validators.processor.process(
+                        state,
+                        proto::submission::ProvenTransactionSubmission {
+                            transaction: Some(tx.as_ref().into()),
+                            sealed_transaction_inputs: Some(inputs.clone()),
+                        },
+                    )
+                },
+            ),
+        )
+        .await?;
+    store_records(validators, &records, quorum).await
+}
+
+/// Count validators which accepted the entire batch, including all retries of each signed record.
+async fn store_records(
+    validators: &ValidatorClients,
+    records: &[proto::miden::validator::v1::StoreValidatedPrivateRecordRequest],
+    quorum: u16,
+) -> tonic::Result<()> {
     let request_timeout = validators.transaction_request_timeout();
     let responses =
-        futures::future::join_all(validators.as_slice().iter().map(async |validator| {
-            validator
-                .submit_batch(proposed_batch, sealed_transaction_inputs, request_timeout)
-                .inspect(|response| log_validator_response(validator.endpoint(), response))
-                .await
+        futures::future::join_all(validators.as_slice().iter().map(|validator| async move {
+            for record in records {
+                validator
+                    .store_private_record(record, request_timeout)
+                    .inspect(|response| log_validator_response(validator.endpoint(), response))
+                    .await?;
+            }
+            Ok(())
         }))
         .await;
     check_validator_responses(quorum, &responses)

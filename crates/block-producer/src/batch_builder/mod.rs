@@ -48,6 +48,7 @@ pub struct BatchBuilder {
     batch_interval: Duration,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
+    processor: crate::Processor,
     validators: Vec<ValidatorClient>,
     /// Deadline for one transaction-validation request to a validator.
     validator_request_timeout: Duration,
@@ -67,6 +68,7 @@ impl BatchBuilder {
         batch_prover: BatchProver,
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
+        processor: crate::Processor,
         validators: Vec<ValidatorClient>,
         validator_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
@@ -81,6 +83,7 @@ impl BatchBuilder {
             batch_interval,
             batch_prover,
             fee_collector,
+            processor,
             validators,
             validator_request_timeout,
             state,
@@ -139,6 +142,7 @@ impl BatchBuilder {
             mempool,
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
+            processor: self.processor.clone(),
             validators: self.validators.clone(),
             validator_request_timeout: self.validator_request_timeout,
         };
@@ -198,6 +202,7 @@ struct BatchJob {
     state: Arc<State>,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
+    processor: crate::Processor,
     validators: Vec<ValidatorClient>,
     validator_request_timeout: Duration,
     mempool: SharedMempool,
@@ -345,12 +350,13 @@ impl BatchJob {
         let trusted =
             TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
         crate::transaction_validation::validate_transaction(
+            &self.state,
+            &self.processor,
             &self.validators,
             self.validator_request_timeout,
             &fee_collection_tx,
             &inputs,
             trusted,
-            || self.state.validator_quorum(),
         )
         .await
         .map_err(BuildBatchError::ValidateBatchFeeTransaction)?;
@@ -491,6 +497,12 @@ mod tests {
             state,
             batch_prover: BatchProver::new(),
             fee_collector,
+            processor: crate::Processor::new(
+                "http://127.0.0.1:1".parse().unwrap(),
+                crate::DEFAULT_VALIDATOR_TIMEOUT,
+                1024,
+            )
+            .unwrap(),
             validators: Vec::new(),
             validator_request_timeout: crate::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
             mempool,

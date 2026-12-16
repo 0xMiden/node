@@ -39,14 +39,11 @@ use miden_node_tracing::grpc::client::{GrpcClientTrace, trace_grpc_client};
 use miden_node_tracing::{debug, info, warn};
 use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
 use miden_protocol::Word;
-use miden_protocol::batch::ProposedBatch;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Error as TransportError};
 use tonic::{Request, Status};
 use url::Url;
-
-use crate::generated;
 
 /// Default deadline for complete unary responses and subscription establishment.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -204,7 +201,6 @@ mod tests {
 // ================================================================================================
 
 type InterceptedChannel = GrpcClientTrace<InterceptedService<Channel, Interceptor>>;
-type SealedTransactionInputs = generated::submission::SealedTransactionInputs;
 
 /// Per-clone request configuration sharing one recoverable connection with other clones.
 #[derive(Clone)]
@@ -668,31 +664,5 @@ impl Builder<WantsConnection> {
         T::with_interceptor(channel, interceptor)
             .with_timeout(self.request_timeout)
             .max_decoding_message_size(self.max_decoding_message_size)
-    }
-}
-
-impl ValidatorClient {
-    /// Submits each transaction in the batch to the validator for re-execution. Each transaction
-    /// has its own retry deadline, with attempts bounded by `request_timeout`; a failed
-    /// transaction stops submission to this validator.
-    ///
-    /// # Errors
-    ///
-    /// - If `sealed_transaction_inputs` does not match the batch's transactions in length
-    pub async fn submit_batch(
-        &self,
-        proposed_batch: &ProposedBatch,
-        sealed_transaction_inputs: &[SealedTransactionInputs],
-        request_timeout: Duration,
-    ) -> Result<(), Status> {
-        if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
-            return Err(Status::invalid_argument(
-                "transaction inputs do not match the batch's transactions",
-            ));
-        }
-        for (tx, inputs) in proposed_batch.transactions().iter().zip(sealed_transaction_inputs) {
-            self.submit_transaction(tx.as_ref(), inputs, request_timeout).await?;
-        }
-        Ok(())
     }
 }

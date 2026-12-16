@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use miden_node_code_registry::spawn_checkpoint_task;
 use miden_node_proto::server::miden_validator_v1_validator_service;
 use miden_node_proto_build::validator_api_descriptor;
 use miden_node_tracing::grpc::grpc_trace_layer;
@@ -11,12 +10,34 @@ use miden_node_tracing::panic::catch_panic_layer_fn;
 use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::grpc;
 use miden_node_utils::shutdown::CancellationToken;
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::db::ValidatorDbWriter;
-use crate::{PrivateRecordSealer, TransactionInputDecrypter, ValidatorSigner};
+use crate::{GoldenSealingBundle, StorageKeyEpoch, ValidatorSigner};
+
+/// Processor identities and Golden setup accepted by a validator.
+#[derive(Clone, Debug)]
+pub struct PrivateRecordPolicy {
+    processors: Vec<PublicKey>,
+    epoch: StorageKeyEpoch,
+    setup_context_id: [u8; 32],
+}
+
+impl PrivateRecordPolicy {
+    pub fn key_epoch(&self) -> StorageKeyEpoch {
+        self.epoch
+    }
+    pub fn new(processors: Vec<PublicKey>, bundle: &GoldenSealingBundle) -> Self {
+        Self {
+            processors,
+            epoch: bundle.key_epoch(),
+            setup_context_id: bundle.setup_context_id(),
+        }
+    }
+}
 
 mod admin_service;
 pub use admin_service::ValidatorAdminServer;
@@ -43,12 +64,8 @@ pub struct ValidatorServer {
     /// The signer used to sign blocks.
     pub signer: ValidatorSigner,
 
-    /// The decrypter for the shared transaction encryption key, used to unseal encrypted
-    /// transaction inputs.
-    pub decrypter: Arc<dyn TransactionInputDecrypter>,
-
-    /// The public Golden key used to seal private records.
-    pub private_record_sealer: PrivateRecordSealer,
+    /// Trusted processors and expected Golden setup.
+    pub private_records: PrivateRecordPolicy,
 
     /// Database handle for persisting signed blocks and validated transactions.
     pub db: ValidatorDbWriter,
@@ -87,12 +104,10 @@ impl ValidatorServer {
             .build_v1()
             .context("failed to build reflection service")?;
 
-        let checkpoint_path = db.code_checkpoint_path.clone();
         let mut service = ValidatorService::new(
             self.signer,
             db,
-            self.decrypter,
-            self.private_record_sealer,
+            self.private_records,
             self.signing_lock,
             metrics,
         )
@@ -117,14 +132,6 @@ impl ValidatorServer {
             block.number = metrics.chain_tip
         );
 
-        let registry = service.confirmed_code();
-        let checkpoint_stop = shutdown.child_token();
-        let checkpoint = spawn_checkpoint_task(
-            checkpoint_path,
-            move || Arc::clone(&registry.borrow()),
-            checkpoint_stop.clone().cancelled_owned(),
-        );
-
         // Build the gRPC server with the API service and trace layer.
         let result = grpc::server_builder()
             .layer(CatchPanicLayer::custom(catch_panic_layer_fn))
@@ -141,11 +148,9 @@ impl ValidatorServer {
             .serve_with_incoming_shutdown(grpc::tcp_incoming(listener), shutdown.cancelled_owned())
             .await
             .context("failed to serve validator API");
-        checkpoint_stop.cancel();
         recovery_stop.cancel();
         recovery_tasks.close();
         recovery_tasks.wait().await;
-        checkpoint.await.context("validator code checkpoint task failed")?;
         result
     }
 }
