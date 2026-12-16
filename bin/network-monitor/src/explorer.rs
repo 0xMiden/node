@@ -4,13 +4,13 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use miden_node_tracing::instrument;
+use miden_node_tracing::Span;
 use miden_node_utils::http::Client;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
 use crate::http_client::{decode_json, read_body};
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{ExplorerStatusDetails, ServiceDetails, ServiceStatus};
 
 /// Fetches network-wide totals from `overviewStats` together with the latest block header (number +
@@ -86,7 +86,10 @@ impl Service for ExplorerService {
         )
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let request = self
             .client

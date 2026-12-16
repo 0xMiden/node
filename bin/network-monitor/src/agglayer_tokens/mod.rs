@@ -19,7 +19,7 @@ use alloy_primitives::Address;
 use anyhow::{Context, Result};
 use miden_node_proto::clients::{ForeignAccount, RpcClient};
 use miden_node_proto::generated::miden::node::v1::GetBlockHeaderByNumberRequest;
-use miden_node_tracing::instrument;
+use miden_node_tracing::Span;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use url::Url;
@@ -28,7 +28,7 @@ use self::l1_bridge::L1BridgeClient;
 use self::network_names::NetworkNames;
 use self::registry::{RegisteredToken, RegistryMaps};
 use crate::config::MonitorConfig;
-use crate::service::{Service, build_tls_client};
+use crate::service::{Service, build_tls_client, check_span};
 use crate::status::{
     AgglayerTokenDetails,
     AgglayerTokenOrigin,
@@ -156,7 +156,10 @@ impl Service for AgglayerTokensService {
         ServiceStatus::unknown(self.name(), ServiceDetails::AgglayerTokens(self.details()))
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), self.l1_bridge.address())
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let mut details = self.details();
         let registry = match self.registry.read(&mut self.rpc, self.bridge_account_id).await {
