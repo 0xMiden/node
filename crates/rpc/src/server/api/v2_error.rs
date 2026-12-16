@@ -1,6 +1,7 @@
 use std::error::Error;
 
 use miden_node_block_producer::{MempoolSubmissionError, StateConflict};
+use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::domain::block::InvalidSyncRange;
 use miden_node_proto::errors::IntoV2Status;
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
@@ -245,6 +246,15 @@ impl IntoV2Status for SyncError {
                 NoteSyncError::DatabaseError(err) => database(&err),
                 _ => log_internal(&err),
             },
+            Self::CodeRegistry(CodeRegistryError::UnknownRoot(root)) => status(
+                Code::NotFound,
+                ErrorReason::CodeTreeRootUnavailable,
+                "The node does not retain the requested code tree root.",
+                [("codeTreeRoot", root.as_word().to_hex())],
+                None,
+            ),
+            Self::CodeRegistry(err) => log_internal(&err),
+            Self::Merkle(err) => log_internal(&err),
             Self::Asset(err) => log_internal(&err),
             Self::MissingStorageMapProof
             | Self::MissingVaultProof

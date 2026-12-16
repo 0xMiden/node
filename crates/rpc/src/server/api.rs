@@ -4,6 +4,7 @@ use std::sync::Arc;
 use anyhow::Context as AnyhowContext;
 use futures::FutureExt;
 use miden_node_block_producer::{BlockProducerApi, MempoolSubmissionError};
+use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::clients::NtxBuilderClient;
 use miden_node_proto::domain::block::{InvalidBlockRange, InvalidSyncRange, SyncRange};
 use miden_node_proto::errors::{ConversionError, IntoV1Status, IntoV2Status};
@@ -19,6 +20,7 @@ use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::mmr::MmrError;
 use miden_protocol::errors::AssetError;
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -337,7 +339,7 @@ pub(crate) struct SequencerInternalService {
 // HELPERS
 // ================================================================================================
 
-/// Failures when reading or streaming account, note and transaction history.
+/// Failures when reading state, opening witnesses or streaming history.
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
     #[error("missing or invalid field {0}")]
@@ -366,6 +368,10 @@ pub enum SyncError {
     Note(#[from] NoteSyncError),
     #[error(transparent)]
     Asset(#[from] AssetError),
+    #[error(transparent)]
+    CodeRegistry(#[from] CodeRegistryError),
+    #[error(transparent)]
+    Merkle(#[from] MerkleError),
     #[error("missing requested storage map proof")]
     MissingStorageMapProof,
     #[error("missing requested vault proof")]

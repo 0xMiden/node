@@ -25,23 +25,24 @@ unrecognized domain or reason. Infrastructure errors, including connection failu
 
 ### Request and account errors
 
-| gRPC status           | Reason                    | Metadata keys                          | Recovery                                                                           |
-| --------------------- | ------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------- |
-| `INVALID_ARGUMENT`    | `INVALID_REQUEST`         | `field`                                | Correct the missing or invalid field and resubmit.                                 |
-| `INVALID_ARGUMENT`    | `MISSING_TARGET`          |                                        | Specify the required target block height.                                          |
-| `INVALID_ARGUMENT`    | `INVALID_RANGE`           | `fromBlock`, `targetBlock`             | Supply bounds in ascending order.                                                  |
-| `INVALID_ARGUMENT`    | `INVALID_PREFIX_LENGTH`   | `prefixLength`, `expectedPrefixLength` | Use 16-bit nullifier prefixes.                                                     |
-| `OUT_OF_RANGE`        | `REQUEST_LIMIT_EXCEEDED`  | `field`, `limit`, `actualCount`        | Split the request into smaller batches.                                            |
-| `OUT_OF_RANGE`        | `RESPONSE_LIMIT_EXCEEDED` |                                        | Narrow the request.                                                                |
-| `OUT_OF_RANGE`        | `FUTURE_TARGET`           | `targetBlock`, `chainTip`              | Wait for the selected tip to reach the target, or use a node that can serve it.    |
-| `OUT_OF_RANGE`        | `HISTORY_UNAVAILABLE`     | `targetBlock`, `oldestRetainedBlock`   | Authenticate a newer target and retry.                                             |
-| `FAILED_PRECONDITION` | `ACCOUNT_NOT_PUBLIC`      | `accountId`                            | Use a public account with this method.                                             |
-| `NOT_FOUND`           | `ACCOUNT_NOT_FOUND`       | `accountId`, `targetBlock`             | Check the account and target. The target can be empty if unavailable.              |
-| `NOT_FOUND`           | `ACCOUNTS_NOT_FOUND`      |                                        | Check the requested accounts.                                                      |
-| `NOT_FOUND`           | `STORAGE_SLOT_NOT_FOUND`  | `accountId`, `slotName`, `targetBlock` | Check the storage layout at the target.                                            |
-| `INVALID_ARGUMENT`    | `STORAGE_SLOT_NOT_MAP`    | `accountId`, `slotName`, `targetBlock` | Request a slot that contains a storage map.                                        |
-| `RESOURCE_EXHAUSTED`  | `ACCOUNT_TOO_LARGE`       | `entryCount`, `limit`                  | Use the streaming account synchronization endpoints.                               |
-| `NOT_FOUND`           | `NETWORK_NOTE_NOT_FOUND`  |                                        | The network transaction builder no longer tracks the note or has never tracked it. |
+| gRPC status           | Reason                       | Metadata keys                          | Recovery                                                                           |
+| --------------------- | ---------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT`    | `INVALID_REQUEST`            | `field`                                | Correct the missing or invalid field and resubmit.                                 |
+| `INVALID_ARGUMENT`    | `MISSING_TARGET`             |                                        | Specify the required target block height.                                          |
+| `INVALID_ARGUMENT`    | `INVALID_RANGE`              | `fromBlock`, `targetBlock`             | Supply bounds in ascending order.                                                  |
+| `INVALID_ARGUMENT`    | `INVALID_PREFIX_LENGTH`      | `prefixLength`, `expectedPrefixLength` | Use 16-bit nullifier prefixes.                                                     |
+| `OUT_OF_RANGE`        | `REQUEST_LIMIT_EXCEEDED`     | `field`, `limit`, `actualCount`        | Split the request into smaller batches.                                            |
+| `OUT_OF_RANGE`        | `RESPONSE_LIMIT_EXCEEDED`    |                                        | Narrow the request.                                                                |
+| `OUT_OF_RANGE`        | `FUTURE_TARGET`              | `targetBlock`, `chainTip`              | Wait for the selected tip to reach the target, or use a node that can serve it.    |
+| `OUT_OF_RANGE`        | `HISTORY_UNAVAILABLE`        | `targetBlock`, `oldestRetainedBlock`   | Authenticate a newer target and retry.                                             |
+| `FAILED_PRECONDITION` | `ACCOUNT_NOT_PUBLIC`         | `accountId`                            | Use a public account with this method.                                             |
+| `NOT_FOUND`           | `ACCOUNT_NOT_FOUND`          | `accountId`, `targetBlock`             | Check the account and target. The target can be empty if unavailable.              |
+| `NOT_FOUND`           | `ACCOUNTS_NOT_FOUND`         |                                        | Check the requested accounts.                                                      |
+| `NOT_FOUND`           | `STORAGE_SLOT_NOT_FOUND`     | `accountId`, `slotName`, `targetBlock` | Check the storage layout at the target.                                            |
+| `INVALID_ARGUMENT`    | `STORAGE_SLOT_NOT_MAP`       | `accountId`, `slotName`, `targetBlock` | Request a slot that contains a storage map.                                        |
+| `RESOURCE_EXHAUSTED`  | `ACCOUNT_TOO_LARGE`          | `entryCount`, `limit`                  | Use the streaming account synchronization endpoints.                               |
+| `NOT_FOUND`           | `CODE_TREE_ROOT_UNAVAILABLE` | `codeTreeRoot`                         | Use a newer authenticated root or a node that retains this root.                   |
+| `NOT_FOUND`           | `NETWORK_NOTE_NOT_FOUND`     |                                        | The network transaction builder no longer tracks the note or has never tracked it. |
 
 ### Submission and admission errors
 

@@ -1,4 +1,5 @@
 //! v2 entry points for methods with shared admission, validation, and backend behavior.
+use miden_node_proto::DecodeExecution;
 use miden_node_proto::generated::miden::node::v2;
 use miden_node_proto::generated::server::{
     miden_node_v1_node_service as legacy,
@@ -19,6 +20,8 @@ macro_rules! unary {
     (@impl $name:ident, $request:ident, $response:ident, $span:literal, $input:ident, $decode:expr, $handle:expr $(, $($fields:tt)+)?) => {
         #[tonic::async_trait]
         impl current::$name for RpcService {
+            const DECODE_EXECUTION: DecodeExecution = <Self as legacy::$name>::DECODE_EXECUTION;
+
             type Input = <Self as legacy::$name>::Input;
             type Error = <Self as legacy::$name>::Error;
             type Output = <Self as legacy::$name>::Output;
@@ -121,6 +124,8 @@ macro_rules! stream {
     ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident $(, $($fields:tt)+)?) => {
         #[tonic::async_trait]
         impl current::$name for RpcService {
+            const DECODE_EXECUTION: DecodeExecution = <Self as legacy::$name>::DECODE_EXECUTION;
+
             type Input = <Self as legacy::$name>::Input;
             type Error = <Self as legacy::$name>::Error;
             type Item = <Self as legacy::$name>::Item;

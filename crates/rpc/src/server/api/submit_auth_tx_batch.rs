@@ -34,7 +34,9 @@ macro_rules! impl_submit_authenticated_tx_batch {
                         BatchSubmissionError::InvalidRequest(source) => {
                             SubmissionError::Decode { field: "batch", source }
                         },
-                        BatchSubmissionError::InvalidProof(err) => SubmissionError::ProofDecode(err),
+                        BatchSubmissionError::InvalidProof(err) => {
+                            SubmissionError::ProofDecode(err)
+                        },
                     })
             }
 
