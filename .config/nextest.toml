@@ -7,7 +7,7 @@ command = ['sh', 'bin/validator/tests/setup-fixture.sh', 'proven']
 command = ['sh', 'bin/validator/tests/setup-fixture.sh', 'deferred']
 
 [[profile.default.scripts]]
-filter = 'package(=miden-validator) & test(server::validator_service::tests::proven_fixture_tests::)'
+filter = 'package(=miden-validator) & test(::proven_fixture_tests::)'
 setup = 'validator-proven-fixture'
 
 [[profile.default.scripts]]

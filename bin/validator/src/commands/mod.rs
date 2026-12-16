@@ -601,11 +601,28 @@ mod tests {
         fs_err::read(output).unwrap()
     }
 
-    async fn store_private_record(
-        writer: &miden_validator::db::ValidatorDbWriter,
-        record: miden_validator::StoredPrivateRecord,
-    ) {
-        writer.insert_validated_private_transaction(record).await.unwrap();
+    fn store_private_record(db_path: &Path, record: &miden_validator::StoredPrivateRecord) {
+        const SQL: &str = include_str!(
+            "../db/queries/insert_validated_private_transaction/\
+             insert_validated_private_transaction.sql"
+        );
+        let conn = miden_node_db::Connection::open(db_path).unwrap();
+        let context = record.context();
+        conn.execute(
+            SQL,
+            (
+                context.transaction_id().as_word().to_bytes(),
+                record.record_id().validator_id().to_vec(),
+                context.chain_id().as_bytes().to_vec(),
+                context.key_epoch().as_bytes().to_vec(),
+                record.setup_context_id().to_vec(),
+                i64::from(context.format_version().as_u32()),
+                record.nonce().to_vec(),
+                record.encrypted_record().to_vec(),
+                record.encrypted_record_key().to_vec(),
+            ),
+        )
+        .unwrap();
     }
 
     async fn export_record_file(
@@ -986,9 +1003,8 @@ mod tests {
     #[tokio::test]
     async fn two_validators_issue_shares_for_third_validator_record() {
         let directory = tempfile::tempdir().unwrap();
-        let writer = miden_validator::db::setup(directory.path().join("validator.sqlite3"))
-            .await
-            .unwrap();
+        let db_path = directory.path().join("validator.sqlite3");
+        let _writer = miden_validator::db::setup(db_path.clone()).await.unwrap();
         let operator_keys = test_operator_keys(9, 3);
         let validator_signers = [7u8, 8, 9].map(|seed| {
             SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key should decode")
@@ -1017,7 +1033,7 @@ mod tests {
         assert_ne!(records[1].encrypted_record_key(), records[2].encrypted_record_key());
 
         let target = records.remove(2);
-        store_private_record(&writer, target.clone()).await;
+        store_private_record(&db_path, &target);
         let target_file = directory.path().join("target-record.bin");
         let encoded_transaction_id = hex::encode(transaction_id.as_word().to_bytes());
         let encoded_validator_id = format!("0x{}", hex::encode(target.record_id().validator_id()));

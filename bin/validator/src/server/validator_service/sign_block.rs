@@ -4,19 +4,25 @@ use miden_node_db::DatabaseError;
 use miden_node_proto::domain::sign_block_request::BlockSigningInputs;
 use miden_node_proto::errors::{ConversionError, ConversionResultExt};
 use miden_node_proto::{DecodeExecution, DecodeMessage, generated as grpc};
-use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record};
+use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, warn};
 use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
+use super::batch_notes::{PromotedInputNote, validate_batch_note_aggregation};
 use super::{SigningPause, StatusResultExt, ValidatorError, ValidatorService};
+
+pub struct DecodedSignBlock {
+    signing_inputs: BlockSigningInputs,
+    promoted_notes: Vec<PromotedInputNote>,
+}
 
 #[tonic::async_trait]
 impl grpc::server::miden_validator_v1_validator_service::SignBlock for ValidatorService {
     const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
-    type Input = BlockSigningInputs;
+    type Input = DecodedSignBlock;
     type Output = (Signature, Word, PublicKey);
 
     fn check_admission(&self) -> tonic::Result<()> {
@@ -42,7 +48,10 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         for batch in inputs.proving_inputs.tx_batches.as_slice() {
             verifier.verify(batch).or_invalid_argument("invalid batch proof")?;
         }
-        Ok(inputs)
+        let promoted_notes =
+            validate_batch_note_aggregation(inputs.proving_inputs.tx_batches.as_slice())
+                .or_invalid_argument("invalid batch note aggregation")?;
+        Ok(DecodedSignBlock { signing_inputs: inputs, promoted_notes })
     }
 
     #[instrument(err)]
@@ -60,10 +69,14 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
     #[instrument(name = "sign_block")]
     async fn handle(
         &self,
-        BlockSigningInputs {
-            proving_inputs,
-            body,
-            protocol_config: supplied_config,
+        DecodedSignBlock {
+            signing_inputs:
+                BlockSigningInputs {
+                    proving_inputs,
+                    body,
+                    protocol_config: supplied_config,
+                },
+            promoted_notes,
         }: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
@@ -90,6 +103,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let chain = self
             .db
             .read("chain_state", |tx| tx.select_chain_state())
+            .instrument(info_span!("load_signing_chain_state"))
             .await
             .or_internal("failed to load validator chain state")?
             .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;
@@ -108,7 +122,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             return Err(tonic::Status::unavailable("validator is recovering"));
         }
         let confirms_validator_quorum = self
-            .validate_block(header, &body, &chain)
+            .validate_block(header, proving_inputs.tx_batches.as_slice(), &promoted_notes, &chain)
             .await
             .map_err(ValidatorError::into_validation_status)?;
 
@@ -138,29 +152,47 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                 signature.clone(),
             )])
             .expect("a single signature is within the signature set bounds");
+        let block_num = header.block_num();
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
-        let guard_until_commit = self
-            .db
-            .write("upsert_signed_block", move |tx| {
-                tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
-                if confirms_validator_quorum {
-                    tx.delete_pending_validator_quorum()?;
+        // Keep the signing lock until the signed block commits, even if the RPC is cancelled.
+        let db = self.db.clone();
+        let code = Arc::clone(&self.code);
+        let confirmed_parent =
+            chain.pending.filter(|parent| Some(parent.block_num()) == proposed_parent);
+        #[cfg(test)]
+        let block_commit_started = Arc::clone(&self.block_commit_started);
+        let commit_task = tokio::spawn(
+            async move {
+                #[cfg(test)]
+                block_commit_started.notify_waiters();
+                if let Err(error) = db
+                    .write("upsert_signed_block", move |tx| {
+                        tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
+                        if confirms_validator_quorum {
+                            tx.delete_pending_validator_quorum()?;
+                        }
+                        Ok::<_, DatabaseError>(())
+                    })
+                    .instrument(info_span!("upsert_signed_block"))
+                    .await
+                {
+                    warn!(error, "Failed to persist signed block", block.number = block_num);
+                    return Err(error);
                 }
-                // SQLite can finish the write after the RPC is cancelled. Returning the guard keeps
-                // the signing lock held through commit in that case too.
-                Ok::<_, DatabaseError>(signing_guard)
-            })
-            .instrument(info_span!("upsert_signed_block"))
+                drop(signing_guard);
+                if let Some(parent) = confirmed_parent {
+                    code.on_confirmation(&db, &parent).await;
+                }
+                Ok::<_, DatabaseError>(())
+            }
+            .in_current_span(),
+        );
+        commit_task
             .await
+            .map_err(|err| tonic::Status::internal(format!("block commit task failed: {err}")))?
             .or_internal("Failed to persist signed block")?;
 
-        drop(guard_until_commit);
-        if let Some(parent) =
-            chain.pending.filter(|parent| Some(parent.block_num()) == proposed_parent)
-        {
-            self.code.on_confirmation(&self.db, &parent).await;
-        }
         Ok((signature, block_commitment, self.signer.public_key()))
     }
 }

@@ -193,7 +193,8 @@ is the supported provisioning path.
 Each validator must run inside its trusted execution environment. If transaction proving uses a remote prover, that
 prover also receives the plaintext inputs and must run inside the same trusted boundary.
 
-After validation, the validator stores only the transaction ID and the threshold-encrypted record. It does not store the
+After validation, the validator stores the transaction ID, its public block-validation metadata (`account_id`, reference
+block number and commitment, and expiration block number), and the threshold-encrypted record. It does not store the
 client ciphertext.
 
 Use `miden-validator start --help` for the complete current option list.

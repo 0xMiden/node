@@ -6,13 +6,14 @@ use miden_node_proto::domain::encryption::transaction_inputs_associated_data;
 use miden_node_proto::prost::Message;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as grpc};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record};
+use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, warn};
 use miden_protocol::MastForest;
 use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
 use rand_core_06::OsRng;
 use tonic::Status;
 
 use super::{StatusResultExt, ValidatorService};
+use crate::db::{InsertValidatedTransactionResult, ValidatedTransactionMetadata};
 use crate::tx_validation::validate_transaction;
 use crate::{PrivateRecordContext, PrivateRecordId};
 
@@ -47,13 +48,20 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             ));
         }
 
-        // Short-circuit transactions that have already been validated.
-        let already_validated = self
+        let tx_metadata = ValidatedTransactionMetadata::from(&tx);
+
+        // Short-circuit retries whose exact validation metadata tuple was already validated and
+        // stored. Re-submissions with any different reference block or expiration (including a
+        // shorter expiration) fall through to full authentication and proof verification.
+        let existing = self
             .db
-            .transaction_exists(tx_id)
+            .load_validated_transactions(vec![tx_id])
             .await
             .or_internal("Failed to query transaction")?;
-        if already_validated {
+        let duplicate =
+            existing.get(&tx_id).is_some_and(|variants| variants.contains(&tx_metadata));
+        miden_span_record!(transaction.duplicate = duplicate #[nonstandard]);
+        if duplicate {
             return Ok(());
         }
 
@@ -62,9 +70,8 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
 
         // Bound concurrent validations; see `tx_validation_semaphore`. Acquired after the
         // already-validated short-circuit so duplicate submissions never wait.
-        let _permit = self
-            .tx_validation_semaphore
-            .acquire()
+        let permit = Arc::clone(&self.tx_validation_semaphore)
+            .acquire_owned()
             .instrument(info_span!("acquire_validation_permit"))
             .await
             .or_internal("validation semaphore closed")?;
@@ -96,15 +103,49 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
         .or_internal("Failed to protect transaction effects")?;
 
-        // Store the validated transaction and private record atomically.
-        let count = self
-            .db
-            .insert_validated_private_transaction(private_record)
+        // Keep the validation permit until the write and status update finish, even if the
+        // submitting RPC is cancelled while waiting for SQLite.
+        let db = self.db.clone();
+        let validated_count = Arc::clone(&self.validated_transactions_count);
+        #[cfg(test)]
+        let tx_commit_started = Arc::clone(&self.tx_commit_started);
+        let commit_task = tokio::spawn(
+            async move {
+                let _permit = permit;
+                #[cfg(test)]
+                tx_commit_started.notify_waiters();
+                let outcome =
+                    match db.insert_validated_transaction(private_record, tx_metadata).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            warn!(
+                                error,
+                                "Failed to persist validated transaction",
+                                transaction.id = tx_id
+                            );
+                            return Err(error);
+                        },
+                    };
+                if let InsertValidatedTransactionResult::Stored { inserted_count } = outcome {
+                    validated_count.fetch_add(inserted_count as u64, Ordering::Relaxed);
+                }
+                Ok(outcome)
+            }
+            .in_current_span(),
+        );
+        let outcome = commit_task
             .await
+            .map_err(|err| Status::internal(format!("transaction commit task failed: {err}")))?
             .or_internal("Failed to insert transaction")?;
-
-        self.validated_transactions_count.fetch_add(count as u64, Ordering::Relaxed);
-        Ok(())
+        match outcome {
+            InsertValidatedTransactionResult::Stored { .. } => Ok(()),
+            InsertValidatedTransactionResult::StaleReferenceBlock => {
+                Err(Status::invalid_argument("Reference block commitment mismatch"))
+            },
+            InsertValidatedTransactionResult::Expired => {
+                Err(Status::invalid_argument("Transaction has expired"))
+            },
+        }
     }
 
     fn decode(
@@ -143,6 +184,7 @@ pub struct Input {
 
 impl ValidatorService {
     /// Authenticates the reference block and expiration against one chain-state snapshot.
+    #[instrument(fields(transaction.reference_block.number = tx.ref_block_num()))]
     async fn authenticate_transaction_chain_state(
         &self,
         tx: &ProvenTransaction,
@@ -160,6 +202,7 @@ impl ValidatorService {
             .or_internal("Failed to load transaction chain state")?;
         let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
         let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        miden_span_record!(tip.number = latest.block_num());
         let Some(header) = header else {
             if ref_block_num > latest.block_num() {
                 return Err(Status::unavailable("Unknown reference block"));

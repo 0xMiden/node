@@ -1,3 +1,4 @@
+mod block_checks;
 mod proving_inputs;
 mod recovery;
 mod replay_code;
@@ -962,19 +963,42 @@ async fn empty_block_succeeds() {
     assert!(result.is_ok(), "empty block should succeed, got: {:?}", result.err());
 }
 
+/// Builds a batch for metadata checks using only the transaction header and reference block.
+fn batch_with_tx(
+    header: miden_protocol::transaction::TransactionHeader,
+    reference: &BlockHeader,
+) -> miden_protocol::batch::ProvenBatch {
+    use miden_protocol::batch::{BatchAccountUpdate, BatchId, ProvenBatch};
+    use miden_protocol::transaction::{InputNotes, OrderedTransactionHeaders};
+
+    let update = BatchAccountUpdate::new_unchecked(
+        header.account_id(),
+        header.initial_state_commitment(),
+        header.final_state_commitment(),
+        AccountUpdateDetails::Private,
+    );
+    ProvenBatch::new_unchecked(
+        BatchId::from_ids([(header.id(), header.account_id())]),
+        reference.commitment(),
+        reference.block_num(),
+        BTreeMap::from([(header.account_id(), update)]),
+        InputNotes::default(),
+        vec![],
+        BlockNumber::MAX,
+        OrderedTransactionHeaders::new_unchecked(vec![header]),
+        PublicTransactionLogs::default(),
+        BatchCodePatch::default(),
+        miden_protocol::testing::dummy_execution_proof(),
+    )
+    .unwrap()
+}
+
 /// A block containing transactions that were not previously validated should be rejected.
 #[tokio::test]
 async fn unknown_transactions_rejected() {
     use miden_protocol::Word;
-    use miden_protocol::batch::{BatchAccountUpdate, BatchId, ProvenBatch};
-    use miden_protocol::block::BlockNumber;
     use miden_protocol::testing::account_id::ACCOUNT_ID_SENDER;
-    use miden_protocol::transaction::{
-        InputNoteCommitment,
-        InputNotes,
-        OrderedTransactionHeaders,
-        TransactionHeader,
-    };
+    use miden_protocol::transaction::{InputNoteCommitment, InputNotes, TransactionHeader};
 
     let tv = TestValidator::new().await;
     let genesis_header = tv.chain_tip.clone();
@@ -994,29 +1018,7 @@ async fn unknown_transactions_rejected() {
     .unwrap();
     let tx_id = tx_header.id();
 
-    // Build a ProvenBatch containing this transaction.
-    let batch = ProvenBatch::new_unchecked(
-        BatchId::from_ids(std::iter::once((tx_id, account_id))),
-        genesis_header.commitment(),
-        BlockNumber::GENESIS,
-        BTreeMap::from([(
-            account_id,
-            BatchAccountUpdate::new_unchecked(
-                account_id,
-                Word::default(),
-                Word::default(),
-                miden_protocol::account::AccountUpdateDetails::Private,
-            ),
-        )]),
-        InputNotes::default(),
-        vec![],
-        BlockNumber::MAX,
-        OrderedTransactionHeaders::new_unchecked(vec![tx_header]),
-        PublicTransactionLogs::default(),
-        BatchCodePatch::default(),
-        miden_protocol::testing::dummy_execution_proof(),
-    )
-    .unwrap();
+    let batch = batch_with_tx(tx_header, &genesis_header);
 
     // Build a ProposedBlock containing the batch with the unknown transaction.
     let block_inputs = BlockInputs::new(
@@ -1027,9 +1029,9 @@ async fn unknown_transactions_rejected() {
         BTreeMap::new(),
         PartialCodeTree::default(),
     );
-    let proposed = ProposedBlock::new(block_inputs, vec![batch]).unwrap();
+    let proposed = ProposedBlock::new(block_inputs, vec![batch.clone()]).unwrap();
 
-    let (header, body) = proposed.into_header_and_body().unwrap();
+    let (header, _) = proposed.into_header_and_body().unwrap();
     let chain = tv
         .server
         .db
@@ -1037,7 +1039,7 @@ async fn unknown_transactions_rejected() {
         .await
         .unwrap()
         .unwrap();
-    let result = tv.server.validate_block(&header, &body, &chain).await;
+    let result = tv.server.validate_block(&header, &[batch], &[], &chain).await;
     assert!(result.is_err(), "block with unknown transactions should be rejected");
     match result.unwrap_err() {
         ValidatorError::UnvalidatedTransactions(ids) => {
@@ -1057,7 +1059,7 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     use rand_chacha_03::rand_core::SeedableRng;
     use tokio_stream::StreamExt;
 
-    use crate::db::ListTransactionsParams;
+    use crate::db::{ListTransactionsParams, ValidatedTransactionMetadata};
     use crate::private_record::test_private_record_sealer;
     use crate::{PrivateRecordChainId, PrivateRecordContext, PrivateRecordId, StorageKeyEpoch};
 
@@ -1066,6 +1068,7 @@ async fn sign_block_links_transactions_to_the_signed_block() {
 
     // Build a dummy transaction and record it as validated, as `submit_proven_transaction` would.
     let tx = dummy_proven_tx_at(1, genesis_header.commitment());
+    let metadata = ValidatedTransactionMetadata::from(&tx);
     let account_id = tx.account_update().account_id();
     let tx_id = tx.id();
     let key_epoch = StorageKeyEpoch::new([2; 32]);
@@ -1124,7 +1127,7 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(error.message().contains(&tx_id.to_string()), "{error}");
     assert!(tv.server.db.load_block(1.into()).await.unwrap().is_none());
-    tv.server.db.insert_validated_private_transaction(record).await.unwrap();
+    tv.server.db.insert_validated_transaction(record, metadata).await.unwrap();
 
     sign(request).await.expect("block should be signed");
 
@@ -1237,7 +1240,7 @@ async fn validate_block_number_mismatch() {
     chain.add_block(&block_1_header, false);
     let block_3 = empty_block(&block_2_header, &chain);
 
-    let (header, body) = block_3.into_header_and_body().unwrap();
+    let (header, _) = block_3.into_header_and_body().unwrap();
     let chain = tv
         .server
         .db
@@ -1245,7 +1248,7 @@ async fn validate_block_number_mismatch() {
         .await
         .unwrap()
         .unwrap();
-    let result = tv.server.validate_block(&header, &body, &chain).await;
+    let result = tv.server.validate_block(&header, &[], &[], &chain).await;
     assert!(result.is_err());
     assert!(
         matches!(result.unwrap_err(), ValidatorError::BlockNumberMismatch { .. }),
