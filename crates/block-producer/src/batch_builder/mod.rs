@@ -18,12 +18,7 @@ use miden_protocol::batch::{BatchId, ProposedBatch, ProvenBatch};
 use miden_protocol::block::BlockHeader;
 use miden_protocol::note::Note;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::{
-    AccountInputs,
-    ProvableTransaction,
-    ProvenTransaction,
-    TransactionId,
-};
+use miden_protocol::transaction::{ProvableTransaction, ProvenTransaction, TransactionId};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::domain::batch::{SelectedBatch, SelectedBatchId};
@@ -65,7 +60,7 @@ impl BatchBuilder {
         clippy::too_many_arguments,
         reason = "each argument is independent configuration"
     )]
-    pub async fn new(
+    pub fn new(
         state: Arc<State>,
         num_workers: NonZeroUsize,
         batch_interval: Duration,
@@ -76,8 +71,7 @@ impl BatchBuilder {
         validator_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
         let fee_collector =
-            FeeCollectorTransactionBuilder::new(builder_account_id, fee_collector_account, &state)
-                .await?;
+            FeeCollectorTransactionBuilder::new(builder_account_id, fee_collector_account)?;
 
         anyhow::ensure!(!validators.is_empty(), "transaction validation requires a validator");
 
@@ -264,34 +258,22 @@ impl BatchJob {
             .collect();
 
         let has_fee_notes = !fee_notes.is_empty();
-        let faucet = self.fee_collector.fee_faucet().clone();
         let (inputs, fee_collection_inputs) = self
             .state
             .read(move |view| {
                 let inputs = read_chain_inputs(&view, reference_block, block_numbers, &note_ids)?;
-                // Skip fee collection if there are no fee notes to collect.
-                //
-                // Such a transaction would have no effect, and the protocol would reject it.
-                if !has_fee_notes {
-                    return Ok((inputs, None));
-                }
-                let (config, genesis) =
-                    read_fee_collection_inputs(&view, &inputs.reference_block_header)?;
-                let fee_inputs = faucet
-                    .account_inputs(&view, reference_block)
-                    .map(|account| (config, genesis, account));
-                Ok((inputs, Some(fee_inputs)))
+                let fee_inputs = has_fee_notes
+                    .then(|| read_fee_collection_inputs(&view, &inputs.reference_block_header))
+                    .transpose()?;
+                Ok((inputs, fee_inputs))
             })
             .await
             .map_err(BuildBatchError::FetchBatchInputsFailed)?;
         let executed_fee_collection = match fee_collection_inputs {
             None => None,
-            Some(fee_inputs) => {
-                let (protocol_config, genesis, fee_faucet_inputs) =
-                    fee_inputs.map_err(BuildBatchError::BuildBatchFeeTransaction)?;
-                let executed = self
-                    .execute_fee_collection(fee_notes, &inputs, protocol_config, fee_faucet_inputs)
-                    .await?;
+            Some((protocol_config, genesis)) => {
+                let executed =
+                    self.execute_fee_collection(fee_notes, &inputs, protocol_config).await?;
                 Some((executed, genesis))
             },
         };
@@ -329,7 +311,6 @@ impl BatchJob {
         fee_notes: Vec<Note>,
         inputs: &ChainInputs,
         protocol_config: ProtocolConfig,
-        fee_faucet_inputs: AccountInputs,
     ) -> Result<ProvableTransaction, BuildBatchError> {
         self.fee_collector
             .execute(
@@ -337,7 +318,6 @@ impl BatchJob {
                 inputs.reference_block_header.clone(),
                 protocol_config,
                 inputs.partial_blockchain.clone(),
-                fee_faucet_inputs,
                 &self.state,
             )
             .await
@@ -501,8 +481,7 @@ mod tests {
         mempool.lock().unwrap().add_transaction(transaction)?;
         let selected = mempool.lock().unwrap().select_any_batch().unwrap();
         let selected_id = selected.id().as_batch_id();
-        let fee_collector =
-            FeeCollectorTransactionBuilder::new(wallet.id(), collector, &state).await?;
+        let fee_collector = FeeCollectorTransactionBuilder::new(wallet.id(), collector)?;
         let job = BatchJob {
             state,
             batch_prover: BatchProver::new(),

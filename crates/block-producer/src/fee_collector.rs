@@ -12,8 +12,6 @@ pub use deployment::deploy_fee_collector;
 mod transaction;
 pub(crate) use transaction::FeeCollectorTransactionBuilder;
 
-mod faucet;
-
 /// Checks the collector's committed state and loads its deployed nonce.
 pub(crate) async fn load_deployed_collector(
     state: &State,
