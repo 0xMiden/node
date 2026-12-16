@@ -97,6 +97,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         let chain = self
             .db
             .read("chain_state", |tx| tx.select_chain_state())
+            .instrument(info_span!("load_signing_chain_state"))
             .await
             .or_internal("failed to load validator chain state")?
             .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;

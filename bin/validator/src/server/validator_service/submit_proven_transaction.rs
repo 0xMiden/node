@@ -56,7 +56,10 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .load_validated_transactions(vec![tx_id])
             .await
             .or_internal("Failed to query transaction")?;
-        if existing.get(&tx_id).is_some_and(|variants| variants.contains(&tx_metadata)) {
+        let duplicate =
+            existing.get(&tx_id).is_some_and(|variants| variants.contains(&tx_metadata));
+        miden_span_record!(transaction.duplicate = duplicate #[nonstandard]);
+        if duplicate {
             return Ok(());
         }
 
@@ -179,6 +182,7 @@ pub struct Input {
 
 impl ValidatorService {
     /// Authenticates the reference block and expiration against one chain-state snapshot.
+    #[instrument(fields(transaction.reference_block.number = tx.ref_block_num()))]
     async fn authenticate_transaction_chain_state(
         &self,
         tx: &ProvenTransaction,
@@ -196,6 +200,7 @@ impl ValidatorService {
             .or_internal("Failed to load transaction chain state")?;
         let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
         let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        miden_span_record!(tip.number = latest.block_num());
         let Some(header) = header else {
             if ref_block_num > latest.block_num() {
                 return Err(Status::unavailable("Unknown reference block"));

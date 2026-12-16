@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::{InList, ReadTx};
+use miden_node_tracing::{instrument, miden_span_record};
 use miden_protocol::transaction::TransactionId;
 
 use crate::db::ValidatedTransactionMetadata;
@@ -11,6 +12,7 @@ use crate::db::ValidatedTransactionMetadata;
 const SQL: &str = include_str!("load_validated_transactions.sql");
 
 /// Groups validated submissions by transaction ID, omitting IDs with no metadata.
+#[instrument(name = "load_transaction_metadata", fields(transaction.count = tx_ids.len()))]
 pub fn load_validated_transactions(
     tx: &ReadTx<'_>,
     tx_ids: &[TransactionId],
@@ -29,9 +31,14 @@ pub fn load_validated_transactions(
         };
         Ok((id, metadata))
     })?;
+    let metadata_count = rows.len();
     let mut grouped: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>> = HashMap::new();
     for (id, metadata) in rows {
         grouped.entry(id).or_default().push(metadata);
     }
+    miden_span_record!(
+        transaction.matched.count = grouped.len(),
+        transaction.metadata.count = metadata_count
+    );
     Ok(grouped)
 }

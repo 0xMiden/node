@@ -136,6 +136,7 @@ impl ValidatorDbReader {
     }
 
     /// Loads all validated submissions for the requested transaction IDs.
+    #[instrument]
     pub(crate) async fn load_validated_transactions(
         &self,
         tx_ids: Vec<TransactionId>,
@@ -148,6 +149,7 @@ impl ValidatorDbReader {
     }
 
     /// Loads all proposed transactions and each distinct reference block once.
+    #[instrument(fields(block.transaction.count = tx_ids.len()))]
     pub(crate) async fn load_block_transaction_data(
         &self,
         tx_ids: Vec<TransactionId>,
@@ -167,6 +169,7 @@ impl ValidatorDbReader {
     }
 
     /// Loads the earliest creation block height at or before `max_block_num` for each note id.
+    #[instrument(fields(note.count = note_ids.len()))]
     pub(crate) async fn load_note_creation_blocks(
         &self,
         note_ids: Vec<NoteId>,
