@@ -655,20 +655,32 @@ mod tests {
         .unwrap();
     }
 
-    async fn export_record_file(
-        data_directory: &Path,
-        encoded_transaction_id: &str,
-        encoded_processor_id: &str,
-        output: &Path,
+    async fn assert_export_errors(
+        directory: &Path,
+        tx: &str,
+        processor: &str,
+        other: &miden_validator::StoredPrivateRecord,
     ) {
-        export_private_record::export(PrivateRecordExportOptions {
-            data_directory: data_directory.to_path_buf(),
-            transaction_id: encoded_transaction_id.to_owned(),
-            processor_id: encoded_processor_id.to_owned(),
-            output: output.to_path_buf(),
-        })
-        .await
-        .unwrap();
+        let existing = directory.join("existing-record.bin");
+        let original = miden_node_persistence::encode(other);
+        fs_err::write(&existing, &original).unwrap();
+        let export = |id| {
+            export_private_record::export(PrivateRecordExportOptions {
+                data_directory: directory.to_path_buf(),
+                transaction_id: tx.to_owned(),
+                processor_id: id,
+                output: existing.clone(),
+            })
+        };
+        let error = export(processor.to_owned()).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<tempfile::PersistError>().unwrap().error.kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let missing = format!("0x{}", hex::encode(other.record_id().validator_id()));
+        let error = export(missing).await.unwrap_err();
+        assert!(format!("{error:#}").contains("was not found"));
+        assert_eq!(fs_err::read(existing).unwrap(), original);
     }
 
     #[test]
@@ -1122,13 +1134,21 @@ mod tests {
         let target_file = directory.path().join("target-record.bin");
         let encoded_transaction_id = hex::encode(transaction_id.as_word().to_bytes());
         let encoded_processor_id = format!("0x{}", hex::encode(target.record_id().validator_id()));
-        export_record_file(
+        assert_export_errors(
             directory.path(),
             &encoded_transaction_id,
             &encoded_processor_id,
-            &target_file,
+            &records[0],
         )
         .await;
+        export_private_record::export(PrivateRecordExportOptions {
+            data_directory: directory.path().to_path_buf(),
+            transaction_id: encoded_transaction_id,
+            processor_id: encoded_processor_id,
+            output: target_file.clone(),
+        })
+        .await
+        .unwrap();
         assert_eq!(
             miden_node_persistence::decode::<miden_validator::StoredPrivateRecord>(
                 &fs_err::read(&target_file).unwrap()
@@ -1180,20 +1200,7 @@ mod tests {
         let wrong_epoch = test_operator_keys(10, 3).remove(0);
         assert_issue_error(&target_file, &first_output, &wrong_epoch, "key epoch does not match");
 
-        let original = fs_err::read(&target_file).unwrap();
-        assert!(privacy::persist_bundle(&target_file, b"replacement").is_err());
-        assert_eq!(fs_err::read(&target_file).unwrap(), original);
         let wrong_setup = test_operator_keys(9, 7).remove(0);
         assert_issue_error(&target_file, &first_output, &wrong_setup, "setup does not match");
-
-        let missing_processor_id = processor_signers[0].public_key().to_string();
-        let error = export_private_record::export(PrivateRecordExportOptions {
-            data_directory: directory.path().to_path_buf(),
-            transaction_id: encoded_transaction_id,
-            processor_id: missing_processor_id,
-            output: target_file,
-        })
-        .await;
-        assert!(format!("{:#}", error.unwrap_err()).contains("was not found"));
     }
 }

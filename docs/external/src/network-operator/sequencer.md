@@ -311,7 +311,9 @@ request timeout can exceed `--validator.timeout`, so raise both when needed; the
 Route retries of an unexpired transaction to the same sequencer or pre-authenticated full node. Keep
 `miden-processor-results.sqlite3` in its data directory across restarts. Each replay produces new ciphertext. The node
 reuses the first signed result it saved before contacting validators. Another node may send different ciphertext for the
-same transaction, which validators that already stored it will reject.
+same transaction, which validators that already stored it will reject. If the node reports a corrupt signed result,
+restore the journal from a backup containing that transaction. Without the original bytes, a retry can conflict until
+the transaction expires.
 
 Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
 which recovers from a stuck connection without holding the block for the full validator timeout.
