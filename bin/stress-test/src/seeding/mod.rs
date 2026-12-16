@@ -38,8 +38,8 @@ use miden_protocol::account::{
     StorageSlotPatch,
 };
 use miden_protocol::asset::{Asset, AssetId, FungibleAsset, TokenSymbol};
-use miden_protocol::batch::{BatchAccountUpdate, BatchId, ProvenBatch};
-use miden_protocol::block::code_tree::CodePatch;
+use miden_protocol::batch::{BatchAccountUpdate, BatchCodePatch, BatchId, ProvenBatch};
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{
     BlockHeader,
     BlockInputs,
@@ -66,6 +66,7 @@ use miden_protocol::transaction::{
     ProvenTransaction,
     PublicOutputNote,
     PublicTransactionLogs,
+    TransactionCodePatch,
     TransactionHeader,
     TransactionLogDetails,
     TxAccountUpdate,
@@ -944,6 +945,7 @@ fn create_batch(txs: &[ProvenTransaction], block_ref: &BlockHeader) -> ProvenBat
         BlockNumber::MAX,
         headers,
         public_logs,
+        BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )
     .unwrap()
@@ -1036,7 +1038,7 @@ fn create_consume_note_tx(
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
         log_details,
-        CodePatch::default(),
+        TransactionCodePatch::default(),
     )
     .unwrap();
 
@@ -1135,7 +1137,7 @@ fn create_emit_note_tx(
             u32::MAX.into(),
             miden_protocol::testing::dummy_execution_proof(),
             log_details,
-            CodePatch::default(),
+            TransactionCodePatch::default(),
         )
     }
     .unwrap()
@@ -1213,6 +1215,7 @@ async fn get_block_inputs(
                 account_witnesses,
                 nullifier_witnesses,
                 note_inclusion_proofs,
+                PartialCodeTree::default(),
             ))
         })
         .await

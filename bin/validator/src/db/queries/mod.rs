@@ -64,9 +64,6 @@ pub use load_private_records_by_key_epoch::load_private_records_by_key_epoch;
 mod load_private_records_by_setup_context;
 pub use load_private_records_by_setup_context::load_private_records_by_setup_context;
 
-mod load_recent_block_headers;
-pub use load_recent_block_headers::load_recent_block_headers;
-
 mod load_validated_transactions;
 pub use load_validated_transactions::load_validated_transactions;
 

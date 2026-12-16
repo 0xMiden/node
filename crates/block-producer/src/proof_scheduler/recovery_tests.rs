@@ -4,6 +4,7 @@ use miden_node_proto::BlockProofRequest;
 use miden_node_store::{GenesisState, State};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::batch::OrderedBatches;
+use miden_protocol::block::code_tree::PartialCodeTree;
 use miden_protocol::block::{
     BlockInputs,
     BlockSignatures,
@@ -27,6 +28,7 @@ fn next_block(
         BTreeMap::default(),
         BTreeMap::default(),
         BTreeMap::default(),
+        PartialCodeTree::default(),
     );
     let (header, body) =
         ProposedBlock::new_at(inputs.clone(), vec![], parent.block_num().child().as_u32())

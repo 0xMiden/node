@@ -42,6 +42,14 @@ binary or image and restarting the service with the desired configuration.
 
 ## Migration Notes
 
+The validator database has a new starting schema. Databases created with the previous schema cannot be upgraded in
+place, even if they are empty. The validator may report a newer database version or a schema hash mismatch when opening
+one of these directories.
+
+Keep the previous directory and matching validator binary for access to private records and backups. Bootstrap the
+validator in a new directory using the network's trusted genesis block. See
+[Bootstrap and Genesis](/network-operator/bootstrap-and-genesis).
+
 Stop a service before running migrations. Live migrations are not supported.
 
 Backwards migrations are not supported. If a data directory is older than the minimum supported schema version for the

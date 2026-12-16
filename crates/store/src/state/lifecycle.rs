@@ -398,7 +398,7 @@ mod tests {
             ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
             test_protocol_config(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap();
         let commitment = genesis.protocol_config().to_commitment();
         State::bootstrap(genesis, path).await.unwrap();

@@ -32,7 +32,7 @@ pub(crate) fn nullifier_updates_page(
     let prefixes = InList::from_values(prefixes);
     let next = cursor.as_ref().filter(|next| next.block >= *range.start());
     let block = next.map_or(*range.start(), |next| next.block);
-    let key = key_cursor(next.map(|next| &next.nullifier));
+    let key = key_cursor(next.map(|next| next.nullifier.as_word()).as_ref());
     let limit =
         i64::try_from(page_size.get().saturating_add(1)).expect("page size fits within i64");
     let rows = tx.query(

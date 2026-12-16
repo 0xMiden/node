@@ -18,12 +18,8 @@ pub enum InsertValidatedTransactionResult {
     /// Persisted the transaction record (if new) and recorded the exact metadata variant.
     ///
     /// `inserted_count` is `1` when the transaction ID was inserted for the first time and `0`
-    /// when it already existed. `variants` is the authoritative set of metadata variants stored
-    /// for this transaction ID.
-    Stored {
-        inserted_count: usize,
-        variants: Vec<ValidatedTransactionMetadata>,
-    },
+    /// when it already existed.
+    Stored { inserted_count: usize },
     /// The submission's reference block is no longer canonical in SQLite (for example, a pending
     /// block was replaced while proof verification was running).
     StaleReferenceBlock,
@@ -31,10 +27,7 @@ pub enum InsertValidatedTransactionResult {
     Expired,
 }
 
-/// Inserts a validated transaction without block-validation metadata using `ON CONFLICT DO NOTHING`.
-///
-/// Production code calls this from [`insert_validated_transaction`]; tests also call it directly
-/// to model rows created before migration 010.
+/// Stores the first encrypted private record for a transaction ID.
 pub fn insert_validated_private_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
@@ -66,16 +59,10 @@ pub fn insert_validated_private_transaction(
     )
 }
 
-/// Persists a validated transaction's encrypted private record (if new) and records its exact
-/// block-validation metadata variant against the writer's current chain snapshot.
+/// Checks the submission against the current chain and stores its metadata and private record.
 ///
-/// The encrypted forensic record in `validated_transactions` is intentionally immutable once
-/// written: `PrivateRecordId` is keyed by `(transaction_id, validator_id)` without a version, so
-/// overwriting `encrypted_record_key` would invalidate already-issued Golden decryption shares and
-/// mutate evidence linked to pending or confirmed blocks. Renewals for the same `TransactionId`
-/// share the same account state transition, notes, and fee, and add their exact
-/// `(ref_block_num, ref_block_commitment, expiration_block_num)` tuple to
-/// `validated_transaction_metadata` so both block validation and idempotent retries remain exact.
+/// Renewals add metadata while preserving the original encrypted record. Replacing its key
+/// would invalidate any Golden decryption shares already issued for that transaction ID.
 pub fn insert_validated_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
@@ -101,7 +88,7 @@ pub fn insert_validated_transaction(
     }
 
     let inserted_count = insert_validated_private_transaction(tx, record)?;
-    tx.execute(
+    let metadata_inserted = tx.execute(
         SQL_UPSERT_METADATA,
         &[
             &transaction_id,
@@ -112,20 +99,21 @@ pub fn insert_validated_transaction(
         ],
     )?;
 
-    let variants = queries::load_validated_transactions(tx, std::slice::from_ref(&transaction_id))?
-        .remove(&transaction_id)
-        .filter(|variants| variants.contains(&metadata))
-        .ok_or_else(|| {
-            DatabaseError::deserialization(
-                "ValidatedTransactionMetadata",
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "persisted transaction {transaction_id} is missing its upserted metadata \
-                         variant"
-                    ),
+    // Only an exact duplicate can legitimately leave the metadata table unchanged.
+    if metadata_inserted == 0
+        && !queries::load_validated_transactions(tx, &[transaction_id])?
+            .get(&transaction_id)
+            .is_some_and(|variants| variants.contains(&metadata))
+    {
+        return Err(DatabaseError::deserialization(
+            "ValidatedTransactionMetadata",
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "persisted transaction {transaction_id} is missing its upserted metadata variant"
                 ),
-            )
-        })?;
-    Ok(InsertValidatedTransactionResult::Stored { inserted_count, variants })
+            ),
+        ));
+    }
+    Ok(InsertValidatedTransactionResult::Stored { inserted_count })
 }

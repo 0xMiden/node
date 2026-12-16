@@ -21,6 +21,9 @@ ignored-paths = ["src/db/migrations/*.rs"]
 [lib]
 doctest = false
 
+[features]
+testing = []
+
 [dependencies]
 anyhow                   = { workspace = true }
 arc-swap                 = { workspace = true }
@@ -29,6 +32,7 @@ futures                  = { workspace = true }
 hex                      = { workspace = true }
 indexmap                 = { workspace = true }
 libsqlite3-sys           = { workspace = true }
+miden-agglayer           = { workspace = true }
 miden-crypto             = { features = ["concurrent", "persistent-forest"], workspace = true }
 miden-node-code-registry = { workspace = true }
 miden-node-db            = { workspace = true }
@@ -38,6 +42,7 @@ miden-node-tracing       = { workspace = true }
 miden-node-utils         = { workspace = true }
 miden-objects            = { workspace = true }
 miden-standards          = { workspace = true }
+miden-usdcx              = { workspace = true }
 # `BlockProof::new_dummy` requires the `testing` feature.
 miden-protocol    = { features = ["std", "testing"], workspace = true }
 pretty_assertions = { workspace = true }

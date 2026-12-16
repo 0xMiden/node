@@ -124,10 +124,10 @@ mod tests {
 
     use anyhow::Context;
     use miden_protocol::Word;
-    use miden_protocol::block::code_tree::CodePatch;
     use miden_protocol::block::{
         BlockAccountUpdate,
         BlockBody,
+        BlockCodePatch,
         BlockNumber,
         BlockSignatures,
         SignedBlock,
@@ -137,6 +137,7 @@ mod tests {
         OrderedTransactionHeaders,
         PublicOutputNote,
         PublicTransactionLogs,
+        TransactionCodePatch,
         TransactionHeader,
         TransactionLogs,
     };
@@ -166,7 +167,7 @@ mod tests {
             InputNotes::new_unchecked(Vec::new()),
             Vec::new(),
             miden_protocol::transaction::TransactionLogs::default().commitment(),
-            CodePatch::default().commitment(),
+            TransactionCodePatch::default().commitment(),
         )?;
         let public_logs = PublicTransactionLogs::new(
             vec![(transaction.id(), TransactionLogs::default())],
@@ -185,6 +186,7 @@ mod tests {
                 }
             },
             public_logs,
+            BlockCodePatch::default(),
         );
         let block = SignedBlock::new_unchecked(
             mock_block_header(BlockNumber::from(1)),
@@ -234,7 +236,7 @@ mod tests {
                     InputNotes::default(),
                     vec![],
                     miden_protocol::transaction::TransactionLogs::default().commitment(),
-                    CodePatch::default().commitment(),
+                    TransactionCodePatch::default().commitment(),
                 )
                 .unwrap();
                 state = next;
@@ -255,7 +257,15 @@ mod tests {
             transactions.iter(),
         )
         .unwrap();
-        let body = BlockBody::new(vec![update], vec![], vec![], groups, public_logs).unwrap();
+        let body = BlockBody::new(
+            vec![update],
+            vec![],
+            vec![],
+            groups,
+            public_logs,
+            BlockCodePatch::default(),
+        )
+        .unwrap();
         let block = SignedBlock::new_unchecked(
             mock_block_header(BlockNumber::ONE),
             body,
@@ -290,6 +300,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             PublicTransactionLogs::default(),
+            BlockCodePatch::default(),
         );
         let block = SignedBlock::new_unchecked(
             mock_block_header(BlockNumber::from(1)),

@@ -44,7 +44,7 @@ async fn startup_serves_the_loaded_balance_and_accepts_requests_while_recovery_w
     let chain = fixture.chain.lock().await;
     let initial_header = chain.latest_block_header();
     let protocol_config = chain.protocol_config().clone();
-    let faucet = chain.committed_account(fixture.fee_faucet_id).unwrap().clone();
+    let faucet = fixture.faucet.clone();
     let witness = chain
         .account_witnesses([fixture.fee_faucet_id])
         .remove(&fixture.fee_faucet_id)
@@ -92,6 +92,7 @@ async fn startup_serves_the_loaded_balance_and_accepts_requests_while_recovery_w
         },
         max_amount: balance,
         http_timeout: DEFAULT_HTTP_TIMEOUT,
+        trust_trace_context: false,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -13,12 +13,13 @@ use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockHeader, BlockNumber, SignedBlock};
 use miden_protocol::note::NoteId;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::TransactionId;
+use miden_protocol::transaction::{ProvenTransaction, TransactionId};
 
 use crate::db::migrations::{bootstrap_database, migrate_database, verify_latest_schema};
 use crate::metrics::InitialMetrics;
 use crate::{StorageKeyEpoch, StoredPrivateRecord};
 
+mod code_patches;
 mod migrations;
 mod queries;
 mod transaction;
@@ -81,6 +82,23 @@ pub struct ValidatedTransactionMetadata {
     pub expiration_block_num: BlockNumber,
 }
 
+impl From<&ProvenTransaction> for ValidatedTransactionMetadata {
+    fn from(tx: &ProvenTransaction) -> Self {
+        Self {
+            account_id: tx.account_id(),
+            ref_block_num: tx.ref_block_num(),
+            ref_block_commitment: tx.ref_block_commitment(),
+            expiration_block_num: tx.expiration_block_num(),
+        }
+    }
+}
+
+/// Transaction metadata and canonical reference commitments from the same SQLite snapshot.
+pub(crate) struct BlockTransactionData {
+    pub transactions: HashMap<TransactionId, Vec<ValidatedTransactionMetadata>>,
+    pub commitments: HashMap<BlockNumber, Word>,
+}
+
 impl ValidatorDbReader {
     /// Runs the caller's queries against one read-only snapshot.
     pub(crate) async fn read<R, E>(
@@ -118,8 +136,8 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// Loads validation metadata variants for every transaction id in `tx_ids` that exists in
-    /// `validated_transactions`.
+    /// Loads all validated submissions for the requested transaction IDs.
+    #[instrument]
     pub(crate) async fn load_validated_transactions(
         &self,
         tx_ids: Vec<TransactionId>,
@@ -131,19 +149,28 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// Loads header commitments for the requested block heights.
-    pub(crate) async fn load_block_commitments(
+    /// Loads all proposed transactions and each distinct reference block once.
+    #[instrument(fields(block.transaction.count = tx_ids.len()))]
+    pub(crate) async fn load_block_transaction_data(
         &self,
-        block_nums: Vec<BlockNumber>,
-    ) -> Result<HashMap<BlockNumber, Word>, DatabaseError> {
+        tx_ids: Vec<TransactionId>,
+    ) -> Result<BlockTransactionData, DatabaseError> {
         self.reader
-            .read("load_block_commitments", move |tx| {
-                queries::load_block_commitments(tx, &block_nums)
+            .read("load_block_transaction_data", move |tx| {
+                let transactions = queries::load_validated_transactions(tx, &tx_ids)?;
+                let heights = transactions
+                    .values()
+                    .flatten()
+                    .map(|metadata| metadata.ref_block_num)
+                    .collect::<BTreeSet<_>>();
+                let commitments = queries::load_block_commitments(tx, &heights)?;
+                Ok(BlockTransactionData { transactions, commitments })
             })
             .await
     }
 
     /// Loads the earliest creation block height at or before `max_block_num` for each note id.
+    #[instrument(fields(note.count = note_ids.len()))]
     pub(crate) async fn load_note_creation_blocks(
         &self,
         note_ids: Vec<NoteId>,
@@ -283,6 +310,7 @@ impl ValidatorDbReader {
 #[derive(Clone)]
 pub struct ValidatorDbWriter {
     writer: Arc<DbWriter>,
+    pub(crate) code_checkpoint_path: PathBuf,
     proving_input_retention_blocks: NonZeroU32,
     reader: ValidatorDbReader,
 }
@@ -346,8 +374,7 @@ impl ValidatorDbWriter {
         self.writer.write("execute_raw_sql", move |tx| tx.execute(sql, &[])).await
     }
 
-    /// Inserts a validated transaction and its encrypted private record without block-validation
-    /// metadata. Only tests use this helper to model rows created before migration 010.
+    /// Stores an encrypted private record without validating a transaction.
     #[cfg(test)]
     #[instrument()]
     pub async fn insert_validated_private_transaction(
@@ -609,6 +636,7 @@ fn open_with_pool_size(
     );
     Ok(ValidatorDbWriter {
         writer: Arc::new(writer),
+        code_checkpoint_path: database_filepath.with_added_extension("code-registry.checkpoint"),
         proving_input_retention_blocks: DEFAULT_PROVING_INPUT_RETENTION_BLOCKS,
         reader: ValidatorDbReader { reader },
     })
@@ -651,7 +679,6 @@ mod tests {
         PrivateRecordCombiner,
         PrivateRecordContext,
         PrivateRecordError,
-        PrivateRecordFormatVersion,
         PrivateRecordId,
         PrivateRecordSealer,
         PrivateRecordShareRequest,
@@ -686,7 +713,7 @@ mod tests {
             ValidatorConfig::new(vec![SigningKey::new().public_key()], 1).unwrap(),
             config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap()
         .inner()
         .clone()
@@ -889,8 +916,6 @@ mod tests {
         );
     }
 
-    /// The `rarray`-based metadata lookup returns only present ids (with empty variant lists for
-    /// legacy rows and all stored variants for migrated rows) and handles empty inputs.
     #[tokio::test]
     async fn load_validated_transactions_returns_metadata_and_handles_empty_input() {
         let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
@@ -915,23 +940,16 @@ mod tests {
             expiration_block_num: BlockNumber::from(25),
         };
 
-        // Insert id[1] as a legacy row without metadata and id[3] with populated metadata.
         db.insert_validated_private_transaction(private_record(ids[1], 1))
             .await
             .unwrap();
         assert_eq!(
             db.insert_validated_transaction(private_record(ids[3], 2), meta).await.unwrap(),
-            InsertValidatedTransactionResult::Stored { inserted_count: 1, variants: vec![meta] },
+            InsertValidatedTransactionResult::Stored { inserted_count: 1 },
         );
 
-        let loaded = db.load_validated_transactions(ids.clone()).await.unwrap();
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded.get(&ids[0]), None);
-        assert_eq!(loaded.get(&ids[1]), Some(&vec![]));
-        assert_eq!(loaded.get(&ids[2]), None);
-        assert_eq!(loaded.get(&ids[3]), Some(&vec![meta]));
-
-        // An empty request must not error and must return an empty map.
+        let expected = HashMap::from([(ids[3], vec![meta])]);
+        assert_eq!(db.load_validated_transactions(ids).await.unwrap(), expected);
         assert!(db.load_validated_transactions(vec![]).await.unwrap().is_empty());
     }
 
@@ -1069,10 +1087,7 @@ mod tests {
         let valid_record = private_record(valid_id, 2);
         assert_eq!(
             db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
-            InsertValidatedTransactionResult::Stored {
-                inserted_count: 1,
-                variants: vec![valid_meta],
-            },
+            InsertValidatedTransactionResult::Stored { inserted_count: 1 },
         );
 
         // An expired renewal for an existing transaction returns `Expired` without mutating it.
@@ -1095,10 +1110,7 @@ mod tests {
         assert_ne!(duplicate_record, valid_record);
         assert_eq!(
             db.insert_validated_transaction(duplicate_record, valid_meta).await.unwrap(),
-            InsertValidatedTransactionResult::Stored {
-                inserted_count: 0,
-                variants: vec![valid_meta],
-            },
+            InsertValidatedTransactionResult::Stored { inserted_count: 0 },
         );
         assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
         assert_eq!(db.count_validated_transactions().await.unwrap(), 1);

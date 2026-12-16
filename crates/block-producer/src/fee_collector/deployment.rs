@@ -55,7 +55,7 @@ pub async fn deploy_fee_collector(
         .map(|url| ValidatorClient::new(url, validator_timeouts.total, max_decoding_message_size))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    let deployment = DeploymentTransaction::create(state, account_file).await?;
+    let deployment = Box::pin(DeploymentTransaction::create(state, account_file)).await?;
     miden_span_record!(transaction.id = deployment.transaction.id());
     deployment.validate(&validators, validator_timeouts.transaction_request).await?;
     let batch = deployment.prove_batch().await?;
@@ -82,22 +82,19 @@ struct DeploymentTransaction {
 }
 
 impl DeploymentTransaction {
-    /// Executes and proves the account deployment against one store snapshot.
+    /// Executes and proves the account deployment at the latest committed block.
     async fn create(state: &State, account_file: AccountFile) -> anyhow::Result<Self> {
         // Deployment creates no output note, so the recipient is not used.
         let builder =
-            FeeCollectorTransactionBuilder::new(account_file.account().id(), account_file, state)
-                .await?;
-        let fee_faucet = builder.fee_faucet().clone();
-        let (inputs, config, genesis, fee_faucet_inputs) = state
+            FeeCollectorTransactionBuilder::new(account_file.account().id(), account_file)?;
+        let (inputs, config, genesis) = state
             .read(move |view| {
                 let reference_block = view.block_num();
                 let inputs =
                     read_chain_inputs(&view, reference_block, BTreeSet::new(), &BTreeSet::new())?;
                 let (config, genesis) =
                     read_fee_collection_inputs(&view, &inputs.reference_block_header)?;
-                let fee_faucet_inputs = fee_faucet.account_inputs(&view, reference_block)?;
-                anyhow::Ok((inputs, config, genesis, fee_faucet_inputs))
+                anyhow::Ok((inputs, config, genesis))
             })
             .await?;
         let ChainInputs {
@@ -106,16 +103,9 @@ impl DeploymentTransaction {
             ..
         } = inputs;
         let executed = builder
-            .execute(
-                Vec::new(),
-                header.clone(),
-                config,
-                blockchain.clone(),
-                fee_faucet_inputs,
-                state,
-            )
+            .execute(Vec::new(), header.clone(), config, blockchain.clone(), state)
             .await?;
-        let inputs = executed.tx_inputs().clone();
+        let inputs = executed.executed_transaction().tx_inputs().clone();
         let transaction =
             spawn_blocking_in_current_span(move || FeeCollectorTransactionBuilder::prove(executed))
                 .await??;

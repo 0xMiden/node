@@ -8,8 +8,7 @@ use anyhow::Context as _;
 use futures::{Stream, StreamExt};
 use miden_node_code_registry::CodeRegistry;
 use miden_node_tracing::{ErrorReport, debug, info, instrument, warn};
-use miden_protocol::block::code_tree::CodePatch;
-use miden_protocol::block::{BlockNumber, SignedBlock};
+use miden_protocol::block::{BlockCodePatch, BlockNumber, SignedBlock};
 use miden_protocol::protocol_config::ProtocolConfig;
 use tokio::sync::watch;
 
@@ -87,8 +86,6 @@ impl BlockFollower {
         let block_num = block.header().block_num();
         let next_chain =
             self.chain.next_chain_tip(&block, protocol_config, self.max_block_count)?;
-        // TODO(#2999): Use block.code_patch() when the protocol exposes it.
-        let code_patch = CodePatch::default();
         let effects = CommittedBlockEffects::from_signed_block(&block);
         // Nothing is old enough to prune while the chain is shorter than the retention window.
         let prune_before = block_num.checked_sub(self.note_retention);
@@ -98,7 +95,7 @@ impl BlockFollower {
             effects.clone(),
             next_chain,
             prune_before,
-            &code_patch,
+            block.body().code_patch(),
         )
         .await?;
         if code_root_changed {
@@ -230,7 +227,7 @@ async fn persist_and_publish_chain_state(
     effects: CommittedBlockEffects,
     mut next_chain: ChainState,
     prune_before: Option<BlockNumber>,
-    code_patch: &CodePatch,
+    code_patch: &BlockCodePatch,
 ) -> anyhow::Result<bool> {
     let next_mmr = next_chain.current_mmr();
     let block_num = next_chain.chain_tip_header.block_num();
@@ -258,7 +255,8 @@ mod tests {
     use std::sync::Arc;
 
     use miden_node_code_registry::CodeRegistryError;
-    use miden_protocol::block::code_tree::CodePatch;
+    use miden_protocol::block::BlockCodePatch;
+    use miden_protocol::block::code_tree::PartialCodeTree;
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
     use miden_protocol::protocol_config::ProtocolConfig;
 
@@ -302,7 +300,7 @@ mod tests {
             effects,
             next,
             None,
-            &CodePatch::default(),
+            &BlockCodePatch::default(),
         )
         .await
         .expect_err("a post-genesis account update without a transaction must fail");
@@ -325,6 +323,7 @@ mod tests {
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeMap::new(),
+            PartialCodeTree::default(),
         );
         let (header, body) = ProposedBlock::new_at(inputs, vec![], parent.timestamp() + 1)
             .unwrap()
@@ -354,7 +353,7 @@ mod tests {
             ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
             config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap();
         let header = genesis.inner().header().clone();
         db.insert_genesis_chain_state(header.clone(), header.commitment())

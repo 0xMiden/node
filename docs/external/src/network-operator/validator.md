@@ -37,6 +37,11 @@ For backups while the validator is running, take a consistent volume snapshot of
 the database and its write-ahead log (WAL). Keep the signing and storage keys available as well; restoring the data
 directory alone is not sufficient to restart the validator.
 
+The validator saves a code registry checkpoint alongside its database to speed up restarts. Every hour it saves a new
+checkpoint if the confirmed code has changed. At startup it replays changes since the checkpoint and checks the result
+against the confirmed block header. If the checkpoint is missing, damaged, or from a different chain, the validator
+rebuilds the registry from signed blocks starting at genesis. This can take longer and requires no proving inputs.
+
 For storage compatibility and migration procedures, see
 [Upgrades and Migrations](/network-operator/upgrades-and-migrations).
 

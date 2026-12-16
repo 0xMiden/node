@@ -12,7 +12,7 @@ use miden_node_proto::DecodeMessageExt;
 use miden_node_proto::clients::{ForeignAccount, RpcClient};
 use miden_node_proto::generated::miden::node::v1::get_account_request::account_detail_request::VaultRequest;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{debug, error, info, instrument, warn};
+use miden_node_tracing::{Span, debug, error, info, instrument, warn};
 use miden_node_utils::usdcx_p2id::UsdcxP2Id;
 use miden_protocol::account::auth::AuthSecretKey;
 use miden_protocol::account::{
@@ -53,6 +53,7 @@ use crate::current_unix_timestamp_secs;
 use crate::deploy::counter::COUNTER_SLOT_NAME;
 use crate::deploy::wallet::WALLET_COUNTER_SLOT_NAME;
 use crate::deploy::{
+    CodeWitnessCache,
     CounterAnchor,
     DeployedMonitorAccounts,
     MonitorDataStore,
@@ -69,7 +70,7 @@ use crate::funding::{
     wallet_budget_per_increment,
     wallet_topup_threshold,
 };
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{
     CounterTrackingDetails,
     IncrementDetails,
@@ -108,6 +109,7 @@ struct TxBuilder {
     secret_key: SecretKey,
     increment_script: NoteScript,
     counter_anchor: Arc<CounterAnchor>,
+    code_witnesses: CodeWitnessCache,
     rng: EidosRandomCoin,
 }
 
@@ -343,6 +345,7 @@ impl IncrementService {
         let secret_key = self.tx.secret_key.clone();
         let prover = self.prover.clone();
         let rpc_client = self.rpc_client.clone();
+        let code_witnesses = self.tx.code_witnesses.clone();
         let (proven_tx, tx_inputs, account_patch) = spawn_blocking_in_current_span(move || {
             let account_id = wallet_account.id();
             let block_num = anchor.block_header.block_num();
@@ -351,6 +354,7 @@ impl IncrementService {
                 anchor.protocol_config.clone(),
                 anchor.blockchain.clone(),
                 rpc_client,
+                code_witnesses,
             );
             data_store.add_account(wallet_account);
             data_store.add_foreign_account(ForeignAccount::from_account(
@@ -366,7 +370,7 @@ impl IncrementService {
                 BasicAuthenticator::new(&[AuthSecretKey::Falcon512Eidos(secret_key)]);
             let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
 
-            let executed_tx = futures::executor::block_on(executor.execute_transaction(
+            let executed_tx = futures::executor::block_on(executor.execute_provable_transaction(
                 account_id,
                 block_num,
                 input_notes,
@@ -374,10 +378,10 @@ impl IncrementService {
             ))
             .context("Failed to execute transaction")?;
 
-            let tx_inputs = executed_tx.tx_inputs().clone();
+            let tx_inputs = executed_tx.executed_transaction().tx_inputs().clone();
             // The patch captures the wallet's nonce bump and counter-slot write; the increment task
             // applies it to keep its local wallet copy in sync with chain.
-            let account_patch = executed_tx.account_patch().clone();
+            let account_patch = executed_tx.executed_transaction().account_patch().clone();
             let proven_tx = prover.prove(executed_tx).context("failed to prove transaction")?;
 
             Ok::<_, anyhow::Error>((proven_tx, tx_inputs, account_patch))
@@ -455,6 +459,10 @@ impl Service for IncrementService {
             self.name(),
             ServiceDetails::NtxIncrement(IncrementDetails::default()),
         )
+    }
+
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.config.rpc_url))
     }
 
     async fn check(&mut self) -> ServiceStatus {
@@ -677,6 +685,10 @@ impl Service for CounterTrackingService {
         ServiceStatus::unknown(self.name(), ServiceDetails::NtxTracking(self.details.clone()))
     }
 
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.config.rpc_url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let last_error = self.poll_counter_once().await;
         self.update_over_threshold_streak();
@@ -728,6 +740,7 @@ fn setup_increment_task(
         secret_key,
         increment_script,
         counter_anchor: Arc::new(counter_anchor),
+        code_witnesses: CodeWitnessCache::default(),
         rng: EidosRandomCoin::new(Word::from(rand::random::<[u32; 4]>())),
     };
 
@@ -1146,11 +1159,22 @@ mod tests {
     use crate::funding::{counter_funding_amount, max_fee_per_transaction};
     use crate::status::{CounterTrackingDetails, Status};
 
-    /// Builds an unconnected client for tests that supply all account state locally.
-    fn lazy_rpc_client() -> miden_node_proto::clients::RpcClient {
-        miden_node_proto::clients::Builder::new("http://127.0.0.1:0".parse().unwrap())
+    /// Serves openings at the mock chain's current code tree root.
+    async fn rpc_client(chain: &MockChain) -> miden_node_proto::clients::RpcClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let service = miden_node_proto::clients::CodeWitnessFixture(std::sync::Arc::new(
+            chain.code_tree().clone(),
+        ));
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(miden_node_utils::grpc::tcp_incoming(listener))
+                .await
+                .unwrap();
+        });
+        miden_node_proto::clients::Builder::new(url.parse().unwrap())
             .without_tls()
-            .with_timeout(std::time::Duration::from_millis(100))
             .without_metadata_version()
             .without_metadata_genesis()
             .without_auth_header()
@@ -1193,11 +1217,11 @@ mod tests {
             bootstrap_chain.latest_partial_blockchain(),
             None,
             None,
-            lazy_rpc_client(),
+            rpc_client(&bootstrap_chain).await,
         )
         .await?;
         let mut committed_counter = counter.clone();
-        committed_counter.apply_patch(creation_tx.account_patch())?;
+        committed_counter.apply_patch(creation_tx.executed_transaction().account_patch())?;
 
         let mut builder = MockChain::builder().fee_faucet_id(fee_faucet_id);
         builder.add_account(committed_counter.clone())?;
@@ -1231,7 +1255,8 @@ mod tests {
             block_header.clone(),
             chain.protocol_config().clone(),
             chain.latest_partial_blockchain(),
-            lazy_rpc_client(),
+            rpc_client(&chain).await,
+            super::CodeWitnessCache::default(),
         );
         data_store.add_account(wallet.clone());
         data_store.add_foreign_account(ForeignAccount::from_account(committed_counter, witness));
@@ -1331,7 +1356,7 @@ mod tests {
             chain.latest_partial_blockchain(),
             Some(note.clone()),
             None,
-            lazy_rpc_client(),
+            rpc_client(&chain).await,
         )
         .await
         .expect_err("moving a callback-enabled asset requires the issuing faucet");
@@ -1356,11 +1381,11 @@ mod tests {
             chain.latest_partial_blockchain(),
             Some(note),
             Some(UsdcxFaucet::new(ForeignAccount::from_account(committed_faucet, witness))),
-            lazy_rpc_client(),
+            rpc_client(&chain).await,
         )
         .await?;
         let mut committed_counter = counter.clone();
-        committed_counter.apply_patch(creation_tx.account_patch())?;
+        committed_counter.apply_patch(creation_tx.executed_transaction().account_patch())?;
         let balance = committed_counter
             .vault()
             .get_balance(AssetId::new_fungible(fee_faucet_id))?
@@ -1397,11 +1422,11 @@ mod tests {
             bootstrap_chain.latest_partial_blockchain(),
             Some(counter_funding),
             None,
-            lazy_rpc_client(),
+            rpc_client(&bootstrap_chain).await,
         )
         .await?;
         let mut committed_counter = counter.clone();
-        committed_counter.apply_patch(creation_tx.account_patch())?;
+        committed_counter.apply_patch(creation_tx.executed_transaction().account_patch())?;
         let counter_balance = committed_counter.vault().get_balance(fee_asset)?.as_u64();
         assert!(
             counter_balance > 0 && counter_balance < counter_funding_amount(BASE_FEE),
@@ -1437,7 +1462,8 @@ mod tests {
             block_header.clone(),
             chain.protocol_config().clone(),
             chain.latest_partial_blockchain(),
-            lazy_rpc_client(),
+            rpc_client(&chain).await,
+            super::CodeWitnessCache::default(),
         );
         data_store.add_account(wallet.clone());
         data_store.add_foreign_account(ForeignAccount::from_account(committed_counter, witness));

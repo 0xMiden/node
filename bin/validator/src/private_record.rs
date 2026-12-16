@@ -1081,9 +1081,9 @@ mod tests {
         use miden_node_persistence::prost::Message;
         use miden_protocol::Word;
         use miden_protocol::account::AccountPatch;
-        use miden_protocol::block::code_tree::CodePatch;
         use miden_protocol::transaction::{
             LogTopic,
+            TransactionCodePatch,
             TransactionEffects,
             TransactionLog,
             TransactionLogs,
@@ -1096,7 +1096,7 @@ mod tests {
             "pub proc entry push.1 drop end",
         );
         let mast = package.mast_forest().clone();
-        let patch = CodePatch::new(mast).unwrap();
+        let patch = TransactionCodePatch::new(mast).unwrap();
         let logs = TransactionLogs::new(vec![
             TransactionLog::new(
                 inputs.account().id(),

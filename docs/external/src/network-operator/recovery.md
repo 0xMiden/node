@@ -15,8 +15,7 @@ Before relying on validator backups for failover, coordinate with validator oper
 verify that the backups contain the blocks and proving inputs the replacement needs.
 
 Validators running v0.17.6 or earlier did not retain proving inputs. Blocks signed by those versions therefore need
-another source of inputs or proofs. Upgrading and migrating validator storage preserves the blocks but does not
-reconstruct their missing inputs.
+another source of inputs or proofs.
 
 For recovery, you need:
 

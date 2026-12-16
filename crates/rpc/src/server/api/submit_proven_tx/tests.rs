@@ -11,10 +11,10 @@ use miden_protocol::account::{
     AccountType,
     AccountUpdateDetails,
 };
-use miden_protocol::block::code_tree::{CodePatch, CodeTree};
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockNumber,
     BlockSignatures,
@@ -22,13 +22,16 @@ use miden_protocol::block::{
     ValidatorConfig,
 };
 use miden_protocol::crypto::merkle::mmr::Mmr;
-use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::Nullifier;
 use miden_protocol::testing::assembler::assemble_test_package;
 use miden_protocol::testing::dummy_execution_proof;
 use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
 use miden_protocol::testing::random_secret_key::random_secret_key;
-use miden_protocol::transaction::{InputNoteCommitment, PublicTransactionLogs};
+use miden_protocol::transaction::{
+    InputNoteCommitment,
+    PublicTransactionLogs,
+    TransactionCodePatch,
+};
 use miden_standards::account::wallets::BasicWallet;
 use tonic::Code;
 
@@ -173,7 +176,7 @@ impl Fixture {
             expiration.into(),
             dummy_execution_proof(),
             log_details,
-            CodePatch::default(),
+            TransactionCodePatch::default(),
         )
         .unwrap()
     }
@@ -187,6 +190,7 @@ impl Fixture {
             nullifiers.to_vec(),
             Vec::new(),
             PublicTransactionLogs::default(),
+            BlockCodePatch::default(),
         )
         .unwrap();
         let mut mmr = Mmr::new();
@@ -197,7 +201,7 @@ impl Fixture {
             mmr.peaks().hash_peaks(),
             self.genesis.account_root(),
             tree.root(),
-            CodeTree::<Smt>::default().root(),
+            self.genesis.code_tree_root(),
             body.compute_block_note_tree().root(),
             body.compute_transactions_commitment(),
             self.genesis.validator_config().clone(),
@@ -222,7 +226,7 @@ async fn decorator_stripping_preserves_logs_and_code_patch() {
         "pub proc entry push.1 drop end",
     );
     let mast = package.mast_forest().clone();
-    let patch = CodePatch::new(mast).unwrap();
+    let patch = TransactionCodePatch::new(mast).unwrap();
     let public_account = AccountBuilder::new([9; 32])
         .account_type(AccountType::Public)
         .with_component(BasicWallet)

@@ -56,7 +56,7 @@ mismatched `key_id` cannot influence which key is tried: it only lets the valida
 
 Transaction validation continues during a block backup. Submissions write validated transaction
 records, while the backup streams stored blocks, proving inputs, and protocol configurations.
-The validator unseals the inputs before checking whether it has already validated the transaction.
+The validator skips re-execution when the transaction ID and all validation metadata match a previous submission.
 
 After the proof, re-execution, and header checks pass, the validator encrypts the effects of the
 re-executed transaction under a fresh content key. Golden EHTDH1 protects that content key with the
@@ -72,5 +72,5 @@ partial blockchain, the advice witness, and the transaction arguments, so a reco
 transaction rather than a means to execute it again. A record names its own format in
 `format_version`, and both encryption layers authenticate that version.
 
-Only format version 1 is supported. Validator databases created with the transaction inputs schema
-must be recreated. There is no migration for those databases.
+Only private record format version 1 is supported. The validator database includes transaction validation
+metadata and the block note index from bootstrap.

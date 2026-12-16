@@ -16,7 +16,6 @@ use miden_protocol::asset::{AssetId, AssetWitness};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
-use miden_protocol::note::{NoteScript, NoteScriptRoot};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, PartialBlockchain};
 use miden_protocol::vm::FutureMaybeSend;
@@ -198,10 +197,18 @@ impl DataStore for InMemoryDataStore {
 
     fn get_code_witnesses(
         &self,
-        _code_tree_root: CodeTreeRoot,
-        _procedure_roots: Vec<ProcedureRoot>,
+        code_tree_root: CodeTreeRoot,
+        procedure_roots: Vec<ProcedureRoot>,
     ) -> impl FutureMaybeSend<Result<Vec<CodeWitness>, DataStoreError>> {
-        async move { Err(DataStoreError::other("code witnesses are unavailable in this data store")) }
+        async move {
+            self.rpc_client
+                .fetch_code_witnesses(code_tree_root, &procedure_roots)
+                .await
+                .map_err(|err| DataStoreError::Other {
+                    error_msg: "failed to fetch code witnesses".into(),
+                    source: Some(err.into()),
+                })
+        }
     }
 
     /// This store has no code designated for publication in the code registry.
@@ -212,16 +219,10 @@ impl DataStore for InMemoryDataStore {
         async move { Ok(Vec::new()) }
     }
 
-    fn get_note_script(
+    fn get_mast_forest(
         &self,
-        _script_root: NoteScriptRoot,
-    ) -> impl FutureMaybeSend<Result<Option<NoteScript>, DataStoreError>> {
-        async move { Ok(None) }
-    }
-}
-
-impl MastForestStore for InMemoryDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        procedure_root: ProcedureRoot,
+    ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
+        async move { Ok(self.mast_store.get(&procedure_root.as_word())) }
     }
 }

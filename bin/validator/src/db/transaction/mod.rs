@@ -24,14 +24,21 @@ impl<'tx> ReadTransaction<'tx> {
         Self { inner }
     }
 
-    /// Loads up to `limit` most recent block headers at or below `max_block_num`, ordered ascending
-    /// by block number.
-    pub(crate) fn select_recent_block_headers(
+    /// Loads the code published at this height from the same snapshot as its header.
+    pub(crate) fn select_code_patch(
         &self,
-        max_block_num: BlockNumber,
-        limit: u32,
-    ) -> Result<Vec<BlockHeader>, DatabaseError> {
-        super::queries::load_recent_block_headers(self.inner, max_block_num, limit)
+        block_num: BlockNumber,
+    ) -> Result<Option<miden_protocol::block::BlockCodePatch>, DatabaseError> {
+        Ok(super::queries::load_block(self.inner, block_num)?
+            .map(|block| block.body().code_patch().clone()))
+    }
+
+    /// Loads the header stored at the given height from this snapshot.
+    pub(crate) fn select_block_header(
+        &self,
+        block_num: BlockNumber,
+    ) -> Result<Option<BlockHeader>, DatabaseError> {
+        super::queries::load_block_header(self.inner, block_num)
     }
 }
 

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use miden_protocol::Word;
-use miden_protocol::batch::{BatchAccountUpdate, BatchId, ProvenBatch};
+use miden_protocol::batch::{BatchAccountUpdate, BatchCodePatch, BatchId, ProvenBatch};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::transaction::{
     InputNotes,
@@ -100,6 +100,7 @@ impl TransactionBatchConstructor for ProvenBatch {
             BlockNumber::MAX,
             headers,
             logs,
+            BatchCodePatch::default(),
             miden_protocol::testing::dummy_execution_proof(),
         )
         .unwrap()

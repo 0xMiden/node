@@ -45,6 +45,7 @@ url                = { workspace = true }
 miden-node-db = { workspace = true }
 
 [dev-dependencies]
+miden-node-proto      = { features = ["testing"], workspace = true }
 miden-protocol        = { features = ["std", "testing"], workspace = true }
 miden-standards       = { workspace = true }
 miden-testing         = { workspace = true }

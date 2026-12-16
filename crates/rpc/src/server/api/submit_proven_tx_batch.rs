@@ -1,8 +1,5 @@
 use miden_node_block_producer::store::get_tx_inputs;
-use miden_node_block_producer::{
-    MAX_TRANSACTION_CODE_PATCH_BYTES,
-    ensure_transaction_code_patch_size,
-};
+use miden_node_block_producer::{MAX_TRANSACTION_CODE_PATCH_BYTES, validate_transaction_code};
 use miden_node_proto::clients::SequencerClient;
 use miden_node_proto::{
     DecodeExecution,
@@ -46,7 +43,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
                     .clone()
                     .decode_and_build_unchecked()
                     .map_err(miden_node_proto::errors::ConversionError::into_status)?;
-                ensure_transaction_code_patch_size(&transaction)?;
+                validate_transaction_code(&transaction)?;
             }
         }
         submission
@@ -68,7 +65,7 @@ impl proto::server::miden_node_v1_node_service::SubmitProvenTxBatch for RpcServi
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
         for tx in submission.proposed_batch.transactions() {
-            ensure_transaction_code_patch_size(tx)?;
+            validate_transaction_code(tx)?;
         }
         let is_authorized_network_tx = self.is_authorized_network_tx(metadata);
         let original_accept_header = metadata.get(http::header::ACCEPT.as_str()).cloned();

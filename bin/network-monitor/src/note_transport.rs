@@ -4,15 +4,15 @@
 use std::time::Duration;
 
 use miden_node_proto::clients::RecoveringChannel;
+use miden_node_tracing::Span;
 use miden_node_tracing::grpc::client::trace_grpc_client;
-use miden_node_tracing::instrument;
 use tonic::transport::{Channel, ClientTlsConfig};
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::pb::{HealthCheckRequest, HealthCheckResponse};
 use url::Url;
 
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{NoteTransportStatusDetails, ServiceDetails, ServiceStatus};
 
 pub struct NoteTransportService {
@@ -59,7 +59,10 @@ impl Service for NoteTransportService {
         )
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let details = NoteTransportStatusDetails { url: self.url.to_string() };
         let max_decoding_message_size = self.max_decoding_message_size;

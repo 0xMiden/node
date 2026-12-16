@@ -8,8 +8,8 @@ use miden_node_code_registry::{CodePatchReader, CodeRegistry, CommittedCodePatch
 use miden_node_db::sqlite::{DbReader, WriteTx};
 use miden_node_db::{Connection, DatabaseError, sqlite};
 use miden_protocol::Word;
-use miden_protocol::block::code_tree::{CodePatch, CodeTree, CodeTreeRoot};
-use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+use miden_protocol::block::{BlockCodePatch, BlockHeader, BlockNumber};
 use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::testing::assembler::assemble_test_package;
 
@@ -141,7 +141,7 @@ fn populate(
     let mut tree = CodeTree::<Smt>::default();
     let mut registry = Arc::new(CodeRegistry::default());
     let mut updates = Vec::with_capacity(patches as usize);
-    insert(tx, BlockNumber::GENESIS, tree.root(), &CodePatch::default())?;
+    insert(tx, BlockNumber::GENESIS, tree.root(), &BlockCodePatch::default())?;
     for height in 1..=patches {
         let mut source = String::new();
         for index in 0..procedures_per_patch {
@@ -153,7 +153,7 @@ fn populate(
             writeln!(source, " end")?;
         }
         let package = assemble_test_package("registry-benchmark", "bench::registry", &source);
-        let patch = CodePatch::new(package.mast_forest().clone())
+        let patch = BlockCodePatch::new(package.mast_forest().clone())
             .with_context(|| format!("invalid fixture patch at block {height}"))?;
         let mutations = tree.compute_mutations(patch.created_procedures())?;
         tree.apply_mutations(mutations)?;
@@ -177,7 +177,7 @@ fn insert(
     tx: &WriteTx<'_>,
     block: BlockNumber,
     root: CodeTreeRoot,
-    patch: &CodePatch,
+    patch: &BlockCodePatch,
 ) -> Result<()> {
     tx.execute(
         "INSERT INTO block_code_patches VALUES (?1, ?2, ?3)",

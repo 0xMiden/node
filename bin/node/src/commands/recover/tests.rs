@@ -6,9 +6,10 @@ use miden_node_store::DatabaseError;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::asset::AssetId;
-use miden_protocol::block::code_tree::CodeTree;
+use miden_protocol::block::code_tree::{CodeTree, PartialCodeTree};
 use miden_protocol::block::{
     BlockBody,
+    BlockCodePatch,
     BlockHeader,
     BlockSignatures,
     FeeParameters,
@@ -212,8 +213,15 @@ async fn coalescer_rejects_protocol_config_disagreement() {
         None,
         0,
     );
-    let body = BlockBody::new(vec![], vec![], vec![], Vec::new(), PublicTransactionLogs::default())
-        .unwrap();
+    let body = BlockBody::new(
+        vec![],
+        vec![],
+        vec![],
+        Vec::new(),
+        PublicTransactionLogs::default(),
+        BlockCodePatch::default(),
+    )
+    .unwrap();
     let header = BlockHeader::new(
         parent.commitment(),
         1.into(),
@@ -274,6 +282,7 @@ fn empty_recovery_fixture() -> (miden_node_store::GenesisState, BlockProofReques
         BTreeMap::default(),
         BTreeMap::default(),
         BTreeMap::default(),
+        PartialCodeTree::default(),
     );
     let (header, body) =
         miden_protocol::block::ProposedBlock::new_at(block_inputs.clone(), vec![], 1)
@@ -530,6 +539,7 @@ async fn input_streams(
             BTreeMap::default(),
             BTreeMap::default(),
             BTreeMap::default(),
+            PartialCodeTree::default(),
         );
         let (header, body) =
             miden_protocol::block::ProposedBlock::new_at(block_inputs.clone(), vec![], 1)
@@ -590,6 +600,7 @@ fn proposal_pair(
         BTreeMap::default(),
         BTreeMap::default(),
         BTreeMap::default(),
+        PartialCodeTree::default(),
     );
     let (header, body) = miden_protocol::block::ProposedBlock::new_at(
         block_inputs.clone(),

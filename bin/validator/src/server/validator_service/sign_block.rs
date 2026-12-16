@@ -4,10 +4,9 @@ use miden_node_db::DatabaseError;
 use miden_node_proto::domain::sign_block_request::BlockSigningInputs;
 use miden_node_proto::errors::{ConversionError, ConversionResultExt};
 use miden_node_proto::{DecodeExecution, DecodeMessage, generated as grpc};
-use miden_node_tracing::{Instrument, info_span, instrument, warn};
+use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, warn};
 use miden_protocol::block::{BlockHeader, BlockSignatures, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
-use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionHeader};
 use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx_batch::BatchVerifier;
 
@@ -67,6 +66,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         })
     }
 
+    #[instrument(name = "sign_block")]
     async fn handle(
         &self,
         DecodedSignBlock {
@@ -81,6 +81,12 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
+        let header = &proving_inputs.block_header;
+        miden_span_record!(
+            block.number = header.block_num(),
+            block.commitment = header.commitment()
+        );
+
         let lock = Arc::clone(&self.signing_lock)
             .lock_owned()
             .instrument(info_span!("acquire_signing_lock"));
@@ -92,10 +98,15 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
             }
             guard = lock => guard,
         };
-        let header = &proving_inputs.block_header;
         super::block_validation::validate_timestamp(header.timestamp())
             .map_err(ValidatorError::into_validation_status)?;
-        let chain = self.index.chain_state();
+        let chain = self
+            .db
+            .read("chain_state", |tx| tx.select_chain_state())
+            .instrument(info_span!("load_signing_chain_state"))
+            .await
+            .or_internal("failed to load validator chain state")?
+            .ok_or_else(|| tonic::Status::internal("validator has no chain tip"))?;
         let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
         let proposed_parent = header.block_num().parent();
         if proposed_parent.is_some_and(|height| height > latest.block_num())
@@ -107,11 +118,11 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                 "block number mismatch or unknown previous block commitment; configure --recovery.url for validator catch-up"
             ))?;
             let guard = self.pause_signing(SigningPause::Recovery, signing_guard);
-            recovery.start(self.db.clone(), Arc::clone(&self.index), chain.tip, guard);
+            recovery.start(self.db.clone(), chain.tip, guard);
             return Err(tonic::Status::unavailable("validator is recovering"));
         }
         let confirms_validator_quorum = self
-            .validate_block(header, &body, &promoted_notes, &chain)
+            .validate_block(header, proving_inputs.tx_batches.as_slice(), &promoted_notes, &chain)
             .await
             .map_err(ValidatorError::into_validation_status)?;
 
@@ -141,28 +152,20 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                 signature.clone(),
             )])
             .expect("a single signature is within the signature set bounds");
-        let header_for_index = header.clone();
-        let tx_ids_for_index: Vec<_> = body
-            .transactions()
-            .iter()
-            .flat_map(OrderedTransactionHeaders::as_slice)
-            .map(TransactionHeader::id)
-            .collect();
+        let block_num = header.block_num();
         let signed_block = SignedBlock::new_unchecked(header.clone(), body, own_signature);
 
-        // Commit the block and publish it to the in-memory index inside a detached task that owns
-        // `signing_guard` until both complete. If the RPC future is cancelled mid-commit, the index
-        // still reflects the persisted block before the next signing request acquires the lock.
+        // Keep the signing lock until the signed block commits, even if the RPC is cancelled.
         let db = self.db.clone();
-        let index = Arc::clone(&self.index);
+        let code = Arc::clone(&self.code);
+        let confirmed_parent =
+            chain.pending.filter(|parent| Some(parent.block_num()) == proposed_parent);
         #[cfg(test)]
         let block_commit_started = Arc::clone(&self.block_commit_started);
         let commit_task = tokio::spawn(
             async move {
-                let _guard_until_indexed = signing_guard;
                 #[cfg(test)]
                 block_commit_started.notify_waiters();
-                let block_num = header_for_index.block_num();
                 if let Err(error) = db
                     .write("upsert_signed_block", move |tx| {
                         tx.upsert_signed_block(&signed_block, protocol_config, &proving_inputs)?;
@@ -177,7 +180,10 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                     warn!(error, "Failed to persist signed block", block.number = block_num);
                     return Err(error);
                 }
-                index.record_signed_block(header_for_index, tx_ids_for_index);
+                drop(signing_guard);
+                if let Some(parent) = confirmed_parent {
+                    code.on_confirmation(&db, &parent).await;
+                }
                 Ok::<_, DatabaseError>(())
             }
             .in_current_span(),
@@ -193,13 +199,7 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
 
 impl ValidatorService {
     /// Signs a block header using the validator's signer.
-    #[instrument(
-        name = "sign_block",
-        err,
-        fields(
-            block.number = header.block_num(),
-        ),
-    )]
+    #[instrument(err, fields(block.number = header.block_num()))]
     async fn sign_header(&self, header: &BlockHeader) -> Result<Signature, ValidatorError> {
         self.signer
             .sign_commitment(header.commitment())

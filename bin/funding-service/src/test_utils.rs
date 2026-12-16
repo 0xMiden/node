@@ -130,6 +130,7 @@ fn native_faucet_with_transfer_policy(
 pub struct Fixture {
     pub chain: Arc<Mutex<MockChain>>,
     pub funder: Account,
+    pub faucet: Account,
     pub wallet: FundingWallet,
     pub fee_faucet_id: AccountId,
 }
@@ -168,13 +169,14 @@ impl Fixture {
         let mut builder = MockChain::builder()
             .fee_faucet_id(fee_faucet_id)
             .verification_base_fee(base_fee);
-        builder.add_account(faucet)?;
+        builder.add_account(faucet.clone())?;
         builder.add_account(funder.clone())?;
         let chain = builder.build()?;
 
         Ok(Self {
             chain: Arc::new(Mutex::new(chain)),
             funder,
+            faucet,
             wallet,
             fee_faucet_id,
         })

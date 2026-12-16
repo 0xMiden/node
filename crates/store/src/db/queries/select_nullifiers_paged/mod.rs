@@ -33,8 +33,11 @@ impl Paginated for NullifiersPaged {
         // Fetch one extra to determine if there are more results
         let limit = i64::try_from(self.page_size.get() + 1).expect("page size fits within i64");
 
-        let nullifiers =
-            tx.query(SQL, &[&limit, &key_cursor(next.as_ref())], nullifier_info_from_row)?;
+        let nullifiers = tx.query(
+            SQL,
+            &[&limit, &key_cursor(next.map(|n| n.as_word()).as_ref())],
+            nullifier_info_from_row,
+        )?;
 
         Ok(Page::from_overflow(nullifiers, self.page_size, |info| Some(info.nullifier)))
     }
