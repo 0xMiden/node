@@ -190,12 +190,7 @@ impl Service for FaucetService {
 }
 
 /// Fetches the faucet's metadata from the `/get_metadata` endpoint.
-#[instrument(
-    parent = None,
-    name = "fetch_faucet_metadata",
-    level = "info",
-    err,
-)]
+#[instrument(name = "fetch_faucet_metadata", err)]
 pub(crate) async fn fetch_faucet_metadata(
     client: &Client,
     faucet_url: &Url,
@@ -212,12 +207,7 @@ pub(crate) async fn fetch_faucet_metadata(
 /// Requests `amount` base units from the faucet for `account_id`, solving the required
 /// proof-of-work challenge (`/pow`, solve, `/get_tokens`). The tokens arrive as a public P2ID note
 /// whose ID is returned. Used by the faucet health check and by [`crate::funding`].
-#[instrument(
-    parent = None,
-    name = "request_tokens",
-    level = "info",
-    err,
-)]
+#[instrument(name = "request_tokens", err)]
 pub(crate) async fn request_tokens(
     client: &Client,
     faucet_url: &Url,
@@ -293,12 +283,7 @@ pub(crate) async fn request_tokens(
 ///
 /// The nonce that solves the challenge, or an error if no solution is found within the attempt
 /// and time bounds.
-#[instrument(
-    parent = None,
-    name = "solve_pow_challenge",
-    level = "info",
-    err,
-)]
+#[instrument(name = "solve_pow_challenge", err)]
 fn solve_pow_challenge(challenge: &str, target: u64, timeout: Duration) -> anyhow::Result<u64> {
     let challenge_bytes =
         hex::decode(challenge).map_err(|_| anyhow::anyhow!("invalid hex in faucet challenge"))?;
