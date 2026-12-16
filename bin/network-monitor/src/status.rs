@@ -8,10 +8,10 @@
 use std::time::Duration;
 
 use miden_node_proto::clients::RpcClient;
-use miden_node_tracing::{debug, instrument};
+use miden_node_tracing::{Span, debug};
 use url::Url;
 
-use crate::service::{Service, build_tls_client};
+use crate::service::{Service, build_tls_client, check_span, endpoint};
 pub use crate::service_status::*;
 
 // STALE CHAIN TIP TRACKER
@@ -70,7 +70,7 @@ impl StaleChainTracker {
 // ================================================================================================
 
 pub struct RpcService {
-    url: String,
+    url: Url,
     rpc: RpcClient,
     stale_tracker: StaleChainTracker,
     interval: Duration,
@@ -84,11 +84,13 @@ impl RpcService {
         stale_threshold: Duration,
         max_decoding_message_size: usize,
     ) -> Self {
-        let url = rpc_url.to_string();
-        let rpc =
-            build_tls_client::<RpcClient>(rpc_url, request_timeout, max_decoding_message_size);
+        let rpc = build_tls_client::<RpcClient>(
+            rpc_url.clone(),
+            request_timeout,
+            max_decoding_message_size,
+        );
         Self {
-            url,
+            url: rpc_url,
             rpc,
             stale_tracker: StaleChainTracker::new(stale_threshold),
             interval,
@@ -109,7 +111,7 @@ impl Service for RpcService {
         ServiceStatus::unknown(
             self.name(),
             ServiceDetails::RpcStatus(RpcStatusDetails {
-                url: self.url.clone(),
+                url: self.url.to_string(),
                 version: String::new(),
                 genesis_commitment: None,
                 chain_tip: 0,
@@ -118,11 +120,10 @@ impl Service for RpcService {
         )
     }
 
-    #[instrument(
-        parent = None,
-        name = "check_rpc",
-        level = "info",
-    )]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         match self
             .rpc
@@ -131,7 +132,7 @@ impl Service for RpcService {
         {
             Ok(response) => {
                 let rpc_details =
-                    RpcStatusDetails::from_rpc_status(response.into_inner(), self.url.clone());
+                    RpcStatusDetails::from_rpc_status(response.into_inner(), self.url.to_string());
 
                 if let Some(stale_duration) =
                     self.stale_tracker.update(rpc_details.chain_tip, current_unix_timestamp_secs())

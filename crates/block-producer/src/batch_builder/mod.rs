@@ -9,7 +9,7 @@ use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::State;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{ErrorSpanExt, Instrument, Span, error, instrument, miden_span_record};
+use miden_node_tracing::{ErrorSpanExt, Span, error, instrument, miden_span_record};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_objects::account_file::AccountFile;
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
@@ -149,10 +149,9 @@ impl BatchBuilder {
             validator_request_timeout: self.validator_request_timeout,
         };
 
-        self.active_jobs.spawn(
-            async move { Box::pin(job.build_batch(batch)).await }
-                .instrument(miden_node_tracing::Span::current()),
-        );
+        let root_span = Span::current();
+        self.active_jobs
+            .spawn(async move { Box::pin(job.build_batch(batch, root_span)).await });
     }
 
     fn has_available_worker(&self) -> bool {
@@ -211,8 +210,12 @@ struct BatchJob {
 }
 
 impl BatchJob {
-    #[instrument(name = "build_batch_job", err)]
-    async fn build_batch(&self, batch: SelectedBatch) -> Result<(), BuildBatchError> {
+    #[instrument(parent = &root_span, name = "build_batch_job", err)]
+    async fn build_batch(
+        &self,
+        batch: SelectedBatch,
+        root_span: Span,
+    ) -> Result<(), BuildBatchError> {
         let batch_id = batch.id();
 
         let result = Box::pin(self.get_batch_inputs(batch))
@@ -227,9 +230,11 @@ impl BatchJob {
             })
             .and_then(|proposed| self.batch_prover.prove(proposed))
             .and_then(|proven_batch| async { self.commit_batch(Arc::new(proven_batch)) })
-            // Handle errors by propagating the error to the root span and rolling back the batch.
-            .inspect_err(|err| Span::current().set_error(err))
-            .instrument(Span::current())
+            // Recoverable failures return success after rollback, so mark both spans here.
+            .inspect_err(|err| {
+                Span::current().set_error(err);
+                root_span.set_error(err);
+            })
             .await;
 
         match result {
