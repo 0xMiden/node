@@ -43,6 +43,25 @@ where
     where
         N: GraphNode<Id = K>,
     {
+        // A resubmission can also repeat nullifiers and output notes. Report the current commitment
+        // first so clients can reconcile pending account changes after a timeout.
+        for (account_id, from, _to, baseline) in node.account_updates() {
+            let current = self
+                .accounts
+                .get(&account_id)
+                .map(AccountStates::commitment)
+                .or(baseline)
+                .unwrap_or_default();
+
+            if from != current {
+                return Err(StateConflict::AccountCommitmentMismatch {
+                    account: account_id,
+                    expected: from,
+                    current,
+                });
+            }
+        }
+
         let duplicate_nullifiers = node
             .nullifiers()
             .filter(|nullifier| self.nullifiers.contains(nullifier))
@@ -65,23 +84,6 @@ where
             .collect::<Vec<_>>();
         if !missing_input_notes.is_empty() {
             return Err(StateConflict::UnauthenticatedNotesMissing(missing_input_notes));
-        }
-
-        for (account_id, from, _to, baseline) in node.account_updates() {
-            let current = self
-                .accounts
-                .get(&account_id)
-                .map(AccountStates::commitment)
-                .or(baseline)
-                .unwrap_or_default();
-
-            if from != current {
-                return Err(StateConflict::AccountCommitmentMismatch {
-                    account: account_id,
-                    expected: from,
-                    current,
-                });
-            }
         }
 
         Ok(())

@@ -45,21 +45,35 @@ unrecognized domain or reason. Infrastructure errors, including connection failu
 
 ### Submission and admission errors
 
-| gRPC status           | Reason                                                            | Metadata keys                        | Recovery                                                                                           |
-| --------------------- | ----------------------------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `INVALID_ARGUMENT`    | `GENESIS_REQUIRED`                                                |                                      | Include the network's genesis commitment in the `Accept` header.                                   |
-| `FAILED_PRECONDITION` | `GENESIS_MISMATCH`                                                |                                      | Use the genesis commitment of the network served by the node.                                      |
-| `INVALID_ARGUMENT`    | `INVALID_ACCEPT_HEADER`, `UNSUPPORTED_ACCEPT_MEDIA_TYPE`          |                                      | Use a valid `Accept` header with a supported Miden media type.                                     |
-| `PERMISSION_DENIED`   | `SUBMISSION_NOT_AUTHORIZED`                                       |                                      | Check that the account is authorized to submit.                                                    |
-| `NOT_FOUND`           | `REFERENCE_BLOCK_NOT_FOUND`                                       | `referenceBlock`                     | Use a reference block available on the node.                                                       |
-| `INVALID_ARGUMENT`    | `REFERENCE_COMMITMENT_MISMATCH`                                   | `referenceBlock`                     | Use the reference block commitment for this chain.                                                 |
-| `FAILED_PRECONDITION` | `TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE`                          |                                      | Fetch the current key with `GetTransactionEncryptionKey` and seal the inputs again.                |
-| `FAILED_PRECONDITION` | `TRANSACTION_EXPIRED`                                             | `expirationBlock`, `expirationLimit` | Build a new submission with a later expiration. Both values can be empty on a forwarded rejection. |
-| `ABORTED`             | `TRANSACTION_STATE_CONFLICT`, `TRANSACTION_AUTHENTICATION_FAILED` |                                      | Refresh state before building a new submission.                                                    |
-| `RESOURCE_EXHAUSTED`  | `MEMPOOL_CAPACITY_EXCEEDED`                                       |                                      | Retry after a delay.                                                                               |
-| `INVALID_ARGUMENT`    | `MISSING_FEE`, `INVALID_FEE_ASSET`, `INFLIGHT_FEE_NOTE`           |                                      | Correct the fee note or its asset. Use committed fee notes.                                        |
-| `INVALID_ARGUMENT`    | `INVALID_SEALED_INPUTS`                                           |                                      | Include nonempty sealed transaction inputs.                                                        |
-| `INVALID_ARGUMENT`    | `INVALID_PROOF`                                                   |                                      | Provide a valid proof for the submission.                                                          |
+| gRPC status           | Reason                                                            | Metadata keys                        | Recovery                                                                                    |
+| --------------------- | ----------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `INVALID_ARGUMENT`    | `GENESIS_REQUIRED`                                                |                                      | Include the network's genesis commitment in the `Accept` header.                            |
+| `FAILED_PRECONDITION` | `GENESIS_MISMATCH`                                                |                                      | Use the genesis commitment of the network served by the node.                               |
+| `INVALID_ARGUMENT`    | `INVALID_ACCEPT_HEADER`, `UNSUPPORTED_ACCEPT_MEDIA_TYPE`          |                                      | Use a valid `Accept` header with a supported Miden media type.                              |
+| `PERMISSION_DENIED`   | `SUBMISSION_NOT_AUTHORIZED`                                       |                                      | Check that the account is authorized to submit.                                             |
+| `NOT_FOUND`           | `REFERENCE_BLOCK_NOT_FOUND`                                       | `referenceBlock`                     | Use a reference block available on the node.                                                |
+| `INVALID_ARGUMENT`    | `REFERENCE_COMMITMENT_MISMATCH`                                   | `referenceBlock`                     | Use the reference block commitment for this chain.                                          |
+| `FAILED_PRECONDITION` | `TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE`                          |                                      | Fetch the current key with `GetTransactionEncryptionKey` and seal the inputs again.         |
+| `FAILED_PRECONDITION` | `TRANSACTION_EXPIRED`                                             | `expirationBlock`, `expirationLimit` | Build a new submission with a later expiration.                                             |
+| `ABORTED`             | `TRANSACTION_STATE_CONFLICT`, `TRANSACTION_AUTHENTICATION_FAILED` |                                      | Refresh state before building a new submission.                                             |
+| `ABORTED`             | `TRANSACTION_ALREADY_PENDING`                                     |                                      | Check for inclusion before retrying.                                                        |
+| `ABORTED`             | `ACCOUNT_COMMITMENT_MISMATCH`                                     | `accountId`, `currentCommitment`     | Compare the current commitment against the account states expected from recent submissions. |
+| `RESOURCE_EXHAUSTED`  | `MEMPOOL_CAPACITY_EXCEEDED`                                       |                                      | Retry after a delay.                                                                        |
+| `INVALID_ARGUMENT`    | `MISSING_FEE`, `INVALID_FEE_ASSET`, `INFLIGHT_FEE_NOTE`           |                                      | Correct the fee note or its asset. Use committed fee notes.                                 |
+| `INVALID_ARGUMENT`    | `INVALID_SEALED_INPUTS`                                           |                                      | Include nonempty sealed transaction inputs.                                                 |
+| `INVALID_ARGUMENT`    | `INVALID_PROOF`                                                   |                                      | Provide a valid proof for the submission.                                                   |
+
+For `ACCOUNT_COMMITMENT_MISMATCH`, both metadata values are hexadecimal. The commitment can include pending
+transactions. After a submission timeout, compare it with the commitments you expected after your recent transactions.
+
+A pass-through transaction leaves the commitment unchanged. If its ID is already pending, the sequencer can return
+`TRANSACTION_ALREADY_PENDING`. For a batch, this means at least one submitted transaction is pending. The batch itself
+was rejected. Pending transactions can still be evicted.
+
+A retry reaches the account commitment check only after the node authenticates the transaction against committed state.
+If a nullifier is already spent, both single and batch submissions can return `TRANSACTION_STATE_CONFLICT` without a
+commitment. Another transaction could have spent the same note. Use `GetTransactionsById` to confirm which transactions
+were included.
 
 Validators can return the same rejection code for invalid sealed inputs and other validation failures. The public API
 can report an opaque rejection as `UPSTREAM_REQUEST_REJECTED` without forwarding validator diagnostics. Use the
@@ -179,8 +193,7 @@ it.
 
 `StateConflict` means the transaction conflicts with the chain or mempool state. It can represent spent nullifiers,
 duplicate output notes, missing unauthenticated input notes, or an account initial commitment mismatch. Use the status
-message for the specific conflict, and use the detail byte when a client needs stable branching between broad submission
-failure classes.
+message for diagnostics.
 
 `CapacityExceeded` means the mempool capacity has been exhausted and is under load.
 

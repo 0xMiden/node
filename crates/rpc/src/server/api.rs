@@ -287,18 +287,7 @@ impl RpcService {
         let onchain = header.commitment();
 
         if onchain != commitment {
-            return Err(match version {
-                v2_error::Version::V1 => Status::invalid_argument(format!(
-                    "reference block's commitment {commitment} at block {block} does not match the chain's commitment of {onchain}",
-                )),
-                v2_error::Version::V2 => v2_error::status(
-                    tonic::Code::InvalidArgument,
-                    ErrorReason::ReferenceCommitmentMismatch,
-                    "Use the reference block commitment for this chain.",
-                    [("referenceBlock", block.to_string())],
-                    None,
-                ),
-            });
+            return Err(reference_commitment_mismatch(version, block, commitment, onchain));
         }
 
         Ok(header)
@@ -349,6 +338,7 @@ impl RpcService {
 // INTERNAL SEQUENCER SERVICE
 // ================================================================================================
 
+#[derive(Clone)]
 pub(crate) struct SequencerInternalService {
     pub(crate) state: Arc<State>,
     pub(crate) block_producer: BlockProducerApi,
@@ -357,6 +347,26 @@ pub(crate) struct SequencerInternalService {
 
 // HELPERS
 // ================================================================================================
+
+fn reference_commitment_mismatch(
+    version: v2_error::Version,
+    block: BlockNumber,
+    commitment: Word,
+    onchain: Word,
+) -> Status {
+    match version {
+        v2_error::Version::V1 => Status::invalid_argument(format!(
+            "reference block's commitment {commitment} at block {block} does not match the chain's commitment of {onchain}",
+        )),
+        v2_error::Version::V2 => v2_error::status(
+            tonic::Code::InvalidArgument,
+            ErrorReason::ReferenceCommitmentMismatch,
+            "Use the reference block commitment for this chain.",
+            [("referenceBlock", block.to_string())],
+            None,
+        ),
+    }
+}
 
 #[derive(Clone, Debug)]
 enum HeaderReadError {

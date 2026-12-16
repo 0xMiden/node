@@ -867,40 +867,149 @@ async fn sequencer_authenticated_rpc_rejects_transactions_without_native_fees(
     );
 }
 
-#[tokio::test]
-async fn sequencer_authenticated_rpc_accepts_transactions_without_notes_when_fees_are_zero() {
-    let store = TestStore::start_with_base_fee(0).await;
-    let (account, account_patch) = build_test_account([0; 32]);
-    let tx =
-        build_test_proven_tx_with_fee(&account, &account_patch, store.genesis_commitment(), None);
-    let inputs = TransactionInputs {
-        account_id: tx.account_id(),
-        account_commitment: Some(tx.account_update().initial_state_commitment()),
-        nullifiers: HashMap::default(),
-        found_unauthenticated_notes: HashSet::default(),
-        current_block_height: 0.into(),
-    };
-    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+async fn start_test_sequencer(store: &TestStore) -> (SequencerClient, TestServerGuard) {
     let block_producer = BlockProducerApi::new(
         Arc::clone(&store.state),
         store.state.committed_tip(),
         BlockProducerApiConfig::default(),
         CancellationToken::new(),
     );
-    let service = SequencerInternalService {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let guard = TestServerGuard(CancellationToken::new());
+    let sequencer = crate::SequencerInternal {
+        listener,
         state: Arc::clone(&store.state),
-        block_producer: block_producer.clone(),
+        block_producer,
         account_admission: AccountAdmission::enabled(store.bootstrap_allowlist()),
+        grpc_options: GrpcOptions::test(),
+    };
+    task::spawn(sequencer.serve(guard.0.clone()));
+    (connect_rpc::<SequencerClient>(address).await, guard)
+}
+
+#[tokio::test]
+async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
+    use miden_node_proto::generated::miden::sequencer::{v1, v2};
+    use miden_protocol::note::Nullifier;
+    use miden_protocol::transaction::{
+        InputNoteCommitment,
+        TransactionLogDetails,
+        TransactionLogs,
     };
 
-    service
-        .submit_authenticated_tx(Request::new(
-            proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
-                transaction: Some(proto::miden::sequencer::v1::AuthenticatedTransaction::from(tx)),
-            },
-        ))
+    let store = TestStore::start_with_base_fee(0).await;
+    let (mut client, _guard) = start_test_sequencer(&store).await;
+    let account_id = AccountId::dummy(
+        [0; 15],
+        AccountIdVersion::Version1,
+        AccountType::Private,
+        AssetCallbackFlag::Disabled,
+    );
+    let current = Word::from([1_u32, 2, 3, 4]);
+    let update = TxAccountUpdate::new(
+        account_id,
+        current,
+        current,
+        Word::empty(),
+        AccountUpdateDetails::Private,
+    )
+    .unwrap();
+    let nullifier = Nullifier::from_raw(Word::from([5_u32, 6, 7, 8]));
+    let tx = ProvenTransaction::new(
+        update,
+        [InputNoteCommitment::from(nullifier)],
+        Vec::<OutputNote>::new(),
+        BlockNumber::GENESIS,
+        store.genesis_commitment(),
+        u32::MAX.into(),
+        miden_protocol::testing::dummy_execution_proof(),
+        TransactionLogDetails::Private(TransactionLogs::default().commitment()),
+        TransactionCodePatch::default(),
+    )
+    .unwrap();
+    let inputs = TransactionInputs {
+        account_id,
+        account_commitment: Some(current),
+        nullifiers: HashMap::from([(nullifier, None)]),
+        found_unauthenticated_notes: HashSet::default(),
+        current_block_height: BlockNumber::GENESIS,
+    };
+    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+    let request = v2::SubmitAuthenticatedTxRequest { transaction: Some(tx.into()) };
+    client.v2().submit_authenticated_tx(request.clone()).await.unwrap();
+    let status = client.v2().submit_authenticated_tx(request.clone()).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted);
+    assert!(error_info(&status, "TRANSACTION_ALREADY_PENDING").metadata.is_empty());
+
+    let status = client
+        .submit_authenticated_tx(v1::SubmitAuthenticatedTxRequest {
+            transaction: request.transaction,
+        })
         .await
-        .expect("zero-fee transactions do not require output notes");
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.details(), [2]);
+}
+
+#[rstest::rstest]
+#[case::matching_commitment(false)]
+#[case::mismatched_commitment(true)]
+#[tokio::test]
+async fn sequencer_authenticated_rpc_checks_account_commitment_without_fees(
+    #[case] mismatched_commitment: bool,
+    #[values(false, true)] use_v2: bool,
+) {
+    let store = TestStore::start_with_base_fee(0).await;
+    let (account, account_patch) = build_test_account([0; 32]);
+    let tx =
+        build_test_proven_tx_with_fee(&account, &account_patch, store.genesis_commitment(), None);
+    let current = if mismatched_commitment {
+        Word::from([1_u32, 2, 3, 4])
+    } else {
+        tx.account_update().initial_state_commitment()
+    };
+    let account_id = tx.account_id();
+    let inputs = TransactionInputs {
+        account_id,
+        account_commitment: Some(current),
+        nullifiers: HashMap::default(),
+        found_unauthenticated_notes: HashSet::default(),
+        current_block_height: 0.into(),
+    };
+    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+    let (mut client, _guard) = start_test_sequencer(&store).await;
+    let transaction = Some(tx.into());
+    let result = if use_v2 {
+        client
+            .v2()
+            .submit_authenticated_tx(proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest {
+                transaction,
+            })
+            .await
+            .map(|response| response.into_inner().block_num)
+    } else {
+        client
+            .submit_authenticated_tx(proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                transaction,
+            })
+            .await
+            .map(|response| response.into_inner().block_num)
+    };
+    if mismatched_commitment {
+        let status = result.unwrap_err();
+        if use_v2 {
+            assert_eq!(status.code(), Code::Aborted);
+            let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
+            assert_eq!(info.metadata["accountId"], account_id.to_hex());
+            assert_eq!(info.metadata["currentCommitment"], current.to_hex());
+        } else {
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.details(), [2]);
+        }
+    } else {
+        result.expect("zero-fee transactions do not require output notes");
+    }
 }
 
 #[tokio::test]
@@ -1915,6 +2024,171 @@ async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
         .into_inner();
 
     assert_eq!(response.block_num, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs() {
+    use proto::miden::sequencer::{v1, v2};
+
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let (client, _guard) = start_test_sequencer(&store).await;
+    let inputs = get_tx_inputs(&store.state, &fixture.proposed_batch.transactions()[0])
+        .await
+        .unwrap();
+    let batch = v1::AuthenticatedTransactionBatch {
+        proposed_batch: fixture.request.proposed_batch,
+        batch_proof: fixture.request.batch,
+        auth_inputs: vec![inputs.into()],
+    };
+    let mut missing = batch.clone();
+    missing.auth_inputs.clear();
+    let mut mismatched = batch.clone();
+    mismatched
+        .batch_proof
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num -= 1;
+    let mut malformed = batch.clone();
+    malformed.auth_inputs[0]
+        .nullifiers
+        .push(batch.auth_inputs[0].nullifiers[0].clone());
+    let mut invalid = batch;
+    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
+        Some(miden_protocol::testing::dummy_execution_proof().into());
+
+    for (batch, reason) in [
+        (missing, "INVALID_REQUEST"),
+        (mismatched, "INVALID_REQUEST"),
+        (malformed, "INVALID_REQUEST"),
+        (invalid, "INVALID_PROOF"),
+    ] {
+        let status = client
+            .v2()
+            .submit_authenticated_tx_batch(v2::SubmitAuthenticatedTxBatchRequest {
+                batch: Some(batch),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        error_info(&status, reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
+    let fixture = build_valid_batch_fixture(true).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let transaction = fixture.proposed_batch.transactions()[0].as_ref();
+    let current_commitment = transaction.account_update().final_state_commitment();
+    let guard = TestServerGuard(CancellationToken::new());
+    let block_producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        guard.0.clone(),
+    );
+
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rpc = Rpc {
+        listener,
+        state: Arc::clone(&store.state),
+        mode: RpcMode::sequencer(
+            block_producer,
+            validator_clients(validators),
+            AccountAdmission::enabled(store.bootstrap_allowlist()),
+        ),
+        ntx_builder: None,
+        transaction_encryption_key_refresh_interval: Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
+        grpc_options: GrpcOptions::test(),
+        network_tx_auth: None,
+        sync_account: crate::SyncAccountConfig::default(),
+    };
+    task::spawn(rpc.serve(guard.0.clone()));
+
+    let mut client = connect_rpc::<RpcV2Client>(address).await;
+    let request = || {
+        let mut request = Request::new(v2::SubmitProvenTxRequest {
+            submission: Some(proto::submission::ProvenTransactionSubmission {
+                transaction: Some(transaction.into()),
+                sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+            }),
+        });
+        let accept =
+            format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
+        request.metadata_mut().insert(ACCEPT.as_str(), accept.parse().unwrap());
+        request
+    };
+
+    client.submit_proven_tx(request()).await.unwrap();
+    let status = client.submit_proven_tx(request()).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted, "{status}");
+    let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
+    assert_eq!(info.metadata["accountId"], transaction.account_id().to_hex());
+    assert_eq!(info.metadata["currentCommitment"], current_commitment.to_hex());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_batch() {
+    use v2::node_service_server::NodeService as V2Api;
+
+    let mut fixture = build_valid_batch_fixture(true).await;
+    let mut store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let transaction = fixture.proposed_batch.transactions()[0].as_ref();
+    fixture.chain.add_pending_proven_transaction(transaction.clone());
+    let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
+    let block = SignedBlock::new(header, body, signatures).unwrap();
+    store.writer.apply_block(block, None).await.unwrap();
+
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let guard = TestServerGuard(CancellationToken::new());
+    let producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        guard.0.clone(),
+    );
+    let rpc = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::sequencer(
+            producer,
+            validator_clients(validators),
+            AccountAdmission::enabled(store.bootstrap_allowlist()),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let single = V2Api::submit_proven_tx(
+        &rpc,
+        Request::new(v2::SubmitProvenTxRequest {
+            submission: Some(proto::submission::ProvenTransactionSubmission {
+                transaction: Some(transaction.into()),
+                sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+            }),
+        }),
+    )
+    .await
+    .unwrap_err();
+    let batch = V2Api::submit_proven_tx_batch(
+        &rpc,
+        Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(fixture.request) }),
+    )
+    .await
+    .unwrap_err();
+    for status in [single, batch] {
+        assert_eq!(status.code(), Code::Aborted, "{status}");
+        let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
+        assert!(!info.metadata.contains_key("currentCommitment"));
+    }
 }
 
 #[tokio::test]
@@ -5110,17 +5384,41 @@ async fn v2_batch_submission_distinguishes_invalid_proposals_from_invalid_proofs
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
+async fn v2_full_node_preserves_forwarded_batch_errors() {
+    use tonic_types::{ErrorDetail, ErrorInfo, StatusExt};
+
     let fixture = build_valid_batch_fixture(false).await;
     let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let account = fixture.proposed_batch.transactions()[0].account_id();
+    let commitment = Word::from([1_u32, 2, 3, 4]);
+    let mismatch = tonic::Status::with_error_details_vec(
+        Code::Aborted,
+        "account commitment mismatch",
+        vec![ErrorDetail::from(ErrorInfo::new(
+            "ACCOUNT_COMMITMENT_MISMATCH",
+            "miden.node.v2.NodeService",
+            HashMap::from([
+                ("accountId".into(), account.to_hex()),
+                ("currentCommitment".into(), commitment.to_hex()),
+            ]),
+        ))],
+    );
+    let forwarded = vec![
+        tonic::Status::with_error_details_vec(
+            Code::ResourceExhausted,
+            "mempool at capacity",
+            vec![ErrorDetail::from(ErrorInfo::new(
+                "MEMPOOL_CAPACITY_EXCEEDED",
+                "miden.node.v2.NodeService",
+                HashMap::new(),
+            ))],
+        ),
+        tonic::Status::deadline_exceeded("upstream timed out"),
+        mismatch,
+    ];
     let (address, upstream) = start_rejecting_grpc_stub(
-        "/miden.node.v1.NodeService/SubmitProvenTxBatch",
-        vec![
-            tonic::Status::with_details(Code::InvalidArgument, "capacity detail", vec![3].into()),
-            tonic::Status::failed_precondition("private key diagnostic"),
-            tonic::Status::invalid_argument("sealed input failed to authenticate"),
-            tonic::Status::invalid_argument("sealed input framing was rejected"),
-        ],
+        "/miden.node.v2.NodeService/SubmitProvenTxBatch",
+        forwarded.clone(),
     )
     .await;
     let full_node = RpcService::new(
@@ -5138,23 +5436,19 @@ async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
         )
     };
 
-    let mut opaque_message = None;
-    for (code, reason) in [
-        (Code::ResourceExhausted, "MEMPOOL_CAPACITY_EXCEEDED"),
-        (Code::FailedPrecondition, "TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE"),
-        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
-        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
-    ] {
+    for expected in forwarded {
         let failure = submit(fixture.request.clone()).await.unwrap_err();
-        assert_eq!(failure.code(), code);
-        error_info(&failure, reason);
-        if reason == "UPSTREAM_REQUEST_REJECTED" {
-            let expected = opaque_message.get_or_insert_with(|| failure.message().to_owned());
-            assert_eq!(failure.message(), expected.as_str());
-        }
+        assert_eq!(failure.code(), expected.code());
+        assert_eq!(failure.message(), expected.message());
+        assert_eq!(failure.details(), expected.details());
     }
     upstream.abort();
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_sequencer_classifies_validator_batch_rejections() {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let (address, validator) = start_rejecting_grpc_stub(
         "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
         vec![
@@ -5197,8 +5491,71 @@ async fn v2_full_node_classifies_batch_failures_at_the_rpc_boundary() {
         assert_eq!(failure.code(), code);
         error_info(&failure, reason);
         if reason == "UPSTREAM_REQUEST_REJECTED" {
-            assert_eq!(failure.message(), opaque_message.as_deref().unwrap());
+            assert_eq!(failure.message(), "A required backend rejected the request.");
         }
     }
     validator.abort();
+}
+
+#[rstest::rstest]
+#[case::v1(false, "/miden.sequencer.v1.SequencerService/SubmitAuthenticatedTxBatch")]
+#[case::v2(true, "/miden.sequencer.v2.SequencerService/SubmitAuthenticatedTxBatch")]
+#[tokio::test(flavor = "multi_thread")]
+async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_version(
+    #[case] use_v2: bool,
+    #[case] route: &'static str,
+) {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let mut expected = if use_v2 {
+        use tonic_types::{ErrorDetail, ErrorInfo, StatusExt};
+
+        tonic::Status::with_error_details_vec(
+            Code::Aborted,
+            "account commitment mismatch",
+            vec![ErrorDetail::from(ErrorInfo::new(
+                "ACCOUNT_COMMITMENT_MISMATCH",
+                "miden.node.v2.NodeService",
+                HashMap::new(),
+            ))],
+        )
+    } else {
+        tonic::Status::with_details(Code::InvalidArgument, "account state conflict", vec![2].into())
+    };
+    expected.metadata_mut().insert("test-context", "sequencer".parse().unwrap());
+    let (address, upstream) = start_rejecting_grpc_stub(route, vec![expected.clone()]).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let full_node = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(
+            dummy_client(),
+            Some(pre_auth_submission(validators, connect_rpc(address).await)),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let submission = Some(fixture.request);
+    let failure = if use_v2 {
+        v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &full_node,
+            Request::new(v2::SubmitProvenTxBatchRequest { submission }),
+        )
+        .await
+        .unwrap_err()
+    } else {
+        Api::submit_proven_tx_batch(
+            &full_node,
+            Request::new(proto::miden::node::v1::SubmitProvenTxBatchRequest { submission }),
+        )
+        .await
+        .unwrap_err()
+    };
+    assert_eq!(failure.code(), expected.code(), "{failure}");
+    assert_eq!(failure.message(), expected.message());
+    assert_eq!(failure.details(), expected.details());
+    assert_eq!(failure.metadata().get("test-context"), expected.metadata().get("test-context"));
+    upstream.abort();
 }
