@@ -42,6 +42,8 @@ impl ValidatorService {
         miden_span_record!(
             tip.number = chain.tip.block_num(),
             block.number = proposed_header.block_num(),
+            block.batch.count = batches.len(),
+            block.promoted_note.count = promoted_notes.len(),
             block.commitment = proposed_header.commitment()
         );
 
