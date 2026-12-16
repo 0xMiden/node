@@ -26,7 +26,7 @@ pub(super) async fn retain(
     result: wire::SignedPrivateRecord,
 ) -> anyhow::Result<StoreValidatedPrivateRecordRequest> {
     let path = state.processor_results_path();
-    let tip = state.committed_tip().as_u32();
+    let tip = state.committed_tip();
     let genesis = state
         .read(|view| view.select_block_header(BlockNumber::GENESIS))
         .await?
@@ -41,7 +41,7 @@ pub(super) async fn retain(
 
 pub(super) fn retain_in_journal(
     path: &std::path::Path,
-    tip: u32,
+    tip: BlockNumber,
     genesis: PrivateRecordChainId,
     transaction: ProvenTransaction,
     result: wire::SignedPrivateRecord,
@@ -65,7 +65,7 @@ pub(super) fn retain_in_journal(
             ) STRICT, WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS by_expiration ON results(expires);",
     )?;
-    tx.execute("DELETE FROM results WHERE expires <= ?1", [tip])?;
+    tx.execute("DELETE FROM results WHERE expires <= ?1", [tip.as_u32()])?;
     let cached: Option<Vec<u8>> = tx
         .query_row(
             "SELECT signed_record FROM results
@@ -89,7 +89,7 @@ pub(super) fn retain_in_journal(
     let result = if let Some(bytes) = cached {
         // Validators may have already committed these exact bytes. A fresh ciphertext would
         // conflict and overwrite the only evidence available for recovery.
-        verify(bytes)
+        let verified = verify(bytes)
             .inspect_err(|error| {
                 miden_node_tracing::warn!(
                     error,
@@ -101,7 +101,16 @@ pub(super) fn retain_in_journal(
                     journal.setup = hex::encode(setup)
                 );
             })
-            .context(InvalidJournalEntry(proven.id()))?
+            .context(InvalidJournalEntry(proven.id()))?;
+        miden_node_tracing::info!(
+            "Verified signed processor journal entry",
+            transaction.id = proven.id(),
+            journal.digest = hex::encode(digest),
+            journal.writer = hex::encode(writer),
+            journal.epoch = hex::encode(epoch.as_bytes()),
+            journal.setup = hex::encode(setup)
+        );
+        verified
     } else {
         let fresh = wire::SignedPrivateRecord::from(fresh);
         tx.execute(
