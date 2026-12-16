@@ -3,7 +3,7 @@ use std::error::Error;
 use miden_node_block_producer::{MempoolSubmissionError, StateConflict};
 use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::domain::block::InvalidSyncRange;
-use miden_node_proto::errors::IntoV2Status;
+use miden_node_proto::errors::{IntoV2Status, NODE_V2_ERROR_DOMAIN};
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_store::{DatabaseError, NoteSyncError, RangeBelowRetention, RangeBeyondTip};
 use miden_node_tracing::error;
@@ -15,8 +15,6 @@ use tonic_types::{BadRequest, ErrorDetail, ErrorInfo, StatusExt};
 
 use super::get_account::GetAccountError;
 use super::{HeaderReadError, SubmissionError, SyncError};
-
-const DOMAIN: &str = "miden.node.v2.NodeService";
 
 /// A `google.rpc.Status` with typed details, encoded when the dispatcher returns the error.
 pub(in crate::server) struct GoogleRpcStatus {
@@ -43,7 +41,7 @@ pub(in crate::server) fn status(
         .map(|(key, value)| (key.to_owned(), value))
         .collect::<std::collections::HashMap<_, _>>();
     let mut details: Vec<ErrorDetail> =
-        vec![ErrorInfo::new(reason.as_str_name(), DOMAIN, metadata).into()];
+        vec![ErrorInfo::new(reason.as_str_name(), NODE_V2_ERROR_DOMAIN, metadata).into()];
     details.extend(bad_request.map(ErrorDetail::from));
     GoogleRpcStatus { code, message: message.into(), details }
 }

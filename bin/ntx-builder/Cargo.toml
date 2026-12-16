@@ -55,6 +55,7 @@ rand_chacha      = { workspace = true }
 rstest           = { workspace = true }
 tempfile         = { workspace = true }
 tonic-prost      = { workspace = true }
+tonic-types      = { workspace = true }
 tower            = { workspace = true }
 
 # Benchmark for building network transactions against very large accounts.

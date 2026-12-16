@@ -1,6 +1,10 @@
 //! Shared test helpers for the NTX builder crate.
 
+use std::collections::HashMap;
+
 use miden_node_code_registry::CodeRegistry;
+use miden_node_proto::errors::NODE_V2_ERROR_DOMAIN;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_protocol::Word;
 use miden_protocol::account::{Account, AccountComponent, AccountId, AccountType};
 use miden_protocol::block::code_tree::CodeTreeRoot;
@@ -15,6 +19,7 @@ use miden_standards::note::{AccountTargetNetworkNote, NetworkAccountTarget, Note
 use miden_standards::testing::note::NoteBuilder;
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
+use tonic_types::{ErrorDetails, StatusExt};
 
 /// Creates a network account ID from a test constant.
 pub fn mock_network_account_id() -> AccountId {
@@ -24,6 +29,15 @@ pub fn mock_network_account_id() -> AccountId {
 /// Creates a distinct [`TransactionId`] from a seed, for landing-detection tests.
 pub fn mock_transaction_id(seed: u32) -> TransactionId {
     TransactionId::from_raw(Word::from([seed, 0, 0, 0]))
+}
+
+/// Creates a status shaped like a v2 node RPC error, with `reason` in its error info.
+pub fn mock_v2_error(code: tonic::Code, reason: ErrorReason) -> tonic::Status {
+    tonic::Status::with_error_details(
+        code,
+        reason.as_str_name(),
+        ErrorDetails::with_error_info(reason.as_str_name(), NODE_V2_ERROR_DOMAIN, HashMap::new()),
+    )
 }
 
 /// Creates a distinct network account ID using a seeded RNG.

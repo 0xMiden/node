@@ -49,6 +49,27 @@ impl VerifyWith<&BlockHeader> for proto::miden::node::v1::DecodedBlockSubscripti
     }
 }
 
+impl BuildUnchecked for proto::miden::node::v2::DecodedBlockSubscriptionResponse {
+    type Output = (SignedBlock, BlockNumber, Option<ProtocolConfig>);
+    type Error = ConversionError;
+
+    /// Check block consistency without verifying signatures or linkage against a trusted parent.
+    /// The caller must verify the block against trusted chain state before applying it. The
+    /// committed chain tip remains an upstream claim.
+    fn build_unchecked(self) -> Result<Self::Output, Self::Error> {
+        // SAFETY: The caller must authenticate the block before applying it. This conversion checks
+        // consistency only.
+        let block = self.block.build_unchecked().context("block")?;
+        let protocol_config = self.protocol_config.try_map(|config| {
+            verify_protocol_config_commitment(
+                config.verify().map_err(ConversionError::new)?,
+                block.header(),
+            )
+        })?;
+        Ok((block, self.committed_chain_tip.into(), protocol_config))
+    }
+}
+
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum InvalidBlockRange {
     #[error("start ({start}) greater than end ({end})")]

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use backon::ExponentialBuilder;
 use miden_node_code_registry::CodeRegistry;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, info, instrument, miden_span_record, warn};
 use miden_node_utils::lru_cache::LruCache;
@@ -77,6 +78,8 @@ pub enum NtxError {
     Proving(#[source] TransactionProverError),
     #[error("failed to submit transaction")]
     Submission(#[source] tonic::Status),
+    #[error("the account changed after the reference block of the transaction")]
+    AccountCommitmentMismatch(#[source] tonic::Status),
     #[error("failed to read the fee asset ID from the network account")]
     FeeAssetStorage(#[source] AccountError),
     #[error("invalid fee asset ID in the network account")]
@@ -119,6 +122,35 @@ fn is_transient_status(status: &tonic::Status) -> bool {
             | tonic::Code::Internal
             | tonic::Code::ResourceExhausted,
     )
+}
+
+/// Returns `true` for submission failures worth retrying with the same transaction.
+///
+/// The node reports submission state conflicts with `ABORTED`. Resubmitting the same transaction
+/// cannot resolve them, so they are not retried.
+fn is_transient_submission(status: &tonic::Status) -> bool {
+    status.code() != tonic::Code::Aborted && is_transient_status(status)
+}
+
+/// Resolves a submission that failed after its retries.
+///
+/// A transaction the node already holds as pending was accepted by an earlier attempt, so it counts
+/// as submitted. An account commitment mismatch means the account changed after the reference
+/// block, which is reported separately because it is not attributable to the notes.
+fn resolve_submission_failure(tx_id: TransactionId, status: tonic::Status) -> NtxResult<()> {
+    match ErrorReason::from_status(&status) {
+        Some(ErrorReason::TransactionAlreadyPending) => {
+            info!(
+                "transaction is already pending in the node, treating it as submitted",
+                transaction.id = tx_id
+            );
+            Ok(())
+        },
+        Some(ErrorReason::AccountCommitmentMismatch) => {
+            Err(NtxError::AccountCommitmentMismatch(status))
+        },
+        _ => Err(NtxError::Submission(status)),
+    }
 }
 
 /// Returns `true` for `RpcError`s that originate from a transient gRPC condition. All other RPC
@@ -581,7 +613,8 @@ impl NtxContext {
     /// Submits the transaction through the RPC service.
     ///
     /// Transient gRPC failures (`Unavailable`, `DeadlineExceeded`, ...) are retried in-place;
-    /// content-rejection codes escape on the first attempt so the caller can mark the batch failed.
+    /// rejections escape on the first attempt and are resolved by
+    /// [`resolve_submission_failure`].
     #[instrument(name = "submit", err)]
     async fn submit(
         &self,
@@ -590,12 +623,12 @@ impl NtxContext {
     ) -> NtxResult<()> {
         (|| async { self.rpc.submit_proven_tx(proven_tx, tx_inputs).await })
             .retry(self.request_backoff())
-            .when(is_transient_status)
+            .when(is_transient_submission)
             .notify(|status, dur| {
                 log_transient_retry("rpc.submit_proven_tx", status, dur);
             })
             .await
-            .map_err(NtxError::Submission)
+            .or_else(|status| resolve_submission_failure(proven_tx.id(), status))
     }
 }
 
@@ -1039,6 +1072,7 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
 
+    use miden_node_proto::generated::miden::node::v2::ErrorReason;
     use miden_protocol::Felt;
     use miden_protocol::account::PartialAccount;
     use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
@@ -1053,15 +1087,20 @@ mod tests {
         TransactionExecutorError,
         TransactionProverError,
     };
+    use rstest::rstest;
+    use tonic::Code;
 
     use super::{
         AccountLoadError,
         NtxDataStore,
+        NtxError,
         RpcError,
         SponsoredFeatureNote,
         is_transient_rpc_error,
         is_transient_status,
+        is_transient_submission,
         partition_cycle_limited,
+        resolve_submission_failure,
         should_record_failure,
         verify_account_inputs,
     };
@@ -1070,6 +1109,8 @@ mod tests {
         mock_network_account_id,
         mock_single_target_note,
         mock_sponsorship_note_with_amount,
+        mock_transaction_id,
+        mock_v2_error,
     };
 
     /// Transaction inputs must use the verified snapshot config without deriving it from account
@@ -1314,6 +1355,80 @@ mod tests {
         for s in &terminal {
             assert!(!is_transient_status(s), "{:?} should be terminal", s.code());
         }
+    }
+
+    /// What the builder does with a submission failure reported by the node.
+    #[derive(Debug, PartialEq)]
+    enum SubmissionHandling {
+        /// Resubmits the same transaction after a backoff.
+        Retried,
+        /// Treats the transaction as submitted, so the account goes in flight.
+        Submitted,
+        /// Aborts the attempt without penalizing its notes.
+        AccountChanged,
+        /// Fails the attempt and penalizes its notes.
+        Rejected,
+    }
+
+    fn submission_handling(status: tonic::Status) -> SubmissionHandling {
+        if is_transient_submission(&status) {
+            return SubmissionHandling::Retried;
+        }
+        match resolve_submission_failure(mock_transaction_id(1), status) {
+            Ok(()) => SubmissionHandling::Submitted,
+            Err(NtxError::AccountCommitmentMismatch(_)) => SubmissionHandling::AccountChanged,
+            Err(NtxError::Submission(_)) => SubmissionHandling::Rejected,
+            Err(other) => panic!("unexpected submission error: {other}"),
+        }
+    }
+
+    #[rstest]
+    #[case::backend_unavailable(
+        Code::Unavailable,
+        ErrorReason::BackendUnavailable,
+        SubmissionHandling::Retried
+    )]
+    #[case::mempool_full(
+        Code::ResourceExhausted,
+        ErrorReason::MempoolCapacityExceeded,
+        SubmissionHandling::Retried
+    )]
+    #[case::already_pending(
+        Code::Aborted,
+        ErrorReason::TransactionAlreadyPending,
+        SubmissionHandling::Submitted
+    )]
+    #[case::account_changed(
+        Code::Aborted,
+        ErrorReason::AccountCommitmentMismatch,
+        SubmissionHandling::AccountChanged
+    )]
+    #[case::state_conflict(
+        Code::Aborted,
+        ErrorReason::TransactionStateConflict,
+        SubmissionHandling::Rejected
+    )]
+    #[case::authentication_failed(
+        Code::Aborted,
+        ErrorReason::TransactionAuthenticationFailed,
+        SubmissionHandling::Rejected
+    )]
+    #[case::expired(
+        Code::FailedPrecondition,
+        ErrorReason::TransactionExpired,
+        SubmissionHandling::Rejected
+    )]
+    #[case::invalid_proof(
+        Code::InvalidArgument,
+        ErrorReason::InvalidProof,
+        SubmissionHandling::Rejected
+    )]
+    fn submission_failures_are_handled_by_reason(
+        #[case] code: Code,
+        #[case] reason: ErrorReason,
+        #[case] expected: SubmissionHandling,
+    ) {
+        assert_eq!(submission_handling(mock_v2_error(code, reason)), expected);
     }
 
     #[test]

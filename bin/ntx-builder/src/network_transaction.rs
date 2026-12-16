@@ -156,7 +156,8 @@ pub enum NetworkTransactionResult {
     /// The candidate failed for a reason attributed to its notes, which are named in
     /// [`NoteUpdates::failed`].
     Failed,
-    /// The build could not be attributed to any note: the account or its notes could not be read.
+    /// The build could not be attributed to any note: the account or its notes could not be read,
+    /// or the node rejected the transaction because the account changed after its reference block.
     /// No note is penalized, because the failure is not the notes' fault.
     Aborted(anyhow::Error),
 }
@@ -354,6 +355,11 @@ impl NetworkTransactionContext {
                 notes.discarded = log_oversized_notes(oversized_features);
 
                 NetworkTransactionResult::Submitted { tx_id }
+            },
+            // The node holds a newer account state than the reference block, for example a
+            // transaction still pending from before a restart. The notes are not at fault.
+            Err(err @ NtxError::AccountCommitmentMismatch(_)) => {
+                NetworkTransactionResult::Aborted(anyhow::Error::new(err))
             },
             Err(err) => {
                 error!(

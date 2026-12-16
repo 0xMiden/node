@@ -34,6 +34,7 @@ thiserror                   = { workspace = true }
 tokio                       = { features = ["macros", "rt", "time"], workspace = true }
 tonic                       = { default-features = true, workspace = true }
 tonic-prost                 = { workspace = true }
+tonic-types                 = { workspace = true }
 tower                       = { workspace = true }
 tracing                     = { workspace = true }
 url                         = { workspace = true }
