@@ -4,6 +4,7 @@ use anyhow::{bail, ensure};
 use futures::future::try_join_all;
 use golden_ehtdh1::Ehtdh1Material;
 use golden_ehtdh1::wire::to_wire_bytes;
+use golden_vess::{AcceptedDealings, SharingKind};
 use miden_validator::DkgOutputCommitment;
 
 use super::super::wire::WireCodec;
@@ -68,9 +69,25 @@ impl WireCodec for DkgCompletion {
 /// Outgoing validators can confirm both boards without receiving a new share.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ReshareCompletion {
-    pub(super) session_id: SessionId,
-    pub(super) key_board_root: [u8; 32],
-    pub(super) zero_board_root: [u8; 32],
+    session_id: SessionId,
+    key_board_root: [u8; 32],
+    zero_board_root: [u8; 32],
+}
+
+impl ReshareCompletion {
+    pub(super) fn new(
+        session_id: SessionId,
+        keys: &AcceptedDealings<'_, StorageGroup>,
+        zeros: &AcceptedDealings<'_, StorageGroup>,
+    ) -> Self {
+        debug_assert_eq!(keys.config().predecessor().kind(), SharingKind::Key);
+        debug_assert_eq!(zeros.config().predecessor().kind(), SharingKind::Zero);
+        Self {
+            session_id,
+            key_board_root: keys.root(),
+            zero_board_root: zeros.root(),
+        }
+    }
 }
 
 impl WireCodec for ReshareCompletion {
@@ -134,7 +151,39 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use golden_core::ParticipantIndex;
+    use golden_ehtdh1::derive_vess_context_transition_id;
+    use golden_vess::{RecipientKey, VessParams, VessSetup, select_accepted_dealers};
+    use miden_validator::{EncodedGoldenOperatorKey, StorageKeyEpoch};
+    use rand_core_06::OsRng;
+
     use super::*;
+
+    #[test]
+    fn reshare_completion_commits_to_both_accepted_boards() -> anyhow::Result<()> {
+        let bundle = include_bytes!("../../../../tests/fixtures/rotation-v4.bundle");
+        let dealer = EncodedGoldenOperatorKey::from_bytes(bundle)?.decode()?;
+        let epoch = StorageKeyEpoch::new([13; 32]);
+        let index = ParticipantIndex::new(1)?;
+        let config = |kind, run| -> anyhow::Result<_> {
+            let recipient = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+            let setup = VessSetup::new(VessParams::Compact, 1, [(index, recipient.public_key())])?;
+            dealer.public_state().config(kind, run, epoch, setup)
+        };
+        let key_config = config(SharingKind::Key, *epoch.as_bytes())?;
+        let zero_config =
+            config(SharingKind::Zero, derive_vess_context_transition_id(&key_config))?;
+        let key = dealer.reshare_dealing(&key_config)?;
+        let zero = dealer.reshare_dealing(&zero_config)?;
+        let keys = select_accepted_dealers(&key_config, [&key])?;
+        let zeros = select_accepted_dealers(&zero_config, [&zero])?;
+        assert_ne!(keys.root(), zeros.root());
+
+        let completion = ReshareCompletion::new(SessionId::decode(&[1; 32])?, &keys, &zeros);
+        assert_eq!(completion.key_board_root, keys.root());
+        assert_eq!(completion.zero_board_root, zeros.root());
+        Ok(())
+    }
 
     #[test]
     fn completion_messages_preserve_the_ceremony_field_order() -> anyhow::Result<()> {

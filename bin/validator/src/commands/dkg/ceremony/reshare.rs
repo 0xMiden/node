@@ -230,11 +230,7 @@ impl Rotation {
             None
         };
 
-        let completion = ReshareCompletion {
-            session_id: session.id,
-            key_board_root: keys.root(),
-            zero_board_root: zeros.root(),
-        };
+        let completion = ReshareCompletion::new(session.id, &keys, &zeros);
         session
             .confirm_completion(&completion)
             .await
