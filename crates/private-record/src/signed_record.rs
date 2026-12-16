@@ -105,6 +105,22 @@ impl SignedPrivateRecord {
         if !trusted.contains(&self.processor_public_key) {
             return Err(RecordVerificationError::UntrustedProcessor);
         }
+        let record = self.verify_integrity(tx, genesis)?;
+        if record.context().key_epoch() != key_epoch
+            || record.setup_context_id() != &setup_context_id
+        {
+            return Err(RecordVerificationError::ContextMismatch);
+        }
+        Ok(record)
+    }
+
+    /// Checks the signature, canonical bytes and identity for node-local retry storage. Validators
+    /// must use [`Self::verify`] to enforce signer and sealing policy.
+    pub fn verify_integrity(
+        &self,
+        tx: &ProvenTransaction,
+        genesis: PrivateRecordChainId,
+    ) -> Result<StoredPrivateRecord, RecordVerificationError> {
         if !self
             .signature
             .verify(commitment(genesis, tx, &self.record), &self.processor_public_key)
@@ -118,13 +134,37 @@ impl SignedPrivateRecord {
         }
         if record.record_id() != PrivateRecordId::new(tx.id(), &self.processor_public_key)
             || record.context().chain_id() != genesis
-            || record.context().key_epoch() != key_epoch
-            || record.setup_context_id() != &setup_context_id
         {
             return Err(RecordVerificationError::ContextMismatch);
         }
         Ok(record)
     }
+}
+
+/// Signs a synthetic, randomized record with a fixed test key for RPC transport tests.
+#[cfg(feature = "testing")]
+pub fn test_signed_record(
+    tx: &ProvenTransaction,
+    genesis: Word,
+    epoch: u8,
+    setup: u8,
+) -> wire::SignedPrivateRecord {
+    use miden_protocol::utils::serde::Deserializable;
+    let signer = SigningKey::read_from_bytes(&[42; 32]).unwrap();
+    let processor_public_key = signer.public_key();
+    let sealer = crate::test_private_record_sealer(StorageKeyEpoch::new([epoch; 32]), [setup; 32]);
+    let genesis = PrivateRecordChainId::new(genesis.as_bytes());
+    let record = sealer
+        .seal(
+            &mut rand_core_06::OsRng,
+            PrivateRecordId::new(tx.id(), &processor_public_key),
+            PrivateRecordContext::new(genesis, sealer.key_epoch(), tx.id()),
+            b"test effects",
+        )
+        .unwrap();
+    let record = miden_node_persistence::encode(&record);
+    let signature = signer.sign(commitment(genesis, tx, &record));
+    SignedPrivateRecord { record, signature, processor_public_key }.into()
 }
 
 /// A transaction ID alone does not bind reference blocks, expiration or proof bytes. All fields

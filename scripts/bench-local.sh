@@ -12,10 +12,11 @@
 # additionally offloads the benchmark's `create-proofs` proving to that prover.
 #
 # Assumes these binaries are on $PATH (install with `make install-node`,
-# `make install-validator`, `make install-ntx-builder`,
+# `make install-validator`, `make install-private-processor`, `make install-ntx-builder`,
 # `make install-remote-prover`, `make install-benchmark`, `make install-genesis`):
 #   - miden-node
 #   - miden-validator
+#   - miden-private-processor
 #   - miden-ntx-builder
 #   - miden-remote-prover
 #   - miden-benchmark

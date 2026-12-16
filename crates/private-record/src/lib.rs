@@ -27,6 +27,8 @@ pub use private_record::{
     PrivateRecordStorageFields,
     StoredPrivateRecord,
 };
+#[cfg(feature = "testing")]
+pub use signed_record::test_signed_record;
 pub use signed_record::{RecordVerificationError, SignedPrivateRecord};
 #[cfg(feature = "testing")]
 pub use storage_key::reshare::testing::reshare_to_one;

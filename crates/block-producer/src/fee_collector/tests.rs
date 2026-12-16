@@ -486,10 +486,12 @@ impl wire::private_processor_service_server::PrivateProcessorService for Validat
             TransactionVerifier::new(MIN_PROOF_SECURITY_LEVEL).verify(&transaction).unwrap();
 
         Ok(tonic::Response::new(wire::ProcessPrivateTransactionResponse {
-            result: Some(wire::SignedPrivateRecord {
-                processor_public_key: Some(proto::primitives::PublicKey::default()),
-                ..Default::default()
-            }),
+            result: Some(miden_node_private_record::test_signed_record(
+                &transaction,
+                self.genesis,
+                1,
+                1,
+            )),
         }))
     }
     async fn sync_confirmed_code(

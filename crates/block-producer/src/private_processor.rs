@@ -6,7 +6,6 @@ mod results;
 #[cfg(test)]
 mod tests;
 
-use miden_node_code_registry::CommittedCodePatch;
 use miden_node_proto::clients::{Builder, PrivateProcessorClient};
 use miden_node_proto::generated::miden::processor::v1::sync_confirmed_code_request::Update;
 use miden_node_proto::generated::miden::processor::v1::{self as wire};
@@ -122,9 +121,7 @@ impl Processor {
             loop {
                 let through = *tip.borrow_and_update();
                 pending.mark_unchanged();
-                if let Err(error) =
-                    self.sync(&state, through, |next| state.code_patches(next)).await
-                {
+                if let Err(error) = self.sync(&state, through, 32).await {
                     warn!(error, "Private processor code push failed");
                 }
                 tokio::select! {
@@ -139,13 +136,11 @@ impl Processor {
         }
     }
 
-    async fn sync<
-        F: Future<Output = Result<Vec<CommittedCodePatch>, miden_node_store::DatabaseError>>,
-    >(
+    async fn sync(
         &self,
         state: &State,
         through: BlockNumber,
-        read_page: impl Fn(u64) -> F,
+        page_size: u32,
     ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
         let Some(start) = *synced else {
@@ -153,7 +148,7 @@ impl Processor {
         };
         let mut next = u64::from(start.as_u32()) + 1;
         'pages: while next <= u64::from(through.as_u32()) {
-            let patches = read_page(next).await?;
+            let patches = state.code_patches(next, page_size).await?;
             if patches.is_empty() {
                 break;
             }

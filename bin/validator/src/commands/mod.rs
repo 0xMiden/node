@@ -1180,6 +1180,9 @@ mod tests {
         let wrong_epoch = test_operator_keys(10, 3).remove(0);
         assert_issue_error(&target_file, &first_output, &wrong_epoch, "key epoch does not match");
 
+        let original = fs_err::read(&target_file).unwrap();
+        assert!(privacy::persist_bundle(&target_file, b"replacement").is_err());
+        assert_eq!(fs_err::read(&target_file).unwrap(), original);
         let wrong_setup = test_operator_keys(9, 7).remove(0);
         assert_issue_error(&target_file, &first_output, &wrong_setup, "setup does not match");
 

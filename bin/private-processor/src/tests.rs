@@ -250,61 +250,31 @@ fn without_signatures(inputs: &TransactionInputs) -> TransactionInputs {
         .unwrap()
 }
 
-#[tokio::test]
-async fn replay_uses_only_matching_pending_or_confirmed_code() {
-    let (tx, inputs, genesis, forest, wallet) = transaction().await;
-    let signer = SigningKey::new();
-    let trusted = [signer.public_key()];
-    let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
-        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
-    ))
-    .unwrap()
-    .decode()
-    .unwrap();
-    let processor =
-        PrivateProcessor::new(genesis, signer, KeyExchangeKey::new(), operator.sealing_bundle())
-            .await
-            .unwrap();
-    check_permit(&processor, &tx).await;
-    let (mut client, stop, task) = start(processor).await;
-    let key = client
-        .get_transaction_encryption_key(wire::GetTransactionEncryptionKeyRequest {})
-        .await
-        .unwrap()
-        .into_inner()
-        .key
-        .unwrap()
-        .verify_with(TrustedTransactionEncryptionState::new(genesis, &trusted))
-        .unwrap();
-    let input_key = TransactionInputsSealer::new(key);
-    let sealed = input_key.seal(tx.id(), &inputs).unwrap();
-    let request = |sealed| wire::ProcessPrivateTransactionRequest {
-        submission: Some(proto::submission::ProvenTransactionSubmission {
-            transaction: Some((&tx).into()),
-            sealed_transaction_inputs: Some(sealed),
-        }),
-    };
-    reject_invalid_submissions(&mut client, request, &sealed).await;
+async fn exercise_pending(
+    client: &mut PrivateProcessorClient,
+    submit: &wire::ProcessPrivateTransactionRequest,
+    tx: &ProvenTransaction,
+    forest: &[u8],
+    verify: impl Fn(wire::ProcessPrivateTransactionResponse),
+) {
     let pending = |commitment: Word| wire::SetPendingCodeRequest {
         pending: Some(wire::PendingCode {
             block_commitment: Some(commitment.into()),
-            forest: forest.clone(),
+            forest: forest.to_vec(),
         }),
     };
-    let verify = |output: wire::ProcessPrivateTransactionResponse| {
-        let record = SignedPrivateRecord::try_from(output.result.unwrap()).unwrap();
-        record
-            .verify(
-                &tx,
-                &trusted,
-                PrivateRecordChainId::new(genesis.as_bytes()),
-                operator.key_epoch(),
-                operator.setup_context_id(),
-            )
-            .unwrap();
-    };
-    let submit = request(sealed);
     let empty = client.status(wire::StatusRequest {}).await.unwrap().into_inner();
+    client.set_pending_code(pending(tx.ref_block_commitment())).await.unwrap();
+    verify(client.process_private_transaction(submit.clone()).await.unwrap().into_inner());
+    // At the same commitment, replace the wallet with a forest lacking its procedures.
+    let mut replaced = pending(tx.ref_block_commitment());
+    replaced.pending.as_mut().unwrap().forest =
+        MockChainBuilder::new().build().unwrap().code_registry().mast().to_bytes();
+    client.set_pending_code(replaced).await.unwrap();
+    assert_eq!(
+        client.process_private_transaction(submit.clone()).await.unwrap_err().code(),
+        Code::Unavailable
+    );
     client.set_pending_code(pending(tx.ref_block_commitment())).await.unwrap();
     verify(client.process_private_transaction(submit.clone()).await.unwrap().into_inner());
     client.set_pending_code(pending(Word::empty())).await.unwrap();
@@ -330,10 +300,66 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
             .pending_block_commitment,
         None
     );
+}
+
+#[tokio::test]
+async fn replay_uses_only_matching_pending_or_confirmed_code() {
+    let (tx, inputs, genesis, forest, wallet) = transaction().await;
+    let signer = SigningKey::new();
+    let trusted = [signer.public_key()];
+    let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
+        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
+    ))
+    .unwrap()
+    .decode()
+    .unwrap();
+    let encryption = KeyExchangeKey::new();
+    let processor = PrivateProcessor::new(
+        genesis,
+        signer.clone(),
+        encryption.clone(),
+        operator.sealing_bundle(),
+    )
+    .await
+    .unwrap();
+    check_permit(&processor, &tx).await;
+    let (mut client, stop, task) = start(processor).await;
+    let key = client
+        .get_transaction_encryption_key(wire::GetTransactionEncryptionKeyRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .key
+        .unwrap()
+        .verify_with(TrustedTransactionEncryptionState::new(genesis, &trusted))
+        .unwrap();
+    let input_key = TransactionInputsSealer::new(key);
+    let sealed = input_key.seal(tx.id(), &inputs).unwrap();
+    let request = |sealed| wire::ProcessPrivateTransactionRequest {
+        submission: Some(proto::submission::ProvenTransactionSubmission {
+            transaction: Some((&tx).into()),
+            sealed_transaction_inputs: Some(sealed),
+        }),
+    };
+    reject_invalid_submissions(&mut client, request, &sealed).await;
+    let verify = |output: wire::ProcessPrivateTransactionResponse| {
+        let record = SignedPrivateRecord::try_from(output.result.unwrap()).unwrap();
+        record
+            .verify(
+                &tx,
+                &trusted,
+                PrivateRecordChainId::new(genesis.as_bytes()),
+                operator.key_epoch(),
+                operator.setup_context_id(),
+            )
+            .unwrap();
+    };
+    let submit = request(sealed);
+    exercise_pending(&mut client, &submit, &tx, &forest, &verify).await;
     exercise_confirmed_updates(
         &mut client,
         &submit,
-        forest,
+        forest.clone(),
         wallet,
         inputs.block_header().code_tree_root().as_word(),
     )
@@ -343,6 +369,26 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
     let error = client.process_private_transaction(unsigned).await.unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert_eq!(error.details(), b"");
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let fresh = PrivateProcessor::new(genesis, signer, encryption, operator.sealing_bundle())
+        .await
+        .unwrap();
+    let (mut client, stop, task) = start(fresh).await;
+    assert_eq!(
+        client.process_private_transaction(submit.clone()).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    client
+        .sync_confirmed_code(wire::SyncConfirmedCodeRequest {
+            block_num: 1,
+            code_tree_root: Some(inputs.block_header().code_tree_root().as_word().into()),
+            update: Some(Update::Snapshot(forest)),
+        })
+        .await
+        .unwrap();
+    verify(client.process_private_transaction(submit).await.unwrap().into_inner());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
