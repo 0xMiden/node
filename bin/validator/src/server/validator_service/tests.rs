@@ -1652,8 +1652,7 @@ async fn sealed_inputs_omit_builtin_dependencies_and_replay_foreign_calls() -> a
     let trusted_keys = [tv.server.signer.public_key()];
     let trusted = TrustedTransactionEncryptionState::new(tv.chain_tip.commitment(), &trusted_keys);
     let key = tv.call_get_transaction_encryption_key().await.verify_with(trusted)?;
-    let sealer = TransactionInputsSealer::new(key);
-    let sealed = sealer.seal(tx.id(), &expanded)?;
+    let sealed = TransactionInputsSealer::new(key).seal(tx.id(), &expanded)?;
     let full = tv.seal(tx.id(), &miden_node_persistence::encode(&expanded));
     assert!(sealed.encoded_len() < full.encoded_len());
     tv.seed_reference_header(&expanded).await;

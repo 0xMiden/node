@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use miden_protocol::account::AccountCode;
 use miden_protocol::assembly::mast::{MastForestError, MastNodeExt, SparseMastForest};
-use miden_protocol::transaction::TransactionInputs;
+use miden_protocol::transaction::{AccountInputs, TransactionInputs};
 use miden_protocol::{MastForest, Word};
 use miden_tx::{LoadedMastForest, MastForestStore, TransactionMastStore};
 
@@ -28,7 +28,7 @@ pub(super) fn replay_inputs(
     let accounts = std::iter::once(&mut wire.account)
         .chain(wire.foreign_accounts.iter_mut().map(|foreign| &mut foreign.account));
     let codes = std::iter::once(inputs.account().code())
-        .chain(inputs.foreign_accounts().values().map(|foreign| foreign.code()));
+        .chain(inputs.foreign_accounts().values().map(AccountInputs::code));
     for (account, code) in accounts.zip(codes) {
         if let Some(mast) = compact_code(code)? {
             let encoded = account
