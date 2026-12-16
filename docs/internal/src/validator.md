@@ -30,7 +30,8 @@ must accept the whole batch. Each validator checks the signature and Golden setu
 its database. It authenticates the reference block locally and measures expiration against its confirmed tip.
 
 Each replay uses fresh randomness. Before contacting validators, the node saves the first signed
-result for each proven transaction and processor in `miden-processor-results.sqlite3`. Concurrent
+result in `miden-processor-results.sqlite3`. It checks the signature on fresh and cached records. The
+journal distinguishes proven transactions by processor key, Golden epoch and setup. Concurrent
 submissions and retries on the same node reuse those bytes after successful replay. The journal
 contains no submission inputs. The next write removes expired entries. Retrying through another node
 or losing the journal can still cause a ciphertext conflict.

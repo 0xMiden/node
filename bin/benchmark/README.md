@@ -130,12 +130,12 @@ ntx-builder requires a transaction prover.
 
 ### Option A: one-shot script (easiest)
 
-`scripts/bench-local.sh` bootstraps a fresh validator + node + ntx-builder, starts the stack plus a local transaction
-prover, runs `create-proofs` then `run-benchmark`, and tears everything down on exit. It expects the binaries on
-`$PATH`:
+`scripts/bench-local.sh` bootstraps a validator, node and NTX builder. It starts them alongside the private processor
+and a local transaction prover, runs `create-proofs` then `run-benchmark`, and tears everything down on exit. It expects
+the binaries on `$PATH`:
 
 ```sh
-make install-node install-validator install-ntx-builder install-remote-prover install-benchmark install-genesis
+make install-node install-validator install-private-processor install-ntx-builder install-remote-prover install-benchmark install-genesis
 
 scripts/bench-local.sh                       # 5 tx pairs, local prover
 N_TXS=20 scripts/bench-local.sh              # 20 tx pairs
@@ -166,7 +166,7 @@ make local-network-up      # bootstrap (first run) and start the stack; RPC at h
 Install the binaries:
 
 ```sh
-make install-node install-validator install-ntx-builder install-remote-prover
+make install-node install-validator install-private-processor install-ntx-builder install-remote-prover
 ```
 
 Prepare the native faucet and public funding account files with nonzero nonces. The benchmark requires a zero-fee

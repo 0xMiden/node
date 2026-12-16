@@ -74,7 +74,7 @@ impl PrivacyOptions {
     }
 }
 
-/// Publishes a complete key bundle without replacing an existing file.
+/// Publishes a complete bundle without replacing an existing file.
 pub(super) fn persist_bundle(output_file: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     publish_output(output_file, |file| file.write_all(bytes), File::sync_all)
 }

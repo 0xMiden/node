@@ -96,9 +96,10 @@ impl State {
     pub async fn code_patches(
         &self,
         next: u64,
+        limit: u32,
     ) -> Result<Vec<miden_node_code_registry::CommittedCodePatch>, crate::DatabaseError> {
         use miden_node_code_registry::CodePatchReader;
-        self.db.next_patch_chunk(next, 32).await
+        self.db.next_patch_chunk(next, limit).await
     }
 
     /// Returns presence or absence proofs at a root retained by the latest published snapshot.

@@ -30,7 +30,7 @@ pub(super) async fn export(options: PrivateRecordExportOptions) -> anyhow::Resul
             format!("private record ({transaction_id}, {processor_id}) was not found")
         })?;
 
-    fs_err::write(&output, record)
+    super::privacy::persist_bundle(&output, &record)
         .with_context(|| format!("failed to write private record bundle to {}", output.display()))
 }
 

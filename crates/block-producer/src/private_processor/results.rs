@@ -1,59 +1,101 @@
 //! The first signed ciphertext must survive cancellation between quorum and admission.
 
-use miden_node_proto::generated::miden::processor::v1::SignedPrivateRecord;
+use anyhow::Context;
+use miden_node_private_record::{PrivateRecordChainId, SignedPrivateRecord};
+use miden_node_proto::DecodeMessageExt;
+use miden_node_proto::generated::miden::processor::v1 as wire;
 use miden_node_proto::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest;
 use miden_node_proto::generated::transaction::ProvenTransaction;
 use miden_node_proto::prost::Message;
 use miden_node_store::State;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
+use miden_node_tracing::warn;
 use miden_protocol::Hasher;
-use rusqlite::{Connection, TransactionBehavior, params};
+use miden_protocol::block::BlockNumber;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-/// Replay has already validated this submission. Concurrent retries and reopened connections
-/// converge on one signed result before any validator sees it. Never journal sealed inputs.
+/// Concurrent retries and reopened connections converge on one signed result before any validator
+/// sees it. Only validators decide whether to trust the signer and Golden setup.
 pub(super) async fn retain(
     state: &State,
     transaction: ProvenTransaction,
-    result: SignedPrivateRecord,
+    result: wire::SignedPrivateRecord,
 ) -> anyhow::Result<StoreValidatedPrivateRecordRequest> {
     let path = state.processor_results_path();
     let tip = state.committed_tip().as_u32();
+    let genesis = state
+        .read(|view| view.select_block_header(BlockNumber::GENESIS))
+        .await?
+        .context("missing genesis header")?
+        .commitment();
+    let genesis = PrivateRecordChainId::new(genesis.as_bytes());
     spawn_blocking_in_current_span(move || {
-        let expires = transaction
-            .expiration_block_num
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing expiration block"))?
-            .block_num;
+        // SAFETY: replay checked the proof. The signature binds the entire canonical transaction.
+        let proven = transaction.clone().decode_and_build_unchecked()?;
+        let fresh = SignedPrivateRecord::try_from(result)?;
+        let record = fresh.verify_integrity(&proven, genesis)?;
         // The transaction ID alone would conflate renewals, whose signed commitments differ.
-        let digest = Hasher::hash(&transaction.encode_to_vec()).as_bytes();
-        let writer = result
-            .processor_public_key
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing processor public key"))?
-            .encode_to_vec();
+        let digest = Hasher::hash(&miden_node_persistence::encode(&proven)).as_bytes();
+        let writer = *record.record_id().validator_id();
+        let epoch = record.context().key_epoch();
+        let setup = *record.setup_context_id();
         let mut db = Connection::open(path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS results (
-                digest BLOB NOT NULL, writer BLOB NOT NULL, expires INTEGER NOT NULL,
-                signed_record BLOB NOT NULL, PRIMARY KEY (digest, writer)
+                digest BLOB NOT NULL, writer BLOB NOT NULL, epoch BLOB NOT NULL,
+                setup BLOB NOT NULL, expires INTEGER NOT NULL, signed_record BLOB NOT NULL,
+                PRIMARY KEY (digest, writer, epoch, setup)
             ) STRICT, WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS by_expiration ON results(expires);",
         )?;
         tx.execute("DELETE FROM results WHERE expires <= ?1", [tip])?;
-        tx.execute(
-            "INSERT INTO results VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
-            params![digest, writer, expires, result.encode_to_vec()],
-        )?;
-        let bytes: Vec<u8> = tx.query_row(
-            "SELECT signed_record FROM results WHERE digest = ?1 AND writer = ?2",
-            params![digest, writer],
-            |row| row.get(0),
-        )?;
+        let cached: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT signed_record FROM results
+               WHERE digest = ?1 AND writer = ?2 AND epoch = ?3 AND setup = ?4",
+                params![digest, writer.as_slice(), epoch.as_bytes(), setup],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let verify = |bytes: Vec<u8>| -> anyhow::Result<_> {
+            let signed = SignedPrivateRecord::try_from(wire::SignedPrivateRecord::decode(
+                bytes.as_slice(),
+            )?)?;
+            signed.verify(
+                &proven,
+                std::slice::from_ref(&fresh.processor_public_key),
+                genesis,
+                epoch,
+                setup,
+            )?;
+            Ok(wire::SignedPrivateRecord::from(signed))
+        };
+        let result = if let Some(valid) = cached.and_then(|bytes| {
+            verify(bytes)
+                .inspect_err(|error| warn!(error, "Discarding invalid journal entry"))
+                .ok()
+        }) {
+            valid
+        } else {
+            let fresh = wire::SignedPrivateRecord::from(fresh);
+            tx.execute(
+                "INSERT OR REPLACE INTO results VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    digest,
+                    writer.as_slice(),
+                    epoch.as_bytes(),
+                    setup,
+                    proven.expiration_block_num().as_u32(),
+                    fresh.encode_to_vec()
+                ],
+            )?;
+            fresh
+        };
         tx.commit()?;
         Ok(StoreValidatedPrivateRecordRequest {
             transaction: Some(transaction),
-            result: Some(SignedPrivateRecord::decode(bytes.as_slice())?),
+            result: Some(result),
         })
     })
     .await?

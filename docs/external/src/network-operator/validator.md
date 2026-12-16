@@ -461,7 +461,7 @@ For both `issue-share` and `decrypt`, use your own current private operator bund
 
 If you already have `record.bin`, use it unchanged. Otherwise, export it from any validator that stored it. Set
 `TRANSACTION_ID` to the 64-digit hexadecimal transaction ID and `PROCESSOR_ID` to the original processor's `0x`-prefixed
-signing public key.
+signing public key. Choose a new output path for the export.
 
 ```bash
 miden-validator privacy record export \

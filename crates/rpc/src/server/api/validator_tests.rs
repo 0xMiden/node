@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use miden_node_proto::DecodeMessageExt;
 use miden_node_proto::clients::{Builder, GrpcClient, ValidatorClient};
+use miden_node_proto::generated::miden::processor::v1 as wire;
 use miden_node_proto::generated::miden::validator::v1::validator_service_server::ValidatorService;
 use miden_node_proto::generated::miden::validator::v1::*;
 use miden_node_proto::generated::submission::{
@@ -539,10 +541,27 @@ async fn a_rejection_does_not_override_a_possible_or_successful_quorum() {
         }
     }
 }
-use miden_node_proto::generated::miden::processor::v1 as wire;
+
+#[test]
+fn permanent_conflicts_only_win_when_quorum_is_impossible() {
+    let conflict = || Err(Status::already_exists("conflicting record"));
+    let timeout = || Err(Status::unavailable("timed out"));
+    super::check_validator_responses(2, &[Ok(()), conflict(), Ok(())]).unwrap();
+    let error = super::check_validator_responses(2, &[Ok(()), conflict(), timeout()]).unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        "transaction validation requires 2 validator acknowledgements, received 1"
+    );
+    let error =
+        super::check_validator_responses(2, &[conflict(), timeout(), conflict()]).unwrap_err();
+    assert_eq!(error.code(), Code::AlreadyExists);
+    assert_eq!(error.message(), "conflicting record");
+}
 
 #[derive(Clone, Default)]
 struct ReplayProbe {
+    genesis: Word,
     events: Arc<Mutex<Vec<&'static str>>>,
     cold: Arc<AtomicBool>,
     fail: Arc<AtomicBool>,
@@ -555,7 +574,7 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         request: Request<wire::ProcessPrivateTransactionRequest>,
     ) -> tonic::Result<Response<wire::ProcessPrivateTransactionResponse>> {
         let submission = request.into_inner().submission.unwrap();
-        let sealed = submission.sealed_transaction_inputs.unwrap();
+        assert!(submission.sealed_transaction_inputs.is_some());
         let mut events = self.events.lock().unwrap();
         events.push("process");
         if self.fail.load(Ordering::SeqCst) {
@@ -572,14 +591,9 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
                 details.encode_to_vec().into(),
             ));
         }
+        let tx = submission.transaction.unwrap().decode_and_build_unchecked().unwrap();
         Ok(Response::new(wire::ProcessPrivateTransactionResponse {
-            result: Some(wire::SignedPrivateRecord {
-                processor_public_key: Some(
-                    miden_node_proto::generated::primitives::PublicKey::default(),
-                ),
-                record: vec![sealed.key_id[0], u8::try_from(events.len()).unwrap()],
-                ..Default::default()
-            }),
+            result: Some(miden_node_private_record::test_signed_record(&tx, self.genesis, 1, 1)),
         }))
     }
 
@@ -626,7 +640,10 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     let store = crate::tests::TestStore::start().await;
     let first = Server::new(vec![], None).await;
     let second = Server::new(vec![], None).await;
-    let probe = ReplayProbe::default();
+    let probe = ReplayProbe {
+        genesis: store.genesis_commitment(),
+        ..ReplayProbe::default()
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
     let stop = CancellationToken::new();
@@ -682,10 +699,18 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     replica.process(&store.state, submission.transaction(0)).await.unwrap();
     assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "process"]);
     probe.events.lock().unwrap().clear();
-    let fresh_store = crate::tests::TestStore::start().await;
+    let mut fresh = submission.transaction(0);
+    fresh
+        .transaction
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num += 1;
     let (a, b) = tokio::join!(
-        replica.process(&fresh_store.state, submission.transaction(0)),
-        replica.process(&fresh_store.state, submission.transaction(0)),
+        replica.process(&store.state, fresh.clone()),
+        replica.process(&store.state, fresh),
     );
     assert_eq!(a.unwrap(), b.unwrap());
     probe.events.lock().unwrap().clear();

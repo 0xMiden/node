@@ -174,7 +174,7 @@ impl TestStore {
         Arc::new(AccountAllowlist::load(path).unwrap())
     }
 
-    fn genesis_commitment(&self) -> Word {
+    pub(crate) fn genesis_commitment(&self) -> Word {
         self.genesis_commitment
     }
 
@@ -1479,7 +1479,6 @@ async fn start_source_rpc_with_store(
 /// submission recorder is set, records each submission and rejects it. Rejects all other RPCs.
 #[derive(Clone)]
 struct FixedValidator {
-    replays: Arc<AtomicUsize>,
     records:
         Arc<std::sync::Mutex<Vec<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest>>>,
     encryption_key: proto::submission::TransactionEncryptionKey,
@@ -1656,7 +1655,6 @@ async fn start_validator(
     let call_count = Arc::new(AtomicUsize::new(0));
     let last_accept = Arc::new(std::sync::Mutex::new(None));
     let service = FixedValidator {
-        replays: Arc::default(),
         records: Arc::default(),
         encryption_key,
         submissions,
@@ -5751,18 +5749,22 @@ impl wire::private_processor_service_server::PrivateProcessorService for FixedVa
         &self,
         request: tonic::Request<wire::ProcessPrivateTransactionRequest>,
     ) -> tonic::Result<tonic::Response<wire::ProcessPrivateTransactionResponse>> {
+        let submission = request.into_inner().submission.unwrap();
+        let tx = submission
+            .transaction
+            .clone()
+            .unwrap()
+            .decode_fields()
+            .unwrap()
+            .build_unchecked()
+            .unwrap();
         if let Some(submissions) = &self.submissions {
-            submissions.lock().unwrap().push(request.into_inner().submission.unwrap());
+            submissions.lock().unwrap().push(submission);
         }
-
+        // These mock chains only submit transactions referencing genesis.
+        let genesis = tx.ref_block_commitment();
         Ok(tonic::Response::new(wire::ProcessPrivateTransactionResponse {
-            result: Some(wire::SignedPrivateRecord {
-                processor_public_key: Some(
-                    miden_node_proto::generated::primitives::PublicKey::default(),
-                ),
-                record: self.replays.fetch_add(1, Ordering::SeqCst).to_le_bytes().to_vec(),
-                ..Default::default()
-            }),
+            result: Some(miden_node_private_record::test_signed_record(&tx, genesis, 1, 1)),
         }))
     }
     async fn sync_confirmed_code(

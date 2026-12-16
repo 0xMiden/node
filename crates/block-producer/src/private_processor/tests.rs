@@ -43,6 +43,49 @@ fn patch(value: u32) -> BlockCodePatch {
     BlockCodePatch::new(package.mast_forest().clone()).unwrap()
 }
 
+async fn publish(state: &State, writer: &mut miden_node_store::state::BlockWriter, value: u32) {
+    use miden_protocol::block::{BlockBody, BlockHeader, BlockSignatures, SignedBlock};
+    use miden_protocol::crypto::merkle::mmr::Mmr;
+    use miden_protocol::transaction::PublicTransactionLogs;
+
+    let headers = state
+        .read(|view| {
+            view.select_block_headers((0..=view.block_num().as_u32()).map(BlockNumber::from))
+        })
+        .await
+        .unwrap();
+    let parent = headers.last().unwrap();
+    let mut mmr = Mmr::new();
+    for header in &headers {
+        mmr.add(header.commitment()).unwrap();
+    }
+    let forest = state.code_snapshot().2;
+    let patch = patch(value);
+    let mut roots: BTreeSet<_> = forest.procedure_digests().map(ProcedureRoot::from_raw).collect();
+    roots.extend(patch.created_procedures());
+    let root = CodeTree::with_entries(roots).unwrap().root();
+    let body =
+        BlockBody::new(vec![], vec![], vec![], vec![], PublicTransactionLogs::default(), patch)
+            .unwrap();
+    let header = BlockHeader::new(
+        parent.commitment(),
+        parent.block_num().child(),
+        mmr.peaks().hash_peaks(),
+        parent.account_root(),
+        parent.nullifier_root(),
+        root,
+        body.compute_block_note_tree().root(),
+        body.compute_transactions_commitment(),
+        parent.validator_config().clone(),
+        parent.fee_parameters().clone(),
+        parent.protocol_config_commitment(),
+        None,
+        parent.timestamp() + 1,
+    );
+    let signed = SignedBlock::new_unchecked(header, body, BlockSignatures::new(vec![]).unwrap());
+    writer.apply_block(signed, None).await.unwrap();
+}
+
 async fn status(processor: &Processor) -> wire::StatusResponse {
     processor
         .client
@@ -53,9 +96,7 @@ async fn status(processor: &Processor) -> wire::StatusResponse {
         .into_inner()
 }
 
-#[tokio::test]
-async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
-    let directory = tempfile::tempdir().unwrap();
+async fn bootstrap(directory: &tempfile::TempDir) -> Word {
     let genesis = GenesisState::new(
         vec![],
         test_fee_params(),
@@ -67,56 +108,73 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     .unwrap();
     let commitment = genesis.inner().header().commitment();
     State::bootstrap(genesis, directory.path()).await.unwrap();
+    commitment
+}
+
+#[tokio::test]
+async fn retry_journal_authenticates_each_setup_and_repairs_invalid_entries() {
+    use miden_node_private_record::test_signed_record;
+    let directory = tempfile::tempdir().unwrap();
+    let genesis = bootstrap(&directory).await;
     let shutdown = CancellationToken::new();
     let (state, writer, _proof, task) =
         State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
             .await
             .unwrap()
             .start(shutdown.clone());
+    let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
+    let save = |signed| results::retain(&state, (&tx).into(), signed);
+    let mut invalid = test_signed_record(&tx, genesis, 1, 1);
+    invalid.record[0] ^= 1;
+    assert!(save(invalid.clone()).await.is_err());
+    let first = save(test_signed_record(&tx, genesis, 1, 1)).await.unwrap();
+    let corrected = save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap();
+    let rotated = save(test_signed_record(&tx, genesis, 2, 2)).await.unwrap();
+    assert_ne!(first, corrected);
+    assert_ne!(corrected, rotated);
+    assert_eq!(save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap(), corrected);
+    let db = rusqlite::Connection::open(state.processor_results_path()).unwrap();
+    for bytes in [invalid.encode_to_vec(), vec![0xff]] {
+        db.execute("UPDATE results SET signed_record = ?1", [bytes]).unwrap();
+        let fresh = test_signed_record(&tx, genesis, 1, 1);
+        assert_eq!(save(fresh.clone()).await.unwrap().result, Some(fresh));
+    }
+    shutdown.cancel();
+    writer.stop(task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
+    let directory = tempfile::tempdir().unwrap();
+    let commitment = bootstrap(&directory).await;
+    let shutdown = CancellationToken::new();
+    let (state, mut writer, _proof, task) =
+        State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
+            .await
+            .unwrap()
+            .start(shutdown.clone());
     let mut processor = start(commitment, shutdown.clone()).await;
-    let (_, root, forest) = state.code_snapshot();
-    processor.propose(4.into(), Word::empty(), Arc::clone(&forest));
+    processor.propose(4.into(), Word::empty(), Arc::clone(patch(1001).mast()));
     processor.hydrate(&state).await.unwrap();
     let replacement = Word::from([123u32; 4]);
-    processor.propose(4.into(), replacement, Arc::clone(&forest));
-    processor
-        .sync(&state, BlockNumber::GENESIS, |n| state.code_patches(n))
-        .await
-        .unwrap();
+    processor.propose(4.into(), replacement, Arc::clone(patch(1002).mast()));
+    processor.sync(&state, BlockNumber::GENESIS, 1).await.unwrap();
     processor.clone().confirmed_only().hydrate(&state).await.unwrap();
     assert_eq!(status(&processor).await.pending_block_commitment, Some(replacement.into()));
 
-    let page = |next: u64| {
-        let number = u32::try_from(next).unwrap();
-        let mut roots: BTreeSet<_> =
-            forest.procedure_digests().map(ProcedureRoot::from_raw).collect();
-        for i in 1..=number {
-            roots.extend(patch(9000 + i).created_procedures());
-        }
-        CommittedCodePatch {
-            block_num: number.into(),
-            patch: patch(9000 + number),
-            root: CodeTree::with_entries(roots).unwrap().root(),
-        }
-    };
-    processor
-        .sync(&state, 2.into(), |n| std::future::ready(Ok(vec![page(n)])))
-        .await
-        .unwrap();
+    publish(&state, &mut writer, 9001).await;
+    publish(&state, &mut writer, 9002).await;
+    processor.sync(&state, 2.into(), 1).await.unwrap();
     assert_eq!(
         status(&processor).await.confirmed_code_tree_root,
-        Some(page(2).root.as_word().into())
+        Some(state.code_snapshot().1.as_word().into())
     );
 
-    // The new process has no earlier pages. Its rejection must trigger a global snapshot.
+    // The cold processor cannot apply the third patch without the two earlier pages.
     processor.client = start(commitment, shutdown.clone()).await.client;
-    processor
-        .sync(&state, 3.into(), |n| {
-            assert_eq!(n, 3);
-            std::future::ready(Ok(vec![page(n)]))
-        })
-        .await
-        .unwrap();
+    publish(&state, &mut writer, 9003).await;
+    processor.sync(&state, 3.into(), 1).await.unwrap();
+    let (_, root, _) = state.code_snapshot();
     let recovered = status(&processor).await;
     assert_eq!(recovered.confirmed_code_tree_root, Some(root.as_word().into()));
     assert_eq!(recovered.pending_block_commitment, Some(replacement.into()));
