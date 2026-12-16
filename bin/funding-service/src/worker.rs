@@ -176,11 +176,9 @@ impl Funder {
             .largest_deposits(self.setup.config.max_deposits_per_tx)
             .await?;
         let Some(selection) = Selection::choose(deposits, &queued, balance, reserve) else {
-            miden_span_record!(funding.selection = "unaffordable" #[nonstandard]);
             return Ok(());
         };
 
-        miden_span_record!(funding.selection = "selected" #[nonstandard]);
         Box::pin(self.submit(inputs, selection)).await
     }
 
