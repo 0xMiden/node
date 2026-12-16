@@ -200,12 +200,7 @@ async fn bootstrap(directory: &tempfile::TempDir) -> Word {
     commitment
 }
 
-/// Read the journal key from the event used by the operator recovery procedure.
-fn capture_recovery_key<T>(
-    level: &str,
-    message: &str,
-    attempt: impl FnOnce() -> T,
-) -> (T, [Vec<u8>; 4]) {
+fn capture_journal_events<T>(attempt: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
     use std::io::Seek;
 
     use tracing_subscriber::util::SubscriberInitExt;
@@ -221,7 +216,32 @@ fn capture_recovery_key<T>(
     let result = attempt();
     drop(guard);
     log.rewind().unwrap();
-    let event: serde_json::Value = serde_json::from_reader(log).unwrap();
+    let events = serde_json::Deserializer::from_reader(log)
+        .into_iter::<serde_json::Value>()
+        .map(Result::unwrap)
+        .filter(|event| {
+            matches!(
+                event["fields"]["message"].as_str(),
+                Some(
+                    "Verified signed processor journal entry"
+                        | "Invalid signed processor journal entry"
+                )
+            )
+        })
+        .collect();
+    (result, events)
+}
+
+/// Read the journal key from the event used by the operator recovery procedure.
+fn capture_recovery_key<T>(
+    level: &str,
+    message: &str,
+    attempt: impl FnOnce() -> T,
+) -> (T, [Vec<u8>; 4]) {
+    let (result, events) = capture_journal_events(attempt);
+    let [event] = events.as_slice() else {
+        panic!("expected one journal event, got {events:?}")
+    };
     assert_eq!(event["level"], level);
     let fields = &event["fields"];
     assert_eq!(fields["message"], message);
@@ -230,8 +250,10 @@ fn capture_recovery_key<T>(
     (result, key)
 }
 
-#[test]
-fn journal_prunes_at_expiration_and_keeps_unexpired_neighbors() {
+#[rstest::rstest]
+#[case::at_expiry(10)]
+#[case::skipped_expiry(11)]
+fn journal_prunes_expired_entries_and_keeps_unexpired_neighbors(#[case] next_write: u32) {
     use miden_node_private_record::{PrivateRecordChainId, test_signed_record};
     use miden_protocol::transaction::ProvenTransaction;
 
@@ -259,16 +281,20 @@ fn journal_prunes_at_expiration_and_keeps_unexpired_neighbors() {
     let original = save(&early, BlockNumber::GENESIS);
     let neighbor = save(&later, BlockNumber::GENESIS);
     let db = rusqlite::Connection::open(&path).unwrap();
-    let remaining = || {
-        db.query_row("SELECT count(*) FROM results", [], |row| row.get::<_, u32>(0))
-            .unwrap()
+    let present = |request: &StoreValidatedPrivateRecordRequest| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM results WHERE signed_record = ?1)",
+            [request.result.as_ref().unwrap().encode_to_vec()],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
     };
     assert_eq!(save(&early, 9.into()), original);
-    assert_eq!(remaining(), 2);
-    assert_eq!(save(&later, 10.into()), neighbor);
-    assert_eq!(remaining(), 1);
-    assert_eq!(save(&later, 11.into()), neighbor);
-    assert_eq!(remaining(), 1);
+    assert!(present(&original));
+    assert!(present(&neighbor));
+    assert_eq!(save(&later, next_write.into()), neighbor);
+    assert!(!present(&original));
+    assert!(present(&neighbor));
 }
 
 #[test]
@@ -300,7 +326,9 @@ fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
         Some(&RecordVerificationError::InvalidSignature)
     );
 
-    let first = save(test_signed_record(&tx, genesis, 1, 3)).unwrap();
+    let (first, inserted) =
+        capture_journal_events(|| save(test_signed_record(&tx, genesis, 1, 3)).unwrap());
+    assert!(inserted.is_empty(), "fresh insertion emitted {inserted:?}");
     let corrected = save(test_signed_record(&tx, genesis, 1, 4)).unwrap();
     let rotated = save(test_signed_record(&tx, genesis, 2, 4)).unwrap();
     assert_ne!(first, corrected);
