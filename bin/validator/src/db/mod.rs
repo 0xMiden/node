@@ -673,7 +673,6 @@ mod tests {
         PrivateRecordCombiner,
         PrivateRecordContext,
         PrivateRecordError,
-        PrivateRecordFormatVersion,
         PrivateRecordId,
         PrivateRecordSealer,
         PrivateRecordShareRequest,
