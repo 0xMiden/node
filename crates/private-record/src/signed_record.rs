@@ -1,10 +1,22 @@
 //! Signed results of private transaction replay.
 
+use miden_node_proto::generated as proto;
+use miden_node_proto::prost::Message;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature, SigningKey};
 use miden_protocol::transaction::ProvenTransaction;
 use miden_protocol::{Hasher, Word};
+use zeroize::Zeroizing;
 
-use crate::{PrivateRecordChainId, PrivateRecordId, StorageKeyEpoch, StoredPrivateRecord};
+use crate::{
+    PrivateRecordChainId,
+    PrivateRecordContext,
+    PrivateRecordError,
+    PrivateRecordId,
+    PrivateRecordSealer,
+    StorageKeyEpoch,
+    StoredPrivateRecord,
+    ValidatedTransaction,
+};
 
 /// The processor signs the exact bytes that validators persist and operators export.
 #[derive(Clone, Debug)]
@@ -14,19 +26,32 @@ pub struct SignedPrivateRecord {
     pub processor_public_key: PublicKey,
 }
 
-impl SignedPrivateRecord {
-    /// Signs a record after replay and sealing.
-    pub fn sign(tx: &ProvenTransaction, record: &StoredPrivateRecord, signer: &SigningKey) -> Self {
-        let genesis = record.context().chain_id();
-        let record = miden_node_persistence::encode(record);
+impl ValidatedTransaction {
+    /// Seals the replayed effects and signs the exact transaction that produced them.
+    pub fn seal_and_sign(
+        self,
+        genesis: PrivateRecordChainId,
+        sealer: &PrivateRecordSealer,
+        signer: &SigningKey,
+    ) -> Result<SignedPrivateRecord, PrivateRecordError> {
+        let tx = self.transaction();
+        let processor_public_key = signer.public_key();
+        let payload = Zeroizing::new(
+            proto::transaction::TransactionEffects::from(self.effects()).encode_to_vec(),
+        );
+        let record = sealer.seal(
+            &mut rand_core_06::OsRng,
+            PrivateRecordId::new(tx.id(), &processor_public_key),
+            PrivateRecordContext::new(genesis, sealer.key_epoch(), tx.id()),
+            &payload,
+        )?;
+        let record = miden_node_persistence::encode(&record);
         let signature = signer.sign(commitment(genesis, tx, &record));
-        Self {
-            record,
-            signature,
-            processor_public_key: signer.public_key(),
-        }
+        Ok(SignedPrivateRecord { record, signature, processor_public_key })
     }
+}
 
+impl SignedPrivateRecord {
     /// Authenticates the result before decoding it or consulting the validator's retry state.
     pub fn verify(
         &self,
@@ -57,9 +82,6 @@ impl SignedPrivateRecord {
         {
             return Err(RecordVerificationError::ContextMismatch);
         }
-        record
-            .verify_encrypted_record_key()
-            .map_err(|_| RecordVerificationError::InvalidRecord)?;
         Ok(record)
     }
 }
@@ -85,4 +107,136 @@ pub enum RecordVerificationError {
     InvalidRecord,
     #[error("private record identity or sealing context mismatch")]
     ContextMismatch,
+}
+
+#[cfg(test)]
+mod tests {
+    use miden_protocol::transaction::TransactionId;
+    use miden_protocol::utils::serde::{Deserializable, Serializable};
+
+    use super::*;
+
+    const CHAIN: PrivateRecordChainId = PrivateRecordChainId::new([7; 32]);
+
+    // V1 test vector. The proof is a dummy proof. This tests the signed transcript, independently
+    // of replay and randomized encryption.
+    const TX: &str = concat!(
+        "0a8a010a180a160a090900ee000000dc000012090901cc0000000000bf12",
+        "220a20000000000000000000000000000000000000000000000000000000",
+        "00000000001a220a20010000000000000000000000000000000000000000",
+        "000000000000000000000022220a20000000000000000000000000000000",
+        "00000000000000000000000000000000002a020a0022002a220a20000000",
+        "000000000000000000000000000000000000000000000000000000000032",
+        "050d020000003a690a670203bd9d0be7afc9bd2c89ca421d33500c70427d",
+        "816c4d26007d04e148cbb6c171720332093ebcead88b63dd52576039b025",
+        "64c7f4e933cfbb9e32adeb70dd5c85bb4b01010600000000000000000000",
+        "000000000000000000000000000000000000000000000042240a220a2000",
+        "000000000000000000000000000000000000000000000000000000000000",
+        "004a110a0f0a0d4d415354020000050101010101",
+    );
+    const RECORD: &str = concat!(
+        "0aeb04080112200707070707070707070707070707070707070707070707",
+        "0707070707070707071a2009090909090909090909090909090909090909",
+        "0909090909090909090909090922240a220a20462f809539e84f1e3170b1",
+        "fb9bcb1839253de2e4199c293e243295eaed0175102a2102531fe6068134",
+        "503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe33732203d6b",
+        "b66f9a6cf81fe01d21aa59be7e1b1b2f145bb8792ab9991b61e64d00d91e",
+        "3a1817711a4c215eb8f71e84dd44d87c9e94bb7b1485547ebdb6421745f1",
+        "e8c2a0356b266818440f18be35ceadeedd616ca2454a8403676f6c64656e",
+        "2d646b672d776972652d76332500000000000000146568746468312d6369",
+        "70686572746578742d7631000000000000001868616c6f32637572766573",
+        "2d736563703235366b312d763100000000000000836d6964656e2d707269",
+        "766174652d7265636f72642d636f6e746578742d76310707070707070707",
+        "070707070707070707070707070707070707070707070707090909090909",
+        "0909090909090909090909090909090909090909090909090909462f8095",
+        "39e84f1e3170b1fb9bcb1839253de2e4199c293e243295eaed0175100000",
+        "00010000000000000020aed3f67d6a13d9b1055975aa03a867beca3017de",
+        "5ffbf2d68bc7424adb42890c80d5cce0a683ae4a1660174aa43b35bf5524",
+        "39b0b117fa23259958943b73b860490048570be015cacb321a0fc93d1772",
+        "82f204f4b5355c15da71afef99926af9deba74b24c5f245de5faf8ad3d48",
+        "aa89df9d1b5978f97f3c17c57513a66aacffacbd4d364cfc007512832e75",
+        "a6a3bbe0ce9d5a1ce59f5353fd4aa485e3d1738f49c9",
+    );
+    const DIGEST: &str =
+        concat!("bc299845014f6c439a6be9f398e67c1d453c1dfcc0576926d04f4b0a9e8c", "f70c",);
+    const PUBKEY: &str =
+        concat!("02531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb", "1fe337",);
+    const SIGNATURE: &str = concat!(
+        "0a00439a5c5e8e751419900aadf14b25d55581223af0d8d71e46c6f82063",
+        "0a281fb7af7a038321e6300cac687b40f081348e71b9a3358d24021a1b63",
+        "724aead900",
+    );
+
+    fn transaction() -> ProvenTransaction {
+        miden_node_persistence::decode(&hex::decode(TX).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn result_v1_vector() {
+        let tx = transaction();
+        let record = hex::decode(RECORD).unwrap();
+        let digest = commitment(CHAIN, &tx, &record);
+        assert_eq!(hex::encode(miden_node_persistence::encode(&tx)), TX);
+        assert_eq!(hex::encode(digest.to_bytes()), DIGEST);
+        let signature = Signature::read_from_bytes(&hex::decode(SIGNATURE).unwrap()).unwrap();
+        let processor_public_key =
+            PublicKey::read_from_bytes(&hex::decode(PUBKEY).unwrap()).unwrap();
+        let key = crate::storage_key::tests::operator_keys().remove(0);
+        let result = SignedPrivateRecord {
+            record,
+            signature,
+            processor_public_key: processor_public_key.clone(),
+        };
+        result
+            .verify(&tx, &[processor_public_key], CHAIN, key.key_epoch(), key.setup_context_id())
+            .unwrap();
+    }
+    #[test]
+    fn signed_record_checks_identity_and_canonical_encoding() {
+        let tx = transaction();
+        let key = crate::storage_key::tests::operator_keys().remove(0);
+        let sealer = PrivateRecordSealer::from_operator_key(&key);
+        let processor_key = SigningKey::read_from_bytes(&[3; 32]).unwrap();
+        let writer = processor_key.public_key();
+        let seal = |id, pk: &PublicKey| {
+            miden_node_persistence::encode(
+                &sealer
+                    .seal(
+                        &mut rand_core_06::OsRng,
+                        PrivateRecordId::new(id, pk),
+                        PrivateRecordContext::new(CHAIN, key.key_epoch(), id),
+                        b"effects",
+                    )
+                    .unwrap(),
+            )
+        };
+        let verify = |record: Vec<u8>| {
+            let signature = processor_key.sign(commitment(CHAIN, &tx, &record));
+            SignedPrivateRecord {
+                record,
+                processor_public_key: processor_key.public_key(),
+                signature,
+            }
+            .verify(
+                &tx,
+                &[processor_key.public_key()],
+                CHAIN,
+                key.key_epoch(),
+                key.setup_context_id(),
+            )
+        };
+        for bytes in [
+            seal(tx.id(), &SigningKey::new().public_key()),
+            seal(TransactionId::from_raw(Word::empty()), &writer),
+        ] {
+            assert_eq!(verify(bytes).unwrap_err(), RecordVerificationError::ContextMismatch);
+        }
+        let mut record = seal(tx.id(), &writer);
+        // Unknown protobuf fields decode successfully but the canonical encoder drops them.
+        record.extend_from_slice(&[0x78, 0x01]);
+        assert!(miden_node_persistence::decode::<StoredPrivateRecord>(&record).is_ok());
+        for bytes in [record, vec![0xff]] {
+            assert_eq!(verify(bytes).unwrap_err(), RecordVerificationError::InvalidRecord);
+        }
+    }
 }
