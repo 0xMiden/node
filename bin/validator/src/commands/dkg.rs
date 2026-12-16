@@ -20,7 +20,7 @@ use miden_node_utils::shutdown::CancellationToken;
 use zeroize::Zeroizing;
 
 use self::ceremony::CeremonyKind;
-use self::ceremony::completion::Completion;
+use self::ceremony::completion::DkgCompletion;
 use self::ceremony::reshare::{Rotation, RotationOptions};
 use super::privacy::persist_bundle;
 use super::{ValidatorSigningKey, ValidatorStorageKey};
@@ -302,7 +302,7 @@ impl CeremonyOptions {
                 dkg.local_index = output.secret_share.participant.get() #[nonstandard],
                 dkg.setup_context_root = hex::encode(output.setup_context.root()) #[nonstandard]
             );
-            let completion = Completion::new(&participants, dealings_commitment, &output);
+            let completion = DkgCompletion::new(&participants, dealings_commitment, &output);
             // Save the local bundle before announcing completion to peers.
             //
             // A file on disk is not proof of ceremony success. If peer confirmation fails, the

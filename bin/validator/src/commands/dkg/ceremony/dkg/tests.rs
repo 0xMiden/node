@@ -12,7 +12,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_validator::{StorageKeyEpoch, ValidatorSigner};
 use tokio::task::JoinSet;
 
-use super::super::completion::Completion;
+use super::super::completion::DkgCompletion;
 use super::super::peer::AuthenticatedPeer;
 use super::*;
 use crate::commands::dkg::tests::relay::LocalRelay;
@@ -31,7 +31,7 @@ struct CompletedValidator {
     participants: DkgParticipants,
     output: Ehtdh1Material<StorageGroup>,
     dealings_commitment: DkgDealingsCommitment,
-    completion: Completion,
+    completion: DkgCompletion,
 }
 
 impl TestCeremony {
@@ -121,7 +121,7 @@ impl TestCeremony {
                 assert_eq!(dealings.context_dealing_count(), validator_count);
                 let dealings_commitment = dealings.commitment();
                 let output = ceremony.complete_dkg(&participants, dealings)?;
-                let completion = Completion::new(&participants, dealings_commitment, &output);
+                let completion = DkgCompletion::new(&participants, dealings_commitment, &output);
                 Ok::<_, anyhow::Error>(CompletedValidator {
                     ceremony,
                     participants,
