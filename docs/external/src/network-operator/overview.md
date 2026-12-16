@@ -28,6 +28,27 @@ reach the sequencer.
 The network monitor observes the deployment from the outside. It can check RPC freshness, validator status, prover
 status, explorer and faucet availability, note transport, and end-to-end network transaction behavior.
 
+## Hybrid TLS at proxies
+
+Configure each load balancer or reverse proxy that terminates TLS to prefer `X25519MLKEM768` with TLS 1.3. Keep `X25519`
+available for older clients. If the proxy opens a second TLS connection upstream, configure that connection separately.
+A plaintext backend connection has no TLS protection.
+
+To check a gRPC listener, set `host` to its DNS name and run this command with OpenSSL 3.5 or later. Adjust the port if
+needed.
+
+```sh
+host=rpc.example.com
+openssl s_client -connect "$host:443" -servername "$host" -verify_hostname "$host" \
+  -verify_return_error -alpn h2 -tls1_3 -groups X25519MLKEM768 -brief </dev/null
+```
+
+Check that certificate verification succeeds and the negotiated group is `X25519MLKEM768`. If the handshake fails, check
+the listener's certificate chain and supported groups. Repeat with `-groups X25519` to test fallback.
+
+The probe confirms what the listener supports. To verify live traffic, check the negotiated group in the TLS logs on
+each hop after clients reconnect. A connection using `X25519` alone has classical protection only.
+
 ## Rate Limiting
 
 The node does not rate limit requests or cap concurrent block and proof subscriptions. RPC deployments scale

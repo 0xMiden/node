@@ -12,7 +12,7 @@ use miden_node_proto::DecodeMessageExt;
 use miden_node_proto::clients::{ForeignAccount, RpcClient};
 use miden_node_proto::generated::miden::node::v1::get_account_request::account_detail_request::VaultRequest;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{debug, error, info, instrument, warn};
+use miden_node_tracing::{Span, debug, error, info, instrument, warn};
 use miden_node_utils::usdcx_p2id::UsdcxP2Id;
 use miden_protocol::account::auth::AuthSecretKey;
 use miden_protocol::account::{
@@ -70,7 +70,7 @@ use crate::funding::{
     wallet_budget_per_increment,
     wallet_topup_threshold,
 };
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{
     CounterTrackingDetails,
     IncrementDetails,
@@ -461,6 +461,10 @@ impl Service for IncrementService {
         )
     }
 
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.config.rpc_url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let mut last_error = None;
 
@@ -679,6 +683,10 @@ impl Service for CounterTrackingService {
 
     fn initial_status(&self) -> ServiceStatus {
         ServiceStatus::unknown(self.name(), ServiceDetails::NtxTracking(self.details.clone()))
+    }
+
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.config.rpc_url))
     }
 
     async fn check(&mut self) -> ServiceStatus {

@@ -108,6 +108,7 @@ pub struct FundingServiceConfig {
     validator_signing_public_keys: Vec<ValidatorPublicKey>,
     tx_prover_url: Option<Url>,
     http_timeout: Duration,
+    trust_trace_context: bool,
     rpc_timeout: Duration,
     tx_prover_timeout: Duration,
     max_amount: u64,
@@ -140,6 +141,7 @@ impl FundingServiceConfig {
             validator_signing_public_keys,
             tx_prover_url: None,
             http_timeout: DEFAULT_HTTP_TIMEOUT,
+            trust_trace_context: false,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
             tx_prover_timeout: DEFAULT_TX_PROVER_TIMEOUT,
             max_amount: DEFAULT_MAX_AMOUNT,
@@ -160,6 +162,13 @@ impl FundingServiceConfig {
     #[must_use]
     pub fn with_http_timeout(mut self, timeout: Duration) -> Self {
         self.http_timeout = timeout;
+        self
+    }
+
+    /// Allows trusted HTTP callers to supply the parent trace and sampling decision.
+    #[must_use]
+    pub fn with_trusted_http_trace_context(mut self, enabled: bool) -> Self {
+        self.trust_trace_context = enabled;
         self
     }
 
@@ -348,6 +357,7 @@ impl FundingServiceConfig {
             },
             max_amount: self.max_amount,
             http_timeout: self.http_timeout,
+            trust_trace_context: self.trust_trace_context,
         })
     }
 }
@@ -369,6 +379,7 @@ pub struct FundingService {
     worker_config: WorkerConfig,
     max_amount: u64,
     http_timeout: Duration,
+    trust_trace_context: bool,
 }
 
 impl FundingService {
@@ -393,7 +404,12 @@ impl FundingService {
 
         let mut tasks = Tasks::new();
 
-        let server = FundingServer::new(Arc::clone(&database), status.clone(), self.http_timeout);
+        let server = FundingServer::new(
+            Arc::clone(&database),
+            status.clone(),
+            self.http_timeout,
+            self.trust_trace_context,
+        );
         let server_shutdown = shutdown.clone();
         tasks.spawn("http-server", async move {
             server

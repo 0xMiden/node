@@ -199,13 +199,7 @@ pub fn grpc_trace_fn<T>(request: &http::Request<T>) -> tracing::Span {
     let otel_name = format!("{service}/{method}");
     span.record("otel.name", otel_name);
 
-    // Pull the open-telemetry parent context using the HTTP extractor
-    let otel_ctx = opentelemetry::global::get_text_map_propagator(|propagator| {
-        propagator.extract(&MetadataExtractor(&tonic::metadata::MetadataMap::from_headers(
-            request.headers().clone(),
-        )))
-    });
-    let _ = tracing_opentelemetry::OpenTelemetrySpanExt::set_parent(&span, otel_ctx);
+    crate::http::set_parent_from_headers(&span, request.headers());
 
     // Adds various network attributes to the span, including remote address and port.
     //
@@ -289,26 +283,6 @@ impl tonic::service::Interceptor for OtelInterceptor {
         });
 
         Ok(request)
-    }
-}
-
-struct MetadataExtractor<'a>(&'a tonic::metadata::MetadataMap);
-impl opentelemetry::propagation::Extractor for MetadataExtractor<'_> {
-    /// Get a value for a key from the `MetadataMap`.  If the value can't be converted to &str,
-    /// returns None
-    fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).and_then(|metadata| metadata.to_str().ok())
-    }
-
-    /// Collect all the keys from the `MetadataMap`.
-    fn keys(&self) -> Vec<&str> {
-        self.0
-            .keys()
-            .map(|key| match key {
-                tonic::metadata::KeyRef::Ascii(v) => v.as_str(),
-                tonic::metadata::KeyRef::Binary(v) => v.as_str(),
-            })
-            .collect::<Vec<_>>()
     }
 }
 
