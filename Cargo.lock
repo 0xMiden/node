@@ -5093,6 +5093,7 @@ dependencies = [
  "miden-node-private-record",
  "miden-node-proto",
  "miden-node-tracing",
+ "miden-node-utils",
  "miden-protocol",
  "miden-testing",
  "miden-tx",
