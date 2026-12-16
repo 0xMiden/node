@@ -251,9 +251,9 @@ fn capture_recovery_key<T>(
 }
 
 #[rstest::rstest]
-#[case::at_expiry(10)]
-#[case::skipped_expiry(11)]
-fn journal_prunes_expired_entries_and_keeps_unexpired_neighbors(#[case] next_write: u32) {
+#[case::at_expiry(BlockNumber::from(10))]
+#[case::skipped_expiry(BlockNumber::from(11))]
+fn journal_prunes_expired_entries_and_keeps_unexpired_neighbors(#[case] next_write: BlockNumber) {
     use miden_node_private_record::{PrivateRecordChainId, test_signed_record};
     use miden_protocol::transaction::ProvenTransaction;
 
@@ -281,20 +281,23 @@ fn journal_prunes_expired_entries_and_keeps_unexpired_neighbors(#[case] next_wri
     let original = save(&early, BlockNumber::GENESIS);
     let neighbor = save(&later, BlockNumber::GENESIS);
     let db = rusqlite::Connection::open(&path).unwrap();
-    let present = |request: &StoreValidatedPrivateRecordRequest| {
-        db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM results WHERE signed_record = ?1)",
-            [request.result.as_ref().unwrap().encode_to_vec()],
-            |row| row.get::<_, bool>(0),
-        )
-        .unwrap()
+    let rows = || {
+        db.prepare("SELECT expires, signed_record FROM results ORDER BY expires")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((BlockNumber::from(row.get::<_, u32>(0)?), row.get::<_, Vec<u8>>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
     };
     assert_eq!(save(&early, 9.into()), original);
-    assert!(present(&original));
-    assert!(present(&neighbor));
-    assert_eq!(save(&later, next_write.into()), neighbor);
-    assert!(!present(&original));
-    assert!(present(&neighbor));
+    let early_row = (early.expiration_block_num(), original.result.unwrap().encode_to_vec());
+    let later_row =
+        (later.expiration_block_num(), neighbor.result.as_ref().unwrap().encode_to_vec());
+    assert_eq!(rows(), [early_row, later_row.clone()]);
+    assert_eq!(save(&later, next_write), neighbor);
+    assert_eq!(rows(), [later_row]);
 }
 
 #[test]
