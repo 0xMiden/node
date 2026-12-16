@@ -165,6 +165,23 @@ impl StateSnapshot<'_> {
             ))
         })
     }
+
+    /// Opens the requested keys against the account's storage map at the selected block.
+    pub fn storage_map_witness(
+        &self,
+        account: AccountId,
+        block: BlockNumber,
+        slot: &StorageSlotName,
+        keys: Vec<StorageMapKey>,
+    ) -> Result<AccountStorageMapDetails, DatabaseError> {
+        self.get_storage_map_details_for_keys(account, slot.clone(), block, keys)
+            .ok_or_else(|| DatabaseError::StorageRootNotFound {
+                account_id: account,
+                slot_name: slot.to_string(),
+                block_num: block,
+            })?
+            .map_err(DatabaseError::MerkleError)
+    }
 }
 
 // RANGE CHECKS
