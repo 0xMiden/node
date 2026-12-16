@@ -183,8 +183,7 @@ impl Sequencer {
             fee_collector_account,
             validators,
             self.validator_timeouts.transaction_request,
-        )
-        .await?;
+        )?;
         let api_config = BlockProducerApiConfig {
             max_txs_per_batch: self.max_txs_per_batch,
             max_batches_per_block: self.max_batches_per_block,

@@ -3,17 +3,19 @@ use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use anyhow::Context;
+use miden_node_store::read::ReadView;
 use miden_node_store::state::State;
 use miden_objects::account_file::AccountFile;
 use miden_protocol::account::{
     Account,
     AccountId,
     PartialAccount,
+    PartialStorage,
     StorageMapKey,
     StorageMapWitness,
     StorageSlotType,
 };
-use miden_protocol::asset::{Asset, AssetId, AssetWitness};
+use miden_protocol::asset::{Asset, AssetId, AssetWitness, PartialVault};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
@@ -42,8 +44,7 @@ use miden_tx::{
     TransactionExecutor,
     TransactionMastStore,
 };
-
-use super::faucet::FeeFaucet;
+use tokio::sync::OnceCell;
 
 /// Builds transactions that deploy the fee collector or convert fee notes into one P2ID note.
 #[derive(Clone)]
@@ -51,15 +52,10 @@ pub(crate) struct FeeCollectorTransactionBuilder {
     account: Account,
     target: AccountId,
     authenticator: BasicAuthenticator,
-    fee_faucet: FeeFaucet,
 }
 
 impl FeeCollectorTransactionBuilder {
-    pub(crate) async fn new(
-        target: AccountId,
-        account_file: AccountFile,
-        state: &State,
-    ) -> anyhow::Result<Self> {
+    pub(crate) fn new(target: AccountId, account_file: AccountFile) -> anyhow::Result<Self> {
         let (account, auth_secret_keys) = account_file.into_parts();
         let auth_root = AuthTxFeeCollector::code()
             .procedure_roots()
@@ -84,20 +80,8 @@ impl FeeCollectorTransactionBuilder {
             "fee collector account file must contain its signing key",
         );
         let authenticator = BasicAuthenticator::new(&auth_secret_keys);
-        let fee_faucet = FeeFaucet::load(state).await?;
 
-        Ok(Self {
-            account,
-            target,
-            authenticator,
-            fee_faucet,
-        })
-    }
-
-    /// Returns the native faucet, whose account inputs callers read with the other transaction
-    /// inputs.
-    pub(crate) fn fee_faucet(&self) -> &FeeFaucet {
-        &self.fee_faucet
+        Ok(Self { account, target, authenticator })
     }
 
     pub(crate) async fn execute(
@@ -106,7 +90,6 @@ impl FeeCollectorTransactionBuilder {
         reference_block_header: BlockHeader,
         protocol_config: ProtocolConfig,
         partial_blockchain: PartialBlockchain,
-        fee_faucet_inputs: AccountInputs,
         state: &State,
     ) -> anyhow::Result<ProvableTransaction> {
         let asset_ids = notes
@@ -136,7 +119,6 @@ impl FeeCollectorTransactionBuilder {
             reference_block_header,
             protocol_config,
             partial_blockchain,
-            fee_faucet_inputs,
             state,
         );
 
@@ -162,7 +144,7 @@ struct FeeCollectorDataStore<'a> {
     protocol_config: ProtocolConfig,
     partial_blockchain: PartialBlockchain,
     mast_store: TransactionMastStore,
-    fee_faucet_inputs: AccountInputs,
+    faucet_inputs: OnceCell<AccountInputs>,
     state: &'a State,
 }
 
@@ -172,12 +154,10 @@ impl<'a> FeeCollectorDataStore<'a> {
         reference_block_header: BlockHeader,
         protocol_config: ProtocolConfig,
         partial_blockchain: PartialBlockchain,
-        fee_faucet_inputs: AccountInputs,
         state: &'a State,
     ) -> Self {
         let mast_store = TransactionMastStore::new();
         mast_store.load_account_code(account.code());
-        mast_store.load_account_code(fee_faucet_inputs.code());
 
         Self {
             account,
@@ -185,10 +165,55 @@ impl<'a> FeeCollectorDataStore<'a> {
             protocol_config,
             partial_blockchain,
             mast_store,
-            fee_faucet_inputs,
+            faucet_inputs: OnceCell::new(),
             state,
         }
     }
+
+    /// Loads the native faucet once per transaction, when the executor first asks for it.
+    async fn faucet_inputs(&self, id: AccountId) -> Result<&AccountInputs, DataStoreError> {
+        if id != self.protocol_config.fee_asset_id().faucet_id() {
+            return Err(DataStoreError::other("invalid native faucet request"));
+        }
+        let block = self.reference_block_header.block_num();
+        self.faucet_inputs
+            .get_or_try_init(|| self.state.read(move |view| read_faucet_inputs(&view, id, block)))
+            .await
+            .map_err(|error| DataStoreError::Other {
+                error_msg: "failed to fetch native faucet inputs".into(),
+                source: Some(error.into()),
+            })
+    }
+}
+
+/// Builds the native faucet's partial account and inclusion proof at the reference block.
+///
+/// The partial account needs the ordered procedure roots. The registry supplies the procedure
+/// bodies as the executor calls them.
+fn read_faucet_inputs(
+    view: &ReadView<'_>,
+    id: AccountId,
+    block: BlockNumber,
+) -> anyhow::Result<AccountInputs> {
+    let (header, storage) = view
+        .select_account_header_with_storage_header(id, block)?
+        .context("native faucet account is missing at the reference block")?;
+    let code = view
+        .select_account_code(header.code_commitment())?
+        .context("native faucet account code is missing")?;
+    let witness = view
+        .account_tree()
+        .open_at(id, block)
+        .context("native faucet witness is not available at the reference block")?;
+    let account = PartialAccount::new(
+        id,
+        header.nonce(),
+        code,
+        PartialStorage::new(storage, [])?,
+        PartialVault::new(header.vault_root()),
+        None,
+    )?;
+    Ok(AccountInputs::new(account, witness))
 }
 
 impl DataStore for FeeCollectorDataStore<'_> {
@@ -221,12 +246,10 @@ impl DataStore for FeeCollectorDataStore<'_> {
         ref_block: BlockNumber,
     ) -> impl FutureMaybeSend<Result<AccountInputs, DataStoreError>> {
         async move {
-            if foreign_account_id != self.fee_faucet_inputs.id()
-                || ref_block != self.reference_block_header.block_num()
-            {
+            if ref_block != self.reference_block_header.block_num() {
                 return Err(DataStoreError::other("invalid native faucet request"));
             }
-            Ok(self.fee_faucet_inputs.clone())
+            self.faucet_inputs(foreign_account_id).await.cloned()
         }
     }
 
@@ -250,10 +273,8 @@ impl DataStore for FeeCollectorDataStore<'_> {
 
     /// Opens a native faucet storage map key at the reference block.
     ///
-    /// The proof comes from a new store read, not from the read that prepared the transaction
-    /// inputs, because a read cannot stay open across execution. If the chain advances past the
-    /// account state retention window in between, the map state at the reference block may already
-    /// be pruned, and the request fails instead of returning a witness for another block.
+    /// Each read uses the same reference block. If the store has pruned it since execution
+    /// began, the request fails.
     fn get_storage_map_witness(
         &self,
         account_id: AccountId,
@@ -261,11 +282,9 @@ impl DataStore for FeeCollectorDataStore<'_> {
         map_key: StorageMapKey,
     ) -> impl FutureMaybeSend<Result<StorageMapWitness, DataStoreError>> {
         async move {
-            if account_id != self.fee_faucet_inputs.id() {
-                return Err(DataStoreError::other("invalid native faucet request"));
-            }
             let slot_name = self
-                .fee_faucet_inputs
+                .faucet_inputs(account_id)
+                .await?
                 .storage()
                 .header()
                 .slots()
@@ -360,6 +379,20 @@ mod tests {
     use crate::test_utils::{mock_collection_account, mock_native_faucet};
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn deployment_does_not_require_the_native_faucet() -> anyhow::Result<()> {
+        let chain = MockChain::builder().verification_base_fee(0).build()?;
+        let directory = tempfile::tempdir()?;
+        bootstrap(&chain, directory.path()).await?;
+        let (state, ..) = State::for_tests(directory.path()).await;
+        let target = ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into()?;
+        let builder = FeeCollectorTransactionBuilder::new(target, mock_collection_account())?;
+
+        let executed = execute_at_latest_block(&builder, Vec::new(), &chain, &state).await?;
+        assert_eq!(executed.executed_transaction().final_account().nonce(), miden_protocol::ONE);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn deploys_without_funds_and_collects_fee_notes_without_changing_account_state()
     -> anyhow::Result<()> {
         let faucet = mock_native_faucet();
@@ -370,8 +403,7 @@ mod tests {
         bootstrap(&chain, directory.path()).await?;
         let (state, mut writer, _proof_writer) = State::for_tests(directory.path()).await;
         let target = ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into()?;
-        let mut builder =
-            FeeCollectorTransactionBuilder::new(target, mock_collection_account(), &state).await?;
+        let mut builder = FeeCollectorTransactionBuilder::new(target, mock_collection_account())?;
         assert!(builder.account.is_new());
         assert!(builder.account.vault().is_empty());
         let executed = execute_at_latest_block(&builder, Vec::new(), &chain, &state).await?;
@@ -437,7 +469,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn fee_collection_uses_updated_native_faucet_blocklist() -> anyhow::Result<()> {
+    async fn fee_collection_uses_the_blocklist_at_the_reference_block() -> anyhow::Result<()> {
         for blocked in [false, true] {
             let (mut account, auth_secret_keys) = mock_collection_account().into_parts();
             account.set_nonce(miden_protocol::ONE)?;
@@ -483,48 +515,48 @@ mod tests {
                 .serial_number(Word::from([1, 2, 3, 4u32]))
                 .asset(asset)
                 .build()?;
-            let builder = FeeCollectorTransactionBuilder::new(target, collector, &state).await?;
+            let builder = FeeCollectorTransactionBuilder::new(target, collector)?;
+            let before_update = chain.clone();
             Box::pin(update_blocklist(&mut chain, &mut writer, faucet.id(), collector_id, blocked))
                 .await?;
-            let result = execute_at_latest_block(&builder, vec![note.into()], &chain, &state).await;
-            if blocked {
-                let error = result.unwrap_err().downcast::<TransactionExecutorError>()?;
-                assert_transaction_executor_error!(Err::<(), _>(error), ERR_ACCOUNT_IS_BLOCKED);
-            } else {
-                let executed = result?;
-                let executed = executed.executed_transaction();
-                assert_eq!(
-                    executed.final_account().to_commitment(),
-                    builder.account.to_commitment()
-                );
-                assert_eq!(executed.output_notes().num_notes(), 1);
-                let note = executed.output_notes().get_note(0);
-                assert_eq!(note.assets().iter().copied().collect::<Vec<_>>(), vec![asset.into()]);
+            for (reference, is_blocked) in [(&before_update, !blocked), (&chain, blocked)] {
+                let result =
+                    execute_at_latest_block(&builder, vec![note.clone().into()], reference, &state)
+                        .await;
+                if is_blocked {
+                    let error = result.unwrap_err().downcast::<TransactionExecutorError>()?;
+                    assert_transaction_executor_error!(Err::<(), _>(error), ERR_ACCOUNT_IS_BLOCKED);
+                } else {
+                    let executed = result?;
+                    let executed = executed.executed_transaction();
+                    assert_eq!(
+                        executed.final_account().to_commitment(),
+                        builder.account.to_commitment()
+                    );
+                    assert_eq!(executed.output_notes().num_notes(), 1);
+                    let note = executed.output_notes().get_note(0);
+                    assert_eq!(
+                        note.assets().iter().copied().collect::<Vec<_>>(),
+                        vec![asset.into()]
+                    );
+                }
             }
         }
         Ok(())
     }
 
-    /// Executes a fee collector transaction at the latest block of `chain`, reading the native
-    /// faucet inputs from `state` as the callers do while preparing the transaction inputs.
     async fn execute_at_latest_block(
         builder: &FeeCollectorTransactionBuilder,
         notes: Vec<Note>,
         chain: &MockChain,
         state: &State,
     ) -> anyhow::Result<ProvableTransaction> {
-        let reference_block_header = chain.latest_block_header();
-        let block = reference_block_header.block_num();
-        let fee_faucet = builder.fee_faucet().clone();
-        let fee_faucet_inputs =
-            state.read(move |view| fee_faucet.account_inputs(&view, block)).await?;
         builder
             .execute(
                 notes,
-                reference_block_header,
+                chain.latest_block_header(),
                 chain.protocol_config().clone(),
                 chain.latest_partial_blockchain(),
-                fee_faucet_inputs,
                 state,
             )
             .await
@@ -578,20 +610,15 @@ mod tests {
         .await
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_missing_or_mismatched_signing_keys() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        bootstrap(&MockChain::builder().build()?, directory.path()).await?;
-        let (state, ..) = State::for_tests(directory.path()).await;
+    #[test]
+    fn rejects_missing_or_mismatched_signing_keys() -> anyhow::Result<()> {
         let (account, _) = mock_collection_account().into_parts();
         let target = ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into()?;
         for keys in [vec![], vec![AuthSecretKey::new_falcon512_eidos()]] {
             let result = FeeCollectorTransactionBuilder::new(
                 target,
                 AccountFile::new(account.clone(), keys),
-                &state,
-            )
-            .await;
+            );
             let error = result.err().expect("the collector must require its own signing key");
             assert!(error.to_string().contains("signing key"));
         }
@@ -599,16 +626,11 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn rejects_an_ordinary_wallet_as_the_collector() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        bootstrap(&MockChain::builder().build()?, directory.path()).await?;
-        let (state, ..) = State::for_tests(directory.path()).await;
+    #[test]
+    fn rejects_an_ordinary_wallet_as_the_collector() -> anyhow::Result<()> {
         let account = MockChain::builder().add_existing_wallet(Auth::basic_ecdsa())?;
         let target = ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE.try_into()?;
-        let result =
-            FeeCollectorTransactionBuilder::new(target, AccountFile::new(account, vec![]), &state)
-                .await;
+        let result = FeeCollectorTransactionBuilder::new(target, AccountFile::new(account, vec![]));
         let error = result.err().expect("an ordinary wallet must not collect batch fees");
         assert!(error.to_string().contains("AuthTxFeeCollector"));
         Ok(())
