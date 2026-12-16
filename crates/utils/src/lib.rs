@@ -33,11 +33,15 @@ pub mod usdcx_p2id;
 /// Tonic and reqwest use the process default. Prefer the same hybrid key exchange as Iroh
 /// and keep ring's classical groups for peers that do not support it.
 pub fn install_tls_provider() -> anyhow::Result<()> {
+    tls_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("TLS provider already installed"))
+}
+
+fn tls_provider() -> rustls::crypto::CryptoProvider {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups.insert(0, noq_proto::crypto::rustls::X25519MLKEM768);
     provider
-        .install_default()
-        .map_err(|_| anyhow::anyhow!("TLS provider already installed"))
 }
 
 /// Extends nested results types, allowing them to be flattened.
