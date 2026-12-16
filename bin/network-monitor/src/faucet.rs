@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use hex;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::{debug, info, instrument, trace, warn};
+use miden_node_tracing::{Span, debug, info, instrument, trace, warn};
 use miden_node_utils::http::Client;
 use miden_protocol::note::NoteId;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -18,7 +18,7 @@ use url::Url;
 use crate::deploy::wallet::create_wallet_account;
 use crate::funding::FaucetClient;
 use crate::http_client::{decode_json, read_body};
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{ServiceDetails, ServiceStatus};
 
 // CONSTANTS
@@ -142,6 +142,10 @@ impl Service for FaucetService {
         )
     }
 
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(self.faucet.url()))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let start_time = std::time::Instant::now();
 
@@ -186,12 +190,7 @@ impl Service for FaucetService {
 }
 
 /// Fetches the faucet's metadata from the `/get_metadata` endpoint.
-#[instrument(
-    parent = None,
-    name = "fetch_faucet_metadata",
-    level = "info",
-    err,
-)]
+#[instrument(name = "fetch_faucet_metadata", err)]
 pub(crate) async fn fetch_faucet_metadata(
     client: &Client,
     faucet_url: &Url,
@@ -208,12 +207,7 @@ pub(crate) async fn fetch_faucet_metadata(
 /// Requests `amount` base units from the faucet for `account_id`, solving the required
 /// proof-of-work challenge (`/pow`, solve, `/get_tokens`). The tokens arrive as a public P2ID note
 /// whose ID is returned. Used by the faucet health check and by [`crate::funding`].
-#[instrument(
-    parent = None,
-    name = "request_tokens",
-    level = "info",
-    err,
-)]
+#[instrument(name = "request_tokens", err)]
 pub(crate) async fn request_tokens(
     client: &Client,
     faucet_url: &Url,
@@ -289,12 +283,7 @@ pub(crate) async fn request_tokens(
 ///
 /// The nonce that solves the challenge, or an error if no solution is found within the attempt
 /// and time bounds.
-#[instrument(
-    parent = None,
-    name = "solve_pow_challenge",
-    level = "info",
-    err,
-)]
+#[instrument(name = "solve_pow_challenge", err)]
 fn solve_pow_challenge(challenge: &str, target: u64, timeout: Duration) -> anyhow::Result<u64> {
     let challenge_bytes =
         hex::decode(challenge).map_err(|_| anyhow::anyhow!("invalid hex in faucet challenge"))?;

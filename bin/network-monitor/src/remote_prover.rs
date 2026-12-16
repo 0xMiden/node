@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use miden_node_proto::clients::{RemoteProverClient, RemoteProverProxyStatusClient};
 use miden_node_proto::generated as proto;
 use miden_node_proto::prost::Message;
-use miden_node_tracing::{debug, instrument, warn};
+use miden_node_tracing::{Span, debug, instrument, warn};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::deploy::UnsupportedChainError;
 use crate::funding::FundingClient;
-use crate::service::{Service, build_tls_client};
+use crate::service::{Service, build_tls_client, check_span, endpoint};
 use crate::service_status::{
     ProverTestOutcome,
     RemoteProverDetails,
@@ -118,7 +118,7 @@ impl ProbeSpawner {
 /// and keeps it alive from then on.
 pub struct ProverStatusService {
     name: String,
-    url: String,
+    url: Url,
     client: RemoteProverProxyStatusClient,
     interval: Duration,
     request_timeout: Duration,
@@ -144,9 +144,8 @@ impl ProverStatusService {
         test_client: RemoteProverClient,
         max_decoding_message_size: usize,
     ) -> Self {
-        let url = prover_url.to_string();
         let client = build_tls_client::<RemoteProverProxyStatusClient>(
-            prover_url,
+            prover_url.clone(),
             request_timeout,
             max_decoding_message_size,
         );
@@ -162,7 +161,7 @@ impl ProverStatusService {
         };
         Self {
             name,
-            url,
+            url: prover_url,
             client,
             interval,
             request_timeout,
@@ -292,14 +291,10 @@ impl Service for ProverStatusService {
         self.build_status(&ProbeSnapshot::default())
     }
 
-    #[instrument(
-        parent = None,
-        name = "status_check",
-        level = "info",
-        fields(
-            prover = self.name,
-        ),
-    )]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url), prover = self.name())
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         match self
             .client
@@ -309,7 +304,7 @@ impl Service for ProverStatusService {
             Ok(response) => {
                 self.last_status = Some(RemoteProverStatusDetails::from_proxy_status(
                     response.into_inner(),
-                    self.url.clone(),
+                    self.url.to_string(),
                 ));
                 self.last_status_err = None;
             },

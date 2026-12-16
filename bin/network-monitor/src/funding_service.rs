@@ -2,13 +2,13 @@
 
 use std::time::Duration;
 
-use miden_node_tracing::instrument;
+use miden_node_tracing::Span;
 use miden_node_utils::clap::HumanDuration;
 use miden_node_utils::http::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{FundingStatusDetails, ServiceDetails, ServiceStatus};
 
 /// The account state reported by the funding service's `GET /status` endpoint.
@@ -137,7 +137,10 @@ impl Service for FundingService {
         )
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let mut details = FundingStatusDetails { url: self.url.to_string(), status: None };
         match self.fetch_status().await {

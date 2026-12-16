@@ -4,13 +4,13 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use miden_node_tracing::instrument;
+use miden_node_tracing::Span;
 use miden_node_utils::http::Client;
 use serde::Deserialize;
 use url::Url;
 
 use crate::http_client::{decode_json, read_body};
-use crate::service::Service;
+use crate::service::{Service, check_span, endpoint};
 use crate::status::{
     AgglayerDirectionDetails,
     AgglayerStatusDetails,
@@ -66,7 +66,10 @@ impl Service for AgglayerService {
         )
     }
 
-    #[instrument(name = "check_status")]
+    fn check_span(&self) -> Span {
+        check_span!(self.name(), endpoint(&self.url))
+    }
+
     async fn check(&mut self) -> ServiceStatus {
         let body = match self.fetch_status().await {
             Ok(body) => body,
