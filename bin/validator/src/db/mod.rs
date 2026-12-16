@@ -619,7 +619,7 @@ mod tests {
             ValidatorConfig::new(vec![SigningKey::new().public_key()], 1).unwrap(),
             config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap()
         .inner()
         .clone()

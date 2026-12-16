@@ -353,7 +353,7 @@ mod tests {
             ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
             config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .unwrap();
         let header = genesis.inner().header().clone();
         db.insert_genesis_chain_state(header.clone(), header.commitment())

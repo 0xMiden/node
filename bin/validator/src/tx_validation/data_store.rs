@@ -201,19 +201,13 @@ impl DataStore for TransactionInputsDataStore {
         &self,
         procedure_root: ProcedureRoot,
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
-        async move { Ok(self.get(&procedure_root.as_word())) }
-    }
-}
-
-impl MastForestStore for TransactionInputsDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store
-            .get(procedure_hash)
-            .or_else(|| self.pending.as_ref()?.get(procedure_hash))
-            .or_else(|| {
-                self.confirmed
-                    .resolve(&ProcedureRoot::from_raw(*procedure_hash))
-                    .map(LoadedMastForest::new)
-            })
+        async move {
+            let digest = procedure_root.as_word();
+            Ok(self
+                .mast_store
+                .get(&digest)
+                .or_else(|| self.pending.as_ref()?.get(&digest))
+                .or_else(|| self.confirmed.resolve(&procedure_root).map(LoadedMastForest::new)))
+        }
     }
 }

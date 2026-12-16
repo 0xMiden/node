@@ -316,17 +316,12 @@ impl DataStore for FeeCollectorDataStore<'_> {
         &self,
         procedure_root: ProcedureRoot,
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
-        async move { Ok(self.get(&procedure_root.as_word())) }
-    }
-}
-
-impl MastForestStore for FeeCollectorDataStore<'_> {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash).or_else(|| {
-            self.state
-                .resolve_code(&ProcedureRoot::from_raw(*procedure_hash))
-                .map(LoadedMastForest::new)
-        })
+        async move {
+            Ok(self
+                .mast_store
+                .get(&procedure_root.as_word())
+                .or_else(|| self.state.resolve_code(&procedure_root).map(LoadedMastForest::new)))
+        }
     }
 }
 

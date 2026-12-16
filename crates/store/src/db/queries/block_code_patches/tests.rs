@@ -61,7 +61,7 @@ async fn restores_committed_code(#[case] checkpoint: CheckpointState) {
         ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
         test_protocol_config(),
     )
-    .into_block()
+    .into_block_with_empty_registry()
     .unwrap();
     let genesis_header = genesis.inner().header().clone();
     Db::bootstrap(db_path.clone(), genesis).await.unwrap();

@@ -776,6 +776,13 @@ impl NtxDataStore {
         })
     }
 
+    /// Resolves transaction and registered code without fetching a note script from RPC.
+    fn resolve_local_code(&self, root: ProcedureRoot) -> Option<LoadedMastForest> {
+        self.mast_store
+            .get(&root.as_word())
+            .or_else(|| self.code_registry.resolve(&root).map(LoadedMastForest::new))
+    }
+
     /// Returns the [`ExponentialBuilder`] used for per-request retry backoff against the RPC
     /// service.
     fn rpc_backoff(&self) -> ExponentialBuilder {
@@ -981,7 +988,7 @@ impl DataStore for NtxDataStore {
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
         async move {
             let script_root = procedure_root.as_word();
-            if let Some(forest) = self.get(&script_root) {
+            if let Some(forest) = self.resolve_local_code(procedure_root) {
                 return Ok(Some(forest));
             }
             // 1. In-memory LRU cache.
@@ -1024,16 +1031,6 @@ impl DataStore for NtxDataStore {
                 Ok(None)
             }
         }
-    }
-}
-
-impl MastForestStore for NtxDataStore {
-    fn get(&self, procedure_hash: &miden_protocol::Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash).or_else(|| {
-            self.code_registry
-                .resolve(&ProcedureRoot::from_raw(*procedure_hash))
-                .map(LoadedMastForest::new)
-        })
     }
 }
 
@@ -1111,7 +1108,6 @@ mod tests {
         use miden_protocol::block::code_tree::CodeTree;
         use miden_protocol::crypto::merkle::mmr::PartialMmr;
         use miden_protocol::testing::assembler::assemble_test_package;
-        use miden_tx::MastForestStore;
 
         let (db, _dir) = crate::db::test_setup().await;
         let context = crate::network_transaction::NetworkTransactionContext::test(&db.reader());
@@ -1139,7 +1135,7 @@ mod tests {
         let account = PartialAccount::from(&mock_network_account([script]));
         let previous = NtxDataStore::new(account.clone(), chain, &context.ntx_context()).unwrap();
         registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
-        assert!(previous.get(&procedure.as_word()).is_none());
+        assert!(previous.resolve_local_code(procedure).is_none());
         assert!(previous.get_code_witnesses(tree.root(), vec![procedure]).await.is_err());
 
         let chain = crate::chain_state::ChainState::new(
@@ -1153,7 +1149,7 @@ mod tests {
             data_store.get_code_witnesses(tree.root(), vec![procedure]).await.unwrap(),
             [tree.open(&procedure)]
         );
-        let loaded = data_store.get(&procedure.as_word()).unwrap();
+        let loaded = data_store.get_mast_forest(procedure).await.unwrap().unwrap();
         assert!(loaded.mast_forest().find_procedure_root(procedure.as_word()).is_some());
     }
 

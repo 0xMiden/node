@@ -703,7 +703,6 @@ mod tests {
         ValidatorConfig,
     };
     use miden_protocol::crypto::merkle::mmr::Mmr;
-    use miden_protocol::crypto::merkle::smt::Smt;
     use miden_protocol::protocol_config::ProtocolConfig;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
     use miden_protocol::testing::add_component::AddComponent;
@@ -728,7 +727,7 @@ mod tests {
             ValidatorConfig::new(vec![signer.public_key()], 1).unwrap(),
             protocol_config.clone(),
         )
-        .into_block()
+        .into_block_with_empty_registry()
         .expect("genesis block should be created");
         State::bootstrap(genesis, temp_dir.path())
             .await
@@ -786,7 +785,7 @@ mod tests {
             mmr.peaks().hash_peaks(),
             parent.account_root(),
             parent.nullifier_root(),
-            CodeTree::<Smt>::default().root(),
+            parent.code_tree_root(),
             body.compute_block_note_tree().root(),
             body.compute_transactions_commitment(),
             validator_config.unwrap_or_else(|| parent.validator_config().clone()),

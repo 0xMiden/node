@@ -11,7 +11,6 @@ use miden_protocol::account::{
     AccountType,
     AccountUpdateDetails,
 };
-use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::block::nullifier_tree::NullifierTree;
 use miden_protocol::block::{
     BlockBody,
@@ -23,7 +22,6 @@ use miden_protocol::block::{
     ValidatorConfig,
 };
 use miden_protocol::crypto::merkle::mmr::Mmr;
-use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::Nullifier;
 use miden_protocol::testing::assembler::assemble_test_package;
 use miden_protocol::testing::dummy_execution_proof;
@@ -203,7 +201,7 @@ impl Fixture {
             mmr.peaks().hash_peaks(),
             self.genesis.account_root(),
             tree.root(),
-            CodeTree::<Smt>::default().root(),
+            self.genesis.code_tree_root(),
             body.compute_block_note_tree().root(),
             body.compute_transactions_commitment(),
             self.genesis.validator_config().clone(),

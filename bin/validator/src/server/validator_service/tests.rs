@@ -371,7 +371,7 @@ async fn setup_db_with_validators(
     let protocol_config = test_protocol_config();
     let genesis_state =
         GenesisState::new(vec![], test_fee_params(), 0, validators, protocol_config.clone());
-    let genesis_block = genesis_state.into_block().unwrap();
+    let genesis_block = genesis_state.into_block_with_empty_registry().unwrap();
     let genesis_header = genesis_block.inner().header().clone();
 
     let dir = tempfile::tempdir().unwrap();
@@ -903,7 +903,7 @@ async fn commitment_mismatch_rejected() {
         ValidatorConfig::new(vec![other_genesis_signer.public_key()], 1).unwrap(),
         test_protocol_config(),
     );
-    let other_genesis_block = other_genesis_state.into_block().unwrap();
+    let other_genesis_block = other_genesis_state.into_block_with_empty_registry().unwrap();
     let other_genesis_header = other_genesis_block.inner().header().clone();
     let mismatched_block = empty_block(&other_genesis_header, &PartialBlockchain::default());
 
@@ -936,7 +936,7 @@ async fn replacement_commitment_mismatch_rejected() {
         ValidatorConfig::new(vec![other_genesis_signer.public_key()], 1).unwrap(),
         test_protocol_config(),
     );
-    let other_genesis_block = other_genesis_state.into_block().unwrap();
+    let other_genesis_block = other_genesis_state.into_block_with_empty_registry().unwrap();
     let other_genesis_header = other_genesis_block.inner().header().clone();
     let mismatched_replacement = empty_block(&other_genesis_header, &PartialBlockchain::default());
 

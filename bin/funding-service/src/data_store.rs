@@ -223,12 +223,6 @@ impl DataStore for InMemoryDataStore {
         &self,
         procedure_root: ProcedureRoot,
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
-        async move { Ok(self.get(&procedure_root.as_word())) }
-    }
-}
-
-impl MastForestStore for InMemoryDataStore {
-    fn get(&self, procedure_hash: &Word) -> Option<LoadedMastForest> {
-        self.mast_store.get(procedure_hash)
+        async move { Ok(self.mast_store.get(&procedure_root.as_word())) }
     }
 }
