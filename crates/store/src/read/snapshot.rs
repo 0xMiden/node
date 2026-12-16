@@ -16,7 +16,7 @@ use crate::account_state_forest::{
     AccountStorageMapResult,
     WitnessError,
 };
-use crate::errors::RangeBeyondTip;
+use crate::errors::{DatabaseError, RangeBeyondTip};
 
 /// Immutable chain state at the block selected when a read is acquired.
 ///
@@ -150,6 +150,20 @@ impl StateSnapshot<'_> {
     /// later reads.
     pub fn cache_storage_map_keys(&self, keys: impl IntoIterator<Item = StorageMapKey>) {
         self.forest.cache_storage_map_keys(keys);
+    }
+
+    /// Opens a proof of the requested assets against the account vault at the selected block.
+    pub fn vault_witness(
+        &self,
+        account: AccountId,
+        block: BlockNumber,
+        assets: Vec<AssetId>,
+    ) -> Result<AccountVaultDetails, DatabaseError> {
+        self.get_vault_details_for_assets(account, block, assets).map_err(|err| {
+            DatabaseError::DataCorrupted(format!(
+                "failed to open vault for account {account} at block {block}: {err}"
+            ))
+        })
     }
 }
 
