@@ -302,11 +302,20 @@ async fn captured_foreign_execution()
     let native = builder
         .add_existing_wallet_with_assets(Auth::basic_ecdsa(), [asset.into()])
         .unwrap();
+    let incoming = builder
+        .add_p2id_note(
+            ACCOUNT_ID_SENDER.try_into().unwrap(),
+            native.id(),
+            &[asset.into()],
+            NoteType::Private,
+        )
+        .unwrap();
     let mut chain = builder.build().unwrap();
     chain.prove_next_block().unwrap();
     let note = Note::from(
         P2idNote::builder()
             .sender(native.id())
+            .note_type(NoteType::Private)
             .target(ACCOUNT_ID_SENDER.try_into().unwrap())
             .serial_number(miden_protocol::Word::from([1_u32, 2, 3, 4]))
             .asset(asset)
@@ -319,6 +328,7 @@ async fn captured_foreign_execution()
     let executed = Box::pin(
         chain
             .build_transaction(native.id())
+            .authenticated_input_note(incoming)
             .foreign_accounts([chain.get_foreign_account_inputs(faucet.id()).unwrap()])
             .send_notes_script(&script)
             .build()
@@ -560,19 +570,19 @@ async fn two_operators_recover_the_signed_replay_effects() {
         PrivateRecordShareRequest,
     };
 
-    let (tx, inputs, code) = expiration_fixture().await;
+    let (executed, code) = captured_foreign_execution().await;
+    let inputs = executed.executed_transaction().tx_inputs().clone();
+    let tx = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
     let genesis = PrivateRecordChainId::new([7; 32]);
     let keys = crate::storage_key::tests::operator_keys();
     let processor = SigningKey::new();
     let sealer = PrivateRecordSealer::from_sealing_key(keys[0].sealing_bundle());
-    let validated = validate_transaction(tx.clone(), inputs.clone(), Arc::clone(code), None)
-        .await
-        .unwrap();
+    let validated = validate_transaction(tx.clone(), inputs, code, None).await.unwrap();
     let expected = validated.effects().clone();
     let result = validated.seal_and_sign(genesis, &sealer, &processor).unwrap();
     let record = result
         .verify(
-            tx,
+            &tx,
             &[processor.public_key()],
             genesis,
             keys[0].key_epoch(),
@@ -594,6 +604,15 @@ async fn two_operators_recover_the_signed_replay_effects() {
             .unwrap()
             .decode_and_verify()
             .unwrap();
+    assert_eq!(actual.input_notes().num_notes(), 1);
+    assert_eq!(actual.output_notes().num_notes(), 1);
+    assert_eq!(
+        actual.input_notes().get_note(0).note().metadata().note_type(),
+        NoteType::Private
+    );
+    assert_eq!(actual.output_notes().get_note(0).metadata().note_type(), NoteType::Private);
+    assert_eq!(actual.input_notes().get_note(0), expected.input_notes().get_note(0));
+    assert_eq!(actual.output_notes().get_note(0), expected.output_notes().get_note(0));
     assert_eq!(actual, expected);
     assert_eq!(actual.ref_block_number(), tx.ref_block_num());
     assert_eq!(actual.ref_block_commitment(), tx.ref_block_commitment());
