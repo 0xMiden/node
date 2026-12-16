@@ -132,6 +132,79 @@ async fn apply(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_witnesses_after_store_restart() {
+    use miden_node_utils::clap::StorageOptions;
+    use miden_protocol::block::account_tree::AccountIdKey;
+
+    let mut tracked = account(1, 0, 1);
+    let mut builder = MockChainBuilder::new();
+    builder.add_account(tracked.clone()).unwrap();
+    let chain = builder.build().unwrap();
+    let genesis = chain.latest_block();
+    let config = chain.protocol_config();
+    let data_directory = new_tempdir();
+    let genesis_commitment = TestStore::bootstrap_from_mock_genesis(&data_directory, &chain).await;
+    let (state, writer, proof_writer, task) =
+        State::load(&data_directory, StorageOptions::default())
+            .await
+            .unwrap()
+            .start(CancellationToken::new());
+    let mut store = TestStore {
+        state,
+        writer,
+        proof_writer,
+        genesis_commitment,
+        data_directory,
+    };
+    let patch = AccountPatch::new(
+        tracked.id(),
+        AccountStoragePatch::default(),
+        AccountVaultPatch::default(),
+        AccountCodePatch::default(),
+        Some(tracked.nonce() + Felt::ONE),
+    )
+    .unwrap();
+    apply(&mut store, &genesis, config, &mut tracked, patch).await;
+    let latest = store.block_header(None).await;
+    assert_ne!(latest.account_root(), genesis.header().account_root());
+    let TestStore {
+        state,
+        writer,
+        proof_writer,
+        data_directory,
+        ..
+    } = store;
+    writer.stop(task).await;
+    drop((state, proof_writer));
+
+    let (state, writer, proof_writer) = State::for_tests(&data_directory).await;
+    let reopened = TestStore {
+        state,
+        writer,
+        proof_writer,
+        genesis_commitment,
+        data_directory,
+    };
+    let rpc = service(&reopened);
+    let read = |block_num| {
+        rpc.get_account_witnesses(Request::new(v2::GetAccountWitnessesRequest {
+            account_ids: vec![tracked.id().into()],
+            block_num,
+        }))
+    };
+    let response = read(1).await.unwrap().into_inner();
+    let tree = response.account_tree.unwrap().decode_fields().unwrap().verify().unwrap();
+    assert_eq!(tree.root(), latest.account_root());
+    assert_eq!(
+        tree.get_value(&AccountIdKey::from(tracked.id()).as_word()).unwrap(),
+        tracked.to_commitment()
+    );
+    let status = read(0).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.details(), [4]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn account_infos_enforces_retention_for_an_unchanged_account() {
     use v2::get_account_infos_request::AccountQuery;
     use v2::get_account_infos_response::account_info::Result as Info;
