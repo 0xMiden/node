@@ -718,6 +718,17 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     let failure = replica.process(&store.state, submission.transaction(0)).await.unwrap_err();
     assert_eq!(failure.code(), Code::Unavailable);
     assert_eq!(*probe.events.lock().unwrap(), ["process"]);
+    probe.fail.store(false, Ordering::SeqCst);
+    let db = rusqlite::Connection::open(store.state.processor_results_path()).unwrap();
+    db.execute("UPDATE results SET signed_record = x'ff'", []).unwrap();
+    let failure =
+        super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), 2)
+            .await
+            .unwrap_err();
+    assert_eq!(failure.code(), Code::DataLoss);
+    assert!(failure.message().contains(&submission.batch.transactions()[0].id().to_string()));
+    assert_eq!(first.calls().len(), 4);
+    assert_eq!(second.calls().len(), 4);
     stop.cancel();
     server.await.unwrap().unwrap();
     first.stop().await;

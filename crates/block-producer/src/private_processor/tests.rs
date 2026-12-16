@@ -1,6 +1,11 @@
 use std::collections::BTreeSet;
 
 use miden_node_private_record::EncodedGoldenOperatorKey;
+use miden_node_proto::VerifyWith;
+use miden_node_proto::domain::encryption::{
+    TransactionInputsSealer,
+    TrustedTransactionEncryptionState,
+};
 use miden_node_store::GenesisState;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
 use miden_private_processor::PrivateProcessor;
@@ -9,6 +14,8 @@ use miden_protocol::block::{BlockCodePatch, ValidatorConfig};
 use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
+use miden_protocol::utils::serde::Deserializable;
+use miden_testing::{Auth, MockChainBuilder};
 use tokio::net::TcpListener;
 
 use super::*;
@@ -22,8 +29,8 @@ async fn start(genesis: Word, shutdown: CancellationToken) -> Processor {
     .unwrap();
     let service = PrivateProcessor::new(
         genesis,
-        SigningKey::new(),
-        KeyExchangeKey::new(),
+        SigningKey::read_from_bytes(&[10; 32]).unwrap(),
+        KeyExchangeKey::read_from_bytes(&[11; 32]).unwrap(),
         operator.sealing_bundle(),
     )
     .await
@@ -32,6 +39,88 @@ async fn start(genesis: Word, shutdown: CancellationToken) -> Processor {
     let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
     tokio::spawn(service.serve(listener, shutdown.cancelled_owned()));
     Processor::new(url, Duration::from_secs(10), 1024 * 1024).unwrap()
+}
+
+struct Proposal {
+    reference: Word,
+    forest: Arc<MastForest>,
+    submission: wire::ProcessPrivateTransactionRequest,
+}
+
+impl Proposal {
+    async fn new(auth: Auth, processor: &Processor, genesis: Word) -> Self {
+        use miden_protocol::asset::FungibleAsset;
+        use miden_protocol::note::NoteType;
+        use miden_protocol::testing::account_id::{
+            ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
+            ACCOUNT_ID_SENDER,
+        };
+
+        let mut builder = MockChainBuilder::new();
+        let wallet = builder.add_existing_wallet(auth).unwrap();
+        let asset =
+            FungibleAsset::new(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap(), 100).unwrap();
+        let note = builder
+            .add_p2id_note(
+                ACCOUNT_ID_SENDER.try_into().unwrap(),
+                wallet.id(),
+                &[asset.into()],
+                NoteType::Private,
+            )
+            .unwrap();
+        let chain = builder.build().unwrap();
+        let executed = Box::pin(
+            chain
+                .build_transaction(wallet.id())
+                .authenticated_input_note(note)
+                .build()
+                .unwrap()
+                .execute_provable(),
+        )
+        .await
+        .unwrap();
+        let inputs = executed.executed_transaction().tx_inputs().clone();
+        let tx = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
+        let signer = SigningKey::read_from_bytes(&[10; 32]).unwrap();
+        let key = processor
+            .encryption_key()
+            .await
+            .unwrap()
+            .verify_with(TrustedTransactionEncryptionState::new(genesis, &[signer.public_key()]))
+            .unwrap();
+        let sealed = TransactionInputsSealer::new(key).seal(tx.id(), &inputs).unwrap();
+        Self {
+            reference: tx.ref_block_commitment(),
+            forest: Arc::clone(chain.code_registry().mast()),
+            submission: wire::ProcessPrivateTransactionRequest {
+                submission: Some(ProvenTransactionSubmission {
+                    transaction: Some((&tx).into()),
+                    sealed_transaction_inputs: Some(sealed),
+                }),
+            },
+        }
+    }
+
+    async fn replay(&self, processor: &Processor) -> tonic::Result<()> {
+        let response = processor
+            .client
+            .clone()
+            .process_private_transaction(self.submission.clone())
+            .await?;
+        assert!(response.into_inner().result.is_some());
+        Ok(())
+    }
+
+    async fn assert_missing(&self, processor: &Processor, current: Word) {
+        let error = self.replay(processor).await.unwrap_err();
+        assert!(sync_required(&error), "{error}");
+        let details = wire::CodeSyncRequired::decode(error.details()).unwrap();
+        assert_eq!(details.pending_block_commitment, Some(current.into()));
+        assert_eq!(
+            details.confirmed_code_tree_root,
+            status(processor).await.confirmed_code_tree_root
+        );
+    }
 }
 
 fn patch(value: u32) -> BlockCodePatch {
@@ -104,7 +193,7 @@ async fn bootstrap(directory: &tempfile::TempDir) -> Word {
         ValidatorConfig::new(vec![SigningKey::new().public_key()], 1).unwrap(),
         test_protocol_config(),
     )
-    .into_block()
+    .into_block_with_empty_registry()
     .unwrap();
     let commitment = genesis.inner().header().commitment();
     State::bootstrap(genesis, directory.path()).await.unwrap();
@@ -112,7 +201,7 @@ async fn bootstrap(directory: &tempfile::TempDir) -> Word {
 }
 
 #[tokio::test]
-async fn retry_journal_authenticates_each_setup_and_repairs_invalid_entries() {
+async fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
     use miden_node_private_record::test_signed_record;
     let directory = tempfile::tempdir().unwrap();
     let genesis = bootstrap(&directory).await;
@@ -125,8 +214,12 @@ async fn retry_journal_authenticates_each_setup_and_repairs_invalid_entries() {
     let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
     let save = |signed| results::retain(&state, (&tx).into(), signed);
     let mut invalid = test_signed_record(&tx, genesis, 1, 1);
-    invalid.record[0] ^= 1;
-    assert!(save(invalid.clone()).await.is_err());
+    invalid.signature = test_signed_record(&tx, genesis, 1, 1).signature;
+    let err = save(invalid.clone()).await.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<miden_node_private_record::RecordVerificationError>(),
+        Some(&miden_node_private_record::RecordVerificationError::InvalidSignature)
+    );
     let first = save(test_signed_record(&tx, genesis, 1, 1)).await.unwrap();
     let corrected = save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap();
     let rotated = save(test_signed_record(&tx, genesis, 2, 2)).await.unwrap();
@@ -134,10 +227,23 @@ async fn retry_journal_authenticates_each_setup_and_repairs_invalid_entries() {
     assert_ne!(corrected, rotated);
     assert_eq!(save(test_signed_record(&tx, genesis, 1, 2)).await.unwrap(), corrected);
     let db = rusqlite::Connection::open(state.processor_results_path()).unwrap();
-    for bytes in [invalid.encode_to_vec(), vec![0xff]] {
-        db.execute("UPDATE results SET signed_record = ?1", [bytes]).unwrap();
-        let fresh = test_signed_record(&tx, genesis, 1, 1);
-        assert_eq!(save(fresh.clone()).await.unwrap().result, Some(fresh));
+    for (bytes, signature_error) in [(invalid.encode_to_vec(), true), (vec![0xff], false)] {
+        db.execute("UPDATE results SET signed_record = ?1", [&bytes]).unwrap();
+        let error = save(test_signed_record(&tx, genesis, 1, 1)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("restore the signed processor result for transaction {} from backup", tx.id())
+        );
+        if signature_error {
+            assert_eq!(
+                error.downcast_ref::<miden_node_private_record::RecordVerificationError>(),
+                Some(&miden_node_private_record::RecordVerificationError::InvalidSignature)
+            );
+        }
+        let stored: Vec<u8> = db
+            .query_row("SELECT signed_record FROM results LIMIT 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, bytes);
     }
     shutdown.cancel();
     writer.stop(task).await;
@@ -154,17 +260,26 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
             .unwrap()
             .start(shutdown.clone());
     let mut processor = start(commitment, shutdown.clone()).await;
-    processor.propose(4.into(), Word::empty(), Arc::clone(patch(1001).mast()));
+    let first = Proposal::new(Auth::basic_ecdsa(), &processor, commitment).await;
+    let second = Proposal::new(Auth::IncrNonce, &processor, commitment).await;
+    processor.propose(4.into(), first.reference, Arc::clone(&first.forest));
     processor.hydrate(&state).await.unwrap();
-    let replacement = Word::from([123u32; 4]);
-    processor.propose(4.into(), replacement, Arc::clone(patch(1002).mast()));
-    processor.sync(&state, BlockNumber::GENESIS, 1).await.unwrap();
+    first.replay(&processor).await.unwrap();
+    let replacement = second.reference;
+    processor.propose(4.into(), replacement, Arc::clone(&first.forest));
+    processor.sync(&state, BlockNumber::GENESIS, NonZeroU32::MIN).await.unwrap();
+    second.assert_missing(&processor, replacement).await;
+    processor.propose(4.into(), replacement, Arc::clone(&second.forest));
+    processor.sync(&state, BlockNumber::GENESIS, NonZeroU32::MIN).await.unwrap();
     processor.clone().confirmed_only().hydrate(&state).await.unwrap();
     assert_eq!(status(&processor).await.pending_block_commitment, Some(replacement.into()));
 
+    first.assert_missing(&processor, replacement).await;
+    second.replay(&processor).await.unwrap();
+
     publish(&state, &mut writer, 9001).await;
     publish(&state, &mut writer, 9002).await;
-    processor.sync(&state, 2.into(), 1).await.unwrap();
+    processor.sync(&state, 2.into(), NonZeroU32::MIN).await.unwrap();
     assert_eq!(
         status(&processor).await.confirmed_code_tree_root,
         Some(state.code_snapshot().1.as_word().into())
@@ -173,11 +288,13 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     // The cold processor cannot apply the third patch without the two earlier pages.
     processor.client = start(commitment, shutdown.clone()).await.client;
     publish(&state, &mut writer, 9003).await;
-    processor.sync(&state, 3.into(), 1).await.unwrap();
+    processor.sync(&state, 3.into(), NonZeroU32::MIN).await.unwrap();
     let (_, root, _) = state.code_snapshot();
     let recovered = status(&processor).await;
     assert_eq!(recovered.confirmed_code_tree_root, Some(root.as_word().into()));
     assert_eq!(recovered.pending_block_commitment, Some(replacement.into()));
+    first.assert_missing(&processor, replacement).await;
+    second.replay(&processor).await.unwrap();
     shutdown.cancel();
     writer.stop(task).await;
 }

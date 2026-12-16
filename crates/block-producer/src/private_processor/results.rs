@@ -9,10 +9,14 @@ use miden_node_proto::generated::transaction::ProvenTransaction;
 use miden_node_proto::prost::Message;
 use miden_node_store::State;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
-use miden_node_tracing::warn;
 use miden_protocol::Hasher;
 use miden_protocol::block::BlockNumber;
+use miden_protocol::transaction::TransactionId;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+#[derive(Debug, thiserror::Error)]
+#[error("restore the signed processor result for transaction {0} from backup")]
+pub(super) struct InvalidJournalEntry(TransactionId);
 
 /// Concurrent retries and reopened connections converge on one signed result before any validator
 /// sees it. Only validators decide whether to trust the signer and Golden setup.
@@ -71,16 +75,14 @@ pub(super) async fn retain(
             )?;
             Ok(wire::SignedPrivateRecord::from(signed))
         };
-        let result = if let Some(valid) = cached.and_then(|bytes| {
-            verify(bytes)
-                .inspect_err(|error| warn!(error, "Discarding invalid journal entry"))
-                .ok()
-        }) {
-            valid
+        let result = if let Some(bytes) = cached {
+            // Validators may have already committed these exact bytes. A fresh ciphertext would
+            // conflict and overwrite the only evidence available for recovery.
+            verify(bytes).context(InvalidJournalEntry(proven.id()))?
         } else {
             let fresh = wire::SignedPrivateRecord::from(fresh);
             tx.execute(
-                "INSERT OR REPLACE INTO results VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO results VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     digest,
                     writer.as_slice(),

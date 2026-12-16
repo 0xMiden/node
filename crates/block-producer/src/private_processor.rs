@@ -1,4 +1,5 @@
 //! Node-side connection to a private processor. Only global code updates cross this boundary.
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,6 +105,9 @@ impl Processor {
             transaction.ok_or_else(|| Status::invalid_argument("missing transaction"))?;
         let result = results::retain(state, transaction, result).await.map_err(|error| {
             warn!(error, "Could not retain signed processor result");
+            if let Some(recovery) = error.downcast_ref::<results::InvalidJournalEntry>() {
+                return Status::data_loss(recovery.to_string());
+            }
             Status::internal("Could not retain signed processor result")
         })?;
         Ok(result)
@@ -121,7 +125,7 @@ impl Processor {
             loop {
                 let through = *tip.borrow_and_update();
                 pending.mark_unchanged();
-                if let Err(error) = self.sync(&state, through, 32).await {
+                if let Err(error) = self.sync(&state, through, NonZeroU32::new(32).unwrap()).await {
                     warn!(error, "Private processor code push failed");
                 }
                 tokio::select! {
@@ -140,7 +144,7 @@ impl Processor {
         &self,
         state: &State,
         through: BlockNumber,
-        page_size: u32,
+        page_size: NonZeroU32,
     ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
         let Some(start) = *synced else {
