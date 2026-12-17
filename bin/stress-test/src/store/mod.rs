@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -430,7 +431,7 @@ pub async fn bench_sync_transactions(
     iterations: usize,
     concurrency: usize,
     accounts_per_request: usize,
-    block_range_size: u32,
+    block_range_size: NonZeroU32,
 ) {
     // load accounts from the dump file
     let accounts_file = data_directory.join(ACCOUNTS_FILENAME);
@@ -457,10 +458,7 @@ pub async fn bench_sync_transactions(
         let account_batch: Vec<AccountId> =
             account_ids.by_ref().take(accounts_per_request).collect();
 
-        // Pick a random window of size `block_range_size` that fits before `chain_tip`.
-        let max_start = chain_tip.saturating_sub(block_range_size);
-        let start_block = rand::rng().random_range(0..=max_start);
-        let end_block = start_block.saturating_add(block_range_size).min(chain_tip);
+        let (start_block, end_block) = transaction_block_range(chain_tip, block_range_size);
 
         tokio::spawn(async move {
             sync_transactions_paginated(start_block, end_block, |block_from, block_to| {
@@ -514,6 +512,13 @@ pub async fn bench_sync_transactions(
     println!("  Runs triggering pagination: {paginated_runs}");
     println!("  Pagination rate: {pagination_rate:.2}%");
     println!("  Average pages per run: {avg_pages:.2}");
+}
+
+/// Picks an inclusive window of the requested size, using the whole chain if it is shorter.
+fn transaction_block_range(chain_tip: u32, size: NonZeroU32) -> (u32, u32) {
+    let span = (size.get() - 1).min(chain_tip);
+    let start = rand::rng().random_range(0..=chain_tip - span);
+    (start, start + span)
 }
 
 /// Sends a single `sync_transactions` request to the store and returns a tuple with:

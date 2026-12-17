@@ -3,6 +3,20 @@ use miden_node_utils::shutdown::CancellationToken;
 use super::*;
 use crate::seeding::seed_store;
 
+#[test]
+fn transaction_window_counts_both_endpoints() {
+    let (start, end) = transaction_block_range(u32::MAX, NonZeroU32::MIN);
+    assert_eq!(start, end);
+
+    let two = NonZeroU32::new(2).unwrap();
+    let (start, end) = transaction_block_range(10, two);
+    assert_eq!(end, start + 1);
+    assert!(end <= 10);
+    assert_eq!(transaction_block_range(1, two), (0, 1));
+    assert_eq!(transaction_block_range(0, two), (0, 0));
+    assert_eq!(transaction_block_range(10, NonZeroU32::MAX), (0, 10));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_pagination_preserves_requested_block_range() {
     let temp_dir = tempfile::tempdir().unwrap();
