@@ -101,36 +101,28 @@ impl EncryptionKeyCache {
             state.refresh.get_or_insert_with(Default::default).clone()
         };
 
+        let lock_current_refresh = || {
+            let state = self.state.lock().expect("encryption key cache poisoned");
+            if !state.refresh.as_ref().is_some_and(|current| Arc::ptr_eq(current, &refresh)) {
+                return Err(KeyLookupError::NoTrustedKey);
+            }
+            Ok(state)
+        };
+
         // OnceCell lets another waiter take over if the caller performing the lookup is cancelled.
         refresh
             .get_or_init(|| async {
                 let lookup = async {
                     for attempt in 0..2 {
                         {
-                            let mut state =
-                                self.state.lock().expect("encryption key cache poisoned");
-                            if !state
-                                .refresh
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &refresh))
-                            {
-                                return Err(KeyLookupError::NoTrustedKey);
-                            }
+                            let mut state = lock_current_refresh()?;
                             state.candidate = None;
                             state.rejected.clear();
                             state.overflow = false;
                         }
                         let key = fetch().await?;
                         {
-                            let mut state =
-                                self.state.lock().expect("encryption key cache poisoned");
-                            if !state
-                                .refresh
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &refresh))
-                            {
-                                return Err(KeyLookupError::NoTrustedKey);
-                            }
+                            let mut state = lock_current_refresh()?;
                             if state.overflow {
                                 if attempt == 0 {
                                     miden_node_tracing::warn!("Exceeded {MAX_REJECTED} rejected key IDs, retrying processor lookup");
@@ -153,10 +145,7 @@ impl EncryptionKeyCache {
                 let result = tokio::time::timeout(self.timeout, lookup)
                     .await
                     .unwrap_or(Err(KeyLookupError::TimedOut));
-                let mut state = self.state.lock().expect("encryption key cache poisoned");
-                if !state.refresh.as_ref().is_some_and(|current| Arc::ptr_eq(current, &refresh)) {
-                    return Err(KeyLookupError::NoTrustedKey);
-                }
+                let mut state = lock_current_refresh()?;
                 state.refresh = None;
                 state.candidate = None;
                 state.rejected.clear();
@@ -212,8 +201,11 @@ mod tests {
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
     }
 
+    #[rstest::rstest]
+    #[case::stale_first(true)]
+    #[case::replacement_first(false)]
     #[tokio::test(start_paused = true)]
-    async fn rejecting_expired_key_detaches_stalled_lookup() {
+    async fn rejecting_expired_key_detaches_stalled_lookup(#[case] stale_first: bool) {
         let cache = EncryptionKeyCache::default();
         let retired = TransactionEncryptionKey { key_id: vec![1], ..key() };
         let current = TransactionEncryptionKey { key_id: vec![2], ..key() };
@@ -226,16 +218,26 @@ mod tests {
         }));
         assert!(futures::poll!(&mut stalled).is_pending());
         cache.invalidate(&retired.key_id);
-        let replacement = cache.get_or_refresh(|| async { Ok(current.clone()) });
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), replacement)
-                .await
-                .unwrap()
-                .unwrap(),
-            current
-        );
-        release.notify_one();
-        assert!(matches!(stalled.await, Err(KeyLookupError::NoTrustedKey)));
+        let mut replacement = Box::pin(cache.get_or_refresh(|| async {
+            tokio::task::yield_now().await;
+            Ok(current.clone())
+        }));
+        assert!(futures::poll!(&mut replacement).is_pending());
+        let finish_stale = async {
+            release.notify_one();
+            assert!(matches!(stalled.await, Err(KeyLookupError::NoTrustedKey)));
+        };
+        let finish_replacement = async {
+            let result = tokio::time::timeout(Duration::from_secs(1), replacement).await.unwrap();
+            assert_eq!(result.unwrap(), current);
+        };
+        if stale_first {
+            finish_stale.await;
+            finish_replacement.await;
+        } else {
+            finish_replacement.await;
+            finish_stale.await;
+        }
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
     }
 
