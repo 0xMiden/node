@@ -29,14 +29,13 @@ pub enum InsertValidatedTransactionResult {
     StaleReferenceBlock,
     /// The submission expired relative to the confirmed chain tip before the write committed.
     Expired,
-    /// Different record bytes for an already accepted metadata tuple.
-    Conflict,
 }
 
-/// Stores the first encrypted private record for a transaction ID.
+/// Stores a ciphertext once. Only a new transaction ID increments the admission counter.
 pub fn insert_validated_private_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
+    hash: miden_protocol::Word,
 ) -> Result<usize, DatabaseError> {
     let context = record.context();
     let transaction_id = context.transaction_id();
@@ -49,6 +48,7 @@ pub fn insert_validated_private_transaction(
     let encrypted_record = record.encrypted_record().to_vec();
     let encrypted_record_key = record.encrypted_record_key().to_vec();
 
+    let known = crate::db::queries::transaction_exists(tx, transaction_id)?;
     tx.execute(
         SQL_INSERT_RECORD,
         &[
@@ -61,14 +61,13 @@ pub fn insert_validated_private_transaction(
             &nonce,
             &encrypted_record,
             &encrypted_record_key,
+            &hash,
         ],
-    )
+    )?;
+    Ok(usize::from(!known))
 }
 
-/// Checks the submission against the current chain and stores its metadata and private record.
-///
-/// Renewals add metadata while preserving the original encrypted record. Replacing its key
-/// would invalidate any Golden decryption shares already issued for that transaction ID.
+/// Check chain state before accepting any new combination of metadata and encrypted record.
 pub fn insert_validated_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,
@@ -77,8 +76,8 @@ pub fn insert_validated_transaction(
     let transaction_id = record.context().transaction_id();
     let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(record));
     let read = ReadTransaction::new(tx);
-    if let Some(previous) = read.existing_record(transaction_id, metadata, hash)? {
-        return Ok(previous);
+    if read.existing_record(transaction_id, metadata, hash)? {
+        return Ok(InsertValidatedTransactionResult::Stored { inserted_count: 0 });
     }
     let Some(chain) = read.select_chain_state()? else {
         return Err(DatabaseError::deserialization(
@@ -105,7 +104,7 @@ pub fn insert_validated_transaction(
         return Ok(InsertValidatedTransactionResult::Expired);
     }
 
-    let inserted_count = insert_validated_private_transaction(tx, record)?;
+    let inserted_count = insert_validated_private_transaction(tx, record, hash)?;
     let metadata_inserted = tx.execute(
         SQL_UPSERT_METADATA,
         &[

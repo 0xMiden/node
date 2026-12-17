@@ -515,7 +515,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
             .insert_validated_transaction(initial_record.clone(), extended_meta)
             .await
             .unwrap(),
-        InsertValidatedTransactionResult::Conflict,
+        InsertValidatedTransactionResult::Stored { inserted_count: 0 },
     );
 
     // Replaying a shorter-expiration variant for the same reference block preserves the longer

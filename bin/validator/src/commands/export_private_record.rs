@@ -3,6 +3,7 @@ use miden_protocol::Word;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::transaction::TransactionId;
 use miden_protocol::utils::serde::Deserializable;
+use miden_validator::db::PrivateRecordSelection;
 use miden_validator::{DataDirectory, PrivateRecordId};
 
 use super::PrivateRecordExportOptions;
@@ -13,6 +14,7 @@ pub(super) async fn export(options: PrivateRecordExportOptions) -> anyhow::Resul
         data_directory,
         transaction_id,
         processor_id,
+        record_hash,
         output,
     } = options;
     let record_id = parse_record_id(&transaction_id, &processor_id)?;
@@ -22,13 +24,28 @@ pub(super) async fn export(options: PrivateRecordExportOptions) -> anyhow::Resul
         .await
         .context("failed to load validator database")?;
     let transaction_id = record_id.transaction_id();
-    let record = db
-        .export_private_record(record_id)
+    let hash = record_hash
+        .as_deref()
+        .map(|value| {
+            let bytes = hex::decode(value).context("record hash is not valid hex")?;
+            anyhow::ensure!(bytes.len() == 32, "record hash must be 32 bytes");
+            Word::read_from_bytes(&bytes).context("record hash is not canonical")
+        })
+        .transpose()?;
+    let record = match db
+        .select_private_record(transaction_id, hash)
         .await
         .context("failed to load private record")?
-        .with_context(|| {
-            format!("private record ({transaction_id}, {processor_id}) was not found")
-        })?;
+    {
+        PrivateRecordSelection::Found { record, .. } if record.record_id() == record_id => {
+            miden_node_persistence::encode(record.as_ref())
+        },
+        PrivateRecordSelection::Ambiguous(hashes) => {
+            let hashes = hashes.iter().map(|hash| hex::encode(hash.as_bytes())).collect::<Vec<_>>();
+            anyhow::bail!("select --record-hash from {}", hashes.join(", "));
+        },
+        _ => anyhow::bail!("private record ({transaction_id}, {processor_id}) was not found"),
+    };
 
     super::privacy::persist_bundle(&output, &record)
         .with_context(|| format!("failed to write private record bundle to {}", output.display()))

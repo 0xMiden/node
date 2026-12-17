@@ -120,9 +120,6 @@ pub struct Input {
 pub(super) fn admission_status(outcome: InsertValidatedTransactionResult) -> tonic::Result<()> {
     match outcome {
         InsertValidatedTransactionResult::Stored { .. } => Ok(()),
-        InsertValidatedTransactionResult::Conflict => Err(Status::already_exists(
-            "Conflicting private record for validated transaction metadata",
-        )),
         InsertValidatedTransactionResult::FutureReferenceBlock => {
             Err(Status::unavailable("Unknown reference block"))
         },

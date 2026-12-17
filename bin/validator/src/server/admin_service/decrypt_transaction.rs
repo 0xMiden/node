@@ -4,17 +4,18 @@ use axum::Json;
 use axum::extract::{Path, State};
 
 use super::error::ApiError;
-use super::get_transaction::parse_transaction_id;
 use super::{ValidatorAdminService, decode_hex};
 use crate::{PrivateRecordCombiner, PrivateRecordError, PrivateRecordShareRequest};
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub(super) struct DecryptTransactionRequest {
+    pub(super) record_hash: Option<String>,
     pub(super) decryption_shares: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
 pub(super) struct DecryptTransactionResponse {
+    pub(super) record_hash: String,
     pub(super) plaintext: String,
 }
 
@@ -23,24 +24,20 @@ pub(super) async fn decrypt_transaction(
     Path(transaction_id): Path<String>,
     Json(request): Json<DecryptTransactionRequest>,
 ) -> Result<Json<DecryptTransactionResponse>, ApiError> {
-    let transaction_id = parse_transaction_id(&transaction_id)?;
+    let (hash, record) =
+        service.select_record(&transaction_id, request.record_hash.as_deref()).await?;
     let shares = request
         .decryption_shares
         .iter()
         .map(|share| decode_hex("decryption_shares", share))
         .collect::<Result<Vec<_>, _>>()?;
-    let record = service
-        .reader
-        .load_private_record(transaction_id)
-        .await
-        .map_err(|error| ApiError::internal("failed to load the private record", &error))?
-        .ok_or_else(|| ApiError::not_found("transaction not found"))?;
     let combiner = PrivateRecordCombiner::from_operator_key(&service.operator_key)
         .map_err(|error| ApiError::internal("failed to initialize record decryption", &error))?;
     let plaintext = combiner
         .open(&PrivateRecordShareRequest::for_record(&record), &record, &shares)
         .map_err(|error| map_decrypt_error(&error))?;
     Ok(Json(DecryptTransactionResponse {
+        record_hash: hex::encode(hash.as_bytes()),
         plaintext: hex::encode(plaintext.as_slice()),
     }))
 }

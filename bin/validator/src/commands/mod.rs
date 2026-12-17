@@ -91,6 +91,10 @@ pub struct PrivateRecordExportOptions {
     #[arg(long, value_name = "PROCESSOR_ID")]
     processor_id: String,
 
+    /// Hex-encoded record hash. Required when several ciphertexts exist for this transaction.
+    #[arg(long)]
+    record_hash: Option<String>,
+
     /// File that receives the canonical private-record bundle.
     #[arg(long, value_name = "FILE")]
     output: PathBuf,
@@ -650,6 +654,9 @@ mod tests {
                 record.nonce().to_vec(),
                 record.encrypted_record().to_vec(),
                 record.encrypted_record_key().to_vec(),
+                miden_protocol::Hasher::hash(&miden_node_persistence::encode(record))
+                    .as_bytes()
+                    .to_vec(),
             ),
         )
         .unwrap();
@@ -669,6 +676,7 @@ mod tests {
                 data_directory: directory.to_path_buf(),
                 transaction_id: tx.to_owned(),
                 processor_id: id,
+                record_hash: None,
                 output: existing.clone(),
             })
         };
@@ -1146,6 +1154,7 @@ mod tests {
             data_directory: directory.path().to_path_buf(),
             transaction_id: encoded_transaction_id,
             processor_id: encoded_processor_id,
+            record_hash: None,
             output: target_file.clone(),
         })
         .await

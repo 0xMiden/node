@@ -1,7 +1,7 @@
 //! Issuance of Golden decryption shares for threshold recovery.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use rand_core_06::OsRng;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,26 @@ pub(super) struct IssueDecryptionShareRequest {
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct IssueDecryptionShareResponse {
     pub(super) decryption_share: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) record_hash: Option<String>,
+}
+
+pub(super) async fn issue_stored_share(
+    State(service): State<ValidatorAdminService>,
+    Path(transaction_id): Path<String>,
+    Query(query): Query<super::get_transaction::RecordQuery>,
+) -> Result<Json<IssueDecryptionShareResponse>, ApiError> {
+    let (hash, record) =
+        service.select_record(&transaction_id, query.record_hash.as_deref()).await?;
+    let request = crate::PrivateRecordShareRequest::for_record(&record);
+    let share = service
+        .operator_key
+        .issue_private_record_share(&mut OsRng, &request, &record)
+        .map_err(|error| map_share_error(&error))?;
+    Ok(Json(IssueDecryptionShareResponse {
+        record_hash: Some(hex::encode(hash.as_bytes())),
+        decryption_share: hex::encode(share),
+    }))
 }
 
 pub(super) async fn issue_decryption_share(
@@ -33,6 +53,7 @@ pub(super) async fn issue_decryption_share(
         .map_err(|error| map_share_error(&error))?;
 
     Ok(Json(IssueDecryptionShareResponse {
+        record_hash: None,
         decryption_share: hex::encode(decryption_share),
     }))
 }
@@ -57,10 +78,10 @@ fn map_share_error(error: &PrivateRecordError) -> ApiError {
         | PrivateRecordError::InvalidEncryptedRecordKey
         | PrivateRecordError::MalformedDecryptionContext
         | PrivateRecordError::KeyEpochMismatch
+        | PrivateRecordError::SetupContextMismatch
         | PrivateRecordError::DecryptionContextMismatch => ApiError::bad_request(error.to_string()),
         PrivateRecordError::RecordIdMismatch
         | PrivateRecordError::InvalidValidatorId(_)
-        | PrivateRecordError::SetupContextMismatch
         | PrivateRecordError::RecordEncryption
         | PrivateRecordError::ContentKeyEncryption(_)
         | PrivateRecordError::InvalidCombinerSetup(_)

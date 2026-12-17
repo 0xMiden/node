@@ -10,4 +10,4 @@ SELECT
     encrypted_record,
     encrypted_record_key
 FROM validated_transactions
-WHERE id = ?1;
+WHERE id = ?1 AND record_hash = ?2;
