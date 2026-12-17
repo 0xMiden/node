@@ -81,6 +81,7 @@ use miden_protocol::block::{
     ValidatorConfig,
     ValidatorSignature,
 };
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::merkle::mmr::Mmr;
 use miden_protocol::note::NoteType;
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -251,10 +252,7 @@ impl TestStore {
 
     async fn bootstrap_with_base_fee(path: &std::path::Path, verification_base_fee: u32) -> Word {
         let config = GenesisConfig::default();
-        let validator_key =
-            miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(&[7; 32])
-                .expect("test signing key should decode")
-                .public_key();
+        let validator_key = genesis_validator().public_key();
         let validator_config = ValidatorConfig::new(vec![validator_key], 1).unwrap();
         let mut builder = MockChainBuilder::new();
         let funding_account = builder.add_existing_wallet(Auth::basic_ecdsa()).unwrap();
@@ -301,6 +299,14 @@ impl TestStore {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn genesis_validator() -> SigningKey {
+    SigningKey::read_from_bytes(&[7; 32]).unwrap()
+}
+
+fn replacement_validator() -> SigningKey {
+    SigningKey::read_from_bytes(&[8; 32]).unwrap()
+}
 
 /// Creates an existing wallet and an update that increments its nonce.
 fn build_test_account(seed: [u8; 32]) -> (Account, AccountPatch) {
@@ -490,10 +496,7 @@ struct ValidBatchFixture {
 
 async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
     let mut mock_chain_builder = MockChainBuilder::new()
-        .validator_signing_keys(vec![
-            miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(&[7; 32])
-                .unwrap(),
-        ])
+        .validator_signing_keys(vec![genesis_validator()])
         .fee_faucet_id(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap())
         .verification_base_fee(1);
     let auth = if include_fee {
@@ -1492,6 +1495,7 @@ async fn start_source_rpc_with_store(
 struct FixedValidator {
     identity: proto::primitives::PublicKey,
     encryption_key: proto::submission::TransactionEncryptionKey,
+    endorsement_barrier: Option<Arc<tokio::sync::Barrier>>,
     call_count: Arc<AtomicUsize>,
     last_accept: Arc<std::sync::Mutex<Option<String>>>,
     submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
@@ -1529,6 +1533,10 @@ impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for F
             .map(str::to_string);
         *self.last_accept.lock().expect("last_accept mutex should not be poisoned") = accept;
 
+        if let Some(barrier) = &self.endorsement_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         Ok(self.encryption_key.clone())
     }
 }
@@ -1644,10 +1652,23 @@ impl miden_validator_v1_validator_service::BlockSubscription for FixedValidator 
 
 /// Serves a [`FixedValidator`] on an ephemeral port and returns a connected client together with
 /// the stub's call counter and the last ACCEPT header it observed.
-#[expect(deprecated, reason = "Transport tests use the raw processor service.")]
 async fn start_validator(
     encryption_key: proto::submission::TransactionEncryptionKey,
     submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
+) -> (
+    ValidatorClient,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Option<String>>>,
+    TestServerGuard,
+) {
+    start_validator_with_barrier(encryption_key, submissions, None).await
+}
+
+#[expect(deprecated, reason = "Transport tests use the raw processor service.")]
+async fn start_validator_with_barrier(
+    encryption_key: proto::submission::TransactionEncryptionKey,
+    submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
+    endorsement_barrier: Option<Arc<tokio::sync::Barrier>>,
 ) -> (
     ValidatorClient,
     Arc<AtomicUsize>,
@@ -1659,13 +1680,9 @@ async fn start_validator(
     let call_count = Arc::new(AtomicUsize::new(0));
     let last_accept = Arc::new(std::sync::Mutex::new(None));
     let service = FixedValidator {
-        identity: miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(
-            &[7; 32],
-        )
-        .unwrap()
-        .public_key()
-        .into(),
+        identity: genesis_validator().public_key().into(),
         encryption_key,
+        endorsement_barrier,
         submissions,
         call_count: Arc::clone(&call_count),
         last_accept: Arc::clone(&last_accept),
@@ -1706,14 +1723,19 @@ fn test_encryption_key() -> proto::submission::TransactionEncryptionKey {
 }
 
 fn signed_encryption_key(genesis: Word) -> proto::submission::TransactionEncryptionKey {
+    encryption_key_signed_by(genesis, &genesis_validator())
+}
+
+fn encryption_key_signed_by(
+    genesis: Word,
+    signer: &SigningKey,
+) -> proto::submission::TransactionEncryptionKey {
     use miden_node_proto::domain::encryption::{
         TransactionEncryptionKeyInfo,
         TransactionEncryptionScheme,
     };
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
     use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
     use miden_protocol::utils::serde::Serializable;
-    let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
     let info = TransactionEncryptionKeyInfo {
         scheme: TransactionEncryptionScheme::X25519XChaCha20Poly1305,
         key_id: vec![1],
@@ -1744,6 +1766,48 @@ async fn encryption_key_rejects_invalid_attestation() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
+#[rstest::rstest]
+#[case::retired(false)]
+#[case::replacement(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn encryption_key_uses_membership_at_endorsement_reply(#[case] use_replacement: bool) {
+    let store = TestStore::start().await;
+    let genesis = store.block_header(None).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    let retired = genesis_validator();
+    let replacement = replacement_validator();
+    assert!(genesis.validator_config().keys().contains(&retired.public_key()));
+    assert!(!genesis.validator_config().keys().contains(&replacement.public_key()));
+    let validators = ValidatorConfig::new(vec![replacement.public_key()], 1).unwrap();
+    let rotation = next_sync_test_block(&store, &config, Some(validators), vec![]).await;
+    let signer = if use_replacement { &replacement } else { &retired };
+    let key = encryption_key_signed_by(store.genesis_commitment(), signer);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (validator, _, _, _server) =
+        start_validator_with_barrier(key.clone(), None, Some(Arc::clone(&barrier))).await;
+    let (mut rpc, mut store, _source) =
+        start_source_rpc_with_store(dummy_client(), vec![validator], store, None).await;
+
+    let request = rpc.get_transaction_encryption_key(
+        proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
+    );
+    let rotate = async {
+        barrier.wait().await;
+        store.writer.apply_block(rotation, None).await.unwrap();
+        barrier.wait().await;
+    };
+    let (reply, ()) = timeout(REQUEST_TIMEOUT, async { tokio::join!(request, rotate) })
+        .await
+        .expect("endorsement should finish after rotation");
+    if use_replacement {
+        assert_eq!(reply.unwrap().into_inner().key, Some(key));
+    } else {
+        let status = reply.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "no validator returned a trusted transaction encryption key");
+    }
 }
 
 #[tokio::test]
@@ -3162,10 +3226,8 @@ async fn next_sync_test_block(
 
 /// Adds a second validator at height two and raises the quorum to two at height three.
 async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig) {
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-
-    let a = SigningKey::read_from_bytes(&[7; 32]).unwrap();
-    let b = SigningKey::read_from_bytes(&[8; 32]).unwrap();
+    let a = genesis_validator();
+    let b = replacement_validator();
     let single = ValidatorConfig::new(vec![a.public_key()], 1).unwrap();
     let validators = vec![a.public_key(), b.public_key()];
     let one_of_two = ValidatorConfig::new(validators.clone(), 1).unwrap();
@@ -5290,9 +5352,7 @@ async fn commit_signed_chain(
     store: &mut TestStore,
     configs: [&ProtocolConfig; 3],
 ) -> Vec<proto::blockchain::ValidatorSignature> {
-    let signer =
-        miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(&[7; 32])
-            .unwrap();
+    let signer = genesis_validator();
     let mut signatures = Vec::new();
     for config in configs {
         let (header, body, _) = next_block_with_protocol_config(store, config).await.into_parts();

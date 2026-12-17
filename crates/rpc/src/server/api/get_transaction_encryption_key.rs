@@ -7,7 +7,7 @@ use miden_node_tracing::{debug, instrument};
 use tonic::Status;
 use tonic::metadata::AsciiMetadataValue;
 
-use super::{HeaderReadError, Request, RpcBackend, RpcService, v2_error};
+use super::{Request, RpcBackend, RpcService, v2_error};
 use crate::server::ValidatorClients;
 
 pub(super) mod cache;
@@ -16,7 +16,6 @@ pub(super) mod cache;
 pub enum KeyLookupError {
     Upstream(Status),
     MissingGenesis,
-    Header(HeaderReadError),
     NoTrustedKey,
     TimedOut,
 }
@@ -25,7 +24,6 @@ impl IntoV1Status for KeyLookupError {
     fn into_v1_status(self) -> Status {
         match self {
             Self::MissingGenesis => Status::internal("missing genesis commitment"),
-            Self::Header(err) => err.into_v1_status(),
             Self::NoTrustedKey => {
                 Status::unavailable("no validator returned a trusted transaction encryption key")
             },
@@ -38,8 +36,7 @@ impl IntoV1Status for KeyLookupError {
 impl IntoV2Status for KeyLookupError {
     fn into_v2_status(self) -> Status {
         match self {
-            Self::Header(HeaderReadError::Database(err)) => v2_error::database(&err),
-            Self::MissingGenesis | Self::Header(HeaderReadError::Unknown(_)) => {
+            Self::MissingGenesis => {
                 v2_error::internal("The node could not verify an encryption key against the chain.")
             },
             Self::NoTrustedKey | Self::TimedOut => v2_error::simple(
@@ -147,12 +144,8 @@ impl RpcService {
                 attestations: vec![attestation],
                 ..processor_key.clone()
             };
-            let header = self
-                .get_block_header(self.state.committed_tip())
-                .await
-                .map_err(KeyLookupError::Header)?;
-            let trusted =
-                TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
+            let config = self.state.validator_config();
+            let trusted = TrustedTransactionEncryptionState::new(genesis, config.keys());
             if key.clone().verify_with(trusted).is_ok() {
                 return Ok(key);
             }
