@@ -157,9 +157,6 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
 
         // Keep the signing lock until the signed block commits, even if the RPC is cancelled.
         let db = self.db.clone();
-        let code = Arc::clone(&self.code);
-        let confirmed_parent =
-            chain.pending.filter(|parent| Some(parent.block_num()) == proposed_parent);
         #[cfg(test)]
         let block_commit_started = Arc::clone(&self.block_commit_started);
         let commit_task = tokio::spawn(
@@ -181,9 +178,6 @@ impl grpc::server::miden_validator_v1_validator_service::SignBlock for Validator
                     return Err(error);
                 }
                 drop(signing_guard);
-                if let Some(parent) = confirmed_parent {
-                    code.on_confirmation(&db, &parent).await;
-                }
                 Ok::<_, DatabaseError>(())
             }
             .in_current_span(),

@@ -125,6 +125,8 @@ use crate::{AccountAdmission, PreAuthSubmission, Rpc, RpcMode, ValidatorClients}
 mod allowlist;
 mod error_details;
 mod status;
+mod sync_account;
+mod sync_code_registry;
 mod sync_resumption;
 mod sync_streams;
 mod transaction_logs;
@@ -374,6 +376,7 @@ fn build_test_proven_tx_with_fee(
 fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
     use std::fmt::Write;
 
+    use miden_node_proto::errors::IntoV1Status;
     use miden_node_proto::generated::server::miden_node_v1_node_service::SubmitProvenTxBatch;
     use miden_protocol::testing::assembler::assemble_test_package;
 
@@ -399,7 +402,9 @@ fn batch_decode_rejects_an_oversized_code_patch_before_proof_verification() {
             ..Default::default()
         }),
     };
-    let error = <RpcService as SubmitProvenTxBatch>::decode(request).unwrap_err();
+    let error = <RpcService as SubmitProvenTxBatch>::decode(request)
+        .unwrap_err()
+        .into_v1_status();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert!(error.message().contains("exceeding the 32768 byte limit"));
 }
@@ -778,7 +783,23 @@ async fn rpc_server_checks_transaction_fee_notes(
         None,
         NonZeroUsize::new(1_000_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
+
+    let v2_error = v2::node_service_server::NodeService::submit_proven_tx(
+        &service,
+        Request::new(v2::SubmitProvenTxRequest { submission: Some(request.clone()) }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(v2_error.code(), tonic::Code::InvalidArgument);
+    let reason = match expected_details {
+        [4] => "MISSING_FEE",
+        [6] => "INVALID_FEE_ASSET",
+        [] => "INVALID_PROOF",
+        _ => unreachable!(),
+    };
+    error_info(&v2_error, reason);
 
     let status = service
         .submit_proven_tx(Request::new(proto::miden::node::v1::SubmitProvenTxRequest {
@@ -850,40 +871,149 @@ async fn sequencer_authenticated_rpc_rejects_transactions_without_native_fees(
     );
 }
 
-#[tokio::test]
-async fn sequencer_authenticated_rpc_accepts_transactions_without_notes_when_fees_are_zero() {
-    let store = TestStore::start_with_base_fee(0).await;
-    let (account, account_patch) = build_test_account([0; 32]);
-    let tx =
-        build_test_proven_tx_with_fee(&account, &account_patch, store.genesis_commitment(), None);
-    let inputs = TransactionInputs {
-        account_id: tx.account_id(),
-        account_commitment: Some(tx.account_update().initial_state_commitment()),
-        nullifiers: HashMap::default(),
-        found_unauthenticated_notes: HashSet::default(),
-        current_block_height: 0.into(),
-    };
-    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+async fn start_test_sequencer(store: &TestStore) -> (SequencerClient, TestServerGuard) {
     let block_producer = BlockProducerApi::new(
         Arc::clone(&store.state),
         store.state.committed_tip(),
         BlockProducerApiConfig::default(),
         CancellationToken::new(),
     );
-    let service = SequencerInternalService {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let guard = TestServerGuard(CancellationToken::new());
+    let sequencer = crate::SequencerInternal {
+        listener,
         state: Arc::clone(&store.state),
-        block_producer: block_producer.clone(),
+        block_producer,
         account_admission: AccountAdmission::enabled(store.bootstrap_allowlist()),
+        grpc_options: GrpcOptions::test(),
+    };
+    task::spawn(sequencer.serve(guard.0.clone()));
+    (connect_rpc::<SequencerClient>(address).await, guard)
+}
+
+#[tokio::test]
+async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
+    use miden_node_proto::generated::miden::sequencer::{v1, v2};
+    use miden_protocol::note::Nullifier;
+    use miden_protocol::transaction::{
+        InputNoteCommitment,
+        TransactionLogDetails,
+        TransactionLogs,
     };
 
-    service
-        .submit_authenticated_tx(Request::new(
-            proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
-                transaction: Some(proto::miden::sequencer::v1::AuthenticatedTransaction::from(tx)),
-            },
-        ))
+    let store = TestStore::start_with_base_fee(0).await;
+    let (mut client, _guard) = start_test_sequencer(&store).await;
+    let account_id = AccountId::dummy(
+        [0; 15],
+        AccountIdVersion::Version1,
+        AccountType::Private,
+        AssetCallbackFlag::Disabled,
+    );
+    let current = Word::from([1_u32, 2, 3, 4]);
+    let update = TxAccountUpdate::new(
+        account_id,
+        current,
+        current,
+        Word::empty(),
+        AccountUpdateDetails::Private,
+    )
+    .unwrap();
+    let nullifier = Nullifier::from_raw(Word::from([5_u32, 6, 7, 8]));
+    let tx = ProvenTransaction::new(
+        update,
+        [InputNoteCommitment::from(nullifier)],
+        Vec::<OutputNote>::new(),
+        BlockNumber::GENESIS,
+        store.genesis_commitment(),
+        u32::MAX.into(),
+        miden_protocol::testing::dummy_execution_proof(),
+        TransactionLogDetails::Private(TransactionLogs::default().commitment()),
+        TransactionCodePatch::default(),
+    )
+    .unwrap();
+    let inputs = TransactionInputs {
+        account_id,
+        account_commitment: Some(current),
+        nullifiers: HashMap::from([(nullifier, None)]),
+        found_unauthenticated_notes: HashSet::default(),
+        current_block_height: BlockNumber::GENESIS,
+    };
+    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+    let request = v2::SubmitAuthenticatedTxRequest { transaction: Some(tx.into()) };
+    client.v2().submit_authenticated_tx(request.clone()).await.unwrap();
+    let status = client.v2().submit_authenticated_tx(request.clone()).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted);
+    assert!(error_info(&status, "TRANSACTION_ALREADY_PENDING").metadata.is_empty());
+
+    let status = client
+        .submit_authenticated_tx(v1::SubmitAuthenticatedTxRequest {
+            transaction: request.transaction,
+        })
         .await
-        .expect("zero-fee transactions do not require output notes");
+        .unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.details(), [2]);
+}
+
+#[rstest::rstest]
+#[case::matching_commitment(false)]
+#[case::mismatched_commitment(true)]
+#[tokio::test]
+async fn sequencer_authenticated_rpc_checks_account_commitment_without_fees(
+    #[case] mismatched_commitment: bool,
+    #[values(false, true)] use_v2: bool,
+) {
+    let store = TestStore::start_with_base_fee(0).await;
+    let (account, account_patch) = build_test_account([0; 32]);
+    let tx =
+        build_test_proven_tx_with_fee(&account, &account_patch, store.genesis_commitment(), None);
+    let current = if mismatched_commitment {
+        Word::from([1_u32, 2, 3, 4])
+    } else {
+        tx.account_update().initial_state_commitment()
+    };
+    let account_id = tx.account_id();
+    let inputs = TransactionInputs {
+        account_id,
+        account_commitment: Some(current),
+        nullifiers: HashMap::default(),
+        found_unauthenticated_notes: HashSet::default(),
+        current_block_height: 0.into(),
+    };
+    let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
+    let (mut client, _guard) = start_test_sequencer(&store).await;
+    let transaction = Some(tx.into());
+    let result = if use_v2 {
+        client
+            .v2()
+            .submit_authenticated_tx(proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest {
+                transaction,
+            })
+            .await
+            .map(|response| response.into_inner().block_num)
+    } else {
+        client
+            .submit_authenticated_tx(proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                transaction,
+            })
+            .await
+            .map(|response| response.into_inner().block_num)
+    };
+    if mismatched_commitment {
+        let status = result.unwrap_err();
+        if use_v2 {
+            assert_eq!(status.code(), Code::Aborted);
+            let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
+            assert_eq!(info.metadata["accountId"], account_id.to_hex());
+            assert_eq!(info.metadata["currentCommitment"], current.to_hex());
+        } else {
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.details(), [2]);
+        }
+    } else {
+        result.expect("zero-fee transactions do not require output notes");
+    }
 }
 
 #[tokio::test]
@@ -908,6 +1038,7 @@ async fn rpc_server_rejects_invalid_deferred_transaction_proofs() {
         None,
         NonZeroUsize::new(1_000_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let status = service
@@ -949,6 +1080,7 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
         None,
         NonZeroUsize::new(1_000_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
     let request = proto::submission::ProvenTransactionSubmission {
         transaction: Some((&fixture.transaction).into()),
@@ -1087,6 +1219,7 @@ async fn rpc_rejects_post_deployment_network_account_tx() {
         None,
         NonZeroUsize::new(1_000_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let response = service
@@ -1305,6 +1438,7 @@ async fn start_source_rpc_with_store(
                 Some(ntx_builder),
                 NonZeroUsize::new(1_000_000).unwrap(),
                 None,
+                crate::SyncAccountConfig::default(),
             );
 
             source_rpc.set_genesis_commitment(genesis).unwrap();
@@ -1594,6 +1728,7 @@ async fn full_node_with_validator_forwards_get_transaction_encryption_key() {
         None,
         NonZeroUsize::new(1_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     full_node.set_genesis_commitment(local_store.genesis_commitment()).unwrap();
@@ -1643,6 +1778,7 @@ async fn full_node_forwards_get_transaction_encryption_key_to_source_rpc() {
         None,
         NonZeroUsize::new(1_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let response = full_node
@@ -1679,6 +1815,7 @@ async fn full_node_preserves_original_accept_metadata_when_forwarding_encryption
         None,
         NonZeroUsize::new(1_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let original_accept = format!(
@@ -1732,6 +1869,7 @@ async fn full_node_forwards_get_network_note_status_to_source_rpc() {
         None,
         NonZeroUsize::new(1_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let response = full_node
@@ -1776,6 +1914,7 @@ async fn full_node_preserves_original_accept_metadata_when_forwarding() {
         None,
         NonZeroUsize::new(1_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let original_accept = format!(
@@ -1829,6 +1968,7 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
         None,
         NonZeroUsize::new(1_000_000).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
 
     let mut malformed = fixture.request.clone();
@@ -1888,6 +2028,178 @@ async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
         .into_inner();
 
     assert_eq!(response.block_num, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs() {
+    use proto::miden::sequencer::{v1, v2};
+
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let (client, _guard) = start_test_sequencer(&store).await;
+    let inputs = get_tx_inputs(&store.state, &fixture.proposed_batch.transactions()[0])
+        .await
+        .unwrap();
+    let batch = v1::AuthenticatedTransactionBatch {
+        proposed_batch: fixture.request.proposed_batch,
+        batch_proof: fixture.request.batch,
+        auth_inputs: vec![inputs.into()],
+    };
+    let mut missing = batch.clone();
+    missing.auth_inputs.clear();
+    let mut missing_nullifier = batch.clone();
+    missing_nullifier.auth_inputs[0].nullifiers.clear();
+    let mut wrong_account = batch.clone();
+    wrong_account.auth_inputs[0].account_id =
+        Some(AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap().into());
+    let mut mismatched = batch.clone();
+    mismatched
+        .batch_proof
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num -= 1;
+    let mut malformed = batch.clone();
+    malformed.auth_inputs[0]
+        .nullifiers
+        .push(batch.auth_inputs[0].nullifiers[0].clone());
+    let mut invalid = batch;
+    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
+        Some(miden_protocol::testing::dummy_execution_proof().into());
+
+    for (batch, reason) in [
+        (missing, "INVALID_REQUEST"),
+        (missing_nullifier, "INVALID_REQUEST"),
+        (wrong_account, "INVALID_REQUEST"),
+        (mismatched, "INVALID_REQUEST"),
+        (malformed, "INVALID_REQUEST"),
+        (invalid, "INVALID_PROOF"),
+    ] {
+        let status = client
+            .v2()
+            .submit_authenticated_tx_batch(v2::SubmitAuthenticatedTxBatchRequest {
+                batch: Some(batch),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        error_info(&status, reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
+    let fixture = build_valid_batch_fixture(true).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let transaction = fixture.proposed_batch.transactions()[0].as_ref();
+    let current_commitment = transaction.account_update().final_state_commitment();
+    let guard = TestServerGuard(CancellationToken::new());
+    let block_producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        guard.0.clone(),
+    );
+
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let rpc = Rpc {
+        listener,
+        state: Arc::clone(&store.state),
+        mode: RpcMode::sequencer(
+            block_producer,
+            validator_clients(validators),
+            AccountAdmission::enabled(store.bootstrap_allowlist()),
+        ),
+        ntx_builder: None,
+        transaction_encryption_key_refresh_interval: Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
+        grpc_options: GrpcOptions::test(),
+        network_tx_auth: None,
+        sync_account: crate::SyncAccountConfig::default(),
+    };
+    task::spawn(rpc.serve(guard.0.clone()));
+
+    let mut client = connect_rpc::<RpcV2Client>(address).await;
+    let request = || {
+        let mut request = Request::new(v2::SubmitProvenTxRequest {
+            submission: Some(proto::submission::ProvenTransactionSubmission {
+                transaction: Some(transaction.into()),
+                sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+            }),
+        });
+        let accept =
+            format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
+        request.metadata_mut().insert(ACCEPT.as_str(), accept.parse().unwrap());
+        request
+    };
+
+    client.submit_proven_tx(request()).await.unwrap();
+    let status = client.submit_proven_tx(request()).await.unwrap_err();
+    assert_eq!(status.code(), Code::Aborted, "{status}");
+    let info = error_info(&status, "ACCOUNT_COMMITMENT_MISMATCH");
+    assert_eq!(info.metadata["accountId"], transaction.account_id().to_hex());
+    assert_eq!(info.metadata["currentCommitment"], current_commitment.to_hex());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_batch() {
+    use v2::node_service_server::NodeService as V2Api;
+
+    let mut fixture = build_valid_batch_fixture(true).await;
+    let mut store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let transaction = fixture.proposed_batch.transactions()[0].as_ref();
+    fixture.chain.add_pending_proven_transaction(transaction.clone());
+    let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
+    let block = SignedBlock::new(header, body, signatures).unwrap();
+    store.writer.apply_block(block, None).await.unwrap();
+
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let guard = TestServerGuard(CancellationToken::new());
+    let producer = BlockProducerApi::new(
+        Arc::clone(&store.state),
+        store.state.committed_tip(),
+        BlockProducerApiConfig::default(),
+        guard.0.clone(),
+    );
+    let rpc = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::sequencer(
+            producer,
+            validator_clients(validators),
+            AccountAdmission::enabled(store.bootstrap_allowlist()),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let single = V2Api::submit_proven_tx(
+        &rpc,
+        Request::new(v2::SubmitProvenTxRequest {
+            submission: Some(proto::submission::ProvenTransactionSubmission {
+                transaction: Some(transaction.into()),
+                sealed_transaction_inputs: Some(test_sealed_transaction_inputs()),
+            }),
+        }),
+    )
+    .await
+    .unwrap_err();
+    let batch = V2Api::submit_proven_tx_batch(
+        &rpc,
+        Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(fixture.request) }),
+    )
+    .await
+    .unwrap_err();
+    for status in [single, batch] {
+        assert_eq!(status.code(), Code::Aborted, "{status}");
+        let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
+        assert!(!info.metadata.contains_key("currentCommitment"));
+    }
 }
 
 #[tokio::test]
@@ -2057,6 +2369,7 @@ async fn start_rpc_with_allowlist<C: GrpcClient>(
                 transaction_encryption_key_refresh_interval: Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
                 grpc_options,
                 network_tx_auth: None,
+                sync_account: crate::SyncAccountConfig::default(),
             }
             .serve(shutdown)
             .await
@@ -2285,6 +2598,7 @@ async fn full_nodes_forward_allowlist_requests_to_the_sequencer() {
             None,
             NonZeroUsize::new(1).unwrap(),
             None,
+            crate::SyncAccountConfig::default(),
         );
         let registration = proto::miden::node::v1::RegisterAccountRequest {
             invitation_code: code.clone(),
@@ -2838,6 +3152,56 @@ async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig)
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn v2_chain_checkpoints_authenticate_successive_quorums() {
+    use miden_protocol::crypto::merkle::mmr::PartialMmr;
+
+    let (mut client, _, mut store, _guard) = start_rpc_v2().await;
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    commit_sync_checkpoints(&mut store, &config).await;
+
+    let mut trusted = genesis.validator_config().clone();
+    let mut mmr = PartialMmr::default();
+    mmr.add(genesis.commitment(), false).unwrap();
+    let mut pinned = None;
+    for (start, end, tip) in [(0, 2, 5), (2, 3, 6), (3, 5, 6)] {
+        let response = client
+            .sync_chain_mmr(v2::SyncChainMmrRequest {
+                current_client_block_height: start,
+                target_block_num: pinned,
+                finality_level: v2::FinalityLevel::Committed.into(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let range = response.block_range.unwrap();
+        assert_eq!((range.block_from, range.block_to), (start, end));
+        assert_eq!(response.chain_tip, tip);
+        pinned.get_or_insert(response.chain_tip);
+        let header = store.block_header(Some(end.into())).await;
+        assert_eq!(response.block_header, Some(header.clone().into()));
+        let signatures = response
+            .block_signatures
+            .into_iter()
+            .map(|sig| sig.decode_fields().unwrap().verify().unwrap())
+            .collect();
+        BlockSignatures::new(signatures)
+            .unwrap()
+            .verify_against(header.commitment(), &trusted)
+            .unwrap();
+        mmr.apply(response.mmr_delta.unwrap().decode_fields().unwrap().verify().unwrap())
+            .unwrap();
+        assert_eq!(mmr.peaks().hash_peaks(), header.chain_commitment());
+        mmr.add(header.commitment(), false).unwrap();
+        trusted = header.validator_config().clone();
+        if start == 0 {
+            let later = next_sync_test_block(&store, &config, None, vec![]).await;
+            store.writer.apply_block(later, None).await.unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     use miden_protocol::block::BlockHeader;
     use miden_protocol::crypto::merkle::mmr::PartialMmr;
@@ -2847,6 +3211,13 @@ async fn sync_chain_mmr_v2_verifies_quorum_changes_at_a_pinned_target() {
     let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
     let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
     commit_sync_checkpoints(&mut store, &config).await;
+    let legacy = client
+        .sync_chain_mmr(proto::miden::node::v1::SyncChainMmrRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(legacy.block_range.unwrap().block_to, 5);
+
     let request = |start, target, finality: FinalityLevel| SyncChainMmrV2Request {
         current_client_block_height: start,
         target_height: target,
@@ -3138,7 +3509,8 @@ async fn sync_endpoints_reject_block_to_beyond_chain_tip() {
         })
         .await
         .expect_err("v2 SyncAccountVault should reject block_to beyond chain tip");
-    assert_beyond_tip(&status, "v2 SyncAccountVault");
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    assert_eq!(error_info(&status, "FUTURE_TARGET").metadata["targetBlock"], "1");
 
     let status = rpc_client
         .sync_transactions(proto::miden::node::v1::SyncTransactionsRequest {
@@ -3314,6 +3686,7 @@ pub(crate) async fn transaction_log_test_service() -> RpcService {
         None,
         NonZeroUsize::new(10).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     )
 }
 
@@ -3354,7 +3727,8 @@ async fn v2_sync_account_vault_validates_requests_and_completes_empty_stream() {
         })
         .await
         .expect_err("v2 SyncAccountVault should reject private accounts");
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+    error_info(&status, "ACCOUNT_NOT_PUBLIC");
 
     let mut stream = rpc_client
         .sync_account_vault(v2::SyncAccountVaultRequest {
@@ -3508,7 +3882,10 @@ async fn v2_sync_account_vault_accepts_bootstrap_and_empty_delta_ranges() {
 async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets() {
     let (mut client, _, _store, _guard) = start_rpc_v2().await;
     let account_id = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
-    for (from, target, expected_detail) in [(1, 0, 2), (1, 1, 3)] {
+    for (from, target, code, reason) in [
+        (1, 0, tonic::Code::InvalidArgument, "INVALID_RANGE"),
+        (1, 1, tonic::Code::OutOfRange, "FUTURE_TARGET"),
+    ] {
         let request = v2::SyncAccountVaultRequest {
             account_id: Some(account_id.into()),
             range: Some(v2::SyncRange {
@@ -3517,8 +3894,8 @@ async fn v2_sync_account_vault_rejects_invalid_ranges_and_future_empty_targets()
             }),
         };
         let error = client.sync_account_vault(request).await.unwrap_err();
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert_eq!(error.details(), &[expected_detail]);
+        assert_eq!(error.code(), code);
+        error_info(&error, reason);
     }
 }
 
@@ -3552,6 +3929,7 @@ async fn v2_sync_account_vault_releases_reader_under_backpressure() {
         None,
         NonZeroUsize::MIN,
         None,
+        crate::SyncAccountConfig::default(),
     );
     let stream = SyncAccountVault::handle(
         &service,
@@ -3599,6 +3977,7 @@ async fn v2_sync_account_vault_accepts_many_concurrent_streams() {
         None,
         NonZeroUsize::new(1).unwrap(),
         None,
+        crate::SyncAccountConfig::default(),
     );
     let request = v2::SyncAccountVaultRequest {
         account_id: Some(account_id.into()),
@@ -3708,15 +4087,16 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
         AccountType::Private,
         AssetCallbackFlag::Disabled,
     );
-    for (account_id, range, detail) in [
-        (public, None, 1),
+    for (account_id, range, code, reason) in [
+        (public, None, tonic::Code::InvalidArgument, "INVALID_REQUEST"),
         (
             public,
             Some(v2::SyncRange {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 0,
             }),
-            2,
+            tonic::Code::InvalidArgument,
+            "INVALID_RANGE",
         ),
         (
             public,
@@ -3724,7 +4104,8 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 1,
             }),
-            3,
+            tonic::Code::OutOfRange,
+            "FUTURE_TARGET",
         ),
         (
             private,
@@ -3732,7 +4113,8 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
                 from_block_exclusive: None,
                 to_block_inclusive: 0,
             }),
-            6,
+            tonic::Code::FailedPrecondition,
+            "ACCOUNT_NOT_PUBLIC",
         ),
     ] {
         let status = client
@@ -3742,8 +4124,8 @@ async fn storage_map_stream_validates_ranges_and_account_visibility() {
             })
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -3782,6 +4164,64 @@ fn note_stream_fixture(
             )
         })
         .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_notes_by_id_authenticates_public_and_private_metadata_in_both_versions() {
+    use miden_protocol::note::{NoteDetailsCommitment, NoteId, NoteMetadata};
+    use miden_protocol::transaction::RawOutputNote;
+    use proto::miden::node::v1;
+
+    let (mut legacy, address, mut store, _guard) = start_rpc().await;
+    let mut current = connect_rpc::<RpcV2Client>(address).await;
+    let genesis = store.block_header(Some(BlockNumber::GENESIS)).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    let sender = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
+    let notes = note_stream_fixture(sender, 1, 2);
+    let outputs = notes
+        .iter()
+        .cloned()
+        .map(|note| RawOutputNote::Full(note).into_output_note().unwrap())
+        .collect();
+    let block = next_sync_test_block(&store, &config, None, outputs).await;
+    let root = block.header().note_root();
+    store.writer.apply_block(block, None).await.unwrap();
+
+    for expected in notes {
+        let note_ids = vec![expected.id().as_word().into()];
+        let legacy_response = legacy
+            .get_notes_by_id(v1::GetNotesByIdRequest { note_ids: note_ids.clone() })
+            .await
+            .unwrap()
+            .into_inner();
+        let current_response = current
+            .get_notes_by_id(v2::GetNotesByIdRequest { note_ids })
+            .await
+            .unwrap()
+            .into_inner();
+        for response in [legacy_response.into(), current_response] {
+            let [record]: [_; 1] = response.notes.try_into().unwrap();
+            let note = record.note.unwrap();
+            assert_eq!(
+                note.note_details.is_some(),
+                expected.metadata().note_type() == NoteType::Public
+            );
+            let partial = note.metadata.unwrap().decode_fields().unwrap().verify().unwrap();
+            let attachments =
+                note.note_attachments.unwrap().decode_fields().unwrap().verify().unwrap();
+            let metadata = NoteMetadata::new(partial, &attachments);
+            let details = Word::try_from(record.details_commitment.as_ref().unwrap()).unwrap();
+            let id = NoteId::new(NoteDetailsCommitment::from_raw(details), &metadata);
+            let (proven_id, proof) =
+                record.inclusion_proof.unwrap().decode_fields().unwrap().verify().unwrap();
+            assert_eq!(id, expected.id());
+            assert_eq!(id, proven_id);
+            proof
+                .note_path()
+                .verify(u64::from(proof.location().block_note_tree_index()), id.as_word(), &root)
+                .unwrap();
+        }
+    }
 }
 
 /// Reconstructs the note ID from the fields delivered to a sync client.
@@ -3860,6 +4300,7 @@ async fn note_stream_emits_one_block_frame_across_pages_and_pins_mmr_proofs() {
         None,
         NonZeroUsize::MIN,
         None,
+        crate::SyncAccountConfig::default(),
     );
     let mut stream = proto::server::miden_node_v2_node_service::SyncNotes::handle(
         &service,
@@ -4072,29 +4513,31 @@ async fn note_stream_validates_raw_tag_limit_and_range() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::OutOfRange);
-    for (range, detail) in [
-        (None, 1),
+    for (range, code, reason) in [
+        (None, tonic::Code::InvalidArgument, "INVALID_REQUEST"),
         (
             Some(v2::SyncRange {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 0,
             }),
-            2,
+            tonic::Code::InvalidArgument,
+            "INVALID_RANGE",
         ),
         (
             Some(v2::SyncRange {
                 from_block_exclusive: Some(1),
                 to_block_inclusive: 1,
             }),
-            3,
+            tonic::Code::OutOfRange,
+            "FUTURE_TARGET",
         ),
     ] {
         let status = client
             .sync_notes(v2::SyncNotesRequest { range, note_tags: vec![] })
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -4173,7 +4616,10 @@ async fn transaction_lookup_stream_validates_raw_ids_and_target_presence() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::OutOfRange);
-    for (target, detail) in [(None, 2), (Some(1), 3)] {
+    for (target, code, reason) in [
+        (None, tonic::Code::InvalidArgument, "MISSING_TARGET"),
+        (Some(1), tonic::Code::OutOfRange, "FUTURE_TARGET"),
+    ] {
         let status = client
             .get_transactions_by_id(v2::GetTransactionsByIdRequest {
                 target_block_num: target,
@@ -4181,8 +4627,8 @@ async fn transaction_lookup_stream_validates_raw_ids_and_target_presence() {
             })
             .await
             .unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[detail]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
 }
 
@@ -4197,7 +4643,7 @@ async fn transaction_lookup_stream_reports_a_late_invalid_record_as_error() {
         NoteMetadata,
         PartialNoteMetadata,
     };
-    let (mut client, _, store, _guard) = start_rpc_v2().await;
+    let (mut client, address, store, _guard) = start_rpc_v2().await;
     let account = AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET).unwrap();
     let metadata = NoteMetadata::new(
         PartialNoteMetadata::new(account, NoteType::Public),
@@ -4239,19 +4685,22 @@ async fn transaction_lookup_stream_reports_a_late_invalid_record_as_error() {
         vec![valid.clone(), invalid.clone()],
     )
     .await;
-    let mut stream = client
-        .get_transactions_by_id(v2::GetTransactionsByIdRequest {
-            target_block_num: Some(0),
-            transaction_ids: vec![valid.id().into(), invalid.id().into()],
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let request = v2::GetTransactionsByIdRequest {
+        target_block_num: Some(0),
+        transaction_ids: vec![valid.id().into(), invalid.id().into()],
+    };
+    let mut stream = client.get_transactions_by_id(request.clone()).await.unwrap().into_inner();
     let first = stream.message().await.unwrap().unwrap().transaction.unwrap();
     assert_eq!(first.header.unwrap().transaction_id, Some(valid.id().into()));
     let error = stream.message().await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert_eq!(error.details(), &[0]);
+    error_info(&error, "INTERNAL_ERROR");
+    let (messages, status) =
+        grpc_web_error(address, "miden.node.v2.NodeService/GetTransactionsById", request, None)
+            .await;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(status.code(), tonic::Code::Internal);
+    error_info(&status, "INTERNAL_ERROR");
 }
 
 /// Builds full transaction records whose combined block exceeds the transport message limit.
@@ -4401,8 +4850,8 @@ async fn transaction_history_stream_validates_lists_and_empty_delta_targets() {
         })
         .await
         .unwrap_err();
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert_eq!(status.details(), &[3]);
+    assert_eq!(status.code(), tonic::Code::OutOfRange);
+    error_info(&status, "FUTURE_TARGET");
     let mut stream = client
         .sync_transactions(v2::SyncTransactionsRequest {
             range: Some(v2::SyncRange {
@@ -4464,8 +4913,12 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
             .into_inner();
         assert!(stream.message().await.unwrap().is_none());
     }
-    for (bad, code) in [
-        (v2::SyncNullifiersRequest { range: None, ..request.clone() }, 1),
+    for (bad, code, reason) in [
+        (
+            v2::SyncNullifiersRequest { range: None, ..request.clone() },
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
         (
             v2::SyncNullifiersRequest {
                 range: Some(v2::SyncRange {
@@ -4474,10 +4927,19 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
                 }),
                 ..request.clone()
             },
-            2,
+            tonic::Code::InvalidArgument,
+            "INVALID_RANGE",
         ),
-        (v2::SyncNullifiersRequest { prefix_len: 15, ..request.clone() }, 6),
-        (v2::SyncNullifiersRequest { prefixes: vec![65536], ..request.clone() }, 1),
+        (
+            v2::SyncNullifiersRequest { prefix_len: 15, ..request.clone() },
+            tonic::Code::InvalidArgument,
+            "INVALID_PREFIX_LENGTH",
+        ),
+        (
+            v2::SyncNullifiersRequest { prefixes: vec![65536], ..request.clone() },
+            tonic::Code::InvalidArgument,
+            "INVALID_REQUEST",
+        ),
         (
             v2::SyncNullifiersRequest {
                 range: Some(v2::SyncRange {
@@ -4486,12 +4948,13 @@ async fn nullifier_stream_reconciles_every_record_and_validates_prefixes() {
                 }),
                 ..request.clone()
             },
-            3,
+            tonic::Code::OutOfRange,
+            "FUTURE_TARGET",
         ),
     ] {
         let status = client.sync_nullifiers(bad).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::InvalidArgument);
-        assert_eq!(status.details(), &[code]);
+        assert_eq!(status.code(), code);
+        error_info(&status, reason);
     }
     let status = client
         .sync_nullifiers(v2::SyncNullifiersRequest {
@@ -4597,7 +5060,12 @@ async fn v2_service_parity() {
             "SyncNotes",
             "SyncNullifiers",
             "SyncTransactions",
+            "SyncAccount",
             "GetTransactionsById",
+            "GetAccountInfos",
+            "GetAccountWitnesses",
+            "GetAccountStorageWitnesses",
+            "GetAccountVaultWitnesses"
         ]),
     );
     for shared in ["GetNotesById", "SyncNotes", "SyncNullifiers", "SyncTransactions"] {
@@ -4631,25 +5099,53 @@ async fn code_witnesses_prove_absence_at_the_requested_root() {
         tree.open(&key).unwrap().verify_unset(&key, &root.as_word()).unwrap();
     }
 
-    let empty = v2::GetCodeWitnessesRequest {
-        procedure_roots: vec![],
-        ..request.clone()
-    };
+    let empty = v2::GetCodeWitnessesRequest { procedure_roots: vec![], ..request };
     let response = client.get_code_witnesses(empty).await.unwrap().into_inner();
     let tree = response.partial_smt.unwrap().decode_fields().unwrap().verify().unwrap();
     assert_eq!(tree.root(), root.as_word());
+}
 
-    let unknown = v2::GetCodeWitnessesRequest {
-        code_tree_root: Some(Word::from([42u32; 4]).into()),
-        ..request.clone()
+#[tokio::test]
+async fn code_witness_errors_identify_the_unavailable_root_and_request_limits() {
+    let (mut client, _, _store, _guard) = start_rpc_v2().await;
+    let root = Word::from([42u32; 4]);
+    let request = v2::GetCodeWitnessesRequest {
+        code_tree_root: Some(root.into()),
+        procedure_roots: vec![Word::empty().into()],
     };
-    assert_eq!(client.get_code_witnesses(unknown).await.unwrap_err().code(), Code::NotFound);
+    let status = client.get_code_witnesses(request.clone()).await.unwrap_err();
+    assert_eq!(status.code(), Code::NotFound);
+    let info = error_info(&status, "CODE_TREE_ROOT_UNAVAILABLE");
+    assert_eq!(info.metadata["codeTreeRoot"], root.to_hex());
 
+    let limit = QueryParamProcedureRootLimit::LIMIT;
     let oversized = v2::GetCodeWitnessesRequest {
-        procedure_roots: vec![keys[0].into(); QueryParamProcedureRootLimit::LIMIT + 1],
+        procedure_roots: vec![Word::empty().into(); limit + 1],
         ..request
     };
-    assert_eq!(client.get_code_witnesses(oversized).await.unwrap_err().code(), Code::OutOfRange);
+    let status = client.get_code_witnesses(oversized).await.unwrap_err();
+    assert_eq!(status.code(), Code::OutOfRange);
+    let info = error_info(&status, "REQUEST_LIMIT_EXCEEDED");
+    assert_eq!(info.metadata["field"], "procedure_roots");
+    assert_eq!(info.metadata["limit"], limit.to_string());
+    assert_eq!(info.metadata["actualCount"], (limit + 1).to_string());
+}
+
+#[rstest::rstest]
+#[case::missing_root(None, vec![], "code_tree_root")]
+#[case::malformed_root(Some(proto::primitives::Word::default()), vec![], "code_tree_root")]
+#[case::malformed_procedure(Some(Word::empty().into()), vec![proto::primitives::Word::default()], "procedure_roots")]
+#[tokio::test]
+async fn code_witness_errors_identify_invalid_fields(
+    #[case] code_tree_root: Option<proto::primitives::Word>,
+    #[case] procedure_roots: Vec<proto::primitives::Word>,
+    #[case] field: &str,
+) {
+    let (mut client, _, _store, _guard) = start_rpc_v2().await;
+    let request = v2::GetCodeWitnessesRequest { code_tree_root, procedure_roots };
+    let status = client.get_code_witnesses(request).await.unwrap_err();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(error_info(&status, "INVALID_REQUEST").metadata["field"], field);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4681,6 +5177,7 @@ async fn v2_chain_target() {
         (Some(1), Committed, 1),
     ] {
         let response = client.sync_chain_mmr(request(0, target, level)).await.unwrap().into_inner();
+        assert_eq!(response.chain_tip, if level == Proven { 2 } else { 3 });
         let expected_header = store.block_header(Some(expected.into())).await;
         if expected > 0 {
             assert_eq!(response.block_signatures, [signatures[expected as usize - 1].clone()]);
@@ -4705,19 +5202,19 @@ async fn v2_chain_target() {
         .unwrap()
         .into_inner();
     assert_eq!(equal.mmr_delta.unwrap().update_data, []);
-    for (start, target, level, code) in [
-        (1, 0, Committed, tonic::Code::InvalidArgument),
-        (0, 3, Proven, tonic::Code::OutOfRange),
-        (0, 4, Committed, tonic::Code::OutOfRange),
+    for (start, target, level, code, reason, tip) in [
+        (1, Some(0), Committed, tonic::Code::InvalidArgument, "INVALID_RANGE", None),
+        (5, Some(4), Committed, tonic::Code::InvalidArgument, "INVALID_RANGE", None),
+        (0, Some(3), Proven, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("2")),
+        (0, Some(4), Committed, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("3")),
+        (3, None, Proven, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("2")),
+        (4, None, Committed, tonic::Code::OutOfRange, "FUTURE_TARGET", Some("3")),
     ] {
-        assert_eq!(
-            client
-                .sync_chain_mmr(request(start, Some(target), level))
-                .await
-                .unwrap_err()
-                .code(),
-            code
-        );
+        let status = client.sync_chain_mmr(request(start, target, level)).await.unwrap_err();
+        assert_eq!(status.code(), code);
+        let info = error_info(&status, reason);
+        assert_eq!(info.metadata["targetBlock"], target.unwrap_or(start).to_string());
+        assert_eq!(info.metadata.get("chainTip").map(String::as_str), tip);
     }
 }
 
@@ -4730,6 +5227,7 @@ async fn v2_rejects_unknown_finality() {
         None,
         NonZeroUsize::MIN,
         None,
+        crate::SyncAccountConfig::default(),
     );
     let result = v2::node_service_server::NodeService::sync_chain_mmr(
         &rpc,
@@ -4771,4 +5269,414 @@ async fn commit_signed_chain(
             .unwrap();
     }
     signatures
+}
+
+pub(crate) fn error_info(status: &tonic::Status, reason: &str) -> tonic_types::pb::ErrorInfo {
+    use miden_node_proto::prost::Message;
+    let rich = tonic_types::pb::Status::decode(status.details()).expect("rich RPC status");
+    assert_eq!(rich.code, status.code() as i32);
+    assert_eq!(rich.message, status.message());
+    let mut details = rich
+        .details
+        .iter()
+        .filter(|detail| detail.type_url == "type.googleapis.com/google.rpc.ErrorInfo");
+    let detail = details.next().expect("RPC ErrorInfo");
+    assert!(details.next().is_none(), "multiple ErrorInfo details");
+    let info = tonic_types::pb::ErrorInfo::decode(detail.value.as_slice()).unwrap();
+    assert_eq!(info.domain, "miden.node.v2.NodeService");
+    assert_eq!(info.reason, reason);
+    info
+}
+
+/// The same subscription failure has a plain v1 status and a structured v2 status.
+#[tokio::test]
+async fn subscription_start_error_uses_the_requested_api_version() {
+    let (mut legacy, address, _store, _guard) = start_rpc().await;
+    let mut current = connect_rpc::<RpcV2Client>(address).await;
+    let block_from = u32::MAX;
+
+    let error = legacy
+        .block_subscription(BlockSubscriptionRequest { block_from })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert_eq!(error.details(), b"");
+
+    let error = current
+        .block_subscription(v2::BlockSubscriptionRequest { block_from })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::OutOfRange);
+    let info = error_info(&error, "SUBSCRIPTION_START_TOO_FAR_AHEAD");
+    assert_eq!(info.metadata["startBlock"], block_from.to_string());
+    assert_eq!(info.metadata["chainTip"], "0");
+}
+
+#[tokio::test]
+async fn v2_malformed_note_id_has_field_violation_and_v1_keeps_detail_byte() {
+    use miden_node_proto::prost::Message;
+
+    let (mut legacy, _, _, _legacy_guard) = start_rpc().await;
+    let (mut current, _, _, _current_guard) = start_rpc_v2().await;
+    let note_ids = vec![proto::note::NoteId::default()];
+    let legacy_error = legacy
+        .get_notes_by_id(proto::miden::node::v1::GetNotesByIdRequest { note_ids: note_ids.clone() })
+        .await
+        .unwrap_err();
+    assert_eq!(legacy_error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(legacy_error.details(), &[1]);
+
+    let error = current.get_notes_by_id(v2::GetNotesByIdRequest { note_ids }).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error_info(&error, "INVALID_REQUEST").metadata["field"], "note_ids");
+    let status = tonic_types::pb::Status::decode(error.details()).unwrap();
+    let violation = status
+        .details
+        .iter()
+        .find(|detail| detail.type_url == "type.googleapis.com/google.rpc.BadRequest")
+        .unwrap();
+    let bad_request = tonic_types::pb::BadRequest::decode(violation.value.as_slice()).unwrap();
+    assert_eq!(bad_request.field_violations[0].field, "note_ids");
+}
+
+async fn grpc_web_error(
+    address: std::net::SocketAddr,
+    route: &str,
+    message: impl miden_node_proto::prost::Message,
+    accept: Option<&str>,
+) -> (Vec<Vec<u8>>, tonic::Status) {
+    use http::{HeaderMap, HeaderName, HeaderValue};
+    let message = message.encode_to_vec();
+    let mut frame = vec![0];
+    frame.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&message);
+    let mut request = miden_node_utils::http::Client::new()
+        .post(format!("http://{address}/{route}"))
+        .header(CONTENT_TYPE.as_str(), "application/grpc-web+proto");
+    if let Some(accept) = accept {
+        request = request.header(ACCEPT.as_str(), accept);
+    }
+    let response = request.body(frame).send().await.unwrap();
+    assert!(response.status().is_success());
+    assert_eq!(response.headers().get(CONTENT_TYPE).unwrap(), "application/grpc-web+proto");
+    let initial = tonic::Status::from_header_map(response.headers());
+    let body = response.bytes().await.unwrap();
+    let mut remaining = body.as_ref();
+    let mut messages = Vec::new();
+    while !remaining.is_empty() {
+        let size = u32::from_be_bytes(remaining[1..5].try_into().unwrap()) as usize;
+        let (payload, rest) = remaining[5..].split_at(size);
+        match remaining[0] {
+            0 => messages.push(payload.to_vec()),
+            0x80 => {
+                let mut trailers = HeaderMap::new();
+                for line in std::str::from_utf8(payload).unwrap().lines() {
+                    let (key, value) = line.split_once(':').unwrap();
+                    trailers.insert(
+                        HeaderName::from_bytes(key.as_bytes()).unwrap(),
+                        HeaderValue::from_str(value.trim()).unwrap(),
+                    );
+                }
+                assert_eq!(rest, [] as [u8; 0]);
+                return (messages, tonic::Status::from_header_map(&trailers).unwrap());
+            },
+            other => panic!("unexpected gRPC-Web frame type {other}"),
+        }
+        remaining = rest;
+    }
+    (messages, initial.expect("trailers-only gRPC-Web response"))
+}
+
+#[tokio::test]
+async fn v2_admission_errors_are_rich_over_grpc_and_grpc_web() {
+    let (mut client, address, store, _guard) = start_rpc_v2().await;
+    let (mut legacy, _, _, _legacy_guard) = start_rpc().await;
+    let legacy_error = legacy
+        .submit_proven_tx(proto::miden::node::v1::SubmitProvenTxRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(legacy_error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        legacy_error.message(),
+        "server does not support any of the specified application/vnd.miden content types"
+    );
+    assert_eq!(legacy_error.details(), [] as [u8; 0]);
+
+    let request = v2::SubmitProvenTxRequest::default();
+    let native = client.submit_proven_tx(request.clone()).await.unwrap_err();
+    assert_eq!(native.code(), tonic::Code::InvalidArgument);
+    error_info(&native, "GENESIS_REQUIRED");
+    let (messages, web) =
+        grpc_web_error(address, "miden.node.v2.NodeService/SubmitProvenTx", request, None).await;
+    assert_eq!(messages, Vec::<Vec<u8>>::new());
+    assert_eq!(web.code(), native.code());
+    error_info(&web, "GENESIS_REQUIRED");
+
+    let mut request = Request::new(v2::SubmitProvenTxRequest::default());
+    request.metadata_mut().insert("accept", "text/plain".parse().unwrap());
+    let native = client.submit_proven_tx(request).await.unwrap_err();
+    assert_eq!(native.code(), tonic::Code::InvalidArgument);
+    error_info(&native, "UNSUPPORTED_ACCEPT_MEDIA_TYPE");
+    let (_, web) = grpc_web_error(
+        address,
+        "miden.node.v2.NodeService/SubmitProvenTx",
+        v2::SubmitProvenTxRequest::default(),
+        Some("text/plain"),
+    )
+    .await;
+    error_info(&web, "UNSUPPORTED_ACCEPT_MEDIA_TYPE");
+    let mut request = Request::new(v2::SubmitProvenTxRequest {
+        submission: Some(proto::submission::ProvenTransactionSubmission::default()),
+    });
+    let accept = format!("application/vnd.miden; genesis={}", store.genesis_commitment().to_hex());
+    request.metadata_mut().insert("accept", accept.parse().unwrap());
+    let missing_inputs = client.submit_proven_tx(request).await.unwrap_err();
+    assert_eq!(missing_inputs.code(), tonic::Code::InvalidArgument);
+    error_info(&missing_inputs, "INVALID_SEALED_INPUTS");
+}
+
+async fn start_rejecting_grpc_stub(
+    route: &'static str,
+    failures: Vec<tonic::Status>,
+) -> (std::net::SocketAddr, task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = task::spawn(async move {
+        let (io, _) = listener.accept().await.unwrap();
+        let mut connection = h2::server::handshake(io).await.unwrap();
+        let mut failures = failures.into_iter();
+        while let Some(request) = connection.accept().await {
+            let (request, mut respond) = request.unwrap();
+            assert_eq!(request.uri().path(), route);
+            let mut response = http::Response::new(());
+            response.headers_mut().insert(CONTENT_TYPE, "application/grpc".parse().unwrap());
+            failures.next().unwrap().add_header(response.headers_mut()).unwrap();
+            respond.send_response(response, true).unwrap();
+        }
+    });
+    (address, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_batch_submission_distinguishes_invalid_proposals_from_invalid_proofs() {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let full_node = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(source_rpc_client(), None),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let submit = |submission| {
+        v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &full_node,
+            Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(submission) }),
+        )
+    };
+    let mut duplicate = fixture.request.clone();
+    let transactions = &mut duplicate.proposed_batch.as_mut().unwrap().transactions;
+    transactions.push(transactions[0].clone());
+    duplicate.sealed_transaction_inputs.push(test_sealed_transaction_inputs());
+    let failure = submit(duplicate).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_REQUEST");
+
+    let mut invalid = fixture.request.clone();
+    invalid.proposed_batch.as_mut().unwrap().transactions[0].proof =
+        Some(miden_protocol::testing::dummy_execution_proof().into());
+    let failure = submit(invalid).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_PROOF");
+
+    let mut mismatched = fixture.request.clone();
+    mismatched
+        .batch
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num -= 1;
+    let failure = submit(mismatched).await.unwrap_err();
+    assert_eq!(failure.code(), Code::InvalidArgument);
+    error_info(&failure, "INVALID_REQUEST");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_full_node_preserves_forwarded_batch_errors() {
+    use tonic_types::{ErrorDetail, ErrorInfo, StatusExt};
+
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let account = fixture.proposed_batch.transactions()[0].account_id();
+    let commitment = Word::from([1_u32, 2, 3, 4]);
+    let mismatch = tonic::Status::with_error_details_vec(
+        Code::Aborted,
+        "account commitment mismatch",
+        vec![ErrorDetail::from(ErrorInfo::new(
+            "ACCOUNT_COMMITMENT_MISMATCH",
+            "miden.node.v2.NodeService",
+            HashMap::from([
+                ("accountId".into(), account.to_hex()),
+                ("currentCommitment".into(), commitment.to_hex()),
+            ]),
+        ))],
+    );
+    let forwarded = vec![
+        tonic::Status::with_error_details_vec(
+            Code::ResourceExhausted,
+            "mempool at capacity",
+            vec![ErrorDetail::from(ErrorInfo::new(
+                "MEMPOOL_CAPACITY_EXCEEDED",
+                "miden.node.v2.NodeService",
+                HashMap::new(),
+            ))],
+        ),
+        tonic::Status::deadline_exceeded("upstream timed out"),
+        mismatch,
+    ];
+    let (address, upstream) = start_rejecting_grpc_stub(
+        "/miden.node.v2.NodeService/SubmitProvenTxBatch",
+        forwarded.clone(),
+    )
+    .await;
+    let full_node = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(connect_rpc(address).await, None),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let submit = |submission| {
+        v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &full_node,
+            Request::new(v2::SubmitProvenTxBatchRequest { submission: Some(submission) }),
+        )
+    };
+
+    for expected in forwarded {
+        let failure = submit(fixture.request.clone()).await.unwrap_err();
+        assert_eq!(failure.code(), expected.code());
+        assert_eq!(failure.message(), expected.message());
+        assert_eq!(failure.details(), expected.details());
+    }
+    upstream.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_sequencer_classifies_validator_batch_rejections() {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let (address, validator) = start_rejecting_grpc_stub(
+        "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
+        vec![
+            tonic::Status::failed_precondition("private key diagnostic"),
+            tonic::Status::invalid_argument("sealed input failed to authenticate"),
+            tonic::Status::invalid_argument("sealed input framing was rejected"),
+        ],
+    )
+    .await;
+    let sequencer = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::sequencer(
+            BlockProducerApi::new(
+                Arc::clone(&store.state),
+                store.state.committed_tip(),
+                BlockProducerApiConfig::default(),
+                CancellationToken::new(),
+            ),
+            validator_clients(vec![connect_rpc(address).await]),
+            AccountAdmission::disabled(store.bootstrap_allowlist()),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    for (code, reason) in [
+        (Code::FailedPrecondition, "TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE"),
+        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
+        (Code::InvalidArgument, "UPSTREAM_REQUEST_REJECTED"),
+    ] {
+        let failure = v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &sequencer,
+            Request::new(v2::SubmitProvenTxBatchRequest {
+                submission: Some(fixture.request.clone()),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(failure.code(), code);
+        error_info(&failure, reason);
+        if reason == "UPSTREAM_REQUEST_REJECTED" {
+            assert_eq!(failure.message(), "A required backend rejected the request.");
+        }
+    }
+    validator.abort();
+}
+
+#[rstest::rstest]
+#[case::v1(false, "/miden.sequencer.v1.SequencerService/SubmitAuthenticatedTxBatch")]
+#[case::v2(true, "/miden.sequencer.v2.SequencerService/SubmitAuthenticatedTxBatch")]
+#[tokio::test(flavor = "multi_thread")]
+async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_version(
+    #[case] use_v2: bool,
+    #[case] route: &'static str,
+) {
+    let fixture = build_valid_batch_fixture(false).await;
+    let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
+    let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
+    let mut expected = if use_v2 {
+        use tonic_types::{ErrorDetail, ErrorInfo, StatusExt};
+
+        tonic::Status::with_error_details_vec(
+            Code::Aborted,
+            "account commitment mismatch",
+            vec![ErrorDetail::from(ErrorInfo::new(
+                "ACCOUNT_COMMITMENT_MISMATCH",
+                "miden.node.v2.NodeService",
+                HashMap::new(),
+            ))],
+        )
+    } else {
+        tonic::Status::with_details(Code::InvalidArgument, "account state conflict", vec![2].into())
+    };
+    expected.metadata_mut().insert("test-context", "sequencer".parse().unwrap());
+    let (address, upstream) = start_rejecting_grpc_stub(route, vec![expected.clone()]).await;
+    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let full_node = RpcService::new(
+        Arc::clone(&store.state),
+        RpcBackend::full_node(
+            dummy_client(),
+            Some(pre_auth_submission(validators, connect_rpc(address).await)),
+        ),
+        None,
+        NonZeroUsize::MIN,
+        None,
+        crate::SyncAccountConfig::default(),
+    );
+    let submission = Some(fixture.request);
+    let failure = if use_v2 {
+        v2::node_service_server::NodeService::submit_proven_tx_batch(
+            &full_node,
+            Request::new(v2::SubmitProvenTxBatchRequest { submission }),
+        )
+        .await
+        .unwrap_err()
+    } else {
+        Api::submit_proven_tx_batch(
+            &full_node,
+            Request::new(proto::miden::node::v1::SubmitProvenTxBatchRequest { submission }),
+        )
+        .await
+        .unwrap_err()
+    };
+    assert_eq!(failure.code(), expected.code(), "{failure}");
+    assert_eq!(failure.message(), expected.message());
+    assert_eq!(failure.details(), expected.details());
+    assert_eq!(failure.metadata().get("test-context"), expected.metadata().get("test-context"));
+    upstream.abort();
 }

@@ -17,6 +17,11 @@ message ProvenTransactionSubmission {
 
 // Transaction inputs sealed against the validator set's shared encryption key.
 // Obtain and verify that key with GetTransactionEncryptionKey before submitting.
+//
+// Validators replay each transaction without consulting a local code registry.
+// Include the executable code required by the native account, foreign accounts,
+// and input note scripts. Procedure roots alone are sufficient only when the executor's
+// built-in libraries or the transaction's code patch supply the corresponding bodies.
 message SealedTransactionInputs {
   // Opaque identifier copied from TransactionEncryptionKey.key_id.
   bytes key_id = 1;

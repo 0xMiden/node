@@ -1,4 +1,5 @@
 //! v2 entry points for methods with shared admission, validation, and backend behavior.
+use miden_node_proto::DecodeExecution;
 use miden_node_proto::generated::miden::node::v2;
 use miden_node_proto::generated::server::{
     miden_node_v1_node_service as legacy,
@@ -6,19 +7,29 @@ use miden_node_proto::generated::server::{
 };
 use miden_node_tracing::instrument;
 
-use super::RpcService;
+use super::{RpcService, SubmissionApi};
 
 macro_rules! unary {
     ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident $(, $($fields:tt)+)?) => {
+        unary!(@impl $name, $request, $response, $span, $input,
+            <RpcService as legacy::$name>::decode,
+            <RpcService as legacy::$name>::handle
+            $(, $($fields)+)?
+        );
+    };
+    (@impl $name:ident, $request:ident, $response:ident, $span:literal, $input:ident, $decode:expr, $handle:expr $(, $($fields:tt)+)?) => {
         #[tonic::async_trait]
         impl current::$name for RpcService {
+            const DECODE_EXECUTION: DecodeExecution = <Self as legacy::$name>::DECODE_EXECUTION;
+
             type Input = <Self as legacy::$name>::Input;
+            type Error = <Self as legacy::$name>::Error;
             type Output = <Self as legacy::$name>::Output;
 
-            fn decode(request: v2::$request) -> tonic::Result<Self::Input> {
-                <Self as legacy::$name>::decode(request.into())
+            fn decode(request: v2::$request) -> Result<Self::Input, Self::Error> {
+                ($decode)(request.into())
             }
-            fn encode(output: Self::Output) -> tonic::Result<v2::$response> {
+            fn encode(output: Self::Output) -> Result<v2::$response, Self::Error> {
                 <Self as legacy::$name>::encode(output).map(Into::into)
             }
             #[instrument(name = $span $(, fields($($fields)+))?)]
@@ -27,8 +38,8 @@ macro_rules! unary {
                 $input: Self::Input,
                 metadata: &tonic::metadata::MetadataMap,
                 extensions: &tonic::codegen::http::Extensions,
-            ) -> tonic::Result<Self::Output> {
-                <Self as legacy::$name>::handle(self, $input, metadata, extensions).await
+            ) -> Result<Self::Output, Self::Error> {
+                ($handle)(self, $input, metadata, extensions).await
             }
         }
     };
@@ -85,19 +96,27 @@ unary!(
     input
 );
 unary!(
-    SubmitProvenTx,
+    @impl SubmitProvenTx,
     SubmitProvenTxRequest,
     SubmitProvenTxResponse,
     "submit_proven_tx_v2",
     input,
+    |request| RpcService::decode_submit_proven_tx(request, SubmissionApi::V2),
+    async |service: &RpcService, input, metadata, _| service
+        .handle_submit_proven_tx(input, metadata, SubmissionApi::V2)
+        .await,
     transaction.id = input.transaction.id()
 );
 unary!(
-    SubmitProvenTxBatch,
+    @impl SubmitProvenTxBatch,
     SubmitProvenTxBatchRequest,
     SubmitProvenTxBatchResponse,
     "submit_proven_tx_batch_v2",
     input,
+    |request| RpcService::decode_submit_proven_tx_batch(request, SubmissionApi::V2),
+    async |service: &RpcService, input, metadata, _| service
+        .handle_submit_proven_tx_batch(input, metadata, SubmissionApi::V2)
+        .await,
     batch.size = input.sealed_transaction_inputs.len()
 );
 
@@ -105,14 +124,17 @@ macro_rules! stream {
     ($name:ident, $request:ident, $response:ident, $span:literal, $input:ident $(, $($fields:tt)+)?) => {
         #[tonic::async_trait]
         impl current::$name for RpcService {
+            const DECODE_EXECUTION: DecodeExecution = <Self as legacy::$name>::DECODE_EXECUTION;
+
             type Input = <Self as legacy::$name>::Input;
+            type Error = <Self as legacy::$name>::Error;
             type Item = <Self as legacy::$name>::Item;
             type ItemStream = <Self as legacy::$name>::ItemStream;
 
-            fn decode(request: v2::$request) -> tonic::Result<Self::Input> {
+            fn decode(request: v2::$request) -> Result<Self::Input, Self::Error> {
                 <Self as legacy::$name>::decode(request.into())
             }
-            fn encode(output: Self::Item) -> tonic::Result<v2::$response> {
+            fn encode(output: Self::Item) -> Result<v2::$response, Self::Error> {
                 <Self as legacy::$name>::encode(output).map(Into::into)
             }
             #[instrument(name = $span $(, fields($($fields)+))?)]
@@ -121,7 +143,7 @@ macro_rules! stream {
                 $input: Self::Input,
                 metadata: &tonic::metadata::MetadataMap,
                 extensions: &tonic::codegen::http::Extensions,
-            ) -> tonic::Result<Self::ItemStream> {
+            ) -> Result<Self::ItemStream, Self::Error> {
                 <Self as legacy::$name>::handle(self, $input, metadata, extensions).await
             }
         }

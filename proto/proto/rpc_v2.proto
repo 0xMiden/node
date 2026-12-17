@@ -12,12 +12,110 @@ import "protocol_config.proto";
 import "types/submission.proto";
 import "transaction.proto";
 
+// Defines the supported google.rpc.ErrorInfo.reason strings for miden.node.v2.NodeService.
+// The enum name is sent as the reason string. Enum numbers do not appear in error responses.
+enum ErrorReason {
+    // Reserved for the default enum value and never emitted as an error reason.
+    ERROR_REASON_UNSPECIFIED = 0;
+
+    // Metadata keys: field.
+    INVALID_REQUEST = 1;
+    MISSING_TARGET = 2;
+
+    // Metadata keys: fromBlock, targetBlock.
+    INVALID_RANGE = 3;
+
+    // Metadata keys: prefixLength, expectedPrefixLength.
+    INVALID_PREFIX_LENGTH = 4;
+
+    // Metadata keys: field, limit, actualCount.
+    REQUEST_LIMIT_EXCEEDED = 5;
+    RESPONSE_LIMIT_EXCEEDED = 6;
+
+    // Metadata keys: targetBlock, chainTip.
+    FUTURE_TARGET = 7;
+
+    // Metadata keys: targetBlock, oldestRetainedBlock.
+    HISTORY_UNAVAILABLE = 8;
+
+    // Metadata keys: accountId.
+    ACCOUNT_NOT_PUBLIC = 9;
+
+    // Metadata keys: accountId, targetBlock.
+    ACCOUNT_NOT_FOUND = 10;
+    ACCOUNTS_NOT_FOUND = 11;
+
+    // Metadata keys: accountId, slotName, targetBlock.
+    STORAGE_SLOT_NOT_FOUND = 12;
+
+    // Metadata keys: accountId, slotName, targetBlock.
+    STORAGE_SLOT_NOT_MAP = 13;
+
+    // Metadata keys: entryCount, limit.
+    ACCOUNT_TOO_LARGE = 14;
+    NETWORK_NOTE_NOT_FOUND = 15;
+    GENESIS_REQUIRED = 16;
+    GENESIS_MISMATCH = 17;
+    INVALID_ACCEPT_HEADER = 18;
+    UNSUPPORTED_ACCEPT_MEDIA_TYPE = 19;
+    SUBMISSION_NOT_AUTHORIZED = 20;
+
+    // Metadata keys: referenceBlock.
+    REFERENCE_BLOCK_NOT_FOUND = 21;
+
+    // Metadata keys: referenceBlock.
+    REFERENCE_COMMITMENT_MISMATCH = 22;
+    TRANSACTION_ENCRYPTION_KEY_UNAVAILABLE = 23;
+
+    // Metadata keys: expirationBlock, expirationLimit.
+    TRANSACTION_EXPIRED = 24;
+    TRANSACTION_STATE_CONFLICT = 25;
+    TRANSACTION_AUTHENTICATION_FAILED = 26;
+    MEMPOOL_CAPACITY_EXCEEDED = 27;
+    MISSING_FEE = 28;
+    INVALID_FEE_ASSET = 29;
+    INFLIGHT_FEE_NOTE = 30;
+    INVALID_SEALED_INPUTS = 31;
+    INVALID_PROOF = 32;
+
+    // Metadata keys: startBlock, chainTip, maxStartBlock.
+    SUBSCRIPTION_START_TOO_FAR_AHEAD = 33;
+    SUBSCRIBER_TOO_SLOW = 34;
+    STREAM_SEND_TIMEOUT = 35;
+    SERVER_SHUTTING_DOWN = 36;
+    STREAM_ABORTED = 37;
+    BACKEND_UNAVAILABLE = 38;
+    INTERNAL_ERROR = 39;
+    UPSTREAM_REQUEST_REJECTED = 40;
+
+    // Metadata keys: accountId, currentCommitment. The commitment may include pending transactions.
+    ACCOUNT_COMMITMENT_MISMATCH = 41;
+
+    // A submitted transaction ID is already pending. This does not imply the entire batch is pending.
+    TRANSACTION_ALREADY_PENDING = 42;
+
+    // Metadata keys: codeTreeRoot.
+    CODE_TREE_ROOT_UNAVAILABLE = 43;
+}
+
 service NodeService {
-    // Returns the chain MMR delta from the client's current height through the target block,
-    // together with the target header and validator signatures.
+    rpc GetAccountVaultWitnesses(GetAccountVaultWitnessesRequest) returns (GetAccountVaultWitnessesResponse) {}
+    rpc GetAccountStorageWitnesses(GetAccountStorageWitnessesRequest) returns (GetAccountStorageWitnessesResponse) {}
+
+    rpc GetAccountWitnesses(GetAccountWitnessesRequest) returns (GetAccountWitnessesResponse) {}
+
+    rpc GetAccountInfos(GetAccountInfosRequest) returns (GetAccountInfosResponse) {}
+
+    // Returns a chain MMR checkpoint at the first validator configuration change after the
+    // starting height, or at the target if no change occurs before it.
     //
-    // Omit target_block_num to use the selected finality tip. Authenticate the target before using
-    // its height for subsequent synchronization requests.
+    // If already at the target, check that the returned header matches the trusted header.
+    // Otherwise, verify the checkpoint with the trusted quorum before adopting the validator
+    // configuration in its header.
+    //
+    // Continue from block_range.block_to until it equals the target.
+    // If target_block_num was omitted, pin the first response's chain_tip as the target for
+    // subsequent requests.
     rpc SyncChainMmr(SyncChainMmrRequest) returns (SyncChainMmrResponse) {}
 
     // Returns the node's version, genesis commitment, chain tip, and component status.
@@ -60,12 +158,14 @@ service NodeService {
 
     // Submits a proven transaction and its sealed inputs. The response reports the node's current
     // block height. Use GetTransactionsById to check when the transaction commits.
+    // See submission.SealedTransactionInputs for the code required for replay.
     // Account code upgrades are not supported.
     // The code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTx(SubmitProvenTxRequest) returns (SubmitProvenTxResponse) {}
 
     // Submits a proven batch and its sealed transaction inputs for atomic inclusion. The response
     // reports the node's current block height at submission.
+    // See submission.SealedTransactionInputs for the code required to replay each transaction.
     // The entire batch is rejected if a transaction upgrades account code.
     // Each transaction code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTxBatch(SubmitProvenTxBatchRequest) returns (SubmitProvenTxBatchResponse) {}
@@ -84,6 +184,16 @@ service NodeService {
     // Each item identifies the block height and the proven chain tip. After RESOURCE_EXHAUSTED,
     // reconnect from the first height whose proof is still missing locally.
     rpc ProofSubscription(ProofSubscriptionRequest) returns (stream ProofSubscriptionResponse) {}
+
+    // Returns one merged patch for the requested range. Verify the resulting code tree root
+    // against the target header authenticated by SyncChainMmr.
+    rpc SyncCodeRegistry(SyncCodeRegistryRequest) returns (SyncCodeRegistryResponse) {}
+
+    // Synchronizes a public account with a bounded number of slots, map entries, and vault assets.
+    // Returns a complete snapshot or a delta over the requested range. The account_entries limit
+    // reported by GetLimits counts live storage slots, map entries, and vault assets at the target.
+    // Use the streaming account synchronization endpoints for larger accounts.
+    rpc SyncAccount(SyncAccountRequest) returns (SyncAccountResponse) {}
 
     // Streams each nullifier that matches a requested 16-bit prefix in (from_block_exclusive,
     // to_block_inclusive]. Omit the lower bound to include genesis.
@@ -115,6 +225,7 @@ service NodeService {
     //
     // Use this endpoint to update local storage maps after an authenticated account state change.
     // Entry updates carry the absolute target value. A zero word deletes the key.
+    // GetAccountInfos supplies the target storage header, including the current slot layout.
     // Responses have nondecreasing last_updated_at, including across internal pages. Keep the
     // authenticated target fixed per request; interrupted scans may resume at the incomplete block
     // with the same or a newer authenticated target. Publish only after OK completion and final
@@ -148,6 +259,54 @@ message SyncRange {
 
     // Zero or omission selects genesis.
     fixed32 to_block_inclusive = 2;
+}
+
+// SYNC CODE REGISTRY
+// ================================================================================================
+
+message SyncCodeRegistryRequest {
+    // Omit the exclusive start to include the genesis registry.
+    SyncRange range = 1;
+}
+
+message SyncCodeRegistryResponse {
+    // Always present, including an empty patch when the range contains no updates.
+    blockchain.BlockCodePatch code_patch = 1;
+}
+
+// SYNC ACCOUNT
+// ================================================================================================
+
+message SyncAccountRequest {
+    account.AccountId account_id = 1;
+    // Omit the lower bound for a snapshot, including genesis state.
+    SyncRange range = 2;
+}
+
+message AccountContents {
+    message MapEntries {
+        string slot_name = 1;
+        repeated account.StorageMapEntry entries = 2;
+    }
+    message VaultEntry {
+        asset.AssetId asset_id = 1;
+        // Absence deletes the asset in a delta. Snapshots contain only present assets.
+        optional asset.Asset asset = 2;
+    }
+    repeated MapEntries maps = 1;
+    repeated VaultEntry vault = 2;
+}
+
+message SyncAccountResponse {
+    fixed32 block_num = 1;
+    // Both variants describe the requested target. Obtain its headers through GetAccountInfos.
+    oneof update {
+        // Replace all contents; empty maps are identified by the target storage header.
+        AccountContents snapshot = 2;
+        // Absolute target values. Empty map values and absent assets delete entries, including
+        // old keys lost through map removal/recreation. Use the target header for the slot layout.
+        AccountContents delta = 3;
+    }
 }
 
 message SyncAccountVaultRequest {
@@ -566,6 +725,9 @@ message NetworkNoteSponsorship {
 message CommittedNote {
     note.Note note = 1;
     note.NoteInclusionProof inclusion_proof = 2;
+
+    // Combine with the metadata commitment to recompute the note ID in the inclusion proof.
+    primitives.Word details_commitment = 3;
 }
 
 message EndpointLimits {
@@ -600,26 +762,115 @@ message SyncChainMmrRequest {
     // Omit to sync to the selected tip. An explicit target (including zero for genesis) must
     // be at or above current_client_block_height, otherwise the request fails with INVALID_ARGUMENT.
     // Targets above the selected tip or outside retained history fail with OUT_OF_RANGE.
+    // An omitted target also fails with OUT_OF_RANGE if the tip is behind the client.
     optional fixed32 target_block_num = 3;
 }
 
 message SyncChainMmrResponse {
-    // For which block range the MMR delta is returned.
+    // The client's starting height and the returned checkpoint height.
     BlockRange block_range = 1;
 
-    // Data needed to update the partial MMR from `request.current_client_block_height + 1` to
-    // the sync target.
+    // Data needed to advance the client's MMR to the checkpoint's chain commitment.
     primitives.MmrDelta mmr_delta = 2;
 
-    // Block header for the sync target.
+    // Block header at block_range.block_to.
     blockchain.BlockHeader block_header = 3;
 
-    // Validator signatures for the sync target, each with the public key of the validator that
-    // produced it.
+    // Validator signatures for the checkpoint, each with the public key of its signer.
     repeated blockchain.ValidatorSignature block_signatures = 4;
 
-    // The target header's active configuration. Included when the client starts at genesis or
-    // the starting and target headers have different configuration commitments.
-    // Verify its commitment against the target header.
+    // The checkpoint's active protocol configuration. Included when the client starts at genesis
+    // or the starting and checkpoint headers have different configuration commitments.
+    // Verify its commitment against the checkpoint header.
     optional protocol_config.ProtocolConfig protocol_config = 5;
+
+    // The selected finality tip when processing the request. This may exceed both the
+    // checkpoint height and an explicit target_block_num.
+    fixed32 chain_tip = 6;
+}
+
+message GetAccountInfosRequest {
+    message AccountQuery {
+        account.AccountId account_id = 1;
+        // Omit to request headers unconditionally. A match selects the unchanged response.
+        optional primitives.Word known_commitment = 2;
+    }
+    // The block height at which to read the accounts. Zero selects genesis.
+    fixed32 block_num = 1;
+    // Unique public account IDs. GetLimits advertises the account_id request limit.
+    repeated AccountQuery accounts = 2;
+}
+
+message GetAccountInfosResponse {
+    message AccountInfo {
+        account.AccountId account_id = 1;
+        // Exactly one result. Unchanged means the supplied commitment matches at block_num.
+        oneof result {
+            AccountHeaders headers = 2;
+            google.protobuf.Empty unchanged = 3;
+            // The public account does not exist at block_num.
+            google.protobuf.Empty not_found = 4;
+        }
+    }
+    fixed32 block_num = 1;
+    // Exactly one result per requested account, in request order. Malformed requests and private account
+    // IDs fail the whole request with INVALID_ARGUMENT.
+    repeated AccountInfo accounts = 2;
+}
+
+message AccountHeaders {
+    account.AccountHeader account_header = 1;
+    account.AccountStorageHeader storage_header = 2;
+}
+
+message GetAccountWitnessesRequest {
+    // One or more distinct public or private IDs, up to the account_id limit in GetLimits.
+    repeated account.AccountId account_ids = 1;
+    // The block height at which to open the witnesses. Zero selects genesis.
+    fixed32 block_num = 2;
+}
+
+message GetAccountWitnessesResponse {
+    fixed32 block_num = 1;
+    // Proves inclusion or absence for every requested ID against the target block's account root.
+    primitives.PartialSmt account_tree = 2;
+}
+
+message GetAccountVaultWitnessesRequest {
+    account.AccountId account_id = 1;
+    // The block height at which to open the witnesses. Zero selects genesis.
+    fixed32 block_num = 2;
+    // Distinct asset IDs. Duplicate IDs fail the request with INVALID_ARGUMENT.
+    repeated asset.AssetId asset_ids = 3;
+}
+
+message GetAccountVaultWitnessesResponse {
+    fixed32 block_num = 1;
+    // Compact proof covering every requested ID, including absent assets. Verify against the
+    // vault root in the already authenticated account header. No full-vault substitution.
+    primitives.PartialSmt vault = 2;
+}
+
+message GetAccountStorageWitnessesRequest {
+    message MapQuery {
+        string slot_name = 1;
+        // Distinct keys within this slot. Duplicate keys fail the request with INVALID_ARGUMENT.
+        repeated primitives.Word keys = 2;
+    }
+    account.AccountId account_id = 1;
+    // The block height at which to open the witnesses. Zero selects genesis.
+    fixed32 block_num = 2;
+    repeated MapQuery maps = 3;
+}
+
+message GetAccountStorageWitnessesResponse {
+    message MapWitness {
+        string slot_name = 1;
+        // Covers every requested key, including absent keys. Verify against this slot's root
+        // in the already authenticated storage header. Unknown or value-only slots are errors.
+        primitives.PartialSmt map = 2;
+    }
+    fixed32 block_num = 1;
+    // Exactly one result per requested map, in request order. No account/storage headers.
+    repeated MapWitness maps = 2;
 }

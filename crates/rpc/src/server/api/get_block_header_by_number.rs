@@ -7,18 +7,19 @@ use super::{GetBlockHeaderError, RpcService};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcService {
+    type Error = GetBlockHeaderError;
     type Input = proto::miden::node::v1::GetBlockHeaderByNumberRequest;
     type Output = proto::miden::node::v1::GetBlockHeaderByNumberResponse;
 
     fn decode(
         request: proto::miden::node::v1::GetBlockHeaderByNumberRequest,
-    ) -> tonic::Result<Self::Input> {
+    ) -> Result<Self::Input, Self::Error> {
         Ok(request)
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::node::v1::GetBlockHeaderByNumberResponse> {
+    ) -> Result<proto::miden::node::v1::GetBlockHeaderByNumberResponse, Self::Error> {
         Ok(output)
     }
 
@@ -34,7 +35,7 @@ impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcSe
         request: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!(
             "Getting block header by number",
             block.number = request.block_num(),
@@ -67,8 +68,7 @@ impl proto::server::miden_node_v1_node_service::GetBlockHeaderByNumber for RpcSe
                 };
                 Ok((Some(header), proof, config))
             })
-            .await
-            .map_err(super::get_block_header_error_to_status)?;
+            .await?;
 
         Ok(proto::miden::node::v1::GetBlockHeaderByNumberResponse {
             protocol_config: protocol_config.map(Into::into),

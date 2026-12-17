@@ -40,7 +40,7 @@ pub async fn build_deferred_transaction_fixture() -> (DeferredTransactionFixture
     );
     let executed = Box::pin(
         chain
-            .build_transaction(account.id())
+            .build_transaction(account)
             .authenticated_input_note(note.clone())
             .auth_args(auth_args)
             .add_advice_map_entry(auth_args, advice)

@@ -216,6 +216,7 @@ impl TestChain {
                 .map(|(_, note)| rpc::CommittedNote {
                     note: Some(note.clone().into()),
                     inclusion_proof: None,
+                    details_commitment: Some(note.details_commitment().as_word().into()),
                 })
                 .collect(),
         }

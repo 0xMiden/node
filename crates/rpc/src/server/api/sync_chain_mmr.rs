@@ -1,23 +1,30 @@
+use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
 use miden_node_proto::generated as proto;
 use miden_node_store::{DatabaseError, RangeBeyondTip, StateSyncError};
 use miden_node_tracing::{debug, instrument};
 use miden_protocol::block::{BlockNumber, Blockchain};
 use miden_protocol::crypto::merkle::mmr::{Forest, MmrDelta, MmrError};
 use proto::miden::node::{v1, v2};
+use tonic::Status;
 
-use super::RpcService;
 use super::error_codes::{SyncChainMmrErrorCode, log_internal_error};
+use super::{RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SyncChainMmr for RpcService {
+    type Error = ChainMmrError;
     type Input = proto::miden::node::v1::SyncChainMmrRequest;
     type Output = proto::miden::node::v1::SyncChainMmrResponse;
 
-    fn decode(request: proto::miden::node::v1::SyncChainMmrRequest) -> tonic::Result<Self::Input> {
+    fn decode(
+        request: proto::miden::node::v1::SyncChainMmrRequest,
+    ) -> Result<Self::Input, Self::Error> {
         Ok(request)
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<proto::miden::node::v1::SyncChainMmrResponse> {
+    fn encode(
+        output: Self::Output,
+    ) -> Result<proto::miden::node::v1::SyncChainMmrResponse, Self::Error> {
         Ok(output)
     }
 
@@ -33,7 +40,7 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmr for RpcService {
         request: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!("Syncing chain MMR");
 
         let current_client_block_height = BlockNumber::from(request.current_client_block_height);
@@ -47,30 +54,23 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmr for RpcService {
             proto::miden::node::v1::FinalityLevel::Proven => self.state.proven_tip(),
         };
 
-        self.chain_mmr_at(current_client_block_height, sync_target).await
+        self.chain_mmr_at(current_client_block_height, sync_target, SyncMode::Exact)
+            .await
     }
 }
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::SyncChainMmr for RpcService {
+    type Error = ChainMmrError;
     type Input = v2::SyncChainMmrRequest;
-    type Output = v1::SyncChainMmrResponse;
+    type Output = v2::SyncChainMmrResponse;
 
-    fn decode(request: v2::SyncChainMmrRequest) -> tonic::Result<Self::Input> {
+    fn decode(request: v2::SyncChainMmrRequest) -> Result<Self::Input, Self::Error> {
         Ok(request)
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::SyncChainMmrResponse> {
-        Ok(v2::SyncChainMmrResponse {
-            block_range: output.block_range.map(|range| v2::BlockRange {
-                block_from: range.block_from,
-                block_to: range.block_to,
-            }),
-            mmr_delta: output.mmr_delta,
-            block_header: output.block_header,
-            block_signatures: output.block_signatures,
-            protocol_config: output.protocol_config,
-        })
+    fn encode(output: Self::Output) -> Result<v2::SyncChainMmrResponse, Self::Error> {
+        Ok(output)
     }
 
     #[instrument(
@@ -87,23 +87,49 @@ impl proto::server::miden_node_v2_node_service::SyncChainMmr for RpcService {
         request: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         let finality = v2::FinalityLevel::try_from(request.finality_level)
-            .map_err(|_| tonic::Status::invalid_argument("unknown finality level"))?;
+            .map_err(|_| ChainMmrError::InvalidFinality(request.finality_level))?;
         let ceiling = match finality {
             v2::FinalityLevel::Proven => self.state.proven_tip(),
             v2::FinalityLevel::Unspecified | v2::FinalityLevel::Committed => {
                 self.state.committed_tip()
             },
         };
-        let target = request.target_block_num.map_or(ceiling, BlockNumber::from);
+        let start = BlockNumber::from(request.current_client_block_height);
+        let target = match request.target_block_num.map(BlockNumber::from) {
+            Some(target) if target < start => {
+                return Err(ChainMmrError::InvalidRange { start, target });
+            },
+            Some(target) => target,
+            None => ceiling.max(start),
+        };
         if target > ceiling {
-            return Err(tonic::Status::out_of_range(format!(
-                "target block {target} exceeds selected tip {ceiling}"
-            )));
+            return Err(ChainMmrError::FutureTarget(RangeBeyondTip {
+                block_to: target,
+                chain_tip: ceiling,
+            }));
         }
-        self.chain_mmr_at(request.current_client_block_height.into(), target).await
+        let output = self.chain_mmr_at(start, target, SyncMode::Checkpoint).await?;
+        Ok(v2::SyncChainMmrResponse {
+            block_range: output.block_range.map(|range| v2::BlockRange {
+                block_from: range.block_from,
+                block_to: range.block_to,
+            }),
+            mmr_delta: output.mmr_delta,
+            block_header: output.block_header,
+            block_signatures: output.block_signatures,
+            protocol_config: output.protocol_config,
+            chain_tip: ceiling.as_u32(),
+        })
     }
+}
+
+enum SyncMode {
+    /// The original v1 method always returns the selected tip.
+    Exact,
+    /// Stop at the first validator change so the trusted quorum can verify the header.
+    Checkpoint,
 }
 
 impl RpcService {
@@ -111,11 +137,13 @@ impl RpcService {
         &self,
         current_client_block_height: BlockNumber,
         sync_target: BlockNumber,
-    ) -> tonic::Result<v1::SyncChainMmrResponse> {
+        mode: SyncMode,
+    ) -> Result<v1::SyncChainMmrResponse, ChainMmrError> {
         if current_client_block_height > sync_target {
-            return Err(SyncChainMmrErrorCode::FutureBlock.invalid_argument(format!(
-                "start block is not known: current client block height {current_client_block_height} is greater than chain tip {sync_target}"
-            )));
+            return Err(ChainMmrError::InvalidRange {
+                start: current_client_block_height,
+                target: sync_target,
+            });
         }
 
         let (mmr_delta, block_header, block_signatures, protocol_config) = self
@@ -125,6 +153,14 @@ impl RpcService {
                 if sync_target > chain_tip {
                     return Err(RangeBeyondTip { chain_tip, block_to: sync_target }.into());
                 }
+                let sync_target = match mode {
+                    SyncMode::Exact => sync_target,
+                    SyncMode::Checkpoint => view
+                        .select_first_validator_transition(
+                            current_client_block_height..=sync_target,
+                        )?
+                        .unwrap_or(sync_target),
+                };
                 let (block_header, block_signatures) =
                     view.select_block_header_and_signatures(sync_target)?.expect(
                         "the sync target is at or below the chain tip, so its header is stored",
@@ -166,25 +202,72 @@ impl RpcService {
                     protocol_config,
                 ))
             })
-            .await
-            .map_err(|err| match err {
-                StateSyncError::RangeBeyondTip(_) => {
-                    SyncChainMmrErrorCode::FutureBlock.invalid_argument(err)
-                },
-                StateSyncError::DatabaseError(err) => super::database_error_to_status(&err),
-                _ => log_internal_error(&err),
-            })?;
+            .await?;
 
         Ok(proto::miden::node::v1::SyncChainMmrResponse {
             protocol_config: protocol_config.map(Into::into),
             block_range: Some(proto::miden::node::v1::BlockRange {
                 block_from: current_client_block_height.as_u32(),
-                block_to: sync_target.as_u32(),
+                block_to: block_header.block_num().as_u32(),
             }),
             mmr_delta: Some(mmr_delta.into()),
             block_header: Some(block_header.into()),
             block_signatures: block_signatures.as_slice().iter().map(Into::into).collect(),
         })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ChainMmrError {
+    #[error("unknown finality level {0}")]
+    InvalidFinality(i32),
+    #[error(
+        "start block is not known: current client block height {start} is greater than chain tip {target}"
+    )]
+    InvalidRange { start: BlockNumber, target: BlockNumber },
+    #[error("expected start <= target <= selected tip, got {start}, {target}, {tip}")]
+    InvalidCheckpoint {
+        start: BlockNumber,
+        target: BlockNumber,
+        tip: BlockNumber,
+    },
+    #[error(transparent)]
+    FutureTarget(RangeBeyondTip),
+    #[error(transparent)]
+    Sync(#[from] StateSyncError),
+}
+
+impl IntoV1Status for ChainMmrError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::InvalidFinality(_) => Status::invalid_argument(self.to_string()),
+            Self::Sync(StateSyncError::DatabaseError(err)) => super::database_error_to_status(&err),
+            Self::InvalidRange { .. }
+            | Self::InvalidCheckpoint { .. }
+            | Self::FutureTarget(_)
+            | Self::Sync(StateSyncError::RangeBeyondTip(_)) => {
+                SyncChainMmrErrorCode::FutureBlock.invalid_argument(self)
+            },
+            Self::Sync(err) => log_internal_error(&err),
+        }
+    }
+}
+
+impl IntoV2Status for ChainMmrError {
+    fn into_v2_status(self) -> Status {
+        match self {
+            Self::InvalidFinality(_) => v2_error::invalid_request("finality_level"),
+            Self::InvalidRange { start, target }
+            | Self::InvalidCheckpoint { start, target, .. } => {
+                v2_error::invalid_range(start, target)
+            },
+            Self::FutureTarget(err) | Self::Sync(StateSyncError::RangeBeyondTip(err)) => {
+                v2_error::future_target(&err)
+            },
+            Self::Sync(StateSyncError::DatabaseError(err)) => v2_error::database(&err),
+            Self::Sync(err) => v2_error::log_internal(&err),
+        }
+        .into_v2_status()
     }
 }
 
@@ -221,20 +304,17 @@ impl RpcService {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
+    type Error = ChainMmrError;
     type Input = v1::SyncChainMmrV2Request;
     type Output = v1::SyncChainMmrV2Response;
 
-    fn decode(request: v1::SyncChainMmrV2Request) -> tonic::Result<Self::Input> {
-        v1::FinalityLevel::try_from(request.finality_level).map_err(|_| {
-            tonic::Status::invalid_argument(format!(
-                "unknown finality level {}",
-                request.finality_level
-            ))
-        })?;
+    fn decode(request: v1::SyncChainMmrV2Request) -> Result<Self::Input, Self::Error> {
+        v1::FinalityLevel::try_from(request.finality_level)
+            .map_err(|_| ChainMmrError::InvalidFinality(request.finality_level))?;
         Ok(request)
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v1::SyncChainMmrV2Response> {
+    fn encode(output: Self::Output) -> Result<v1::SyncChainMmrV2Response, Self::Error> {
         Ok(output)
     }
 
@@ -247,22 +327,14 @@ impl proto::server::miden_node_v1_node_service::SyncChainMmrV2 for RpcService {
         request: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         let tip = self.chain_mmr_tip(request.finality_level());
         let target = request.target_height.map_or(tip, BlockNumber::from);
         let start = BlockNumber::from(request.current_client_block_height);
         if start > target || target > tip {
-            return Err(SyncChainMmrErrorCode::FutureBlock.invalid_argument(format!(
-                "expected start <= target <= selected tip, got {start}, {target}, {tip}"
-            )));
+            return Err(ChainMmrError::InvalidCheckpoint { start, target, tip });
         }
-        let checkpoint = self
-            .state
-            .read(move |view| view.select_first_validator_transition(start..=target))
-            .await
-            .map_err(|err| log_internal_error(&err))?
-            .unwrap_or(target);
-        let response = self.chain_mmr_at(start, checkpoint).await?;
+        let response = self.chain_mmr_at(start, target, SyncMode::Checkpoint).await?;
         Ok(v1::SyncChainMmrV2Response {
             block_range: response.block_range,
             mmr_delta: response.mmr_delta,
