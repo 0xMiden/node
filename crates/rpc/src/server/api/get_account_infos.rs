@@ -76,10 +76,23 @@ impl proto::server::miden_node_v2_node_service::GetAccountInfos for RpcService {
                                 Some((header, _)) if Some(header.to_commitment()) == known => {
                                     Info::Unchanged(())
                                 },
-                                Some((account, storage)) => Info::Headers(v2::AccountHeaders {
-                                    account_header: Some(account.into()),
-                                    storage_header: Some(storage.into()),
-                                }),
+                                Some((account, storage)) => {
+                                    let commitment = account.code_commitment();
+                                    let code =
+                                        view.select_account_code(commitment)?.ok_or_else(|| {
+                                            DatabaseError::DataCorrupted(format!(
+                                                "missing account code for commitment {commitment}"
+                                            ))
+                                        })?;
+                                    Info::Headers(v2::AccountHeaders {
+                                        account_header: Some(account.into()),
+                                        storage_header: Some(storage.into()),
+                                        procedure_roots: code
+                                            .procedure_roots()
+                                            .map(Into::into)
+                                            .collect(),
+                                    })
+                                },
                                 None => Info::NotFound(()),
                             };
                         Ok(AccountInfo {
@@ -105,6 +118,7 @@ mod tests {
         QueryParamLimiter,
     };
     use miden_protocol::account::{
+        AccountCode,
         AccountHeader,
         AccountIdVersion,
         AccountStorage,
@@ -121,7 +135,8 @@ mod tests {
 
     use super::*;
 
-    /// Builds the largest headers result: every storage slot is present and has a maximal name.
+    /// Builds the largest headers result: all procedure roots and all storage slots with maximal
+    /// names.
     fn largest_account_info() -> AccountInfo {
         let word = Word::from([Felt::MAX; 4]);
         let id = AccountId::dummy(
@@ -145,6 +160,7 @@ mod tests {
             result: Some(Info::Headers(v2::AccountHeaders {
                 account_header: Some(account.into()),
                 storage_header: Some(storage.into()),
+                procedure_roots: vec![word.into(); AccountCode::MAX_NUM_PROCEDURES],
             })),
         }
     }
@@ -198,7 +214,7 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::OutOfRange);
         let info = crate::tests::error_info(&status, "REQUEST_LIMIT_EXCEEDED");
         assert_eq!(info.metadata["field"], "accounts");
-        assert_eq!(info.metadata["limit"], "50");
-        assert_eq!(info.metadata["actualCount"], "51");
+        assert_eq!(info.metadata["limit"], "49");
+        assert_eq!(info.metadata["actualCount"], "50");
     }
 }

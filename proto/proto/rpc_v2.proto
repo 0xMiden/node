@@ -821,6 +821,9 @@ message GetAccountInfosResponse {
 message AccountHeaders {
     account.AccountHeader account_header = 1;
     account.AccountStorageHeader storage_header = 2;
+    // Complete account procedure list in protocol order, authentication procedure first.
+    // Reconstruct AccountCode with the synced registry and verify its commitment against account_header.
+    repeated primitives.Word procedure_roots = 3;
 }
 
 message GetAccountWitnessesRequest {
