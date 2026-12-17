@@ -1100,16 +1100,9 @@ async fn check_code_misses(
     );
     first.unwrap();
     second.unwrap();
-    assert_eq!(
-        probe
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|event| **event == "snapshot")
-            .count(),
-        1
-    );
+    let mut events = probe.events.lock().unwrap().clone();
+    events.sort_unstable();
+    assert_eq!(events, ["process", "process", "process", "process", "snapshot"]);
     probe.events.lock().unwrap().clear();
     let root = state.code_snapshot().1.as_word();
     probe.miss(root);
