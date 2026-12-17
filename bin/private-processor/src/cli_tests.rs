@@ -1,13 +1,7 @@
 use miden_node_private_record::EncodedGoldenOperatorKey;
-use miden_node_proto::generated::miden::processor::v1::ProcessPrivateTransactionRequest;
-use miden_node_proto::generated::submission::{
-    ProvenTransactionSubmission,
-    SealedTransactionInputs,
-};
 use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
-use tonic::Code;
 
-use super::transport_test_utils::{assert_transport_limit, serve, sized_request};
+use super::transport_test_utils::{assert_replay_limit, serve};
 use super::*;
 
 #[tokio::test]
@@ -19,15 +13,6 @@ async fn replay_enforces_default_and_configured_cli_limits() {
 
 async fn check_replay_limit(configured: Option<usize>) {
     let limit = configured.unwrap_or(DEFAULT_MAX_DECODING_MESSAGE_SIZE);
-    let submission = |len| ProcessPrivateTransactionRequest {
-        submission: Some(ProvenTransactionSubmission {
-            transaction: None,
-            sealed_transaction_inputs: Some(SealedTransactionInputs {
-                key_id: vec![],
-                ciphertext: vec![0; len],
-            }),
-        }),
-    };
     let (_, commitment) = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
         "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
     ))
@@ -62,20 +47,7 @@ async fn check_replay_limit(configured: Option<usize>) {
     let options = Options::try_parse_from(args).unwrap();
     let (processor, listener) = start(options).await.unwrap();
     let (mut client, stop, task) = serve(processor, listener);
-    let request = sized_request(limit, submission);
-    let error = client.process_private_transaction(request).await.unwrap_err();
-    assert_eq!(error.code(), Code::InvalidArgument);
-    let ty = std::any::type_name::<ProvenTransactionSubmission>();
-    let missing = format!("field {ty}::transaction is missing");
-    assert_eq!(
-        error.message(),
-        format!(
-            "failed to decode: transaction: {missing}\ncaused by: transaction: {missing}\ncaused by: {missing}"
-        )
-    );
-    let oversized = sized_request(limit + 1, submission);
-    let error = client.process_private_transaction(oversized).await.unwrap_err();
-    assert_transport_limit(&error, limit);
+    assert_replay_limit(&mut client, limit).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

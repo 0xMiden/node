@@ -14,7 +14,12 @@ use miden_testing::{Auth, MockChainBuilder};
 use tonic::Code;
 use wire::sync_confirmed_code_request::Update;
 
-use super::transport_test_utils::{assert_transport_limit, serve, sized_request};
+use super::transport_test_utils::{
+    assert_replay_limit,
+    assert_transport_limit,
+    serve,
+    sized_request,
+};
 use super::*;
 
 async fn transaction() -> (ProvenTransaction, TransactionInputs, Word, Vec<u8>, Vec<u8>) {
@@ -333,6 +338,11 @@ async fn check_forest_limit(replay_limit: Option<usize>) {
         });
     }
     let (mut client, stop, task) = start(processor).await;
+    assert_replay_limit(
+        &mut client,
+        replay_limit.unwrap_or(miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE),
+    )
+    .await;
     for size in [limit, limit + 1] {
         let confirmed = sized_request(size, |len| wire::SyncConfirmedCodeRequest {
             block_num: 0,

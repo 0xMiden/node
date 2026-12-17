@@ -1,4 +1,9 @@
 use miden_node_proto::clients::{Builder, PrivateProcessorClient};
+use miden_node_proto::generated::miden::processor::v1::ProcessPrivateTransactionRequest;
+use miden_node_proto::generated::submission::{
+    ProvenTransactionSubmission,
+    SealedTransactionInputs,
+};
 use miden_node_proto::prost::Message;
 use tokio::net::TcpListener;
 use tonic::{Code, Status};
@@ -45,4 +50,30 @@ pub(super) fn sized_request<M: Message>(size: usize, build: impl Fn(usize) -> M)
     let message = build(size - overhead);
     assert_eq!(message.encoded_len(), size);
     message
+}
+
+pub(super) async fn assert_replay_limit(client: &mut PrivateProcessorClient, limit: usize) {
+    let submission = |len| ProcessPrivateTransactionRequest {
+        submission: Some(ProvenTransactionSubmission {
+            transaction: None,
+            sealed_transaction_inputs: Some(SealedTransactionInputs {
+                key_id: vec![],
+                ciphertext: vec![0; len],
+            }),
+        }),
+    };
+    let request = sized_request(limit, submission);
+    let error = client.process_private_transaction(request).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    let ty = std::any::type_name::<ProvenTransactionSubmission>();
+    let missing = format!("field {ty}::transaction is missing");
+    assert_eq!(
+        error.message(),
+        format!(
+            "failed to decode: transaction: {missing}\ncaused by: transaction: {missing}\ncaused by: {missing}"
+        )
+    );
+    let oversized = sized_request(limit + 1, submission);
+    let error = client.process_private_transaction(oversized).await.unwrap_err();
+    assert_transport_limit(&error, limit);
 }
