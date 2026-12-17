@@ -158,12 +158,14 @@ service NodeService {
 
     // Submits a proven transaction and its sealed inputs. The response reports the node's current
     // block height. Use GetTransactionsById to check when the transaction commits.
+    // See submission.SealedTransactionInputs for the code required for replay.
     // Account code upgrades are not supported.
     // The code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTx(SubmitProvenTxRequest) returns (SubmitProvenTxResponse) {}
 
     // Submits a proven batch and its sealed transaction inputs for atomic inclusion. The response
     // reports the node's current block height at submission.
+    // See submission.SealedTransactionInputs for the code required to replay each transaction.
     // The entire batch is rejected if a transaction upgrades account code.
     // Each transaction code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTxBatch(SubmitProvenTxBatchRequest) returns (SubmitProvenTxBatchResponse) {}

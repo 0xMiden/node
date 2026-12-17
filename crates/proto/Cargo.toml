@@ -28,6 +28,7 @@ miden-objects               = { workspace = true }
 miden-protobuf              = { features = ["tonic"], workspace = true }
 miden-protocol              = { workspace = true }
 miden-standards             = { workspace = true }
+miden-tx                    = { workspace = true }
 prost                       = { workspace = true }
 rand                        = { workspace = true }
 thiserror                   = { workspace = true }

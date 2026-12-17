@@ -85,14 +85,16 @@ service NodeService {
     // is sufficient.
     rpc GetTransactionEncryptionKey(GetTransactionEncryptionKeyRequest) returns (GetTransactionEncryptionKeyResponse) {}
 
-    // Submits proven transaction to the Miden network. Returns the node's current block height.
+    // Submits a proven transaction and its sealed inputs. Returns the node's current block height.
+    // See submission.SealedTransactionInputs for the code required for replay.
     // Account code upgrades are not supported.
     // The code patch may contain up to 32 KiB of hashless MAST encoding.
     rpc SubmitProvenTx(SubmitProvenTxRequest) returns (SubmitProvenTxResponse) {}
 
     // Submits a batch of transactions to the Miden network.
     //
-    // All transactions in this batch will be considered atomic, and be committed together or not all.
+    // All transactions in the batch commit together or none do.
+    // See submission.SealedTransactionInputs for the code required to replay each transaction.
     // The entire batch is rejected if a transaction upgrades account code.
     // Each transaction code patch may contain up to 32 KiB of hashless MAST encoding.
     //

@@ -1,13 +1,11 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use miden_node_code_registry::CodeRegistry;
 use miden_node_proto::domain::encryption::transaction_inputs_associated_data;
 use miden_node_proto::prost::Message;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as grpc};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{Instrument, info_span, instrument, miden_span_record, warn};
-use miden_protocol::MastForest;
 use miden_protocol::transaction::{ProvenTransaction, TransactionId, TransactionInputs};
 use rand_core_06::OsRng;
 use tonic::Status;
@@ -66,7 +64,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             return Ok(());
         }
 
-        let (confirmed, pending) = self.authenticate_transaction_chain_state(&tx).await?;
+        self.authenticate_transaction_chain_state(&tx).await?;
         let inputs = self.unseal_transaction_inputs(&sealed, tx_id).await?;
 
         // Bound concurrent validations; see `tx_validation_semaphore`. Acquired after the
@@ -78,7 +76,7 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .or_internal("validation semaphore closed")?;
 
         // Validate the transaction.
-        let effects = validate_transaction(tx, inputs, confirmed, pending)
+        let effects = validate_transaction(tx, inputs)
             .await
             .map_err(|err| Status::invalid_argument(format!("Invalid transaction: {err}")))?;
 
@@ -199,7 +197,7 @@ impl ValidatorService {
     async fn authenticate_transaction_chain_state(
         &self,
         tx: &ProvenTransaction,
-    ) -> tonic::Result<(Arc<CodeRegistry>, Option<Arc<MastForest>>)> {
+    ) -> tonic::Result<()> {
         let ref_block_num = tx.ref_block_num();
         let (header, chain) = self
             .db
@@ -227,13 +225,7 @@ impl ValidatorService {
         if tx.expiration_block_num() <= chain.tip.block_num() {
             return Err(Status::invalid_argument("Transaction has expired"));
         }
-        let confirmed = self
-            .code
-            .confirmed_at(&self.db, &chain.tip)
-            .await
-            .or_internal("Failed to load confirmed code")?;
-        let pending = self.code.pending_at(&self.db, &chain.tip, &header).await?;
-        Ok((confirmed, pending))
+        Ok(())
     }
 
     /// Unseals transaction inputs submitted for `tx_id`.

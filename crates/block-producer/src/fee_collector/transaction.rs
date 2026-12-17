@@ -177,7 +177,12 @@ impl<'a> FeeCollectorDataStore<'a> {
         }
         let block = self.reference_block_header.block_num();
         self.faucet_inputs
-            .get_or_try_init(|| self.state.read(move |view| read_faucet_inputs(&view, id, block)))
+            .get_or_try_init(|| async {
+                let inputs =
+                    self.state.read(move |view| read_faucet_inputs(&view, id, block)).await?;
+                self.mast_store.load_account_code(inputs.code());
+                Ok::<_, anyhow::Error>(inputs)
+            })
             .await
             .map_err(|error| DataStoreError::Other {
                 error_msg: "failed to fetch native faucet inputs".into(),
@@ -188,8 +193,8 @@ impl<'a> FeeCollectorDataStore<'a> {
 
 /// Builds the native faucet's partial account and inclusion proof at the reference block.
 ///
-/// The partial account needs the ordered procedure roots. The registry supplies the procedure
-/// bodies as the executor calls them.
+/// Include executable procedures in the captured inputs so the validator can replay the
+/// transaction without access to the code registry.
 fn read_faucet_inputs(
     view: &ReadView<'_>,
     id: AccountId,
@@ -199,7 +204,7 @@ fn read_faucet_inputs(
         .select_account_header_with_storage_header(id, block)?
         .context("native faucet account is missing at the reference block")?;
     let code = view
-        .select_account_code(header.code_commitment())?
+        .executable_account_code(header.code_commitment())?
         .context("native faucet account code is missing")?;
     let witness = view
         .account_tree()
@@ -335,12 +340,7 @@ impl DataStore for FeeCollectorDataStore<'_> {
         &self,
         procedure_root: ProcedureRoot,
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
-        async move {
-            Ok(self
-                .mast_store
-                .get(&procedure_root.as_word())
-                .or_else(|| self.state.resolve_code(&procedure_root).map(LoadedMastForest::new)))
-        }
+        async move { Ok(self.mast_store.get(&procedure_root.as_word())) }
     }
 }
 
