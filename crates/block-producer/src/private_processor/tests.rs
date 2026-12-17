@@ -355,26 +355,80 @@ async fn recovery_resumes_after_a_partial_transfer_without_new_patches() {
     writer.stop(task).await;
 }
 
+struct PausedProcessor(tokio::sync::mpsc::Sender<wire::SyncConfirmedCodeRequest>);
+
+#[tonic::async_trait]
+impl wire::private_processor_service_server::PrivateProcessorService for PausedProcessor {
+    async fn sync_confirmed_code(
+        &self,
+        request: tonic::Request<wire::SyncConfirmedCodeRequest>,
+    ) -> tonic::Result<tonic::Response<wire::SyncConfirmedCodeResponse>> {
+        self.0.send(request.into_inner()).await.unwrap();
+        std::future::pending().await
+    }
+
+    async fn set_pending_code(
+        &self,
+        _: tonic::Request<wire::SetPendingCodeRequest>,
+    ) -> tonic::Result<tonic::Response<wire::SetPendingCodeResponse>> {
+        Err(Status::unimplemented("unexpected pending update"))
+    }
+
+    async fn status(
+        &self,
+        _: tonic::Request<wire::StatusRequest>,
+    ) -> tonic::Result<tonic::Response<wire::StatusResponse>> {
+        Err(Status::unimplemented("unexpected status request"))
+    }
+
+    async fn process_private_transaction(
+        &self,
+        _: tonic::Request<wire::ProcessPrivateTransactionRequest>,
+    ) -> tonic::Result<tonic::Response<wire::ProcessPrivateTransactionResponse>> {
+        Err(Status::unimplemented("unexpected transaction"))
+    }
+
+    async fn get_transaction_encryption_key(
+        &self,
+        _: tonic::Request<wire::GetTransactionEncryptionKeyRequest>,
+    ) -> tonic::Result<tonic::Response<wire::GetTransactionEncryptionKeyResponse>> {
+        Err(Status::unimplemented("unexpected key request"))
+    }
+}
+
+#[expect(deprecated, reason = "Transport tests use the raw processor service.")]
 async fn check_cancelled_recovery(
     state: &State,
     mut processor: Processor,
     shutdown: CancellationToken,
     commitment: Word,
 ) {
-    let (height, root, _) = state.code_snapshot();
+    let (height, root, forest) = state.code_snapshot();
     assert_eq!(*processor.synced.lock().await, Some(height));
 
-    // Accept the connection but never reply to the snapshot RPC.
+    // Drop the recovery future after the server decodes the snapshot but before it replies.
     processor.snapshot_limit = usize::MAX;
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         processor.client = Processor::new(url, Duration::from_secs(10), 1024).unwrap().client;
-        tokio::select! {
+        let (send, mut received) = tokio::sync::mpsc::channel(1);
+        let server = tonic::transport::Server::builder()
+            .add_service(
+                wire::private_processor_service_server::PrivateProcessorServiceServer::new(
+                    PausedProcessor(send),
+                ),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener));
+        let request = tokio::select! {
             result = processor.hydrate(state, None) => panic!("unexpected recovery result {result:?}"),
-            connection = listener.accept() => { connection.unwrap(); },
-            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("snapshot RPC never connected"),
-        }
+            result = server => panic!("processor stopped {result:?}"),
+            request = received.recv() => request.unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("snapshot RPC never arrived"),
+        };
+        assert_eq!(request.block_num, height.as_u32());
+        assert_eq!(request.code_tree_root, Some(root.as_word().into()));
+        assert_eq!(request.update, Some(Update::Snapshot(forest.to_bytes())));
     }
     assert_eq!(*processor.synced.lock().await, None);
     processor.client = start(commitment, shutdown).await.client;
