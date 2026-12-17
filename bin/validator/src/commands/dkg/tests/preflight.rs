@@ -11,7 +11,14 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, SigningKey};
 use miden_protocol::utils::serde::Serializable;
 
 use super::super::super::{ValidatorCommand, ValidatorSigningKey, ValidatorStorageKey};
-use super::super::{CeremonyKind, CeremonyOptions, DkgCommand, DkgOptions, ParticipateOptions};
+use super::super::{
+    CeremonyAttempt,
+    CeremonyKind,
+    CeremonyOptions,
+    DkgCommand,
+    DkgOptions,
+    ParticipateOptions,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type TestResultWith<T> = Result<T, Box<dyn std::error::Error>>;
@@ -24,7 +31,7 @@ fn write_endpoint_secret(root: &Path, seed: u8) -> TestResultWith<(PathBuf, Endp
 }
 
 impl ParticipateOptions {
-    fn for_tests(
+    pub(in crate::commands::dkg) fn for_tests(
         output_file: &Path,
         signing_key: &SigningKey,
         endpoint_secret: &Path,
@@ -245,6 +252,26 @@ async fn direct_acceptors_require_a_fixed_listening_port(
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn setup_counts_towards_ceremony_timeout() -> TestResult {
+    let started = tokio::time::Instant::now();
+    let timeout = Duration::from_secs(10);
+    let (attempt, ()) = CeremonyAttempt::start(CancellationToken::new(), timeout.into(), async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        Ok(())
+    })
+    .await?;
+
+    // A peer that never responds should only get the remaining six seconds.
+    let error = attempt
+        .wait_for(std::future::pending::<anyhow::Result<()>>())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("storage key ceremony timed out"), "{error}");
+    assert_eq!(started.elapsed(), timeout);
+    Ok(())
+}
+
 #[rstest::rstest]
 #[case::dialer(true)]
 #[case::acceptor(false)]
@@ -292,7 +319,7 @@ async fn cancellation_releases_listening_socket(#[case] local_is_dialer: bool) -
 
     assert_eq!(
         result.expect_err("cancellation must abort the ceremony").to_string(),
-        "DKG ceremony cancelled"
+        "storage key ceremony cancelled"
     );
     // Iroh releases its last socket references in background tasks. Let those tasks finish before
     // checking that cancellation released the port.
@@ -372,7 +399,7 @@ async fn ceremony_times_out_waiting_for_a_peer(#[case] local_is_dialer: bool) ->
             .await?
             .expect_err("a missing peer must not keep the ceremony running indefinitely");
     assert!(started.elapsed() >= Duration::from_millis(100));
-    assert_eq!(error.to_string(), "DKG ceremony timed out after 100ms");
+    assert_eq!(error.to_string(), "storage key ceremony timed out after 100ms");
     assert!(!output_file.exists());
     Ok(())
 }
