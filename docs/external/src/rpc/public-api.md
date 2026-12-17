@@ -86,8 +86,13 @@ each transaction's inputs are sealed independently against that transaction's ow
 
 Include the executable code for the native account, foreign accounts and input notes in each transaction's sealed
 inputs. Procedure roots alone suffice only when the built-in libraries or the transaction's code patch supply the
-bodies. Use the executable code from `GetAccount` for public accounts. The Rust `TransactionInputsSealer` replaces
-built-in procedures with references when that saves space. The processor rejects submissions with missing code.
+bodies. The Rust `TransactionInputsSealer` replaces built-in procedures with references when that saves space. The
+processor rejects submissions with missing code.
+
+For a public account, use v1 `GetAccount` and set `details.code_commitment` to a value different from the current
+commitment, such as `Some(Word::default().into())` in Rust. Omitting the field or sending the current commitment skips
+the code. The v2 `GetAccountInfos` response contains commitments only. Use v1 or a locally synchronized code registry to
+obtain executable procedures.
 
 The private processor holds the submission encryption key. A validator verifies the processor's signature and attests to
 the public key returned by `GetTransactionEncryptionKey`. Clients verify that attestation against a validator signing
