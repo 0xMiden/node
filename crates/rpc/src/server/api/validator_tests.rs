@@ -395,6 +395,10 @@ struct Submission {
 
 impl Submission {
     fn new() -> Self {
+        Self::expiring_at(100)
+    }
+
+    fn expiring_at(expiration: u32) -> Self {
         let chain = PartialBlockchain::default();
         let header = BlockHeader::mock(0_u32, Some(chain.peaks().hash_peaks()), None, &[]);
         let transactions = (1_u32..=2)
@@ -421,7 +425,7 @@ impl Submission {
                         std::iter::empty::<OutputNote>(),
                         header.block_num(),
                         header.commitment(),
-                        100.into(),
+                        expiration.into(),
                         dummy_execution_proof(),
                         log_details,
                         TransactionCodePatch::default(),
@@ -794,6 +798,7 @@ async fn quorum_tracks_changes_while_validators_are_processing(#[case] batch: bo
 
 #[derive(Clone, Default)]
 struct ReplayProbe {
+    pause: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
     genesis: Word,
     events: Arc<Mutex<Vec<&'static str>>>,
     misses: Arc<Mutex<VecDeque<wire::CodeSyncRequired>>>,
@@ -818,6 +823,11 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         let submission = request.into_inner().submission.unwrap();
         if submission.sealed_transaction_inputs.unwrap().key_id == [0] {
             return Err(Status::failed_precondition("Unknown encryption key"));
+        }
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(barrier) = pause {
+            barrier.wait().await;
+            barrier.wait().await;
         }
         let mut events = self.events.lock().unwrap();
         events.push("process");
@@ -875,28 +885,48 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
 }
 
 async fn check_expired_replays(
-    state: &super::State,
+    store: &mut crate::tests::TestStore,
     clients: &ValidatorClients,
-    submission: &Submission,
+    probe: &ReplayProbe,
 ) {
-    let mut expired = submission.record(1);
-    expired
-        .transaction
-        .as_mut()
-        .unwrap()
-        .expiration_block_num
-        .as_mut()
-        .unwrap()
-        .block_num = 0;
-    for records in [vec![expired.clone()], vec![submission.record(0), expired]] {
-        let error = super::store_records(state, clients, &records)
-            .await
-            .unwrap_err()
-            .into_v2_status();
+    for batch in [false, true] {
+        let expiration = store.state.committed_tip().as_u32() + 1;
+        let submission = Submission::expiring_at(expiration);
+        let cache = super::EncryptionKeyCache::default();
+        let state = Arc::clone(&store.state);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *probe.pause.lock().unwrap() = Some(Arc::clone(&barrier));
+        let submit = async {
+            if batch {
+                super::submit_batch_to_validators(
+                    &state,
+                    clients,
+                    &submission.batch,
+                    &submission.sealed,
+                    &cache,
+                )
+                .await
+            } else {
+                super::submit_tx_to_validators(&state, clients, &submission.transaction(0), &cache)
+                    .await
+            }
+        };
+        let advance = async {
+            barrier.wait().await;
+            store.commit_empty_block().await;
+            store.commit_empty_block().await;
+            barrier.wait().await;
+        };
+        let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(submit, advance)
+        }))
+        .await
+        .unwrap();
+        let error = result.unwrap_err().into_v2_status();
         assert_eq!(error.code(), Code::FailedPrecondition);
         let info = crate::tests::error_info(&error, "TRANSACTION_EXPIRED");
-        assert_eq!(info.metadata["expirationBlock"], "0");
-        assert_eq!(info.metadata["expirationLimit"], "0");
+        assert_eq!(info.metadata["expirationBlock"], expiration.to_string());
+        assert_eq!(info.metadata["expirationLimit"], (expiration + 1).to_string());
     }
 }
 
@@ -925,9 +955,9 @@ async fn check_key_rotation(
 }
 
 #[expect(deprecated, reason = "Transport tests use the raw processor service.")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
-    let store = crate::tests::TestStore::start().await;
+    let mut store = crate::tests::TestStore::start().await;
     let first = Server::new(vec![], None).await;
     let second = Server::new(vec![], None).await;
     *first.service.identity.lock().unwrap() = Some(SigningKey::read_from_bytes(&[7; 32]).unwrap());
@@ -1008,7 +1038,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(failure.code(), Code::Unavailable);
     assert_eq!(*probe.events.lock().unwrap(), ["process"]);
     probe.fail.store(false, Ordering::SeqCst);
-    check_expired_replays(&store.state, &clients, &submission).await;
+    check_expired_replays(&mut store, &clients, &probe).await;
     assert_eq!(first.calls().len(), 4);
     assert_eq!(second.calls().len(), 4);
     stop.cancel();

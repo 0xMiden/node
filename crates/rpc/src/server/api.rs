@@ -102,28 +102,18 @@ async fn store_records(
     validators: &ValidatorClients,
     records: &[proto::miden::validator::v1::StoreValidatedPrivateRecordRequest],
 ) -> Result<(), SubmissionError> {
-    // Replay can outlive a transaction. Check the entire batch before starting any writes.
-    let mut expiration = BlockNumber::from(u32::MAX);
-    for record in records {
-        let height = record
-            .transaction
-            .as_ref()
-            .and_then(|tx| tx.expiration_block_num.as_ref())
-            .ok_or_else(|| SubmissionError::Invalid {
-                field: "expiration_block_num",
-                message: "missing transaction expiration".into(),
-            })?;
-        expiration = expiration.min(BlockNumber::from(height.block_num));
-    }
-    submit_proven_tx::ensure_not_expired(state, expiration)?;
-    miden_node_block_producer::store_records(
+    use miden_node_block_producer::RecordSubmissionError;
+    miden_node_block_producer::store_replayed_records(
+        state,
         validators.as_slice(),
         records,
         validators.transaction_request_timeout(),
-        || state.validator_config(),
     )
     .await
-    .map_err(SubmissionError::Validator)
+    .map_err(|error| match error {
+        RecordSubmissionError::Expired(error) => error.into(),
+        RecordSubmissionError::Validator(error) => SubmissionError::Validator(error),
+    })
 }
 
 // ================================================================================================

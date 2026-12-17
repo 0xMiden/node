@@ -419,10 +419,35 @@ mod tests {
             deployment.account_update().final_state_commitment(),
             builder.account.to_commitment()
         );
+        let mut replayed =
+            miden_node_proto::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest {
+                transaction: Some((&deployment).into()),
+                result: Some(
+                    miden_node_proto::generated::miden::processor::v1::SignedPrivateRecord::default(
+                    ),
+                ),
+            };
         chain.add_pending_proven_transaction(deployment);
         chain.prove_next_block()?;
         let (header, body, signatures, _) = chain.latest_block().into_parts();
         writer.apply_block(SignedBlock::new(header, body, signatures)?, None).await?;
+
+        // A stale deployment must fail before any attempt to contact the validator set.
+        replayed
+            .transaction
+            .as_mut()
+            .unwrap()
+            .expiration_block_num
+            .as_mut()
+            .unwrap()
+            .block_num = 1;
+        let error =
+            crate::store_replayed_records(&state, &[], &[replayed], std::time::Duration::ZERO)
+                .await
+                .unwrap_err();
+        assert!(matches!(error, crate::RecordSubmissionError::Expired(
+            crate::MempoolSubmissionError::Expired { expired_at, limit }
+        ) if expired_at == limit && limit == state.committed_tip()));
 
         for amounts in [vec![10, 20], vec![0]] {
             let notes = amounts

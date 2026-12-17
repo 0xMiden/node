@@ -207,6 +207,13 @@ impl TestStore {
         &self.data_directory
     }
 
+    pub(crate) async fn commit_empty_block(&mut self) {
+        let parent = self.block_header(None).await;
+        let config = self.protocol_config(parent.protocol_config_commitment()).await.unwrap();
+        let block = next_block_with_protocol_config(self, &config).await;
+        self.writer.apply_block(block, None).await.unwrap();
+    }
+
     pub(crate) async fn start() -> Self {
         Self::start_with_base_fee(0).await
     }
