@@ -10,11 +10,10 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_validator::ValidatorSigner;
 use rand_core_06::OsRng;
 
-use super::super::wire::{RecvStream, SendStream};
+use super::super::wire::{RecvStream, SendStream, WireCodec};
 use super::Ceremony;
 use super::ceremony_config::CeremonyConfig;
 use super::challenge::{Challenge, ChallengeResponse};
-use super::completion::Completion;
 use super::dkg::confirmation::DkgDealingsCommitment;
 use super::dkg::{DealerMessages, DkgPublicKey, DkgRegistryRoot};
 use super::session::{CeremonyNonce, SessionId};
@@ -250,12 +249,12 @@ impl AuthenticatedPeer {
     ///
     /// Finishing and draining the send stream keeps endpoint shutdown from discarding the local
     /// completion message. The ceremony separately checks that the received completion matches.
-    pub async fn exchange_completion(&mut self, local: &Completion) -> anyhow::Result<Completion> {
-        self.send.write(local).await.context("failed to send ceremony completion")?;
+    pub async fn exchange_completion<T: WireCodec>(&mut self, local: &T) -> anyhow::Result<T> {
+        let len = self.send.write(local).await.context("failed to send ceremony completion")?;
         self.send.finish()?;
         let peer_completion = self
             .receive
-            .read_exact::<Completion>(Completion::BYTES)
+            .read_exact::<T>(len)
             .await
             .context("failed to read peer ceremony completion")?;
         self.receive

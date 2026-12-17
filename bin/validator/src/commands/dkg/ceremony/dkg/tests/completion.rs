@@ -3,6 +3,8 @@ use miden_protocol::Hasher;
 use super::*;
 use crate::commands::dkg::ceremony::session::{CeremonyNonce, SessionId};
 
+const COMPLETION_BYTES: usize = 96;
+
 #[tokio::test]
 async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::Result<()> {
     use miden_node_utils::shutdown::CancellationToken;
@@ -11,7 +13,7 @@ async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::
     use crate::commands::tests::parse_sealing_start;
     use crate::commands::{ValidatorCommand, ValidatorStorageKey, load_storage_keys};
 
-    async fn persist_ceremony(path: &std::path::Path) -> anyhow::Result<Completion> {
+    async fn persist_ceremony(path: &std::path::Path) -> anyhow::Result<DkgCompletion> {
         let mut network = TestCeremony::create_dealings(1, 1).await?;
         let mut local = network.complete_dkg().await?.pop().unwrap();
         local.ceremony.persist(path, local.output)?;
@@ -36,7 +38,7 @@ async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::
     .handle(CancellationToken::new())
     .await?;
 
-    let load = |completion: Completion| {
+    let load = |completion: DkgCompletion| {
         let ValidatorCommand::Start {
             storage_key_path,
             sealing_key_path,
@@ -109,7 +111,7 @@ async fn completion_rejects_mismatch(#[case] mismatch: Mismatch) -> anyhow::Resu
         },
         Mismatch::SetupContext => peer.output.setup_context.epoch[0] ^= 1,
     }
-    let different = Completion::new(&peer.participants, dealings_commitment, &peer.output);
+    let different = DkgCompletion::new(&peer.participants, dealings_commitment, &peer.output);
     assert_ne!(local.completion, different);
     let (local_result, peer_result) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
@@ -211,8 +213,8 @@ async fn completion_fails_when_peer_cannot_persist() -> anyhow::Result<()> {
 
 #[rstest::rstest]
 #[case::disconnect(None, "failed to read peer ceremony completion")]
-#[case::truncated_message(Some(Completion::BYTES - 1), "failed to read peer ceremony completion")]
-#[case::trailing_byte(Some(Completion::BYTES + 1), "trailing bytes on wire stream")]
+#[case::truncated_message(Some(COMPLETION_BYTES - 1), "failed to read peer ceremony completion")]
+#[case::trailing_byte(Some(COMPLETION_BYTES + 1), "trailing bytes on wire stream")]
 #[tokio::test]
 async fn completion_rejects_invalid_stream(
     #[case] length: Option<usize>,
@@ -228,7 +230,7 @@ async fn completion_rejects_invalid_stream(
         peer.participants.session.authenticated_peers.pop().unwrap().into_streams();
     let (result, interrupted) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(local.participants.confirm_completion(local.completion), async {
-            receive.read_exact(&mut [0; Completion::BYTES]).await?;
+            receive.read_exact(&mut [0; COMPLETION_BYTES]).await?;
             if let Some(length) = length {
                 let mut bytes = peer.completion.encode();
                 bytes.resize(length, 0);
@@ -271,7 +273,7 @@ async fn completion_waits_for_stream_end(#[case] trailing: bool) -> anyhow::Resu
         send.write_all(&message).await?;
         tokio::select! {
             result = &mut confirmation => panic!("completion before FIN: {result:?}"),
-            bytes = receive.read_to_end(Completion::BYTES) => assert_eq!(bytes?, message),
+            bytes = receive.read_to_end(COMPLETION_BYTES) => assert_eq!(bytes?, message),
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut confirmation)

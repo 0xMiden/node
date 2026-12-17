@@ -26,7 +26,7 @@ use rand_core_06::OsRng;
 
 use super::super::wire::WireCodec;
 use super::super::{ValidatorStorageKey, check_output_file};
-use super::completion::Completion;
+use super::completion::ReshareCompletion;
 use super::{Ceremony, Session, StorageGroup};
 
 const DOMAIN: &[u8] = b"miden-validator-reshare-v1";
@@ -216,7 +216,6 @@ impl Rotation {
         info!("VESS zero dealing board confirmed", dkg.dealings = zeros.len() #[nonstandard]);
         let keys = select_accepted_dealers(&key_config, keys.values())?;
         let zeros = select_accepted_dealers(&zero_config, zeros.values())?;
-        let completion = Completion::reshared(session.id, keys.root(), zeros.root());
 
         let public_output = if let Some((index, file)) = self.recipient {
             let key =
@@ -231,8 +230,9 @@ impl Rotation {
             None
         };
 
+        let completion = ReshareCompletion::new(session.id, &keys, &zeros);
         session
-            .confirm_completion(completion)
+            .confirm_completion(&completion)
             .await
             .context("resharing completion unconfirmed, discard any new bundle")?;
         if let Some((fingerprint, commitment)) = public_output {
