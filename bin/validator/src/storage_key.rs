@@ -29,7 +29,6 @@ use crate::private_record::CONTENT_KEY_BYTES;
 use crate::{PrivateRecordError, PrivateRecordShareRequest, StoredPrivateRecord};
 
 pub(crate) mod reshare;
-pub use reshare::StorageKeyPredecessor;
 
 pub(crate) type EpochSetups = BTreeMap<StorageKeyEpoch, [u8; 32]>;
 
@@ -447,17 +446,17 @@ impl EncodedGoldenOperatorKey {
     /// Decodes and validates the operator key.
     pub fn decode(self) -> Result<GoldenOperatorKey, GoldenOperatorKeyError> {
         let bundle = self.bundle.decode_material()?;
-        self.previous.validate(bundle.setup_context())?;
+        let public = StorageKeyPublicState::new(bundle, self.previous)?;
         let secret_share = from_wire_bytes(&self.secret_share).map_err(|source| {
             GoldenOperatorKeyError::InvalidWireValue { field: "secret share", source }
         })?;
 
-        GoldenOperatorKey::with_share(bundle, secret_share, self.previous)
+        GoldenOperatorKey::with_share(public, secret_share)
     }
 }
 
 /// Validated public Golden material for sealing records in one storage epoch.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GoldenSealingBundle {
     key_epoch: StorageKeyEpoch,
     setup_context: SetupContext,
@@ -554,19 +553,59 @@ impl GoldenSealingBundle {
     }
 }
 
+/// Validated public storage key material shared by the validator committee.
+///
+/// The history binds earlier records to their original setups and prevents reuse of recipient
+/// keys across rotations. Decryption always uses the current sharing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StorageKeyPublicState {
+    bundle: GoldenSealingBundle,
+    history: ReshareHistory,
+}
+
+impl StorageKeyPublicState {
+    fn new(
+        bundle: GoldenSealingBundle,
+        history: ReshareHistory,
+    ) -> Result<Self, GoldenOperatorKeyError> {
+        history.validate(bundle.setup_context())?;
+        Ok(Self { bundle, history })
+    }
+
+    /// Returns the public material needed to seal records in the current epoch.
+    pub const fn sealing_bundle(&self) -> &GoldenSealingBundle {
+        &self.bundle
+    }
+
+    /// Maps retained record epochs to the setup used when sealing them.
+    pub(crate) fn record_setups(&self) -> EpochSetups {
+        let mut setups: EpochSetups =
+            self.history.setups.iter().map(|(epoch, (root, _))| (*epoch, *root)).collect();
+        setups.insert(self.bundle.key_epoch(), self.bundle.setup_context_id());
+        setups
+    }
+
+    pub(crate) fn record_setup(&self, epoch: StorageKeyEpoch) -> Option<[u8; 32]> {
+        if epoch == self.bundle.key_epoch() {
+            Some(self.bundle.setup_context_id())
+        } else {
+            self.history.setups.get(&epoch).map(|(root, _)| *root)
+        }
+    }
+}
+
 /// Validated Golden material held by one validator operator.
 pub struct GoldenOperatorKey {
-    bundle: GoldenSealingBundle,
+    public: StorageKeyPublicState,
     secret_share: Zeroizing<SecretShare<StorageGroup>>,
-    previous: ReshareHistory,
 }
 
 impl fmt::Debug for GoldenOperatorKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("GoldenOperatorKey")
-            .field("bundle", &self.bundle)
-            .field("previous", &self.previous.setups.len())
+            .field("bundle", &self.public.bundle)
+            .field("previous", &self.public.history.setups.len())
             .field("secret_share", &"<redacted>")
             .finish()
     }
@@ -581,86 +620,76 @@ impl GoldenOperatorKey {
         secret_share: SecretShare<StorageGroup>,
     ) -> Result<Self, GoldenOperatorKeyError> {
         let bundle = GoldenSealingBundle::new(key_epoch, setup_context, public_key_set)?;
-        Self::with_share(bundle, secret_share, ReshareHistory::default())
+        let public = StorageKeyPublicState::new(bundle, ReshareHistory::default())?;
+        Self::with_share(public, secret_share)
     }
 
     fn with_share(
-        bundle: GoldenSealingBundle,
+        public: StorageKeyPublicState,
         secret_share: SecretShare<StorageGroup>,
-        previous: ReshareHistory,
     ) -> Result<Self, GoldenOperatorKeyError> {
         let secret_share = Zeroizing::new(secret_share);
-        let public_share = bundle.public_key_set.public_share(secret_share.participant).ok_or(
-            GoldenOperatorKeyError::UnknownLocalParticipant(secret_share.participant.get()),
-        )?;
+        let public_share =
+            public.bundle.public_key_set.public_share(secret_share.participant).ok_or(
+                GoldenOperatorKeyError::UnknownLocalParticipant(secret_share.participant.get()),
+            )?;
         if public_share.decryption != StorageGroup::mul_generator(&secret_share.decryption)
             || public_share.context != StorageGroup::mul_generator(&secret_share.context)
         {
             return Err(GoldenOperatorKeyError::SecretShareMismatch);
         }
-        Ok(Self { bundle, secret_share, previous })
+        Ok(Self { public, secret_share })
     }
 
     /// Returns canonical values that can restore this operator key.
     pub fn encode(&self) -> EncodedGoldenOperatorKey {
         EncodedGoldenOperatorKey {
-            bundle: self.bundle.encode(),
+            bundle: self.public.bundle.encode(),
             secret_share: Zeroizing::new(to_wire_bytes(&*self.secret_share)),
-            previous: self.previous.clone(),
-        }
-    }
-
-    /// Maps retained record epochs to the setup used when sealing them.
-    pub(crate) fn record_setups(&self) -> EpochSetups {
-        let mut setups: EpochSetups =
-            self.previous.setups.iter().map(|(epoch, (root, _))| (*epoch, *root)).collect();
-        setups.insert(self.key_epoch(), self.setup_context_id());
-        setups
-    }
-
-    pub(crate) fn record_setup(&self, epoch: StorageKeyEpoch) -> Option<[u8; 32]> {
-        if epoch == self.key_epoch() {
-            Some(self.setup_context_id())
-        } else {
-            self.previous.setups.get(&epoch).map(|(root, _)| *root)
+            previous: self.public.history.clone(),
         }
     }
 
     /// Exports the public bundle and its commitment for comparison with the ceremony output.
     pub fn export_sealing_bundle(&self) -> (EncodedGoldenSealingBundle, DkgOutputCommitment) {
-        let bundle = self.bundle.encode();
+        let bundle = self.public.bundle.encode();
         let commitment = bundle.output_commitment();
         (bundle, commitment)
     }
 
-    /// Returns the public material shared by every participant in the ceremony.
+    /// Returns the public setup and history used for recovery and resharing.
+    pub const fn public_state(&self) -> &StorageKeyPublicState {
+        &self.public
+    }
+
+    /// Returns the public material needed to seal records in the current epoch.
     pub const fn sealing_bundle(&self) -> &GoldenSealingBundle {
-        &self.bundle
+        &self.public.bundle
     }
 
     /// Returns the storage key epoch.
     pub const fn key_epoch(&self) -> StorageKeyEpoch {
-        self.bundle.key_epoch()
+        self.public.bundle.key_epoch()
     }
 
     /// Returns the setup context identifier.
     pub fn setup_context_id(&self) -> [u8; 32] {
-        self.bundle.setup_context_id()
+        self.public.bundle.setup_context_id()
     }
 
     /// Returns the public sealing key for this epoch.
     pub const fn sealing_key(&self) -> &SealingKey<StorageGroup> {
-        self.bundle.sealing_key()
+        self.public.bundle.sealing_key()
     }
 
     /// Returns the public key set used to verify decryption shares.
     pub const fn public_key_set(&self) -> &PublicKeySet<StorageGroup> {
-        self.bundle.public_key_set()
+        self.public.bundle.public_key_set()
     }
 
     /// Returns the Golden setup context.
     pub const fn setup_context(&self) -> &SetupContext {
-        self.bundle.setup_context()
+        self.public.bundle.setup_context()
     }
 
     /// Returns the participant that owns this operator key.
@@ -709,7 +738,7 @@ impl GoldenOperatorKey {
     where
         R: RngCore + CryptoRng,
     {
-        record.validate_share_request(request, self.record_setup(request.key_epoch()))?;
+        record.validate_share_request(request, self.public.record_setup(request.key_epoch()))?;
         self.issue_decryption_share(rng, record.encrypted_record_key(), request.context())
     }
 }

@@ -30,7 +30,7 @@ pub(super) async fn issue_decryption_share(
     let context = PrivateRecordContext::try_from_bytes(&decryption_context)
         .map_err(|error| map_share_error(&error))?;
     // Retain the original associated data when issuing a share after resharing.
-    if service.operator_key.record_setup(context.key_epoch()).is_none() {
+    if service.operator_key.public_state().record_setup(context.key_epoch()).is_none() {
         return Err(map_share_error(&PrivateRecordError::KeyEpochMismatch));
     }
 

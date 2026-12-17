@@ -17,7 +17,7 @@ use miden_validator::{
     PrivateRecordSealer,
     PrivateRecordShareRequest,
     StorageKeyEpoch,
-    StorageKeyPredecessor,
+    StorageKeyPublicState,
     StoredPrivateRecord,
 };
 use rand_core_06::OsRng;
@@ -62,8 +62,8 @@ async fn rotate_storage_key_over_direct_connections(
     };
     export()?.handle(CancellationToken::new()).await?;
     assert!(export()?.handle(CancellationToken::new()).await.is_err());
-    assert_eq!(StorageKeyPredecessor::from_bytes(&fs_err::read(&public)?)?, old.predecessor());
-    assert!(old.predecessor().check_epoch(old.key_epoch()).is_err());
+    assert_eq!(&StorageKeyPublicState::from_bytes(&fs_err::read(&public)?)?, old.public_state());
+    assert!(old.public_state().check_epoch(old.key_epoch()).is_err());
 
     let mut keys = (0..5).map(|_| SigningKey::new()).collect::<Vec<_>>();
     keys.sort_by_key(|key| key.public_key().to_bytes());
@@ -117,16 +117,17 @@ async fn rotate_storage_key_over_direct_connections(
     let output = |member| root.path().join(format!("new-{member}.bundle"));
     let mut shares = Vec::new();
     let first = ValidatorStorageKey { file: output(2) }.load()?;
-    assert!(first.predecessor().check_epoch(old.key_epoch()).is_err());
+    assert!(first.public_state().check_epoch(old.key_epoch()).is_err());
     for member in 2..5 {
         let key = ValidatorStorageKey { file: output(member) }.load()?;
         assert_eq!(key.key_epoch(), StorageKeyEpoch::new([10; 32]));
         assert_eq!(key.sealing_key(), old.sealing_key());
-        assert_eq!(key.predecessor(), first.predecessor());
+        assert_eq!(key.public_state(), first.public_state());
         assert_eq!(key.participant().get() as usize, member - 1);
         shares.push(key.issue_private_record_share(&mut OsRng, &request, &record)?);
     }
-    let combiner = PrivateRecordCombiner::from_operator_key(&first)?;
+    let current = StorageKeyPublicState::from_bytes(&first.public_state().to_bytes())?;
+    let combiner = PrivateRecordCombiner::from_public_state(&current)?;
     assert_eq!(combiner.open(&request, &record, &shares)?.as_slice(), b"sealed before rotation");
     assert!(combiner.open(&request, &record, &shares[..2]).is_err());
     shares[0] = old_share;
@@ -297,7 +298,7 @@ async fn check_retiring_validator_inputs(
     let error = rejection(&different, None).await?;
     let expected = hex::encode(miden_protocol::Hasher::hash(&fs_err::read(public)?).as_bytes());
     let actual =
-        hex::encode(miden_protocol::Hasher::hash(&other.predecessor().to_bytes()).as_bytes());
+        hex::encode(miden_protocol::Hasher::hash(&other.public_state().to_bytes()).as_bytes());
     assert_ne!(expected, actual);
     assert_eq!(
         error,

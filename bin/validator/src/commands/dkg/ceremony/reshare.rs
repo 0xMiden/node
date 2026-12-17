@@ -21,7 +21,7 @@ use golden_vess::{
 use miden_node_tracing::info;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::utils::serde::Serializable;
-use miden_validator::{GoldenOperatorKey, StorageKeyPredecessor};
+use miden_validator::{GoldenOperatorKey, StorageKeyPublicState};
 use rand_core_06::OsRng;
 
 use super::super::wire::WireCodec;
@@ -85,7 +85,7 @@ impl Roster {
 }
 
 pub(in crate::commands::dkg) struct Rotation {
-    previous: StorageKeyPredecessor,
+    previous: StorageKeyPublicState,
     old: Roster,
     new: Roster,
     dealer: Option<GoldenOperatorKey>,
@@ -97,15 +97,16 @@ impl Rotation {
         ceremony: &Ceremony,
         options: RotationOptions,
     ) -> anyhow::Result<Self> {
-        let previous = StorageKeyPredecessor::from_bytes(&fs_err::read(options.previous_public)?)?;
+        let previous = StorageKeyPublicState::from_bytes(&fs_err::read(options.previous_public)?)?;
         previous.check_epoch(ceremony.epoch)?;
+        let setup = previous.sealing_bundle().setup_context();
         let old = Roster::new(&options.old)?;
         let new = Roster::new(&options.new)?;
         ensure!(
-            old.0.values().eq(&previous.setup().participants),
+            old.0.values().eq(&setup.participants),
             "old roster has {} entries, expected storage indices {:?}",
             old.0.len(),
-            previous.setup().participants
+            setup.participants
         );
         ensure!(
             ceremony.threshold.get() <= new.0.len(),
@@ -128,9 +129,9 @@ impl Rotation {
             new.0.len()
         );
         ensure!(
-            dealers >= previous.setup().threshold,
+            dealers >= setup.threshold,
             "expected at least {} old validators, found {dealers}",
-            previous.setup().threshold
+            setup.threshold
         );
 
         let local = ceremony.signer.public_key();
@@ -143,9 +144,9 @@ impl Rotation {
                     index.get(),
                     key.participant().get()
                 );
-                let actual = key.predecessor();
+                let actual = key.public_state();
                 ensure!(
-                    actual == previous,
+                    actual == &previous,
                     "old public state mismatch for validator {local}, expected {}, got {}",
                     previous.fingerprint(),
                     actual.fingerprint()
@@ -225,7 +226,7 @@ impl Rotation {
             let operator = self.previous.complete(&key_config, &key, &zero_config, &zero)?;
             Ceremony::persist_key(&file, &operator)?;
             let (_, commitment) = operator.export_sealing_bundle();
-            Some((operator.predecessor().fingerprint(), commitment))
+            Some((operator.public_state().fingerprint(), commitment))
         } else {
             None
         };

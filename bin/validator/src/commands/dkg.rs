@@ -173,7 +173,7 @@ impl DkgOptions {
             DkgCommand::Participate(options) => Box::pin(options.handle(shutdown)).await,
             DkgCommand::ExportPublic { bundle_file, output_file } => {
                 let operator = ValidatorStorageKey { file: bundle_file }.load()?;
-                let public = operator.predecessor();
+                let public = operator.public_state();
                 persist_bundle(&output_file, &public.to_bytes()).with_context(|| {
                     format!("failed to export public state to {}", output_file.display())
                 })?;

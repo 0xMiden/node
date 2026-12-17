@@ -171,7 +171,7 @@ fn retiring_validator_confirms_handover_without_publishing() -> anyhow::Result<(
     let bytes = Zeroizing::new(fs_err::read(root.path().join("1.bundle"))?);
     let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
     assert_eq!(key.participant().get(), 1);
-    let fingerprint = key.predecessor().fingerprint();
+    let fingerprint = key.public_state().fingerprint();
     let (_, commitment) = key.export_sealing_bundle();
     assert_eq!(
         String::from_utf8(incoming.stdout)?,
