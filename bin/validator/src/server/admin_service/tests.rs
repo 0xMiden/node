@@ -476,8 +476,9 @@ async fn get_transaction_returns_the_full_record() {
 
 #[tokio::test]
 async fn recovery_after_two_rotations_uses_the_latest_shares() -> anyhow::Result<()> {
+    use miden_node_private_record::reshare_to_one;
+
     use crate::EncodedGoldenOperatorKey;
-    use crate::reshare_to_one;
 
     let old = operator_keys();
     let middle = reshare_to_one(&old, 10)?;
