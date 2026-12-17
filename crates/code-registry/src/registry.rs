@@ -3,7 +3,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use miden_core::mast::MastForestError;
+use miden_core::mast::{MastForestError, SparseMastForest};
 use miden_node_tracing::{info_span, instrument};
 use miden_protocol::MastForest;
 use miden_protocol::block::code_tree::{
@@ -15,10 +15,27 @@ use miden_protocol::block::code_tree::{
 };
 use miden_protocol::block::{BlockCodePatch, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
-use miden_protocol::errors::CodeTreeError;
+use miden_protocol::errors::{CodePatchError, CodeTreeError};
 
 use crate::RegistryCheckpoint;
 use crate::history::History;
+
+/// Combines executable forests into one patch, resolving dependencies provided by other forests.
+///
+/// Distinct nodes can share a procedure digest, for example when assertion error codes differ.
+/// A patch can publish each digest only once.
+pub fn merge_code_forests<'a>(
+    forests: impl IntoIterator<Item = &'a MastForest>,
+) -> Result<BlockCodePatch, CodePatchError> {
+    let (forest, _) = MastForest::merge(forests).map_err(CodePatchError::MastForestMerge)?;
+    // TODO(0xMiden/miden-vm#4338): Remove the extraction once merging deduplicates roots by digest.
+    let selected = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())
+        .map_err(CodePatchError::MastForestMerge)?;
+    let (forest, _) = selected
+        .to_mast_forest_with_externals()
+        .map_err(CodePatchError::MastForestMerge)?;
+    BlockCodePatch::new(Arc::new(forest))
+}
 
 /// A patch and its computed code-tree mutations.
 ///

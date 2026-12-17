@@ -49,6 +49,7 @@ async fn sync_readers_preserve_targets_and_leave_block_writes_available() {
         None,
         NonZeroUsize::MIN,
         None,
+        crate::SyncAccountConfig::default(),
     );
     let mut slow = V2Api::sync_nullifiers(&service, request()).await.unwrap().into_inner();
     let disconnected = V2Api::sync_nullifiers(&service, request()).await.unwrap();
@@ -92,12 +93,13 @@ async fn sync_readers_preserve_targets_and_leave_block_writes_available() {
             },
             Err(status) => {
                 assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+                error_info(&status, "STREAM_SEND_TIMEOUT");
                 failed = true;
             },
         }
     }
     assert!(failed);
-    assert!(count <= 32, "only the configured data buffer is retained");
+    assert!((1..=32).contains(&count), "expected a buffered prefix before the timeout");
     let mut retry = V2Api::sync_nullifiers(&service, request()).await.unwrap().into_inner();
     assert_eq!(read(&mut retry).await, expected);
 }

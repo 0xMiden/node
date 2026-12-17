@@ -243,6 +243,8 @@ pub enum TransactionEncryptionKeyError {
 /// Failure to seal transaction inputs.
 #[derive(Debug, thiserror::Error)]
 pub enum TransactionInputSealError {
+    #[error("failed to prepare account code for replay")]
+    AccountCode(#[from] miden_protocol::assembly::mast::MastForestError),
     #[error("failed to seal the transaction inputs")]
     Seal(#[source] miden_protocol::crypto::ies::IesError),
 }
@@ -452,7 +454,8 @@ impl TransactionInputsSealer {
 
     /// Seals `transaction_inputs` for the transaction identified by `tx_id`.
     ///
-    /// Inputs are encoded using their canonical protobuf representation.
+    /// Include executable account code needed for replay. The sealer replaces built-in
+    /// procedure bodies with references before encoding the inputs as protobuf.
     ///
     /// Each call draws a fresh ephemeral key, so sealing the same inputs twice is safe and yields
     /// different ciphertexts.
@@ -462,7 +465,7 @@ impl TransactionInputsSealer {
         transaction_inputs: &TransactionInputs,
     ) -> Result<proto::submission::SealedTransactionInputs, TransactionInputSealError> {
         let transaction_inputs = prost::Message::encode_to_vec(
-            &proto::transaction::TransactionInputs::from(transaction_inputs),
+            &super::transaction_code::replay_inputs(transaction_inputs)?,
         );
         let associated_data = transaction_inputs_associated_data(
             self.scheme.as_u32(),

@@ -2,7 +2,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::Context;
-use miden_node_code_registry::spawn_checkpoint_task;
 use miden_node_proto::server::miden_validator_v1_validator_service;
 use miden_node_proto_build::validator_api_descriptor;
 use miden_node_tracing::grpc::grpc_trace_layer;
@@ -87,7 +86,6 @@ impl ValidatorServer {
             .build_v1()
             .context("failed to build reflection service")?;
 
-        let checkpoint_path = db.code_checkpoint_path.clone();
         let mut service = ValidatorService::new(
             self.signer,
             db,
@@ -117,14 +115,6 @@ impl ValidatorServer {
             block.number = metrics.chain_tip
         );
 
-        let registry = service.confirmed_code();
-        let checkpoint_stop = shutdown.child_token();
-        let checkpoint = spawn_checkpoint_task(
-            checkpoint_path,
-            move || Arc::clone(&registry.borrow()),
-            checkpoint_stop.clone().cancelled_owned(),
-        );
-
         // Build the gRPC server with the API service and trace layer.
         let result = grpc::server_builder()
             .layer(CatchPanicLayer::custom(catch_panic_layer_fn))
@@ -141,11 +131,9 @@ impl ValidatorServer {
             .serve_with_incoming_shutdown(grpc::tcp_incoming(listener), shutdown.cancelled_owned())
             .await
             .context("failed to serve validator API");
-        checkpoint_stop.cancel();
         recovery_stop.cancel();
         recovery_tasks.close();
         recovery_tasks.wait().await;
-        checkpoint.await.context("validator code checkpoint task failed")?;
         result
     }
 }

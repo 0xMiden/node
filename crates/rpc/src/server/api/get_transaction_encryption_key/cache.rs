@@ -6,7 +6,9 @@ use miden_node_proto::generated::submission::TransactionEncryptionKey;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 
-type KeyResult = tonic::Result<TransactionEncryptionKey>;
+use super::KeyLookupError;
+
+type KeyResult = Result<TransactionEncryptionKey, KeyLookupError>;
 
 #[derive(Default)]
 struct State {
@@ -64,11 +66,7 @@ impl EncryptionKeyCache {
             .get_or_init(|| async {
                 let result = tokio::time::timeout(self.timeout, fetch(previous))
                     .await
-                    .unwrap_or_else(|_| {
-                        Err(tonic::Status::unavailable(
-                            "transaction encryption key lookup timed out",
-                        ))
-                    });
+                    .unwrap_or(Err(KeyLookupError::TimedOut));
                 let mut state = self.state.lock().expect("encryption key cache poisoned");
                 if let Ok(key) = &result {
                     state.entry = Some((Instant::now(), key.clone()));
@@ -119,7 +117,7 @@ mod tests {
         let cache = EncryptionKeyCache::new(Duration::ZERO, Duration::from_secs(2));
         cache.get_or_refresh(|_| true, |_| async { Ok(key()) }).await.unwrap();
         let status = cache.get_or_refresh(|_| true, |_| std::future::pending()).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(matches!(status, KeyLookupError::TimedOut));
         cache.get_or_refresh(|_| true, |_| async { Ok(key()) }).await.unwrap();
     }
 
@@ -133,13 +131,13 @@ mod tests {
                 |_| async {
                     calls.fetch_add(1, Ordering::SeqCst);
                     tokio::task::yield_now().await;
-                    Err(tonic::Status::unavailable("offline"))
+                    Err(KeyLookupError::NoTrustedKey)
                 },
             )
         };
         let (a, b) = tokio::join!(get(), get());
-        assert_eq!(a.unwrap_err().code(), tonic::Code::Unavailable);
-        assert_eq!(b.unwrap_err().code(), tonic::Code::Unavailable);
+        assert!(matches!(a.unwrap_err(), KeyLookupError::NoTrustedKey));
+        assert!(matches!(b.unwrap_err(), KeyLookupError::NoTrustedKey));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         cache.get_or_refresh(|_| true, |_| async { Ok(key()) }).await.unwrap();
     }

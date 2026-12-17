@@ -301,6 +301,7 @@ async fn replicate(
                 miden_node_rpc::Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
             grpc_options: GrpcOptions::default(),
             network_tx_auth: None,
+            sync_account: miden_node_rpc::SyncAccountConfig::default(),
         };
         upstream_task = Some(tokio::spawn(rpc.serve(shutdown.clone())));
         let mut upstream_client = client(upstream_url.clone());
@@ -332,6 +333,7 @@ async fn replicate(
                 miden_node_rpc::Rpc::DEFAULT_KEY_REFRESH_INTERVAL,
             grpc_options: GrpcOptions::default(),
             network_tx_auth: None,
+            sync_account: miden_node_rpc::SyncAccountConfig::default(),
         };
         downstream_task = Some(tokio::spawn(rpc.serve(shutdown.clone())));
         let mut blocks = upstream_client

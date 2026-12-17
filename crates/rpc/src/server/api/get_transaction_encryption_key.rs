@@ -1,28 +1,73 @@
 use futures::stream::{FuturesUnordered, StreamExt};
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
+use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_proto::{VerifyWith, generated as proto};
 use miden_node_tracing::{debug, instrument};
+use tonic::Status;
 use tonic::metadata::AsciiMetadataValue;
 
-use super::{Request, RpcBackend, RpcService};
+use super::{HeaderReadError, Request, RpcBackend, RpcService, v2_error};
 
 pub(super) mod cache;
 
+#[derive(Clone, Debug)]
+pub enum KeyLookupError {
+    Upstream(Status),
+    MissingGenesis,
+    Header(HeaderReadError),
+    NoTrustedKey,
+    TimedOut,
+}
+
+impl IntoV1Status for KeyLookupError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::MissingGenesis => Status::internal("missing genesis commitment"),
+            Self::Header(err) => err.into_v1_status(),
+            Self::NoTrustedKey => {
+                Status::unavailable("no validator returned a trusted transaction encryption key")
+            },
+            Self::TimedOut => Status::unavailable("transaction encryption key lookup timed out"),
+            Self::Upstream(err) => err,
+        }
+    }
+}
+
+impl IntoV2Status for KeyLookupError {
+    fn into_v2_status(self) -> Status {
+        match self {
+            Self::Header(HeaderReadError::Database(err)) => v2_error::database(&err),
+            Self::MissingGenesis | Self::Header(HeaderReadError::Unknown(_)) => {
+                v2_error::internal("The node could not verify an encryption key against the chain.")
+            },
+            Self::NoTrustedKey | Self::TimedOut => v2_error::simple(
+                tonic::Code::Unavailable,
+                ErrorReason::BackendUnavailable,
+                "The node could not obtain a trusted encryption key. Retry after a delay.",
+            ),
+            Self::Upstream(err) => v2_error::upstream(&err),
+        }
+        .into_v2_status()
+    }
+}
+
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for RpcService {
+    type Error = KeyLookupError;
     type Input = ();
     type Output = proto::submission::TransactionEncryptionKey;
 
     fn decode(
         _request: proto::miden::node::v1::GetTransactionEncryptionKeyRequest,
-    ) -> tonic::Result<Self::Input> {
+    ) -> Result<Self::Input, Self::Error> {
         Ok(())
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::node::v1::GetTransactionEncryptionKeyResponse> {
+    ) -> Result<proto::miden::node::v1::GetTransactionEncryptionKeyResponse, Self::Error> {
         Ok(proto::miden::node::v1::GetTransactionEncryptionKeyResponse { key: Some(output) })
     }
 
@@ -32,7 +77,7 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
         _input: Self::Input,
         metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         let original_accept_header = metadata.get(http::header::ACCEPT.as_str()).cloned();
 
         debug!("Getting transaction encryption key");
@@ -54,7 +99,8 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
                             response.into_inner().key.ok_or_else(|| {
                                 tonic::Status::internal("missing transaction encryption key")
                             })
-                        });
+                        })
+                        .map_err(KeyLookupError::Upstream);
                 },
             };
         self.encryption_key_cache
@@ -71,10 +117,8 @@ impl RpcService {
         &self,
         validators: &[ValidatorClient],
         accept: Option<AsciiMetadataValue>,
-    ) -> tonic::Result<proto::submission::TransactionEncryptionKey> {
-        let genesis = self
-            .genesis_commitment
-            .ok_or_else(|| tonic::Status::internal("missing genesis commitment"))?;
+    ) -> Result<proto::submission::TransactionEncryptionKey, KeyLookupError> {
+        let genesis = self.genesis_commitment.ok_or(KeyLookupError::MissingGenesis)?;
         let mut requests: FuturesUnordered<_> = validators
             .iter()
             .cloned()
@@ -91,16 +135,17 @@ impl RpcService {
             let Some(key) = response.ok().and_then(|response| response.into_inner().key) else {
                 continue;
             };
-            let header = self.get_block_header(self.state.committed_tip()).await?;
+            let header = self
+                .get_block_header(self.state.committed_tip())
+                .await
+                .map_err(KeyLookupError::Header)?;
             let trusted =
                 TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
             if key.clone().verify_with(trusted).is_ok() {
                 return Ok(key);
             }
         }
-        Err(tonic::Status::unavailable(
-            "no validator returned a trusted transaction encryption key",
-        ))
+        Err(KeyLookupError::NoTrustedKey)
     }
 }
 
