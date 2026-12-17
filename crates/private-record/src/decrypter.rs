@@ -78,6 +78,49 @@ impl LocalX25519TransactionInputDecrypter {
     }
 }
 
+/// Submit test inputs through the client sealer and the processor decrypter.
+#[cfg(any(test, feature = "testing"))]
+pub async fn test_round_trip_inputs(
+    id: miden_protocol::transaction::TransactionId,
+    inputs: &miden_protocol::transaction::TransactionInputs,
+    genesis: miden_protocol::Word,
+) -> anyhow::Result<(
+    miden_node_proto::generated::submission::SealedTransactionInputs,
+    miden_protocol::transaction::TransactionInputs,
+)> {
+    use miden_node_proto::VerifyWith;
+    use miden_node_proto::domain::encryption::{
+        TransactionInputsSealer,
+        TrustedTransactionEncryptionState,
+        transaction_inputs_associated_data,
+    };
+    use miden_node_proto::generated::submission::{
+        TransactionEncryptionKey,
+        ValidatorKeyAttestation,
+    };
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+
+    let decrypt = LocalX25519TransactionInputDecrypter::new(KeyExchangeKey::new());
+    let info = decrypt.encryption_key();
+    let signer = SigningKey::new();
+    let signature = signer.sign(info.attestation_commitment(genesis));
+    let key = TransactionEncryptionKey {
+        scheme: info.scheme.as_i32(),
+        key_id: info.key_id,
+        public_key: info.public_key,
+        next_key: None,
+        attestations: vec![ValidatorKeyAttestation {
+            validator_public_key: Some(signer.public_key().into()),
+            signature: Some(signature.into()),
+        }],
+    }
+    .verify_with(TrustedTransactionEncryptionState::new(genesis, &[signer.public_key()]))?;
+    let sealed = TransactionInputsSealer::new(key).seal(id, inputs)?;
+    let ad = transaction_inputs_associated_data(info.scheme.as_u32(), &sealed.key_id, genesis, id);
+    let bytes = decrypt.decrypt_transaction_inputs(&sealed.ciphertext, &ad).await?;
+    Ok((sealed, miden_node_persistence::decode(&bytes)?))
+}
+
 // TESTS
 // =================================================================================================
 

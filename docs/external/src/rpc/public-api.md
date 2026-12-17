@@ -91,8 +91,11 @@ processor rejects submissions with missing code.
 
 For a public account, use v1 `GetAccount` and set `details.code_commitment` to a value different from the current
 commitment, such as `Some(Word::default().into())` in Rust. Omitting the field or sending the current commitment skips
-the code. The v2 `GetAccountInfos` response contains commitments only. Use v1 or a locally synchronized code registry to
-obtain executable procedures.
+the code.
+
+For changed accounts, v2 `GetAccountInfos` returns procedure roots alongside account and storage headers. Use
+`SyncCodeRegistry` to fetch the executable code through the same block. Reconstruct `AccountCode` in the order of the
+returned roots and verify its commitment against the account header before sealing the inputs.
 
 The private processor holds the submission encryption key. A validator verifies the processor's signature and attests to
 the public key returned by `GetTransactionEncryptionKey`. Clients verify that attestation against a validator signing
@@ -166,7 +169,7 @@ against the account header's code commitment. If your cache lacks the roots, omi
 empty list from an older node cannot be used to reconstruct the code.
 
 `GetAccountWitnesses` returns a single partial SMT for the requested public or private IDs, including absent IDs. For
-selective reads, verify the proof from `GetAccountVaultWitnesses` against the account header’s vault root.
+selective reads, verify the proof from `GetAccountVaultWitnesses` against the account header's vault root.
 `GetAccountStorageWitnesses` returns a proof for each named map in request order. Verify each against the matching
 storage slot root. Both methods prove absence as well as inclusion.
 

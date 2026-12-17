@@ -171,7 +171,8 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
             mock_collection_account(),
             urls[1].clone(),
             urls,
-            validator_timeouts(Duration::from_secs(1)),
+            // The processor verifies a proof and replays the transaction within this deadline.
+            validator_timeouts(Duration::from_secs(10)),
             miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
         )),
     )

@@ -407,7 +407,7 @@ mod tests {
         assert!(builder.account.is_new());
         assert!(builder.account.vault().is_empty());
         let executed = execute_at_latest_block(&builder, Vec::new(), &chain, &state).await?;
-        let deployment = prove_and_replay(executed).await?;
+        let deployment = prove_and_replay(executed, &chain).await?;
         assert_eq!(deployment.account_update().initial_state_commitment(), Word::empty());
         assert_eq!(deployment.input_notes().num_notes(), 0);
         assert_eq!(deployment.output_notes().num_notes(), 0);
@@ -440,7 +440,7 @@ mod tests {
                 InputNotes::from_unauthenticated_notes(notes.clone())?.commitment(),
             );
             let executed = execute_at_latest_block(&builder, notes, &chain, &state).await?;
-            let transaction = prove_and_replay(executed).await?;
+            let transaction = prove_and_replay(executed, &chain).await?;
             assert_eq!(transaction.account_id(), builder.account.id());
             assert_eq!(
                 transaction.account_update().initial_state_commitment(),
@@ -535,16 +535,25 @@ mod tests {
                         note.assets().iter().copied().collect::<Vec<_>>(),
                         vec![asset.into()]
                     );
-                    prove_and_replay(provable).await?;
+                    prove_and_replay(provable, reference).await?;
                 }
             }
         }
         Ok(())
     }
 
-    async fn prove_and_replay(executed: ProvableTransaction) -> anyhow::Result<ProvenTransaction> {
+    async fn prove_and_replay(
+        executed: ProvableTransaction,
+        chain: &MockChain,
+    ) -> anyhow::Result<ProvenTransaction> {
         let inputs = executed.executed_transaction().tx_inputs().clone();
         let transaction = FeeCollectorTransactionBuilder::prove(executed)?;
+        let (_, inputs) = miden_node_private_record::test_round_trip_inputs(
+            transaction.id(),
+            &inputs,
+            chain.genesis_block_header().commitment(),
+        )
+        .await?;
         miden_node_private_record::validate_transaction(transaction.clone(), inputs).await?;
         Ok(transaction)
     }

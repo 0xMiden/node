@@ -185,9 +185,15 @@ async fn replay_uses_only_the_submission_even_after_restart() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 
-    let fresh =
-        PrivateProcessor::new(genesis, signer, encryption, operator.sealing_bundle()).unwrap();
+    // Stay away from the 2 MiB protobuf length prefix boundary when sizing nested fields.
+    let limit = 3_usize * 1024 * 1024;
+    let fresh = PrivateProcessor::new(genesis, signer, encryption, operator.sealing_bundle())
+        .unwrap()
+        .with_message_size(GrpcMessageSizeOptions {
+            max_decoding_message_size: limit.try_into().unwrap(),
+        });
     let (mut client, stop, task) = start(fresh).await;
+    assert_replay_limit(&mut client, limit).await;
     verify(client.process_private_transaction(submit).await.unwrap().into_inner());
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

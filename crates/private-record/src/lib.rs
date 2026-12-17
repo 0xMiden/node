@@ -14,6 +14,8 @@ mod tx_validation;
 
 pub use decrypter::LocalX25519TransactionInputDecrypter;
 #[cfg(feature = "testing")]
+pub use decrypter::test_round_trip_inputs;
+#[cfg(feature = "testing")]
 pub use private_record::test_private_record_sealer;
 pub use private_record::{
     PrivateRecordChainId,
