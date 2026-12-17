@@ -1,5 +1,8 @@
 //! The first signed ciphertext must survive cancellation between quorum and admission.
 
+#[cfg(test)]
+mod tests;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,7 +73,7 @@ pub(super) struct Journal {
 }
 
 impl Journal {
-    pub(super) fn open(path: PathBuf) -> anyhow::Result<Self> {
+    fn open(path: PathBuf) -> anyhow::Result<Self> {
         let db = Connection::open(&path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let mode: String = db
@@ -92,7 +95,7 @@ impl Journal {
         Ok(Self { path, db: Mutex::new(db) })
     }
 
-    pub(super) fn retain_in_journal(
+    fn retain_in_journal(
         &self,
         tip: BlockNumber,
         genesis: PrivateRecordChainId,
