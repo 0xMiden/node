@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -141,9 +141,9 @@ pub enum Endpoint {
         /// Number of accounts to sync transactions for in each request.
         #[arg(short, long, value_name = "ACCOUNTS", default_value = "5")]
         accounts: usize,
-        /// Block range size for each request (number of blocks to query).
+        /// Number of blocks to query per request, capped at the number of available blocks.
         #[arg(short, long, value_name = "BLOCK_RANGE", default_value = "100")]
-        block_range: u32,
+        block_range: NonZeroU32,
     },
     #[command(name = "sync-chain-mmr")]
     SyncChainMmr,

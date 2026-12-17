@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -430,7 +431,7 @@ pub async fn bench_sync_transactions(
     iterations: usize,
     concurrency: usize,
     accounts_per_request: usize,
-    block_range_size: u32,
+    block_range_size: NonZeroU32,
 ) {
     // load accounts from the dump file
     let accounts_file = data_directory.join(ACCOUNTS_FILENAME);
@@ -457,13 +458,13 @@ pub async fn bench_sync_transactions(
         let account_batch: Vec<AccountId> =
             account_ids.by_ref().take(accounts_per_request).collect();
 
-        // Pick a random window of size `block_range_size` that fits before `chain_tip`.
-        let max_start = chain_tip.saturating_sub(block_range_size);
-        let start_block = rand::rng().random_range(0..=max_start);
-        let end_block = start_block.saturating_add(block_range_size).min(chain_tip);
+        let (start_block, end_block) = transaction_block_range(chain_tip, block_range_size);
 
         tokio::spawn(async move {
-            sync_transactions_paginated(&state, account_batch, start_block, end_block).await
+            sync_transactions_paginated(start_block, end_block, |block_from, block_to| {
+                sync_transactions(&state, account_batch.clone(), block_from, block_to)
+            })
+            .await
         })
     };
 
@@ -513,6 +514,13 @@ pub async fn bench_sync_transactions(
     println!("  Average pages per run: {avg_pages:.2}");
 }
 
+/// Picks an inclusive window of the requested size, using the whole chain if it is shorter.
+fn transaction_block_range(chain_tip: u32, size: NonZeroU32) -> (u32, u32) {
+    let span = (size.get() - 1).min(chain_tip);
+    let start = rand::rng().random_range(0..=chain_tip - span);
+    (start, start + span)
+}
+
 /// Sends a single `sync_transactions` request to the store and returns a tuple with:
 /// - the elapsed time.
 /// - the response.
@@ -553,47 +561,40 @@ struct SyncTransactionsRun {
     pages: usize,
 }
 
-async fn sync_transactions_paginated(
-    state: &Arc<State>,
-    account_ids: Vec<AccountId>,
+async fn sync_transactions_paginated<F>(
     block_from: u32,
     block_to: u32,
-) -> SyncTransactionsRun {
+    mut fetch_page: impl FnMut(u32, u32) -> F,
+) -> SyncTransactionsRun
+where
+    F: Future<Output = (Duration, proto::miden::node::v1::SyncTransactionsResponse)>,
+{
     let mut total_duration = Duration::default();
     let mut aggregated_records = Vec::new();
     let mut next_block_from = block_from;
-    let mut target_block_to = block_to;
     let mut pages = 0usize;
     let mut final_pagination_info = None;
 
-    loop {
-        if next_block_from > target_block_to {
-            break;
-        }
-
-        let (elapsed, response) =
-            sync_transactions(state, account_ids.clone(), next_block_from, target_block_to).await;
+    while next_block_from <= block_to {
+        let (elapsed, response) = fetch_page(next_block_from, block_to).await;
         total_duration += elapsed;
         pages += 1;
 
         let info = response.pagination_info.unwrap_or(proto::miden::node::v1::PaginationInfo {
-            chain_tip: target_block_to,
-            block_num: target_block_to,
+            chain_tip: block_to,
+            block_num: block_to,
         });
 
         aggregated_records.extend(response.transactions);
         let reached_block = info.block_num;
-        let chain_tip = info.chain_tip;
-        final_pagination_info =
-            Some(proto::miden::node::v1::PaginationInfo { chain_tip, block_num: reached_block });
+        final_pagination_info = Some(info);
 
-        if reached_block >= chain_tip {
+        if reached_block >= block_to {
             break;
         }
 
         // Resume from the next block after the last one fully included.
         next_block_from = reached_block + 1;
-        target_block_to = chain_tip;
     }
 
     SyncTransactionsRun {
