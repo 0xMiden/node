@@ -23,7 +23,7 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::utils::serde::Serializable;
 use miden_protocol::{MastForest, Word};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tonic::Status;
 use url::Url;
 
@@ -38,6 +38,7 @@ struct Pending {
 #[derive(Clone, Debug)]
 pub struct Processor {
     client: PrivateProcessorClient,
+    journal: Arc<OnceCell<Arc<results::Journal>>>,
     synced: Arc<Mutex<Option<BlockNumber>>>,
     pending: watch::Sender<Option<Pending>>,
     publish_pending: bool,
@@ -55,6 +56,7 @@ impl Processor {
             .connect_lazy::<PrivateProcessorClient>();
         Ok(Self {
             client,
+            journal: Arc::default(),
             synced: Arc::default(),
             pending: watch::channel(None).0,
             publish_pending: true,
@@ -76,6 +78,16 @@ impl Processor {
             .into_inner()
             .key
             .ok_or_else(|| Status::internal("missing processor encryption key"))
+    }
+
+    async fn journal(&self, state: &State) -> anyhow::Result<&Arc<results::Journal>> {
+        self.journal
+            .get_or_try_init(|| async {
+                let path = state.processor_results_path();
+                spawn_blocking_in_current_span(move || results::Journal::open(path).map(Arc::new))
+                    .await?
+            })
+            .await
     }
 
     /// Only an explicit code miss permits a second replay. Transport failures are ambiguous.
@@ -103,13 +115,15 @@ impl Processor {
             .ok_or_else(|| Status::internal("missing processor result"))?;
         let transaction =
             transaction.ok_or_else(|| Status::invalid_argument("missing transaction"))?;
-        let result = results::retain(state, transaction, result).await.map_err(|error| {
-            warn!(error, "Could not retain signed processor result");
-            if let Some(recovery) = error.downcast_ref::<results::InvalidJournalEntry>() {
-                return Status::data_loss(recovery.to_string());
-            }
-            Status::internal("Could not retain signed processor result")
-        })?;
+        let result = async { self.journal(state).await?.retain(state, transaction, result).await }
+            .await
+            .map_err(|error| {
+                warn!(error, "Could not retain signed processor result");
+                if let Some(recovery) = error.downcast_ref::<results::InvalidJournalEntry>() {
+                    return Status::data_loss(recovery.to_string());
+                }
+                Status::internal("Could not retain signed processor result")
+            })?;
         Ok(result)
     }
 
@@ -119,6 +133,7 @@ impl Processor {
 
     /// Push a snapshot at startup, then wake only for committed blocks or new proposals.
     pub async fn run(self, state: Arc<State>, shutdown: CancellationToken) -> anyhow::Result<()> {
+        self.journal(&state).await?;
         let mut tip = state.subscribe_committed_tip();
         let mut pending = self.pending.subscribe();
         let updates = async {
