@@ -617,12 +617,9 @@ async fn transaction_quorum_tolerates_an_unavailable_validator_and_still_submits
     for (batch, stalls) in [(false, true), (true, true), (false, false), (true, false)] {
         let first = Server::new(vec![], None).await;
         let second = Server::new(vec![], None).await;
-        let mut stalled = Server::new(vec![Code::Unavailable], None).await;
+        let stalled = Server::new(vec![Code::Unavailable], None).await;
         stalled.service.stalled.store(stalls, Ordering::SeqCst);
-        // The recovering validator needs time to retry after its first Unavailable response.
-        if stalls {
-            stalled.client = stalled.client.clone().with_timeout(Duration::from_millis(50));
-        }
+        // Use the normal request deadline so a cold connection can reach the stalled server.
         let clients = [first.client.clone(), stalled.client.clone(), second.client.clone()];
 
         tokio::time::timeout(
