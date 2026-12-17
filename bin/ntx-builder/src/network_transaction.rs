@@ -248,20 +248,19 @@ impl NetworkTransactionContext {
         // A failed load is an infrastructure failure, so it aborts the attempt instead of being
         // charged to the selected notes. The selection bookkeeping is still persisted.
         let context = self.ntx_context();
-        let account =
-            match context.load_account(account_id, &candidate.chain_state.chain_tip_header).await {
-                Ok(account) => account,
-                Err(err) => {
-                    let err = anyhow::Error::new(err)
-                        .context("failed to load the network account from the RPC service");
-                    return Ok(NetworkTransactionOutcome {
-                        account_id,
-                        block_num,
-                        notes,
-                        result: NetworkTransactionResult::Aborted(err),
-                    });
-                },
-            };
+        let account = match context.load_account(account_id, &candidate.chain_state).await {
+            Ok(account) => account,
+            Err(err) => {
+                let err = anyhow::Error::new(err)
+                    .context("failed to load the network account from the RPC service");
+                return Ok(NetworkTransactionOutcome {
+                    account_id,
+                    block_num,
+                    notes,
+                    result: NetworkTransactionResult::Aborted(err),
+                });
+            },
+        };
 
         let result = self.execute_candidate(context, account, candidate, &mut notes).await;
 

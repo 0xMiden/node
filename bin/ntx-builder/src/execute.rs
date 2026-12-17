@@ -20,6 +20,7 @@ use miden_protocol::account::{
     StorageSlotName,
     StorageSlotType,
 };
+use miden_protocol::assembly::mast::MastForestError;
 use miden_protocol::asset::{AssetId, AssetWitness, PartialVault};
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
@@ -109,6 +110,10 @@ pub enum AccountLoadError {
     NotFound,
     #[error("account headers and code do not form a valid account")]
     InvalidAccount(#[source] AccountError),
+    #[error("account procedure {0} is not in the code registry")]
+    UnregisteredProcedure(Word),
+    #[error("failed to extract the account code from the code registry")]
+    ExtractCode(#[source] MastForestError),
     #[error("account witness is malformed")]
     MalformedWitness(#[source] SmtProofError),
     #[error("account witness does not open to the account root of the reference block")]
@@ -280,7 +285,7 @@ impl NtxContext {
         self.request_backoff
     }
 
-    /// Loads the native account at the reference block.
+    /// Loads the native account at the chain tip of `chain`, the reference block.
     ///
     /// The store only changes through committed blocks, so reading the account at the block the
     /// transaction builds against gives exactly the state the transaction must start from. The
@@ -290,11 +295,13 @@ impl NtxContext {
     pub async fn load_account(
         &self,
         account_id: AccountId,
-        reference_block: &BlockHeader,
+        chain: &crate::chain_state::ChainState,
     ) -> Result<PartialAccount, AccountLoadError> {
+        let reference_block = &chain.chain_tip_header;
         let inputs = fetch_account_inputs(
             &self.rpc,
             self.request_backoff(),
+            &chain.code_registry,
             account_id,
             reference_block.block_num(),
         )
@@ -674,10 +681,12 @@ fn partition_cycle_limited(failed: Vec<FailedNote>) -> (Vec<FailedNote>, Vec<Fai
 
 /// Fetches an account's inputs at `ref_block`, retrying transient RPC failures.
 ///
-/// The headers carry the minimal code of the account, whose procedures the code registry resolves.
+/// The headers carry the procedure roots of the account, and `code_registry`, pinned at
+/// `ref_block`, supplies the procedure bodies.
 async fn fetch_account_inputs(
     rpc: &RpcClient,
     backoff: ExponentialBuilder,
+    code_registry: &CodeRegistry,
     account_id: AccountId,
     ref_block: BlockNumber,
 ) -> Result<AccountInputs, AccountLoadError> {
@@ -688,6 +697,7 @@ async fn fetch_account_inputs(
     .map_err(AccountLoadError::Rpc)?;
     let AccountHeaders { account_header, storage_header, code } =
         headers.ok_or(AccountLoadError::NotFound)?;
+    let code = replay::executable_account_code(&code, code_registry)?;
 
     let storage =
         PartialStorage::new(storage_header, []).map_err(AccountLoadError::InvalidAccount)?;
@@ -929,12 +939,17 @@ impl DataStore for NtxDataStore {
         async move {
             debug_assert_eq!(ref_block, self.reference_block.block_num());
 
-            let account_inputs =
-                fetch_account_inputs(&self.rpc, self.rpc_backoff(), foreign_account_id, ref_block)
-                    .await
-                    .map_err(|err| {
-                        DataStoreError::other_with_source("failed to get account inputs", err)
-                    })?;
+            let account_inputs = fetch_account_inputs(
+                &self.rpc,
+                self.rpc_backoff(),
+                &self.code_registry,
+                foreign_account_id,
+                ref_block,
+            )
+            .await
+            .map_err(|err| {
+                DataStoreError::other_with_source("failed to get account inputs", err)
+            })?;
 
             // Ensure foreign account procedures are available to the executor via the mast store.
             // This assumes the code was not loaded from before
