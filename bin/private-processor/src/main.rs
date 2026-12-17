@@ -114,3 +114,5 @@ async fn start(options: Options) -> anyhow::Result<(PrivateProcessor, TcpListene
 
 #[cfg(test)]
 mod cli_tests;
+#[cfg(test)]
+mod transport_test_utils;
