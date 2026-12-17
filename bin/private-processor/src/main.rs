@@ -67,6 +67,14 @@ fn secret(value: String) -> anyhow::Result<Zeroizing<[u8; 32]>> {
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse();
     let _guard = miden_node_tracing::setup_tracing(miden_node_tracing::OpenTelemetry::Disabled)?;
+    let (processor, listener) = start(options).await?;
+    miden_node_utils::shutdown::run_with_shutdown("private-processor", |shutdown| {
+        processor.serve(listener, shutdown.cancelled_owned())
+    })
+    .await
+}
+
+async fn start(options: Options) -> anyhow::Result<(PrivateProcessor, TcpListener)> {
     let signing = secret(options.signing_key)?;
     let encryption = secret(options.encryption_key)?;
     anyhow::ensure!(
@@ -101,8 +109,8 @@ async fn main() -> anyhow::Result<()> {
         processor.listen = listener.local_addr()?.to_string(),
         processor.public_key = public_key
     );
-    miden_node_utils::shutdown::run_with_shutdown("private-processor", |shutdown| {
-        processor.serve(listener, shutdown.cancelled_owned())
-    })
-    .await
+    Ok((processor, listener))
 }
+
+#[cfg(test)]
+mod cli_tests;
