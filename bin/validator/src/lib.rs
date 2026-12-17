@@ -33,6 +33,8 @@ pub use miden_node_private_record::{
     PrivateRecordShareRequest,
     PrivateRecordStorageFields,
     StorageKeyEpoch,
+    StorageKeyHistoryError,
+    StorageKeyPublicState,
     StoredPrivateRecord,
     UnverifiedBundleCommitment,
 };

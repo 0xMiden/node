@@ -197,9 +197,18 @@ impl StorageKeyPublicState {
 pub(crate) mod testing {
     use golden_core::ParticipantIndex;
     use golden_ehtdh1::derive_vess_context_transition_id;
-    use golden_vess::{RecipientKey, VessParams, select_accepted_dealers};
+    use golden_vess::{
+        RecipientKey,
+        ReshareConfig,
+        ReshareOutput,
+        SharingKind,
+        VessParams,
+        VessSetup,
+        select_accepted_dealers,
+    };
+    use rand_core_06::OsRng;
 
-    use super::*;
+    use super::{GoldenOperatorKey, StorageGroup, StorageKeyEpoch};
 
     pub(super) fn completed_runs(
         old: &[GoldenOperatorKey],
@@ -241,19 +250,21 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use golden_vess::params::MAX_RECIPIENTS;
     use golden_vess::RecipientKey;
-    use super::testing::{completed_runs, reshare_to_one};
+    use golden_vess::params::MAX_RECIPIENTS;
     use miden_protocol::utils::serde::{ByteWriter, DeserializationError};
 
+    use super::testing::{completed_runs, reshare_to_one};
     use super::*;
     use crate::storage_key::tests::operator_keys;
     use crate::{EncodedGoldenOperatorKey, GoldenOperatorKeyError, StorageKeyHistoryError};
 
     // Public test key only. ChaCha20 seed [17; 32] drove three Golden 0.5.0 rotations from
     // operator_keys() to committees of three, two and one, each with threshold one.
-    const BUNDLE: &[u8] = include_bytes!("../../../../bin/validator/tests/fixtures/rotation-v4.bundle");
-    const PUBLIC: &[u8] = include_bytes!("../../../../bin/validator/tests/fixtures/rotation-v3.public");
+    const BUNDLE: &[u8] =
+        include_bytes!("../../../../bin/validator/tests/fixtures/rotation-v4.bundle");
+    const PUBLIC: &[u8] =
+        include_bytes!("../../../../bin/validator/tests/fixtures/rotation-v3.public");
 
     #[test]
     fn accepted_rotation_files_retain_their_exact_encoding() -> anyhow::Result<()> {
