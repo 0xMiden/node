@@ -18,7 +18,7 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
     const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
     type Input = Input;
-    type Output = grpc::primitives::PublicKey;
+    type Output = grpc::miden::validator::v1::StoreValidatedPrivateRecordResponse;
 
     #[instrument(name = "store_validated_private_record")]
     async fn handle(
@@ -27,7 +27,7 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
-        let Input { tx, signed } = input;
+        let Input { tx, signed, commitment } = input;
         let tx_id = tx.id();
         miden_span_record!(transaction.id = tx_id);
         let permit = Arc::clone(&self.tx_validation_semaphore)
@@ -82,7 +82,14 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
             .map_err(|err| Status::internal(format!("transaction commit task failed: {err}")))?
             .or_internal("Failed to insert transaction")?;
         admission_status(outcome)?;
-        Ok((&self.signer.public_key()).into())
+        let signature = self.signer.sign_commitment(commitment).await.map_err(|error| {
+            warn!(error, "Failed to sign storage acknowledgement");
+            Status::unavailable("Failed to sign storage acknowledgement")
+        })?;
+        Ok(Self::Output {
+            validator_public_key: Some((&self.signer.public_key()).into()),
+            signature: Some((&signature).into()),
+        })
     }
 
     fn decode(
@@ -90,6 +97,7 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
     ) -> tonic::Result<Self::Input> {
         // SAFETY: A trusted processor must sign the canonical transaction, including the proof,
         // before this service can use any of its fields for admission.
+        let commitment = request.storage_commitment();
         let tx = request
             .transaction
             .ok_or_else(|| Status::invalid_argument("missing transaction"))?
@@ -100,21 +108,18 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
             .ok_or_else(|| Status::invalid_argument("missing processor result"))?
             .try_into()
             .or_invalid_argument("Invalid processor result")?;
-        Ok(Input { tx, signed })
+        Ok(Input { tx, signed, commitment })
     }
 
-    fn encode(
-        key: Self::Output,
-    ) -> tonic::Result<grpc::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
-        Ok(grpc::miden::validator::v1::StoreValidatedPrivateRecordResponse {
-            validator_public_key: Some(key),
-        })
+    fn encode(output: Self::Output) -> tonic::Result<Self::Output> {
+        Ok(output)
     }
 }
 
 pub struct Input {
     tx: ProvenTransaction,
     signed: SignedPrivateRecord,
+    commitment: miden_protocol::Word,
 }
 
 pub(super) fn admission_status(outcome: InsertValidatedTransactionResult) -> tonic::Result<()> {

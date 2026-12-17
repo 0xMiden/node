@@ -14,8 +14,8 @@ type KeyResult = Result<TransactionEncryptionKey, KeyLookupError>;
 struct State {
     entry: Option<(Instant, TransactionEncryptionKey)>,
     refresh: Option<Arc<OnceCell<KeyResult>>>,
-    // A cold refresh has no entry yet. Remember a rejection until its endorsement arrives.
-    rejected: Option<Vec<u8>>,
+    candidate: Option<Vec<u8>>,
+    retry_lookup: bool,
 }
 
 /// Stores the last verified response and shares one refresh among overlapping requests.
@@ -46,23 +46,39 @@ impl EncryptionKeyCache {
     /// A late rejection for a retired key must leave its replacement cached.
     pub(in crate::server) fn invalidate(&self, key_id: &[u8]) {
         let mut state = self.state.lock().expect("encryption key cache poisoned");
-        if state.entry.as_ref().is_some_and(|(_, key)| key.key_id == key_id) {
+        let cached = state.entry.as_ref().is_some_and(|(_, key)| key.key_id == key_id);
+        if cached {
             state.entry = None;
         }
         if state.refresh.is_some() {
-            if state.rejected.as_deref().is_some_and(|id| id != key_id) {
-                // Do not accumulate client-supplied IDs. Restart on a second distinct rejection.
-                state.refresh = None;
-                state.rejected = None;
-            } else {
-                state.rejected = Some(key_id.to_vec());
+            match &state.candidate {
+                Some(id) if id != key_id => (),
+                None if !cached => state.retry_lookup = true,
+                _ => {
+                    state.refresh = None;
+                    state.candidate = None;
+                    state.retry_lookup = false;
+                },
             }
         }
     }
 
-    pub(in crate::server) async fn get_or_refresh<F>(&self, fetch: impl FnOnce() -> F) -> KeyResult
+    #[cfg(test)]
+    pub(in crate::server) async fn get_or_refresh<F>(&self, fetch: impl Fn() -> F) -> KeyResult
     where
         F: Future<Output = KeyResult>,
+    {
+        self.get_endorsed(fetch, |key| std::future::ready(Ok(key))).await
+    }
+
+    pub(super) async fn get_endorsed<F, G>(
+        &self,
+        fetch: impl Fn() -> F,
+        endorse: impl FnOnce(TransactionEncryptionKey) -> G,
+    ) -> KeyResult
+    where
+        F: Future<Output = KeyResult>,
+        G: Future<Output = KeyResult>,
     {
         let refresh = {
             let mut state = self.state.lock().expect("encryption key cache poisoned");
@@ -77,7 +93,45 @@ impl EncryptionKeyCache {
         // OnceCell lets another waiter take over if the caller performing the lookup is cancelled.
         refresh
             .get_or_init(|| async {
-                let result = tokio::time::timeout(self.timeout, fetch())
+                let lookup = async {
+                    // Another waiter can take over a cancelled lookup.
+                    {
+                        let mut state = self.state.lock().expect("encryption key cache poisoned");
+                        if !state
+                            .refresh
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+                        {
+                            return Err(KeyLookupError::NoTrustedKey);
+                        }
+                        state.candidate = None;
+                        state.retry_lookup = false;
+                    }
+                    let mut key = fetch().await?;
+                    let retry = {
+                        let mut state = self.state.lock().expect("encryption key cache poisoned");
+                        if !state
+                            .refresh
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+                        {
+                            return Err(KeyLookupError::NoTrustedKey);
+                        }
+                        state.candidate = Some(key.key_id.clone());
+                        state.retry_lookup
+                    };
+                    if retry {
+                        // A rejection raced lookup before the candidate was known. Recheck once
+                        // before asking validators to endorse it.
+                        let checked = fetch().await?;
+                        if checked.key_id != key.key_id {
+                            return Err(KeyLookupError::NoTrustedKey);
+                        }
+                        key = checked;
+                    }
+                    endorse(key).await
+                };
+                let result = tokio::time::timeout(self.timeout, lookup)
                     .await
                     .unwrap_or(Err(KeyLookupError::TimedOut));
                 let mut state = self.state.lock().expect("encryption key cache poisoned");
@@ -85,11 +139,9 @@ impl EncryptionKeyCache {
                     return Err(KeyLookupError::NoTrustedKey);
                 }
                 state.refresh = None;
-                let rejected = state.rejected.take();
+                state.candidate = None;
+                state.retry_lookup = false;
                 if let Ok(key) = &result {
-                    if rejected.as_ref() == Some(&key.key_id) {
-                        return Err(KeyLookupError::NoTrustedKey);
-                    }
                     state.entry = Some((Instant::now(), key.clone()));
                 }
                 result
@@ -127,14 +179,41 @@ mod tests {
             cache.state.lock().unwrap().entry.as_mut().unwrap().0 -= cache.interval;
         }
         let (send, receive) = tokio::sync::oneshot::channel();
-        let mut stale = Box::pin(cache.get_or_refresh(|| async { Ok(receive.await.unwrap()) }));
+        let mut stale = Box::pin(cache.get_endorsed(
+            || std::future::ready(Ok(retired.clone())),
+            |_| async { Ok(receive.await.unwrap()) },
+        ));
         assert!(futures::poll!(&mut stale).is_pending());
         cache.invalidate(&retired.key_id);
+        cache.get_or_refresh(|| async { Ok(current.clone()) }).await.unwrap();
         send.send(retired.clone()).unwrap();
         assert!(stale.await.is_err());
-        cache.get_or_refresh(|| async { Ok(current.clone()) }).await.unwrap();
         cache.invalidate(&retired.key_id);
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
+    }
+
+    #[tokio::test]
+    async fn unrelated_rejections_do_not_discard_a_valid_endorsement() {
+        let cache = EncryptionKeyCache::default();
+        let calls = AtomicUsize::new(0);
+        let fetch = || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(key())
+        };
+        let mut lookup = Box::pin(cache.get_endorsed(fetch, |candidate| async {
+            tokio::task::yield_now().await;
+            Ok(candidate)
+        }));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        cache.invalidate(&[1]);
+        cache.invalidate(&[2]);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert!(futures::poll!(&mut lookup).is_pending());
+        cache.invalidate(&[3]);
+        cache.invalidate(&[4]);
+        assert_eq!(lookup.await.unwrap(), key());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

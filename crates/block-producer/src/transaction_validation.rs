@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use futures::FutureExt;
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::{
     TransactionInputsSealer,
@@ -10,7 +9,6 @@ use miden_node_proto::domain::encryption::{
 use miden_node_proto::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest;
 use miden_node_tracing::{debug, warn};
 use miden_protocol::block::ValidatorConfig;
-use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::transaction::{ProvenTransaction, TransactionInputs};
 use tonic::Status;
 
@@ -61,10 +59,7 @@ pub async fn store_records(
     let responses = futures::future::join_all(validators.iter().map(|validator| async move {
         let mut identity = None;
         for record in records {
-            let key = validator
-                .store_private_record(record, request_timeout)
-                .inspect(|response| log_validator_response(validator.endpoint(), response))
-                .await?;
+            let key = validator.store_private_record(record, request_timeout).await?;
             if identity.replace(key.clone()).is_some_and(|previous| previous != key) {
                 return Err(Status::unavailable("validator identity changed during the batch"));
             }
@@ -77,13 +72,38 @@ pub async fn store_records(
     let mut accepted = Vec::new();
     let responses = responses
         .into_iter()
-        .map(|response| {
-            let key = response?;
-            if !config.keys().contains(&key) || accepted.contains(&key) {
-                return Err(Status::unavailable("unknown or duplicate validator identity"));
+        .zip(validators)
+        .filter_map(|(response, validator)| {
+            let endpoint = validator.endpoint();
+            match response {
+                Ok(key) if !config.keys().contains(&key) || accepted.contains(&key) => {
+                    let reason = if accepted.contains(&key) {
+                        "duplicate"
+                    } else {
+                        "not in validator set"
+                    };
+                    warn!(
+                        "Ignoring acknowledgement from validator {key}",
+                        dependency.endpoint = endpoint,
+                        reason = reason
+                    );
+                    None
+                },
+                Ok(key) => {
+                    debug!("Validator {key} accepted submission", dependency.endpoint = endpoint);
+                    accepted.push(key);
+                    Some(Ok(()))
+                },
+                Err(error) => {
+                    warn!(
+                        error,
+                        "Validator did not accept submission",
+                        dependency.name = "validator",
+                        dependency.endpoint = endpoint
+                    );
+                    Some(Err(error))
+                },
             }
-            accepted.push(key);
-            Ok(())
         })
         .collect::<Vec<_>>();
     check_validator_responses(config.quorum(), &responses)
@@ -100,23 +120,6 @@ pub fn check_validator_endpoints(validators: &[ValidatorClient]) -> anyhow::Resu
         );
     }
     Ok(())
-}
-
-/// Logs a validator's response when its request completes.
-fn log_validator_response(endpoint: &str, response: &tonic::Result<PublicKey>) {
-    match response {
-        Ok(_) => debug!(
-            "Validator accepted submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-        Err(error) => warn!(
-            error,
-            "Validator did not accept submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-    }
 }
 
 /// Checks whether a quorum accepted the submission.

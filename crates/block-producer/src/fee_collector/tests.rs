@@ -316,18 +316,14 @@ impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for V
 #[tonic::async_trait]
 impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Validator {
     type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
-    type Output = proto::primitives::PublicKey;
+    type Output = proto::miden::validator::v1::StoreValidatedPrivateRecordResponse;
 
     fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
         Ok(request)
     }
 
-    fn encode(
-        key: Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
-        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {
-            validator_public_key: Some(key),
-        })
+    fn encode(output: Self::Output) -> tonic::Result<Self::Output> {
+        Ok(output)
     }
 
     async fn handle(
@@ -343,10 +339,14 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Valid
             return Err(tonic::Status::invalid_argument("transaction rejected"));
         }
         assert!(input.result.is_some());
+        let commitment = input.storage_commitment();
         let transaction =
             input.transaction.unwrap().decode_fields().unwrap().build_unchecked().unwrap();
         self.transactions.lock().unwrap().insert(transaction.id());
-        Ok((&self.signer.public_key()).into())
+        Ok(Self::Output {
+            validator_public_key: Some(self.signer.public_key().into()),
+            signature: Some(self.signer.sign(commitment).into()),
+        })
     }
 }
 

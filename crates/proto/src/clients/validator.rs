@@ -114,10 +114,7 @@ impl ValidatorClient {
         })
         .await?
         .into_inner()
-        .validator_public_key
-        .ok_or_else(|| tonic::Status::internal("missing validator identity"))?
-        .decode_and_verify()
-        .map_err(|_| tonic::Status::internal("invalid validator identity"))
+        .verify_storage(request.storage_commitment())
     }
 
     /// Bounds each attempt by `request_timeout` and the complete retry loop, including backoff, by

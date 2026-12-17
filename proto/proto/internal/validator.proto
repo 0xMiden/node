@@ -116,8 +116,9 @@ message StoreValidatedPrivateRecordRequest {
 }
 
 message StoreValidatedPrivateRecordResponse {
-    // The trusted internal validator endpoint identifies the signer that persisted this record.
+    // Acknowledges storage of this exact request under the validator's block signing key.
     primitives.PublicKey validator_public_key = 1;
+    primitives.Signature signature = 2;
 }
 
 message EndorseTransactionEncryptionKeyRequest {

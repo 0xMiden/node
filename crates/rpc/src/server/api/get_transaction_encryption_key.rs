@@ -104,20 +104,24 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
                 },
             };
         self.encryption_key_cache
-            .get_or_refresh(|| self.fetch_encryption_key(validators, original_accept_header))
+            .get_endorsed(
+                || async {
+                    validators.processor.encryption_key().await.map_err(KeyLookupError::Upstream)
+                },
+                |key| self.endorse_encryption_key(validators, original_accept_header, key),
+            )
             .await
     }
 }
 
 impl RpcService {
-    async fn fetch_encryption_key(
+    async fn endorse_encryption_key(
         &self,
         validators: &ValidatorClients,
         accept: Option<AsciiMetadataValue>,
+        processor_key: proto::submission::TransactionEncryptionKey,
     ) -> Result<proto::submission::TransactionEncryptionKey, KeyLookupError> {
         let genesis = self.genesis_commitment.ok_or(KeyLookupError::MissingGenesis)?;
-        let processor_key =
-            validators.processor.encryption_key().await.map_err(KeyLookupError::Upstream)?;
         let mut requests: FuturesUnordered<_> = validators
             .as_slice()
             .iter()
