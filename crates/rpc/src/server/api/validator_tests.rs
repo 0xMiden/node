@@ -18,7 +18,8 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::Word;
 use miden_protocol::account::AccountUpdateDetails;
 use miden_protocol::batch::ProposedBatch;
-use miden_protocol::block::BlockHeader;
+use miden_protocol::block::{BlockHeader, ValidatorConfig};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_protocol::testing::dummy_execution_proof;
 use miden_protocol::transaction::{
@@ -29,6 +30,7 @@ use miden_protocol::transaction::{
     TransactionCodePatch,
     TxAccountUpdate,
 };
+use miden_protocol::utils::serde::Deserializable;
 use tonic::{Code, Request, Response, Status};
 
 use crate::server::ValidatorClients;
@@ -38,6 +40,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default)]
 struct Service {
+    identity: Arc<Mutex<Option<SigningKey>>>,
+    override_ack: Arc<Mutex<VecDeque<StoreValidatedPrivateRecordResponse>>>,
     calls: Arc<Mutex<Vec<Vec<u8>>>>,
     responses: Arc<Mutex<VecDeque<Code>>>,
     stalled: Arc<AtomicBool>,
@@ -68,7 +72,14 @@ impl ValidatorService for Service {
             };
             return Err(Status::new(code, message));
         }
-        Ok(Response::new(StoreValidatedPrivateRecordResponse {}))
+        if let Some(ack) = self.override_ack.lock().unwrap().pop_front() {
+            return Ok(Response::new(ack));
+        }
+        let identity = self.identity.lock().unwrap();
+        let signer = identity.as_ref().unwrap();
+        Ok(Response::new(StoreValidatedPrivateRecordResponse {
+            validator_public_key: Some(signer.public_key().into()),
+        }))
     }
 
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
@@ -144,6 +155,7 @@ impl Server {
             .without_auth_header()
             .without_otel_context_injection()
             .connect_lazy();
+        *service.identity.lock().unwrap() = Some(test_key(&client));
         Self { client, service, shutdown, task }
     }
 
@@ -155,6 +167,128 @@ impl Server {
         self.shutdown.cancel();
         self.task.await.unwrap();
     }
+}
+
+// Give each test endpoint a reproducible signer independent of its connection count.
+fn test_key(client: &ValidatorClient) -> SigningKey {
+    let port = client
+        .endpoint()
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let mut seed = [7; 32];
+    seed[30..].copy_from_slice(&port.to_be_bytes());
+    SigningKey::read_from_bytes(&seed).unwrap()
+}
+
+fn config(clients: &[ValidatorClient], quorum: u16) -> ValidatorConfig {
+    ValidatorConfig::new(
+        clients.iter().map(|client| test_key(client).public_key()).collect(),
+        quorum,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn quorum_counts_one_validator_once_even_behind_two_endpoints() {
+    let first = Server::new(vec![], None).await;
+    let second = Server::new(vec![], None).await;
+    *second.service.identity.lock().unwrap() = Some(test_key(&first.client));
+    let clients = [first.client.clone(), second.client.clone()];
+    let repeated = [first.client.clone(), first.client.clone()];
+    assert!(miden_node_block_producer::check_validator_endpoints(&repeated).is_err());
+    for endpoints in [&clients, &repeated] {
+        let error =
+            store_records(endpoints, &[Submission::new().record(0)], REQUEST_TIMEOUT, || {
+                config(&clients, 2)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert!(error.message().ends_with("received 1"));
+    }
+    first.stop().await;
+    second.stop().await;
+}
+
+#[tokio::test]
+async fn quorum_ignores_inconsistent_missing_and_unknown_signers() {
+    let server = Server::new(vec![], None).await;
+    let clients = std::slice::from_ref(&server.client);
+    let submission = Submission::new();
+    let records = [submission.record(0), submission.record(1)];
+    let foreign = SigningKey::new();
+    let ack = |signer: &SigningKey| StoreValidatedPrivateRecordResponse {
+        validator_public_key: Some(signer.public_key().into()),
+    };
+    let mut malformed = ack(&foreign);
+    malformed.validator_public_key =
+        Some(miden_node_proto::generated::primitives::PublicKey::default());
+    for replies in [
+        vec![StoreValidatedPrivateRecordResponse::default()],
+        vec![malformed],
+        vec![ack(&foreign), ack(&foreign)],
+    ] {
+        *server.service.override_ack.lock().unwrap() = replies.into();
+        let error = store_records(clients, &records, REQUEST_TIMEOUT, || config(clients, 1))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(
+            error.message(),
+            "transaction validation requires 1 validator acknowledgements, received 0"
+        );
+    }
+    // Both identities are trusted, but neither acknowledged the entire batch.
+    let local = test_key(&server.client);
+    *server.service.override_ack.lock().unwrap() = [ack(&local), ack(&foreign)].into();
+    let error = store_records(clients, &records, REQUEST_TIMEOUT, || {
+        ValidatorConfig::new(vec![local.public_key(), foreign.public_key()], 1).unwrap()
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        "transaction validation requires 1 validator acknowledgements, received 0"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn partial_duplicate_cannot_mask_a_permanent_conflict() {
+    let first = Server::new(vec![], None).await;
+    let other = Server::new(vec![Code::AlreadyExists], None).await;
+    let duplicate = Server::new(vec![Code::Ok, Code::Internal], None).await;
+    *duplicate.service.identity.lock().unwrap() = Some(test_key(&first.client));
+    let submission = Submission::new();
+    let records = [submission.record(0), submission.record(1)];
+    let clients = [first.client.clone(), other.client.clone(), duplicate.client.clone()];
+    let error = store_records(&clients, &records, REQUEST_TIMEOUT, || config(&clients[..2], 2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::AlreadyExists);
+    first.stop().await;
+    other.stop().await;
+    duplicate.stop().await;
+}
+
+#[tokio::test]
+async fn duplicate_ack_cannot_mask_a_permanent_conflict() {
+    let first = Server::new(vec![], None).await;
+    let other = Server::new(vec![Code::AlreadyExists], None).await;
+    let clients = [first.client.clone(), other.client.clone(), first.client.clone()];
+    let error = store_records(&clients, &[Submission::new().record(0)], REQUEST_TIMEOUT, || {
+        config(&clients[..2], 2)
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::AlreadyExists);
+    first.stop().await;
+    other.stop().await;
 }
 
 /// Two consecutive private transactions with distinct sealed inputs.
@@ -254,7 +388,7 @@ impl Submission {
         } else {
             vec![self.record(0)]
         };
-        store_records(clients, &records, request_timeout, || quorum).await
+        store_records(clients, &records, request_timeout, || config(clients, quorum)).await
     }
 }
 
@@ -551,8 +685,9 @@ async fn quorum_tracks_changes_while_validators_are_processing(#[case] batch: bo
     }
     for (before, after) in [(1, 2), (2, 1)] {
         let quorum = Cell::new(before);
-        let mut submission =
-            Box::pin(store_records(&clients, &records, REQUEST_TIMEOUT, || quorum.get()));
+        let mut submission = Box::pin(store_records(&clients, &records, REQUEST_TIMEOUT, || {
+            config(&clients, quorum.get())
+        }));
         assert!(futures::poll!(&mut submission).is_pending());
         quorum.set(after);
         assert_eq!(submission.await.is_ok(), after == 1);
@@ -673,6 +808,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     let store = crate::tests::TestStore::start().await;
     let first = Server::new(vec![], None).await;
     let second = Server::new(vec![], None).await;
+    *first.service.identity.lock().unwrap() = Some(SigningKey::read_from_bytes(&[7; 32]).unwrap());
     let probe = ReplayProbe {
         genesis: store.genesis_commitment(),
         ..ReplayProbe::default()

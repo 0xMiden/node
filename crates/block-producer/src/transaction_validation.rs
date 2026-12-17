@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
-use futures::FutureExt;
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::{
     TransactionInputsSealer,
@@ -9,6 +8,8 @@ use miden_node_proto::domain::encryption::{
 };
 use miden_node_proto::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest;
 use miden_node_tracing::{debug, warn};
+use miden_protocol::block::ValidatorConfig;
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::transaction::{ProvenTransaction, TransactionInputs};
 use tonic::Status;
 
@@ -44,7 +45,7 @@ pub(crate) async fn validate_transaction(
             },
         )
         .await?;
-    store_records(validators, &[request], request_timeout, || state.validator_quorum()).await?;
+    store_records(validators, &[request], request_timeout, || state.validator_config()).await?;
     Ok(())
 }
 
@@ -54,36 +55,98 @@ pub async fn store_records(
     validators: &[ValidatorClient],
     records: &[StoreValidatedPrivateRecordRequest],
     request_timeout: Duration,
-    quorum: impl FnOnce() -> u16,
+    config: impl FnOnce() -> ValidatorConfig,
 ) -> tonic::Result<()> {
-    let responses = futures::future::join_all(validators.iter().map(|validator| async move {
-        for record in records {
-            validator
-                .store_private_record(record, request_timeout)
-                .inspect(|response| log_validator_response(validator.endpoint(), response))
-                .await?;
-        }
-        Ok(())
-    }))
+    let replies = futures::future::join_all(
+        validators
+            .iter()
+            .map(|validator| submit_records(validator, records, request_timeout)),
+    )
     .await;
-    check_validator_responses(quorum(), &responses)
+    let config = config();
+    // A complete response from a trusted endpoint takes precedence over a partial one for the same
+    // signer.
+    let mut signers: Vec<(PublicKey, tonic::Result<()>)> = vec![];
+    let mut responses = Vec::new();
+    for ((identity, result), validator) in replies.into_iter().zip(validators) {
+        let endpoint = validator.endpoint();
+        if let Err(error) = &result {
+            warn!(
+                error,
+                "Validator did not accept submission",
+                dependency.name = "validator",
+                dependency.endpoint = endpoint
+            );
+        }
+        let Some(key) = identity else {
+            responses.push(result);
+            continue;
+        };
+        if !config.keys().contains(&key) {
+            warn!(
+                "Ignoring validator {key} outside the committed set",
+                dependency.endpoint = endpoint
+            );
+            continue;
+        }
+        if let Some((_, previous)) = signers.iter_mut().find(|(signer, _)| *signer == key) {
+            warn!("Duplicate validator {key}", dependency.endpoint = endpoint);
+            if previous.is_err() && (result.is_ok() || result.as_ref().is_err_and(permanent)) {
+                *previous = result;
+            }
+            continue;
+        }
+        if result.is_ok() {
+            debug!("Validator {key} accepted submission", dependency.endpoint = endpoint);
+        }
+        signers.push((key, result));
+    }
+    responses.extend(signers.into_iter().map(|(_, result)| result));
+    check_validator_responses(config.quorum(), &responses)
 }
 
-/// Logs a validator's response when its request completes.
-fn log_validator_response(endpoint: &str, response: &tonic::Result<()>) {
-    match response {
-        Ok(()) => debug!(
-            "Validator accepted submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-        Err(error) => warn!(
-            error,
-            "Validator did not accept submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
+async fn submit_records(
+    validator: &ValidatorClient,
+    records: &[StoreValidatedPrivateRecordRequest],
+    timeout: Duration,
+) -> (Option<PublicKey>, tonic::Result<()>) {
+    let mut identity = None;
+    for record in records {
+        match validator.store_private_record(record, timeout).await {
+            Err(error) => return (identity, Err(error)),
+            Ok(key) if identity.as_ref().is_some_and(|previous| *previous != key) => {
+                return (
+                    identity,
+                    Err(Status::unavailable("validator identity changed during the batch")),
+                );
+            },
+            Ok(key) => identity = Some(key),
+        }
     }
+    if identity.is_none() {
+        return (None, Err(Status::invalid_argument("empty transaction batch")));
+    }
+    (identity, Ok(()))
+}
+
+fn permanent(error: &Status) -> bool {
+    matches!(
+        error.code(),
+        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists
+    )
+}
+
+/// Prevent repeated calls to one endpoint from appearing to be independent validators.
+pub fn check_validator_endpoints(validators: &[ValidatorClient]) -> anyhow::Result<()> {
+    let mut endpoints = std::collections::HashSet::new();
+    for validator in validators {
+        ensure!(
+            endpoints.insert(validator.endpoint()),
+            "duplicate validator endpoint {}",
+            validator.endpoint()
+        );
+    }
+    Ok(())
 }
 
 /// Checks whether a quorum accepted the submission.
@@ -101,14 +164,7 @@ fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> to
     let rejections: Vec<_> = responses
         .iter()
         .filter_map(|response| response.as_ref().err())
-        .filter(|error| {
-            matches!(
-                error.code(),
-                tonic::Code::InvalidArgument
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::AlreadyExists
-            )
-        })
+        .filter(|error| permanent(error))
         .collect();
     if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
         return Err(rejections[0].clone());

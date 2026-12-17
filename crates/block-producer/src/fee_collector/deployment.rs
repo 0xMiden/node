@@ -60,6 +60,7 @@ pub async fn deploy_fee_collector(
         .map(|url| ValidatorClient::new(url, validator_timeouts.total, max_decoding_message_size))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    crate::check_validator_endpoints(&validators)?;
     let deployment = Box::pin(DeploymentTransaction::create(state, account_file)).await?;
     miden_span_record!(transaction.id = deployment.transaction.id());
     let processor =

@@ -3,6 +3,7 @@ use std::time::Duration;
 use miden_node_tracing::{info, instrument};
 use miden_node_utils::formatting::format_endpoint;
 use miden_node_utils::retry::{self, Retryable};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use thiserror::Error;
 use url::Url;
 
@@ -106,13 +107,17 @@ impl ValidatorClient {
         &self,
         request: &proto::miden::validator::v1::StoreValidatedPrivateRecordRequest,
         request_timeout: Duration,
-    ) -> Result<(), tonic::Status> {
+    ) -> Result<PublicKey, tonic::Status> {
         self.retry_request(request_timeout, |mut client| {
             let request = request.clone();
             async move { client.store_validated_private_record(request).await }
         })
-        .await?;
-        Ok(())
+        .await?
+        .into_inner()
+        .validator_public_key
+        .ok_or_else(|| tonic::Status::internal("missing validator identity"))?
+        .decode_and_verify()
+        .map_err(|_| tonic::Status::internal("invalid validator identity"))
     }
 
     /// Bounds each attempt by `request_timeout` and the complete retry loop, including backoff, by
