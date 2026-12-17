@@ -146,6 +146,7 @@ tonic-health          = { version = "0.14" }
 tonic-prost           = { version = "0.14" }
 tonic-prost-build     = { version = "0.14" }
 tonic-reflection      = { version = "0.14" }
+tonic-types           = { version = "0.14" }
 tonic-web             = { version = "0.14" }
 tower                 = { version = "0.5" }
 tower-http            = { features = ["cors", "trace"], version = "0.6" }

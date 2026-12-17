@@ -6,7 +6,7 @@ use std::time::Duration;
 use backon::ExponentialBuilder;
 use futures::stream::{BoxStream, TryStreamExt};
 use futures::StreamExt;
-use miden_node_proto::clients::{Builder, RpcClient as InnerRpcClient};
+use miden_node_proto::clients::{Builder, RpcClient as RpcV1Client, RpcV2Client};
 use miden_node_proto::domain::account::{
     AccountDetails,
     AccountVaultDetails,
@@ -28,10 +28,14 @@ use miden_node_proto::generated::miden::node::v1::get_account_request::account_d
     storage_map_detail_request,
 };
 use miden_node_proto::generated::miden::node::v1::get_account_request::account_detail_request::storage_map_detail_request::MapKeys;
-use miden_node_proto::generated::miden::node::v1::{
+use miden_node_proto::generated::miden::node::v2::{
     BlockSubscriptionRequest,
+    ErrorReason,
     GetBlockHeaderByNumberRequest,
     GetBlockHeaderByNumberResponse,
+    GetNoteScriptByRootRequest,
+    GetTransactionEncryptionKeyRequest,
+    SubmitProvenTxRequest,
 };
 use miden_node_proto::generated::{self as proto};
 use miden_node_proto::{DecodeMessageExt, VerifyWith};
@@ -112,11 +116,14 @@ impl ProtocolConfigTracker {
     }
 }
 
-/// Thin wrapper around the node RPC gRPC service that the ntx-builder uses to consume the
-/// committed-block subscription stream.
+/// Thin wrapper around the node RPC gRPC services that the ntx-builder uses to follow committed
+/// blocks, load execution inputs, and submit transactions.
 #[derive(Clone, Debug)]
 pub struct RpcClient {
-    inner: InnerRpcClient,
+    /// Client for the v1 service, used only for account reads.
+    v1: RpcV1Client,
+    /// Client for all other requests, sharing the v1 client's channel and request settings.
+    v2: RpcV2Client,
     /// Backoff schedule applied to repeated `block_subscription` connection attempts. Built once at
     /// construction time and cloned cheaply on each retry loop.
     backoff: ExponentialBuilder,
@@ -186,12 +193,14 @@ impl RpcClient {
             Some(value) => builder.with_auth_header_value(value),
             None => builder.without_auth_header(),
         };
-        let rpc = builder.with_otel_context_injection().connect_lazy::<InnerRpcClient>();
+        let v1 = builder.with_otel_context_injection().connect_lazy::<RpcV1Client>();
+        let v2 = v1.v2();
 
         let backoff = retry::exponential(backoff.0, backoff.1);
 
         Ok(Self {
-            inner: rpc,
+            v1,
+            v2,
             backoff,
             genesis_commitment,
             sealer: Arc::new(RwLock::new(None)),
@@ -206,11 +215,9 @@ impl RpcClient {
         }
 
         let key = self
-            .inner
+            .v2
             .clone()
-            .get_transaction_encryption_key(
-                proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
-            )
+            .get_transaction_encryption_key(GetTransactionEncryptionKeyRequest {})
             .await?
             .into_inner()
             .key
@@ -242,7 +249,7 @@ impl RpcClient {
     ) -> Result<ProtocolConfig, RpcError> {
         (|| async {
             let response = self
-                .inner
+                .v2
                 .clone()
                 .get_block_header_by_number(startup_header_request(expected_header.block_num()))
                 .await
@@ -265,7 +272,7 @@ impl RpcClient {
     /// Opens a committed-block subscription starting at `block_from`, retrying indefinitely with
     /// the client's configured exponential backoff while the initial connection attempt fails.
     ///
-    /// Returns a stream that decodes each [`proto::miden::node::v1::BlockSubscriptionResponse`] into a block, the committed
+    /// Returns a stream that decodes each [`proto::miden::node::v2::BlockSubscriptionResponse`] into a block, the committed
     /// chain tip, and an optional protocol configuration. The configuration is present for the
     /// first response and for each transition. The committed chain tip is the latest block the node
     /// believes is committed when it emits the response.
@@ -284,7 +291,7 @@ impl RpcClient {
             let request =
                 tonic::Request::new(BlockSubscriptionRequest { block_from: block_from.as_u32() });
             let stream = self
-                .inner
+                .v2
                 .clone()
                 .block_subscription(request)
                 .await
@@ -336,7 +343,7 @@ impl RpcClient {
         let stale_key = AtomicBool::new(false);
 
         (|| {
-            let mut client = self.inner.clone();
+            let mut client = self.v2.clone();
             let transaction = transaction.clone();
             let transaction_inputs = transaction_inputs.clone();
             let stale_key = &stale_key;
@@ -352,7 +359,7 @@ impl RpcClient {
                     )
                 })?;
                 client
-                    .submit_proven_tx(proto::miden::node::v1::SubmitProvenTxRequest {
+                    .submit_proven_tx(SubmitProvenTxRequest {
                         submission: Some(proto::submission::ProvenTransactionSubmission {
                             transaction: Some(transaction),
                             sealed_transaction_inputs: Some(sealed),
@@ -362,7 +369,7 @@ impl RpcClient {
             }
         })
         .retry(retry::constant(Duration::ZERO, Some(1)))
-        .when(|status: &Status| status.code() == tonic::Code::FailedPrecondition)
+        .when(is_stale_encryption_key)
         .notify(|status: &Status, _| {
             stale_key.store(true, Ordering::Relaxed);
             warn!(
@@ -374,6 +381,12 @@ impl RpcClient {
         .await
         .map(|_| ())
     }
+}
+
+/// Returns `true` when the node rejected the sealed inputs because they were not sealed with its
+/// current transaction encryption key.
+fn is_stale_encryption_key(status: &Status) -> bool {
+    ErrorReason::from_status(status) == Some(ErrorReason::TransactionEncryptionKeyUnavailable)
 }
 
 fn startup_header_request(block_num: BlockNumber) -> GetBlockHeaderByNumberRequest {
@@ -555,10 +568,9 @@ impl RpcClient {
         &self,
         script_root: Word,
     ) -> Result<Option<NoteScript>, RpcError> {
-        let request =
-            proto::miden::node::v1::GetNoteScriptByRootRequest { root: Some(script_root.into()) };
+        let request = GetNoteScriptByRootRequest { root: Some(script_root.into()) };
 
-        self.inner
+        self.v2
             .clone()
             .get_note_script_by_root(request)
             .await
@@ -576,7 +588,7 @@ impl RpcClient {
     ) -> Result<GetAccountResponse, RpcError> {
         let expected = request.clone().decode_and_verify().map_err(RpcError::Conversion)?;
         let response = self
-            .inner
+            .v1
             .clone()
             .get_account(request)
             .await
@@ -631,7 +643,7 @@ pub enum RpcError {
 
 #[cfg(test)]
 mod protocol_config_tests {
-    use miden_node_proto::generated::miden::node::v1::{
+    use miden_node_proto::generated::miden::node::v2::{
         BlockSubscriptionResponse,
         GetBlockHeaderByNumberResponse,
     };
@@ -821,5 +833,30 @@ mod protocol_config_tests {
 
         let mut reconnected = ProtocolConfigTracker::default();
         assert!(reconnected.validate(&header, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use miden_node_proto::generated::miden::node::v2::ErrorReason;
+    use rstest::rstest;
+    use tonic::{Code, Status};
+
+    use super::is_stale_encryption_key;
+    use crate::test_utils::mock_v2_error;
+
+    /// Only a rejection of the sealed inputs for a stale key refreshes the key and resubmits.
+    #[rstest]
+    #[case::stale_key(
+        mock_v2_error(Code::FailedPrecondition, ErrorReason::TransactionEncryptionKeyUnavailable),
+        true
+    )]
+    #[case::expired(
+        mock_v2_error(Code::FailedPrecondition, ErrorReason::TransactionExpired),
+        false
+    )]
+    #[case::local_seal_failure(Status::failed_precondition("failed to seal the inputs"), false)]
+    fn only_a_stale_key_refreshes_the_key(#[case] status: Status, #[case] expected: bool) {
+        assert_eq!(is_stale_encryption_key(&status), expected);
     }
 }

@@ -13,6 +13,15 @@ impl Verify for proto::miden::node::v1::DecodedGetNoteScriptByRootResponse {
     }
 }
 
+impl Verify for proto::miden::node::v2::DecodedGetNoteScriptByRootResponse {
+    type Verified = Option<NoteScript>;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        self.script.verify()
+    }
+}
+
 impl proto::miden::node::v2::NoteSyncRecord {
     /// Adds the details commitment needed to authenticate the compact metadata against the note ID.
     pub fn from_v1(

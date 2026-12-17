@@ -4720,6 +4720,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+ "tonic-types",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -4987,6 +4988,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-reflection",
+ "tonic-types",
  "tower",
  "url",
 ]
