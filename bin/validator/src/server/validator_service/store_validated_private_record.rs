@@ -58,22 +58,20 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
                 let _permit = permit;
                 #[cfg(test)]
                 tx_commit_started.notify_waiters();
-                let outcome =
-                    match db.insert_validated_transaction(private_record, tx_metadata).await {
-                        Ok(result) => result,
-                        Err(error) => {
-                            warn!(
-                                error,
-                                "Failed to persist validated transaction",
-                                transaction.id = tx_id
-                            );
-                            return Err(error);
-                        },
-                    };
-                if let InsertValidatedTransactionResult::Stored { inserted_count } = outcome {
+                let outcome = db
+                    .insert_validated_transaction(private_record, tx_metadata)
+                    .await
+                    .inspect_err(|error| {
+                        warn!(
+                            error,
+                            "Failed to persist validated transaction",
+                            transaction.id = tx_id
+                        );
+                    });
+                if let Ok(InsertValidatedTransactionResult::Stored { inserted_count }) = outcome {
                     validated_count.fetch_add(inserted_count as u64, Ordering::Relaxed);
                 }
-                Ok(outcome)
+                outcome
             }
             .in_current_span(),
         );
