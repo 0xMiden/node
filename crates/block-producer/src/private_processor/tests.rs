@@ -250,6 +250,40 @@ fn capture_recovery_key<T>(
     (result, key)
 }
 
+#[test]
+fn concurrent_retries_share_one_result_while_a_reader_holds_a_snapshot() {
+    use miden_node_private_record::{PrivateRecordChainId, test_signed_record};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("results.sqlite3");
+    let journal = results::Journal::open(path.clone()).unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN; SELECT * FROM results;").unwrap();
+    let genesis = Word::from([42u32; 4]);
+    let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
+    let save = |journal: &results::Journal| {
+        journal
+            .retain_in_journal(
+                BlockNumber::GENESIS,
+                PrivateRecordChainId::new(genesis.as_bytes()),
+                (&tx).into(),
+                test_signed_record(&tx, genesis, 1, 3),
+            )
+            .unwrap()
+    };
+    let first = std::thread::scope(|scope| {
+        let retries: Vec<_> = (0..8).map(|_| scope.spawn(|| save(&journal))).collect();
+        let first = save(&journal);
+        for retry in retries {
+            assert_eq!(retry.join().unwrap(), first);
+        }
+        first
+    });
+    reader.execute_batch("COMMIT").unwrap();
+    drop(journal);
+    assert_eq!(save(&results::Journal::open(path).unwrap()), first);
+}
+
 #[rstest::rstest]
 #[case::at_expiry(BlockNumber::from(10))]
 #[case::skipped_expiry(BlockNumber::from(11))]
@@ -268,15 +302,16 @@ fn journal_prunes_expired_entries_and_keeps_unexpired_neighbors(#[case] next_wri
     let later = MockProvenTxBuilder::with_account_index(2)
         .expiration_block_num(12.into())
         .build();
+    let journal = results::Journal::open(path.clone()).unwrap();
     let save = |tx: &ProvenTransaction, tip| {
-        results::retain_in_journal(
-            &path,
-            tip,
-            PrivateRecordChainId::new(genesis.as_bytes()),
-            tx.into(),
-            test_signed_record(tx, genesis, 1, 3),
-        )
-        .unwrap()
+        journal
+            .retain_in_journal(
+                tip,
+                PrivateRecordChainId::new(genesis.as_bytes()),
+                tx.into(),
+                test_signed_record(tx, genesis, 1, 3),
+            )
+            .unwrap()
     };
     let original = save(&early, BlockNumber::GENESIS);
     let neighbor = save(&later, BlockNumber::GENESIS);
@@ -312,9 +347,9 @@ fn retry_journal_authenticates_each_setup_and_preserves_invalid_entries() {
     let path = directory.path().join("results.sqlite3");
     let genesis = Word::from([43u32; 4]);
     let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
+    let journal = results::Journal::open(path.clone()).unwrap();
     let save = |signed| {
-        results::retain_in_journal(
-            &path,
+        journal.retain_in_journal(
             BlockNumber::GENESIS,
             PrivateRecordChainId::new(genesis.as_bytes()),
             (&tx).into(),
