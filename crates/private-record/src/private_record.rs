@@ -253,9 +253,9 @@ impl PrivateRecordShareRequest {
 /// Public Golden key used to seal private records for one epoch.
 #[derive(Clone, Debug)]
 pub struct PrivateRecordSealer {
-    pub(crate) output_commitment: crate::DkgOutputCommitment,
+    output_commitment: crate::DkgOutputCommitment,
     key_epoch: StorageKeyEpoch,
-    pub(crate) setup_context_id: [u8; 32],
+    setup_context_id: [u8; 32],
     sealing_key: SealingKey<StorageGroup>,
 }
 
@@ -278,6 +278,16 @@ impl PrivateRecordSealer {
     /// Returns the storage-key epoch used to seal records.
     pub fn key_epoch(&self) -> StorageKeyEpoch {
         self.key_epoch
+    }
+
+    /// Returns the commitment to the validated public DKG output.
+    pub fn output_commitment(&self) -> crate::DkgOutputCommitment {
+        self.output_commitment
+    }
+
+    /// Returns the setup context bound to sealed records.
+    pub fn setup_context_id(&self) -> [u8; 32] {
+        self.setup_context_id
     }
 
     /// Encrypts a record and wraps only its fresh content key with Golden.
