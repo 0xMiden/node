@@ -113,7 +113,7 @@ impl Proposal {
 
     async fn assert_missing(&self, processor: &Processor, current: Word) {
         let error = self.replay(processor).await.unwrap_err();
-        assert!(sync_required(&error), "{error}");
+        assert!(code_sync_root(&error).is_some(), "{error}");
         let details = wire::CodeSyncRequired::decode(error.details()).unwrap();
         assert_eq!(details.pending_block_commitment, Some(current.into()));
         assert_eq!(
@@ -289,15 +289,20 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     let first = Proposal::new(Auth::basic_ecdsa(), &processor, commitment).await;
     let second = Proposal::new(Auth::IncrNonce, &processor, commitment).await;
     processor.propose(4.into(), first.reference, Arc::clone(&first.forest));
-    processor.hydrate(&state).await.unwrap();
+    processor.hydrate(&state, None).await.unwrap();
     first.replay(&processor).await.unwrap();
     let replacement = second.reference;
     processor.propose(4.into(), replacement, Arc::clone(&first.forest));
     processor.sync(&state, BlockNumber::GENESIS, NonZeroU32::MIN).await.unwrap();
     second.assert_missing(&processor, replacement).await;
+    // Replay races the background push. Even the same commitment may need a new overlay.
     processor.propose(4.into(), replacement, Arc::clone(&second.forest));
-    processor.sync(&state, BlockNumber::GENESIS, NonZeroU32::MIN).await.unwrap();
-    processor.clone().confirmed_only().hydrate(&state).await.unwrap();
+    processor
+        .process(&state, second.submission.submission.clone().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(*processor.synced.lock().await, Some(BlockNumber::GENESIS));
+    processor.clone().confirmed_only().hydrate(&state, None).await.unwrap();
     assert_eq!(status(&processor).await.pending_block_commitment, Some(replacement.into()));
 
     first.assert_missing(&processor, replacement).await;
