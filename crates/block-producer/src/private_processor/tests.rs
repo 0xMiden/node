@@ -132,7 +132,11 @@ fn patch(value: u32) -> BlockCodePatch {
     BlockCodePatch::new(package.mast_forest().clone()).unwrap()
 }
 
-async fn publish(state: &State, writer: &mut miden_node_store::state::BlockWriter, value: u32) {
+async fn publish(
+    state: &State,
+    writer: &mut miden_node_store::state::BlockWriter,
+    patch: BlockCodePatch,
+) {
     use miden_protocol::block::{BlockBody, BlockHeader, BlockSignatures, SignedBlock};
     use miden_protocol::crypto::merkle::mmr::Mmr;
     use miden_protocol::transaction::PublicTransactionLogs;
@@ -149,7 +153,6 @@ async fn publish(state: &State, writer: &mut miden_node_store::state::BlockWrite
         mmr.add(header.commitment()).unwrap();
     }
     let forest = state.code_snapshot().2;
-    let patch = patch(value);
     let mut roots: BTreeSet<_> = forest.procedure_digests().map(ProcedureRoot::from_raw).collect();
     roots.extend(patch.created_procedures());
     let root = CodeTree::with_entries(roots).unwrap().root();
@@ -288,15 +291,21 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     let mut processor = start(commitment, shutdown.clone()).await;
     let first = Proposal::new(Auth::basic_ecdsa(), &processor, commitment).await;
     let second = Proposal::new(Auth::IncrNonce, &processor, commitment).await;
-    processor.propose(4.into(), first.reference, Arc::clone(&first.forest));
+    processor.propose(5.into(), first.reference, Arc::clone(&first.forest));
     processor.hydrate(&state, None).await.unwrap();
     first.replay(&processor).await.unwrap();
     let replacement = second.reference;
-    processor.propose(4.into(), replacement, Arc::clone(&first.forest));
+    processor.propose(5.into(), replacement, Arc::clone(&first.forest));
     processor.sync(&state, BlockNumber::GENESIS, NonZeroU32::MIN).await.unwrap();
     second.assert_missing(&processor, replacement).await;
+    // The store advances without a new procedure. A matching root must not advance the cursor.
+    let root = state.code_snapshot().1;
+    publish(&state, &mut writer, BlockCodePatch::default()).await;
+    assert_eq!(state.committed_tip(), BlockNumber::from(1));
+    assert_eq!(state.code_snapshot().1, root);
+    assert_eq!(*processor.synced.lock().await, Some(BlockNumber::GENESIS));
     // Replay races the background push. Even the same commitment may need a new overlay.
-    processor.propose(4.into(), replacement, Arc::clone(&second.forest));
+    processor.propose(5.into(), replacement, Arc::clone(&second.forest));
     processor
         .process(&state, second.submission.submission.clone().unwrap())
         .await
@@ -308,9 +317,9 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     first.assert_missing(&processor, replacement).await;
     second.replay(&processor).await.unwrap();
 
-    publish(&state, &mut writer, 9001).await;
-    publish(&state, &mut writer, 9002).await;
-    processor.sync(&state, 2.into(), NonZeroU32::MIN).await.unwrap();
+    publish(&state, &mut writer, patch(9001)).await;
+    publish(&state, &mut writer, patch(9002)).await;
+    processor.sync(&state, 3.into(), NonZeroU32::MIN).await.unwrap();
     assert_eq!(
         status(&processor).await.confirmed_code_tree_root,
         Some(state.code_snapshot().1.as_word().into())
@@ -318,8 +327,8 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
 
     // The cold processor cannot apply the third patch without the two earlier pages.
     processor.client = start(commitment, shutdown.clone()).await.client;
-    publish(&state, &mut writer, 9003).await;
-    processor.sync(&state, 3.into(), NonZeroU32::MIN).await.unwrap();
+    publish(&state, &mut writer, patch(9003)).await;
+    processor.sync(&state, 4.into(), NonZeroU32::MIN).await.unwrap();
     let (_, root, _) = state.code_snapshot();
     let recovered = status(&processor).await;
     assert_eq!(recovered.confirmed_code_tree_root, Some(root.as_word().into()));

@@ -765,10 +765,22 @@ async fn check_code_misses(
     assert_eq!(error.message(), "CodeSyncRequired");
     assert_eq!(*probe.events.lock().unwrap(), ["process", "pending", "process"]);
     probe.events.lock().unwrap().clear();
-    probe.misses.lock().unwrap().push_back(wire::CodeSyncRequired::default());
-    let error = processor.process(state, submission.transaction(0)).await.unwrap_err();
-    assert_eq!(error.code(), Code::Unavailable);
-    assert_eq!(error.message(), "CodeSyncRequired");
-    assert_eq!(*probe.events.lock().unwrap(), ["process"]);
-    probe.events.lock().unwrap().clear();
+    // An absent, truncated or noncanonical root cannot authorize a retry.
+    let mut noncanonical = vec![0; 32];
+    noncanonical[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+    for encoded in [None, Some(vec![0; 31]), Some(noncanonical)] {
+        let details = wire::CodeSyncRequired {
+            confirmed_code_tree_root: encoded
+                .map(|encoded| miden_node_proto::generated::primitives::Word { encoded }),
+            pending_block_commitment: None,
+        };
+        let expected = details.encode_to_vec();
+        probe.misses.lock().unwrap().push_back(details);
+        let error = processor.process(state, submission.transaction(0)).await.unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert_eq!(error.message(), "CodeSyncRequired");
+        assert_eq!(error.details(), expected);
+        assert_eq!(*probe.events.lock().unwrap(), ["process"]);
+        probe.events.lock().unwrap().clear();
+    }
 }
