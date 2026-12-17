@@ -234,7 +234,7 @@ limit return `ACCOUNT_TOO_LARGE` (`RESOURCE_EXHAUSTED`). See
 
 ## Historical account and chain reads
 
-V2 `GetAccountInfos` accepts up to 50 distinct IDs and `GetAccountWitnesses` up to 1000. Account witnesses require at
+V2 `GetAccountInfos` accepts up to 49 distinct IDs and `GetAccountWitnesses` up to 1000. Account witnesses require at
 least one ID. Headers and entry witnesses require public accounts. Use the authenticated block height for account reads.
 For `GetAccountInfos` and `GetAccountWitnesses`, zero or an omitted height selects genesis. An absent public account
 produces the per-ID `not_found` result from `GetAccountInfos`. An invalid or private ID in a header request fails the
@@ -256,9 +256,9 @@ input. For the maximum number of prefixes, see `GetLimits.endpoints["SyncNullifi
 
 Limits on account IDs, note tags, and nullifier prefixes remain 1000 per request. `GetTransactionsById` accepts at most
 1000 IDs under `GetLimits.endpoints["GetTransactionsById"].parameters["transaction_id"]`. `GetAccountInfos` accepts at
-most 50 accounts under `GetLimits.endpoints["GetAccountInfos"].parameters["account_id"]`, so that a response of full
-storage headers fits in one message. Limits apply to the raw lists before decoding and deduplication and return
-`OUT_OF_RANGE`. Streaming does not relax per-message receive limits.
+most 49 accounts under `GetLimits.endpoints["GetAccountInfos"].parameters["account_id"]`. This keeps responses with full
+storage headers and procedure roots within the 4 MiB message limit. Limits apply to the raw lists before decoding and
+deduplication and return `OUT_OF_RANGE`. Streaming does not relax per-message receive limits.
 
 ## Request Limits
 
