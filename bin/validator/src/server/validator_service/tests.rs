@@ -2221,6 +2221,24 @@ mod proven_fixture_tests {
             tonic::Code::InvalidArgument
         );
         tv.server.private_records = test_policy();
+        let original = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
+        let alternate = miden_node_private_record::test_operator_with_other_shares();
+        let expected = alternate.sealing_bundle().output_commitment();
+        let received = tv.server.private_records.sealer.output_commitment();
+        tv.server.private_records = crate::PrivateRecordPolicy::new(
+            vec![processor_key().public_key()],
+            alternate.sealing_bundle(),
+        );
+        let error = tv.store(request.clone()).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            format!(
+                "Invalid private processor result: \ncaused by: expected DKG output commitment {expected}, received {received}"
+            )
+        );
+        assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), original);
+        tv.server.private_records = test_policy();
         let mut malformed = request.clone();
         malformed.result.as_mut().unwrap().dkg_output_commitment.clear();
         assert_eq!(tv.store(malformed).await.unwrap_err().code(), tonic::Code::InvalidArgument);

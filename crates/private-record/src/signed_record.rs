@@ -84,7 +84,7 @@ impl ValidatedTransaction {
         )?;
         drop(payload);
         let record = miden_node_persistence::encode(&record);
-        let output_commitment = sealer.output_commitment;
+        let output_commitment = sealer.output_commitment();
         let signature = signer.sign(commitment(genesis, tx, &record, output_commitment));
         Ok(SignedPrivateRecord {
             output_commitment,
@@ -109,13 +109,13 @@ impl SignedPrivateRecord {
         }
         let record = self.verify_integrity(tx, genesis)?;
         if record.context().key_epoch() != sealer.key_epoch()
-            || record.setup_context_id() != &sealer.setup_context_id
+            || record.setup_context_id() != &sealer.setup_context_id()
         {
             return Err(RecordVerificationError::ContextMismatch);
         }
-        if self.output_commitment != sealer.output_commitment {
+        if self.output_commitment != sealer.output_commitment() {
             return Err(RecordVerificationError::OutputMismatch {
-                expected: sealer.output_commitment,
+                expected: sealer.output_commitment(),
                 received: self.output_commitment,
             });
         }
@@ -170,7 +170,7 @@ pub fn test_signed_record(
         )
         .unwrap();
     let record = miden_node_persistence::encode(&record);
-    let output_commitment = sealer.output_commitment;
+    let output_commitment = sealer.output_commitment();
     let signature = signer.sign(commitment(genesis, tx, &record, output_commitment));
     SignedPrivateRecord {
         output_commitment,
@@ -303,7 +303,7 @@ mod tests {
                 RecordVerificationError::CommitmentLength(length)
             );
         }
-        let other = crate::storage_key::tests::other_shares();
+        let other = crate::storage_key::fixtures::other_shares();
         let trusted = std::slice::from_ref(&processor_public_key);
         assert_eq!(
             result.verify(&tx, trusted, CHAIN, &PrivateRecordSealer::from_operator_key(&other)),
@@ -347,7 +347,7 @@ mod tests {
             )
         };
         let verify = |record: Vec<u8>| {
-            let output_commitment = sealer.output_commitment;
+            let output_commitment = sealer.output_commitment();
             let signature = processor_key.sign(commitment(CHAIN, &tx, &record, output_commitment));
             SignedPrivateRecord {
                 output_commitment,

@@ -821,23 +821,32 @@ pub enum GoldenOperatorKeyError {
     InvalidSealingKey(#[source] golden_ehtdh1::Error),
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod fixtures {
     use std::collections::BTreeMap;
 
     use golden_core::{GoldenScalar, SessionId};
     use golden_ehtdh1::{PublicShare, derive_context_session_id};
     use golden_halo2curves::golden_group::Secp256k1Scalar;
 
-    use super::*;
+    use super::{
+        GoldenGroup,
+        GoldenOperatorKey,
+        ParticipantIndex,
+        PublicKeySet,
+        SecretShare,
+        SetupContext,
+        StorageGroup,
+        StorageKeyEpoch,
+    };
 
-    const EPOCH: StorageKeyEpoch = StorageKeyEpoch::new([9; 32]);
+    pub(super) const EPOCH: StorageKeyEpoch = StorageKeyEpoch::new([9; 32]);
 
-    fn participant(value: u32) -> ParticipantIndex {
+    pub(super) fn participant(value: u32) -> ParticipantIndex {
         ParticipantIndex::new(value).unwrap()
     }
 
-    fn scalar(value: u64) -> Secp256k1Scalar {
+    pub(super) fn scalar(value: u64) -> Secp256k1Scalar {
         Secp256k1Scalar::from_u64(value).unwrap()
     }
 
@@ -849,26 +858,13 @@ pub(crate) mod tests {
         secret.add(&coefficient.mul(&participant.to_scalar().unwrap()))
     }
 
-    fn values_for(
-        local_participant: ParticipantIndex,
-    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
-        ceremony_values(local_participant, 11, SessionId([2; 32]))
-    }
-
-    fn ceremony_values(
-        local_participant: ParticipantIndex,
-        secret: u64,
-        decryption_session_id: SessionId,
-    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
-        with_shares(local_participant, secret, decryption_session_id, 7)
-    }
-
-    pub(crate) fn other_shares() -> GoldenOperatorKey {
+    /// Alternate valid public shares for the insecure storage key fixture.
+    pub fn other_shares() -> GoldenOperatorKey {
         let (context, public, secret) = with_shares(participant(1), 11, SessionId([2; 32]), 17);
         GoldenOperatorKey::new(EPOCH, context, public, secret).unwrap()
     }
 
-    fn with_shares(
+    pub(super) fn with_shares(
         local_participant: ParticipantIndex,
         secret: u64,
         decryption_session_id: SessionId,
@@ -912,6 +908,28 @@ pub(crate) mod tests {
                 .unwrap();
 
         (setup_context, public_key_set, local_secret_share.unwrap())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use golden_core::{GoldenScalar, SessionId};
+
+    use super::fixtures::{EPOCH, other_shares, participant, scalar, with_shares};
+    use super::*;
+
+    fn values_for(
+        local_participant: ParticipantIndex,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        ceremony_values(local_participant, 11, SessionId([2; 32]))
+    }
+
+    fn ceremony_values(
+        local_participant: ParticipantIndex,
+        secret: u64,
+        decryption_session_id: SessionId,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        with_shares(local_participant, secret, decryption_session_id, 7)
     }
 
     fn values() -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
