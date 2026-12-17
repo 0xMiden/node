@@ -33,7 +33,7 @@ copy_fields!(v2 => v1, ProofSubscriptionRequest { block_from });
 copy_fields!(v1 => v2, ProofSubscriptionResponse { block_num, proof, proven_chain_tip });
 copy_fields!(v1 => v2, MempoolStats { unbatched_transactions, proposed_batches, proven_batches, uncommitted_transactions });
 copy_fields!(v1 => v2, NetworkNoteSponsorship { note_id, fee_asset, reclaim_height, committed_block_num, last_error, last_attempt_block_num });
-copy_fields!(v1 => v2, CommittedNote { note, inclusion_proof });
+copy_fields!(v1 => v2, CommittedNote { note, inclusion_proof, details_commitment });
 
 impl From<v1::StatusResponse> for v2::StatusResponse {
     fn from(value: v1::StatusResponse) -> Self {

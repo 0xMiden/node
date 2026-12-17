@@ -12,6 +12,8 @@ fn methods_have_dedicated_request_and_response_messages() {
         #[cfg(feature = "internal")]
         miden_node_proto_build::sequencer_api_descriptor(),
         #[cfg(feature = "internal")]
+        miden_node_proto_build::sequencer_v2_api_descriptor(),
+        #[cfg(feature = "internal")]
         miden_node_proto_build::validator_api_descriptor(),
     ];
     let mut services = BTreeSet::new();
@@ -88,6 +90,8 @@ fn descriptors_embed_their_dependencies() {
         miden_node_proto_build::ntx_builder_api_descriptor(),
         #[cfg(feature = "internal")]
         miden_node_proto_build::sequencer_api_descriptor(),
+        #[cfg(feature = "internal")]
+        miden_node_proto_build::sequencer_v2_api_descriptor(),
         #[cfg(feature = "internal")]
         miden_node_proto_build::validator_api_descriptor(),
     ];
@@ -171,7 +175,13 @@ fn node_service_versions_expose_their_sync_contracts() {
                 ("SubmitProvenTxBatch", false),
                 ("BlockSubscription", true),
                 ("ProofSubscription", true),
+                ("GetAccountInfos", false),
+                ("GetAccountWitnesses", false),
+                ("GetAccountVaultWitnesses", false),
+                ("GetAccountStorageWitnesses", false),
                 ("GetTransactionsById", true),
+                ("SyncAccount", false),
+                ("SyncCodeRegistry", false),
                 ("SyncChainMmr", false),
                 ("SyncAccountStorageMaps", true),
                 ("SyncAccountVault", true),
@@ -189,7 +199,14 @@ fn node_service_versions_expose_their_sync_contracts() {
     }
     for (name, streaming) in &v2 {
         match name.as_str() {
-            "GetCodeWitnesses" | "GetTransactionsById" => {
+            "GetCodeWitnesses"
+            | "GetAccountInfos"
+            | "GetAccountWitnesses"
+            | "GetAccountVaultWitnesses"
+            | "GetAccountStorageWitnesses"
+            | "SyncAccount"
+            | "SyncCodeRegistry"
+            | "GetTransactionsById" => {
                 assert!(!v1.iter().any(|(v, _)| v == name));
             },
             name if name.starts_with("Sync") => assert!(v1.contains(&(name.to_owned(), false))),

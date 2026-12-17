@@ -1,33 +1,35 @@
+use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
 use miden_node_proto::generated as proto;
+use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::{debug, instrument, miden_span_record};
 use miden_protocol::Word;
-use tonic::Request;
+use tonic::{Request, Status};
 
-use super::{RpcBackend, RpcService};
+use super::{RpcBackend, RpcService, v2_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetNetworkNoteStatus for RpcService {
+    type Error = NetworkNoteError;
     type Input = miden_protocol::note::NoteId;
     type Output = proto::miden::node::v1::GetNetworkNoteStatusResponse;
 
     fn decode(
         request: proto::miden::node::v1::GetNetworkNoteStatusRequest,
-    ) -> tonic::Result<Self::Input> {
+    ) -> Result<Self::Input, Self::Error> {
         let note_id_digest: Word = request
             .note_id
-            .as_ref()
-            .ok_or_else(|| tonic::Status::invalid_argument("missing note ID"))?
+            .ok_or(NetworkNoteError::Invalid("missing note ID"))?
             .id
             .as_ref()
-            .ok_or_else(|| tonic::Status::invalid_argument("missing note ID digest"))?
+            .ok_or(NetworkNoteError::Invalid("missing note ID digest"))?
             .try_into()
-            .map_err(|_| tonic::Status::invalid_argument("invalid note ID digest"))?;
+            .map_err(|_| NetworkNoteError::Invalid("invalid note ID digest"))?;
         Ok(miden_protocol::note::NoteId::from_raw(note_id_digest))
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::node::v1::GetNetworkNoteStatusResponse> {
+    ) -> Result<proto::miden::node::v1::GetNetworkNoteStatusResponse, Self::Error> {
         Ok(output)
     }
 
@@ -37,7 +39,7 @@ impl proto::server::miden_node_v1_node_service::GetNetworkNoteStatus for RpcServ
         request: Self::Input,
         metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         let original_accept_header = metadata.get(http::header::ACCEPT.as_str()).cloned();
 
         let note_id = request;
@@ -53,9 +55,9 @@ impl proto::server::miden_node_v1_node_service::GetNetworkNoteStatus for RpcServ
         let response = match &self.backend {
             RpcBackend::Sequencer { .. } => {
                 let Some(ntx_builder) = &self.ntx_builder else {
-                    return Err(tonic::Status::unavailable(
+                    return Err(NetworkNoteError::Upstream(Status::unavailable(
                         "Network transaction builder is not enabled",
-                    ));
+                    )));
                 };
 
                 let response = ntx_builder
@@ -86,5 +88,37 @@ impl proto::server::miden_node_v1_node_service::GetNetworkNoteStatus for RpcServ
         };
 
         Ok(response)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum NetworkNoteError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Upstream(#[from] Status),
+}
+
+impl IntoV1Status for NetworkNoteError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::Invalid(message) => Status::invalid_argument(message),
+            Self::Upstream(err) => err,
+        }
+    }
+}
+
+impl IntoV2Status for NetworkNoteError {
+    fn into_v2_status(self) -> Status {
+        match self {
+            Self::Invalid(_) => v2_error::invalid_request("note_id"),
+            Self::Upstream(err) if err.code() == tonic::Code::NotFound => v2_error::simple(
+                tonic::Code::NotFound,
+                ErrorReason::NetworkNoteNotFound,
+                "The node is not tracking this network note.",
+            ),
+            Self::Upstream(err) => v2_error::upstream(&err),
+        }
+        .into_v2_status()
     }
 }

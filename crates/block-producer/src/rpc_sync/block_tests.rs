@@ -45,6 +45,7 @@ struct Upstream {
 
 #[tonic::async_trait]
 impl miden_node_v1_node_service::Status for Upstream {
+    type Error = tonic::Status;
     type Input = ();
     type Output = StatusResponse;
 
@@ -71,6 +72,7 @@ impl miden_node_v1_node_service::Status for Upstream {
 
 #[tonic::async_trait]
 impl miden_node_v1_node_service::BlockSubscription for Upstream {
+    type Error = tonic::Status;
     type Input = BlockSubscriptionRequest;
     type Item = BlockSubscriptionResponse;
     type ItemStream = tokio_stream::Iter<std::vec::IntoIter<tonic::Result<Self::Item>>>;
@@ -357,6 +359,7 @@ macro_rules! unused_rpc {
     ($method:ident, $request:ty, $response:ty) => {
         #[tonic::async_trait]
         impl miden_node_v1_node_service::$method for Upstream {
+            type Error = tonic::Status;
             type Input = ();
             type Output = $response;
 
@@ -484,6 +487,7 @@ unused_rpc!(
 
 #[tonic::async_trait]
 impl miden_node_v1_node_service::ProofSubscription for Upstream {
+    type Error = tonic::Status;
     type Input = ();
     type Item = proto::miden::node::v1::ProofSubscriptionResponse;
     type ItemStream = tokio_stream::Empty<tonic::Result<Self::Item>>;

@@ -15,6 +15,7 @@ use miden_protocol::note::{NoteHeader, NoteId, Nullifier};
 use miden_protocol::transaction::{OutputNote, ProvenTransaction, TransactionId, TxAccountUpdate};
 use thiserror::Error;
 
+use super::submission::{BatchSubmissionError, verify_proposal};
 use crate::errors::{ConversionError, ConversionResultExt};
 use crate::generated::miden::sequencer::v1 as sequencer;
 
@@ -22,20 +23,40 @@ impl VerifyWith<u32> for sequencer::DecodedAuthenticatedTransactionBatch {
     type Verified = (ProvenBatch, ProposedBatch, Vec<TransactionInputs>);
     type Error = ConversionError;
 
-    /// Verify transaction proofs at the supplied security level and decode store inputs. Check the
-    /// batch proof against the proposed batch. The caller must trust the sender's store
-    /// authentication data. The mempool checks dependencies, conflicts, and expiration.
     fn verify_with(self, security_level: u32) -> Result<Self::Verified, Self::Error> {
-        let batch = self.proposed_batch.verify_with(security_level).context("proposed_batch")?;
-        let proof = self.batch_proof.verify_with(&batch).context("batch_proof")?;
+        self.verify_submission(security_level).map_err(|err| match err {
+            BatchSubmissionError::InvalidRequest(err) | BatchSubmissionError::InvalidProof(err) => {
+                err
+            },
+        })
+    }
+}
+
+impl sequencer::DecodedAuthenticatedTransactionBatch {
+    /// Verifies transaction proofs, proposal agreement and the shape of the store inputs.
+    ///
+    /// The caller must trust the sender's store authentication data and batch execution proof
+    /// verification. The mempool checks dependencies, conflicts and expiration.
+    pub fn verify_submission(
+        self,
+        security_level: u32,
+    ) -> Result<(ProvenBatch, ProposedBatch, Vec<TransactionInputs>), BatchSubmissionError> {
+        use BatchSubmissionError::InvalidRequest;
+
+        let batch = verify_proposal(self.proposed_batch, security_level)?;
+        let proof = self
+            .batch_proof
+            .verify_with(&batch)
+            .context("batch_proof")
+            .map_err(InvalidRequest)?;
         if batch.transactions().len() != self.auth_inputs.as_slice().len() {
-            return Err(ConversionError::message(format!(
+            return Err(InvalidRequest(ConversionError::message(format!(
                 "authentication input count {} does not match transaction count {}",
                 self.auth_inputs.as_slice().len(),
                 batch.transactions().len()
-            )));
+            ))));
         }
-        let inputs = self.auth_inputs.verify()?;
+        let inputs = self.auth_inputs.verify().map_err(InvalidRequest)?;
         Ok((proof, batch, inputs))
     }
 }

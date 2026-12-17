@@ -3,26 +3,27 @@ use miden_node_tracing::{debug, instrument};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::vm::ExecutionProof;
 
-use super::super::{RpcService, log_internal_error};
-use super::stream::{StreamItem, SubscriptionStream};
+use super::super::RpcService;
+use super::stream::{StreamError, StreamItem, SubscriptionStream};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::ProofSubscription for RpcService {
+    type Error = StreamError;
     type Input = BlockNumber;
     type Item = StreamItem;
     type ItemStream = SubscriptionStream;
 
     fn decode(
         request: proto::miden::node::v1::ProofSubscriptionRequest,
-    ) -> tonic::Result<Self::Input> {
+    ) -> Result<Self::Input, Self::Error> {
         Ok(BlockNumber::from(request.block_from))
     }
 
     fn encode(
         event: Self::Item,
-    ) -> tonic::Result<proto::miden::node::v1::ProofSubscriptionResponse> {
+    ) -> Result<proto::miden::node::v1::ProofSubscriptionResponse, Self::Error> {
         let proof =
-            ExecutionProof::read_from_bytes(&event.data).map_err(|err| log_internal_error(&err))?;
+            ExecutionProof::read_from_bytes(&event.data).map_err(StreamError::CorruptProof)?;
         Ok(proto::miden::node::v1::ProofSubscriptionResponse {
             block_num: event.block.as_u32(),
             proof: Some(proof.into()),
@@ -41,10 +42,9 @@ impl proto::server::miden_node_v1_node_service::ProofSubscription for RpcService
         input: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::ItemStream> {
+    ) -> Result<Self::ItemStream, Self::Error> {
         debug!("Subscribing to block proofs");
 
-        let from = input;
-        SubscriptionStream::proofs(self, from)
+        SubscriptionStream::proofs(self, input)
     }
 }

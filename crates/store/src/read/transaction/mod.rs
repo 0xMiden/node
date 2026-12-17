@@ -1,5 +1,6 @@
 use miden_node_db::sqlite::ReadTx;
 
+mod account;
 mod account_history;
 mod account_storage_map_updates;
 mod account_vault_updates;
@@ -11,6 +12,7 @@ mod select_account_header_with_storage_header;
 mod select_account_storage_map_values_paged;
 pub use select_account_storage_map_values_paged::StorageMapValue;
 mod select_account_vault_assets;
+mod select_block_code_patches;
 mod select_block_header;
 mod select_block_header_and_signatures;
 mod select_block_headers;

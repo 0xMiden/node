@@ -9,6 +9,7 @@ pub mod sequencer;
 pub mod sign_block_request;
 pub mod submission;
 pub mod sync;
+pub mod transaction_code;
 pub mod transaction_logs;
 pub mod validator;
 

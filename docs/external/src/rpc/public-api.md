@@ -84,6 +84,12 @@ Fetching the encryption key is a **required first step** before submitting. Both
 transaction inputs sealed against that key, and a submission with missing or unsealable inputs is rejected. For a batch,
 each transaction's inputs are sealed independently against that transaction's own id.
 
+Include the executable code needed to replay each transaction in its sealed inputs. For native and foreign accounts,
+procedure roots alone are insufficient unless the built-in libraries or the transaction's code patch supply the bodies.
+Use the executable account code returned by `GetAccount` when preparing public account inputs. The Rust
+`TransactionInputsSealer` replaces built-in procedure bodies with references before encryption. Validators reject
+transactions they cannot replay.
+
 The public key returned by `GetTransactionEncryptionKey` is shared across the whole validator set, while each
 attestation is specific to one validator (currently the response carries a single attestation). Clients verify an
 attestation against a validator signing key they already trust from the chain and reconstruct the encryption key with
@@ -108,30 +114,68 @@ codes returned in gRPC status details.
 
 ## State Synchronization
 
-Call `SyncChainMmr` on v2. Omit `target_block_num` to select the committed or proven tip, or supply a block number at or
-below that tip. Zero selects genesis. Authenticate the `SyncChainMmr` target header and its MMR delta first. Keep its
-block number `N` fixed within each request, and reconcile all results to one common target before committing
-synchronization. Delta streams take `SyncRange`: `from_block_exclusive = C` and `to_block_inclusive = N` request
-`(C, N]`. Omit the lower bound to include genesis during bootstrap. An omitted target selects genesis. Equal bounds
-return an empty delta after target validation.
+Call v2 `SyncChainMmr` from your last authenticated block. Set `target_block_num` to a height at or below the selected
+committed or proven tip, or omit it and use the first response's `chain_tip` as your fixed target. Zero selects genesis.
 
-| Method                   | Purpose                                                                           |
-| ------------------------ | --------------------------------------------------------------------------------- |
-| `SyncNotes`              | Streams block frames and compact matching notes with target-anchored block paths. |
-| `SyncNullifiers`         | Streams every matching 16-bit-prefix consumption through the target.              |
-| `SyncAccountVault`       | Streams the final target value of every changed vault key.                        |
-| `SyncAccountStorageMaps` | Streams the final target value of every changed storage-map key.                  |
-| `GetTransactionsById`    | Streams requested transactions committed at or before `target_block_num`.         |
-| `SyncTransactions`       | Streams complete account transaction events in block and execution order.         |
+Each response stops at the first validator configuration change after your starting block or at the target, whichever
+comes first. The previous quorum signs the block that introduces the new configuration.
+
+1. Check that the returned range starts at your current height and ends at the returned header's height, no later than
+   your target. If you are already at the target, check that the returned header matches your authenticated header and
+   stop without changing your state. Otherwise, require the response to advance your height.
+2. Verify the header signatures against your trusted validator configuration. Apply the MMR delta and check the
+   resulting root against the header's chain commitment. If supplied, verify the protocol configuration against its
+   commitment in the header.
+3. Once verified, append the header commitment to your MMR and adopt the header's validator configuration. If
+   `block_range.block_to` is below your target, call `SyncChainMmr` again from that height with the same finality level
+   and the fixed `target_block_num`.
+
+After authenticating the target header, use its height `N` for all state synchronization requests. Delta streams take
+`SyncRange`. Set `from_block_exclusive = C` and `to_block_inclusive = N` to request `(C, N]`. Omit the lower bound to
+include genesis during bootstrap. An omitted target selects genesis. Equal bounds return an empty delta after target
+validation.
+
+| Method                   | Purpose                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------- |
+| `SyncAccount`            | Returns a complete account snapshot or delta for accounts within the advertised size limit. |
+| `SyncNotes`              | Streams block frames and compact matching notes with target-anchored block paths.           |
+| `SyncCodeRegistry`       | Returns one merged code patch for the requested block range.                                |
+| `SyncNullifiers`         | Streams every matching 16-bit-prefix consumption through the target.                        |
+| `SyncAccountVault`       | Streams the final target value of every changed vault key.                                  |
+| `SyncAccountStorageMaps` | Streams the final target value of every changed storage-map key.                            |
+| `GetTransactionsById`    | Streams requested transactions committed at or before `target_block_num`.                   |
+| `SyncTransactions`       | Streams complete account transaction events in block and execution order.                   |
+
+Skip `SyncCodeRegistry` when your local code tree root matches the authenticated target header. Otherwise, request
+changes since the block represented by your local registry. Apply the returned `code_patch` once and verify the
+resulting root against the target header before saving the update. An unchanged range returns an empty patch.
 
 Vault, storage-map, and nullifier stream items report the block of their last update in `last_updated_at`. This is a
 block number, not a timestamp or the authenticated target.
+
+Use `GetAccountInfos` to fetch public account and storage headers at N. Each ID receives a result in request order. A
+matching known commitment yields `unchanged`. An account absent at N yields `not_found`. `GetAccountWitnesses` returns a
+single partial SMT for the requested public or private IDs, including absent IDs. For selective reads, verify the proof
+from `GetAccountVaultWitnesses` against the account header’s vault root. `GetAccountStorageWitnesses` returns a proof
+for each named map in request order. Verify each against the matching storage slot root. Both methods prove absence as
+well as inclusion.
+
+Verify account witnesses against the target header's account root. Compare each proven commitment with the local account
+header. For divergent public accounts, use [complete account synchronization](#complete-account-synchronization).
+Accounts above its size limit use the streaming account synchronization endpoints. Verify fetched details and the
+recomputed vault/storage commitments before applying the update. Streamed vault deletions have no asset. Storage-map
+deletions have a zero word.
 
 `SyncNotes` sends a block frame exactly once before that block's notes. Reject notes before a block frame,
 repeated/backward block frames, and note proofs for another block. Recompute each note ID from its details commitment
 and metadata and check it against the ID in the inclusion proof. Verify the note path against its block's note root and
 each block path against the MMR with `N + 1` leaves, including the authenticated target header. Fetch public note bodies
 and missing attachment content with `GetNotesById`. Reject malformed or incomplete records.
+
+Both v1 and v2 of `GetNotesById` return `details_commitment` for public and private notes. Recompute the note ID from
+this commitment and the metadata, including the returned attachments. Check that it matches the requested ID and the ID
+in the inclusion proof, then verify the path against the block's note root. For public notes, also check that the
+returned details match the commitment. Private note details remain hidden.
 
 Use `GetTransactionsById` for locally pending or unconfirmed transaction IDs. Returned IDs committed by `N`. An ID
 omitted from a successfully completed stream was not committed by `N`; omission alone does not mean expiration,
@@ -159,6 +203,40 @@ one response, and the caller repeats the request for the remainder.
 | `SyncNullifiers`         | Returns nullifiers matching specified 16-bit prefixes within a block range.             |
 | `SyncAccountVault`       | Returns public account vault updates within a block range.                              |
 | `SyncAccountStorageMaps` | Returns public account storage map updates within a block range.                        |
+
+### Complete account synchronization
+
+`SyncAccount` returns the vault and storage-map contents of a public account at a target block. Use it alongside the v2
+header and witness methods to verify the result.
+
+1. Authenticate the target block header with `SyncChainMmr` and fix its height for all subsequent reads.
+2. Request the public headers with `GetAccountInfos` and the account-tree proof with `GetAccountWitnesses`. Verify the
+   proof against the block header's account root, the account header against the proven account commitment, and the
+   storage header against the storage commitment in the account header.
+3. Call `SyncAccount` with the account ID and `range.to_block_inclusive`. Set `range.from_block_exclusive` to the last
+   synchronized block, or omit it to bootstrap. For a snapshot, replace all map and vault contents. For a delta, apply
+   the absolute values to the cached contents. A zero map value deletes a key. An absent asset deletes its vault entry.
+   The target storage header identifies removed slots, value slots and empty maps.
+4. Verify the resulting map and vault roots before committing the new state and height. Clients that execute account
+   code need code matching the account header's code commitment.
+
+Read `GetLimits.endpoints["SyncAccount"].parameters["account_entries"]` on v2 for the configured maximum combined count
+of storage slots, storage-map entries and vault assets at the target. A missing or pruned starting state selects a
+snapshot. The server may also select a snapshot when the target is small or the delta exceeds its entry budget. An
+unchanged account can return an empty delta.
+
+The `--rpc.sync-account.limit` and `--rpc.sync-account.delta-limit` options count entries. Before raising either, check
+that clients and proxies can receive the largest encoded delta and snapshot, including fallback snapshots. The default
+gRPC receive limit for node clients is 4 MiB. For example, 70,000 pairs of 32-byte keys and 32-byte values exceed that
+limit even before protobuf overhead.
+
+Clients built against the earlier experimental v2 schema must upgrade together with the server. Response fields 2 and 3
+now carry a snapshot and delta. Earlier clients interpreted them as a witness and snapshot respectively.
+
+`RESOURCE_EXHAUSTED` with `google.rpc.ErrorInfo.reason` set to `ACCOUNT_TOO_LARGE` means the target account exceeds this
+limit. A client may report that the account is unsupported. Clients supporting large accounts use the streaming account
+synchronization endpoints. A pruned target requires a newer authenticated target; it does not select a snapshot at
+another block.
 
 ### Resuming vault and storage-map scans
 
@@ -202,10 +280,10 @@ slot is removed and recreated within the range, its previous keys may survive in
 reconstructed root differs from the authenticated root.
 
 Before publishing the synchronization update, bring each required stream to the same authenticated target. A vault or
-map scan already completed at `N` can catch up with `(N, M]`. Refresh account details at the final target. Use these
-details to reconcile storage-slot changes, including removed slots, and verify the reconstructed vault, storage and
-account commitments. Commit the account state and global synchronization height only after the other required
-synchronization work also completes.
+map scan already completed at `N` can catch up with `(N, M]`. Refresh account witnesses and `GetAccountInfos` headers at
+the final target. Use these details to reconcile storage-slot changes, including removed slots, and verify the
+reconstructed vault, storage and account commitments. Commit the account state and global synchronization height only
+after the other required synchronization work also completes.
 
 Use `SyncTransactions` to discover account activity, including transactions that leave the account commitment unchanged.
 Verify each output note's inclusion proof against the note root in the authenticated header of the block that included
@@ -214,8 +292,8 @@ lookups or omitted account IDs at an old target do not establish absence at a ne
 
 Malformed records, decreasing order, an incompatible chain, or a failed final commitment check invalidate the staging
 attempt. Correct invalid requests before retrying, and investigate internal failures rather than automatically moving
-the checkpoint. Identify unavailable history by `INVALID_ARGUMENT` with detail code `4` for these endpoints, not by
-matching error text; see [stream errors](./errors-and-limits.md#finite-synchronization-stream-errors).
+the checkpoint. Identify unavailable history by the v2 error reason `HISTORY_UNAVAILABLE` with `OUT_OF_RANGE`. See the
+[v2 error details](./errors-and-limits.md#v2-error-details) for decoding and metadata.
 
 Resumption makes progress between blocks, not within a block. A block whose values cannot be downloaded within the
 usable account-history window may be replayed repeatedly. The window is currently 50 blocks, approximately 100–150
