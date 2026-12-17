@@ -57,7 +57,6 @@ impl ValidatorService for Service {
         &self,
         request: Request<StoreValidatedPrivateRecordRequest>,
     ) -> Result<Response<StoreValidatedPrivateRecordResponse>, Status> {
-        let commitment = request.get_ref().storage_commitment();
         self.calls.lock().unwrap().push(request.into_inner().encode_to_vec());
         if self.stalled.load(Ordering::SeqCst) {
             futures::future::pending::<()>().await;
@@ -80,7 +79,6 @@ impl ValidatorService for Service {
         let signer = identity.as_ref().unwrap();
         Ok(Response::new(StoreValidatedPrivateRecordResponse {
             validator_public_key: Some(signer.public_key().into()),
-            signature: Some(signer.sign(commitment).into()),
         }))
     }
 
@@ -217,47 +215,22 @@ async fn quorum_counts_one_validator_once_even_behind_two_endpoints() {
 }
 
 #[tokio::test]
-async fn acknowledgement_cannot_be_reused_for_another_record_or_validator() {
-    let validator = Server::new(vec![], None).await;
-    let first = Submission::new().record(0);
-    let ack = validator
-        .service
-        .store_validated_private_record(Request::new(first.clone()))
-        .await
-        .unwrap()
-        .into_inner();
-    ack.clone().verify_storage(first.storage_commitment()).unwrap();
-    let mut changed = first.clone();
-    changed.result.as_mut().unwrap().record.push(0);
-    assert!(ack.clone().verify_storage(changed.storage_commitment()).is_err());
-    changed = first.clone();
-    changed.transaction = Submission::new().transaction(1).transaction;
-    assert!(ack.clone().verify_storage(changed.storage_commitment()).is_err());
-    let mut forged = ack;
-    forged.validator_public_key = Some(SigningKey::new().public_key().into());
-    assert!(forged.verify_storage(first.storage_commitment()).is_err());
-    validator.stop().await;
-}
-
-#[tokio::test]
 async fn quorum_ignores_inconsistent_missing_and_unknown_signers() {
     let server = Server::new(vec![], None).await;
     let clients = std::slice::from_ref(&server.client);
     let submission = Submission::new();
     let records = [submission.record(0), submission.record(1)];
     let foreign = SigningKey::new();
-    let signed = |signer: &SigningKey, index: usize| StoreValidatedPrivateRecordResponse {
+    let ack = |signer: &SigningKey| StoreValidatedPrivateRecordResponse {
         validator_public_key: Some(signer.public_key().into()),
-        signature: Some(signer.sign(records[index].storage_commitment()).into()),
     };
-    let mut malformed = signed(&foreign, 0);
+    let mut malformed = ack(&foreign);
     malformed.validator_public_key =
         Some(miden_node_proto::generated::primitives::PublicKey::default());
     for replies in [
         vec![StoreValidatedPrivateRecordResponse::default()],
         vec![malformed],
-        vec![signed(&foreign, 0), signed(&foreign, 1)],
-        vec![signed(&test_key(&server.client), 0), signed(&foreign, 1)],
+        vec![ack(&foreign), ack(&foreign)],
     ] {
         *server.service.override_ack.lock().unwrap() = replies.into();
         let error = store_records(clients, &records, REQUEST_TIMEOUT, || config(clients, 1))
@@ -269,7 +242,38 @@ async fn quorum_ignores_inconsistent_missing_and_unknown_signers() {
             "transaction validation requires 1 validator acknowledgements, received 0"
         );
     }
+    // Both identities are trusted, but neither acknowledged the entire batch.
+    let local = test_key(&server.client);
+    *server.service.override_ack.lock().unwrap() = [ack(&local), ack(&foreign)].into();
+    let error = store_records(clients, &records, REQUEST_TIMEOUT, || {
+        ValidatorConfig::new(vec![local.public_key(), foreign.public_key()], 1).unwrap()
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        "transaction validation requires 1 validator acknowledgements, received 0"
+    );
     server.stop().await;
+}
+
+#[tokio::test]
+async fn partial_duplicate_cannot_mask_a_permanent_conflict() {
+    let first = Server::new(vec![], None).await;
+    let other = Server::new(vec![Code::AlreadyExists], None).await;
+    let duplicate = Server::new(vec![Code::Ok, Code::Internal], None).await;
+    *duplicate.service.identity.lock().unwrap() = Some(test_key(&first.client));
+    let submission = Submission::new();
+    let records = [submission.record(0), submission.record(1)];
+    let clients = [first.client.clone(), other.client.clone(), duplicate.client.clone()];
+    let error = store_records(&clients, &records, REQUEST_TIMEOUT, || config(&clients[..2], 2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::AlreadyExists);
+    first.stop().await;
+    other.stop().await;
+    duplicate.stop().await;
 }
 
 #[tokio::test]

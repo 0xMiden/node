@@ -27,7 +27,10 @@ the processor's compressed public key.
 
 The processor signature binds the genesis commitment and transaction ID to hashes of the canonical
 transaction and record bytes. The node distributes the same signed result to every validator. A quorum
-must accept the whole batch. Each validator checks the signature and Golden setup before consulting
+must accept the whole batch. Validators return their public keys over trusted internal RPCs.
+The node counts each member of the current validator set once, even when several endpoints reach the
+same validator. This acknowledgement covers acceptance of the metadata and record hash. It requires
+no signing call and stays off chain. Each validator checks the signature and Golden setup before consulting
 its database. It authenticates the reference block locally and measures expiration against its confirmed tip.
 
 Each replay uses fresh randomness. Before contacting validators, the node saves the first signed

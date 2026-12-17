@@ -1483,7 +1483,7 @@ async fn start_source_rpc_with_store(
 /// submission recorder is set, records each submission and rejects it. Rejects all other RPCs.
 #[derive(Clone)]
 struct FixedValidator {
-    signer: miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey,
+    identity: proto::primitives::PublicKey,
     records:
         Arc<std::sync::Mutex<Vec<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest>>>,
     encryption_key: proto::submission::TransactionEncryptionKey,
@@ -1554,14 +1554,18 @@ impl miden_validator_v1_validator_service::Status for FixedValidator {
 #[tonic::async_trait]
 impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for FixedValidator {
     type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
-    type Output = proto::miden::validator::v1::StoreValidatedPrivateRecordResponse;
+    type Output = proto::primitives::PublicKey;
 
     fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
         Ok(request)
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<Self::Output> {
-        Ok(output)
+    fn encode(
+        key: Self::Output,
+    ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
+        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {
+            validator_public_key: Some(key),
+        })
     }
 
     async fn handle(
@@ -1571,7 +1575,6 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Fixed
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
         assert!(input.result.is_some());
-        let commitment = input.storage_commitment();
         let mut stored = self.records.lock().unwrap();
         if stored
             .iter()
@@ -1583,10 +1586,7 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Fixed
         if self.submissions.is_some() {
             return Err(tonic::Status::unimplemented("not supported by the stub validator"));
         }
-        Ok(Self::Output {
-            validator_public_key: Some(self.signer.public_key().into()),
-            signature: Some(self.signer.sign(commitment).into()),
-        })
+        Ok(self.identity.clone())
     }
 }
 
@@ -1662,10 +1662,12 @@ async fn start_validator(
     let call_count = Arc::new(AtomicUsize::new(0));
     let last_accept = Arc::new(std::sync::Mutex::new(None));
     let service = FixedValidator {
-        signer: miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(
+        identity: miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(
             &[7; 32],
         )
-        .unwrap(),
+        .unwrap()
+        .public_key()
+        .into(),
         records: Arc::default(),
         encryption_key,
         submissions,

@@ -9,6 +9,7 @@ use miden_node_proto::domain::encryption::{
 use miden_node_proto::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest;
 use miden_node_tracing::{debug, warn};
 use miden_protocol::block::ValidatorConfig;
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::transaction::{ProvenTransaction, TransactionInputs};
 use tonic::Status;
 
@@ -56,57 +57,83 @@ pub async fn store_records(
     request_timeout: Duration,
     config: impl FnOnce() -> ValidatorConfig,
 ) -> tonic::Result<()> {
-    let responses = futures::future::join_all(validators.iter().map(|validator| async move {
-        let mut identity = None;
-        for record in records {
-            let key = validator.store_private_record(record, request_timeout).await?;
-            if identity.replace(key.clone()).is_some_and(|previous| previous != key) {
-                return Err(Status::unavailable("validator identity changed during the batch"));
-            }
-        }
-        identity.ok_or_else(|| Status::invalid_argument("empty transaction batch"))
-    }))
+    let replies = futures::future::join_all(
+        validators
+            .iter()
+            .map(|validator| submit_records(validator, records, request_timeout)),
+    )
     .await;
-
     let config = config();
-    let mut accepted = Vec::new();
-    let responses = responses
-        .into_iter()
-        .zip(validators)
-        .filter_map(|(response, validator)| {
-            let endpoint = validator.endpoint();
-            match response {
-                Ok(key) if !config.keys().contains(&key) || accepted.contains(&key) => {
-                    let reason = if accepted.contains(&key) {
-                        "duplicate"
-                    } else {
-                        "not in validator set"
-                    };
-                    warn!(
-                        "Ignoring acknowledgement from validator {key}",
-                        dependency.endpoint = endpoint,
-                        reason = reason
-                    );
-                    None
-                },
-                Ok(key) => {
-                    debug!("Validator {key} accepted submission", dependency.endpoint = endpoint);
-                    accepted.push(key);
-                    Some(Ok(()))
-                },
-                Err(error) => {
-                    warn!(
-                        error,
-                        "Validator did not accept submission",
-                        dependency.name = "validator",
-                        dependency.endpoint = endpoint
-                    );
-                    Some(Err(error))
-                },
+    // A complete response from a trusted endpoint takes precedence over a partial one for the same
+    // signer.
+    let mut signers: Vec<(PublicKey, tonic::Result<()>)> = vec![];
+    let mut responses = Vec::new();
+    for ((identity, result), validator) in replies.into_iter().zip(validators) {
+        let endpoint = validator.endpoint();
+        if let Err(error) = &result {
+            warn!(
+                error,
+                "Validator did not accept submission",
+                dependency.name = "validator",
+                dependency.endpoint = endpoint
+            );
+        }
+        let Some(key) = identity else {
+            responses.push(result);
+            continue;
+        };
+        if !config.keys().contains(&key) {
+            warn!(
+                "Ignoring validator {key} outside the committed set",
+                dependency.endpoint = endpoint
+            );
+            continue;
+        }
+        if let Some((_, previous)) = signers.iter_mut().find(|(signer, _)| *signer == key) {
+            warn!("Duplicate validator {key}", dependency.endpoint = endpoint);
+            if previous.is_err() && (result.is_ok() || result.as_ref().is_err_and(permanent)) {
+                *previous = result;
             }
-        })
-        .collect::<Vec<_>>();
+            continue;
+        }
+        if result.is_ok() {
+            debug!("Validator {key} accepted submission", dependency.endpoint = endpoint);
+        }
+        signers.push((key, result));
+    }
+    responses.extend(signers.into_iter().map(|(_, result)| result));
     check_validator_responses(config.quorum(), &responses)
+}
+
+async fn submit_records(
+    validator: &ValidatorClient,
+    records: &[StoreValidatedPrivateRecordRequest],
+    timeout: Duration,
+) -> (Option<PublicKey>, tonic::Result<()>) {
+    let mut identity = None;
+    for record in records {
+        match validator.store_private_record(record, timeout).await {
+            Err(error) => return (identity, Err(error)),
+            Ok(key) if identity.as_ref().is_some_and(|previous| *previous != key) => {
+                return (
+                    identity,
+                    Err(Status::unavailable("validator identity changed during the batch")),
+                );
+            },
+            Ok(key) => identity = Some(key),
+        }
+    }
+    if identity.is_none() {
+        return (None, Err(Status::invalid_argument("empty transaction batch")));
+    }
+    (identity, Ok(()))
+}
+
+fn permanent(error: &Status) -> bool {
+    matches!(
+        error.code(),
+        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists
+    )
 }
 
 /// Prevent repeated calls to one endpoint from appearing to be independent validators.
@@ -137,14 +164,7 @@ fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> to
     let rejections: Vec<_> = responses
         .iter()
         .filter_map(|response| response.as_ref().err())
-        .filter(|error| {
-            matches!(
-                error.code(),
-                tonic::Code::InvalidArgument
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::AlreadyExists
-            )
-        })
+        .filter(|error| permanent(error))
         .collect();
     if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
         return Err(rejections[0].clone());

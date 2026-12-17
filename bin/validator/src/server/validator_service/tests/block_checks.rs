@@ -978,7 +978,10 @@ mod proven_fixture_tests {
         // after expiration.
         let good_sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
         let signed = tv.process(tx, good_sealed).await.unwrap();
+        let original = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
         tv.store(signed.clone()).await.unwrap();
+        tv.store(signed.clone()).await.unwrap();
+        assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), original);
 
         let exact_meta = ValidatedTransactionMetadata {
             account_id: tx.account_id(),

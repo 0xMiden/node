@@ -94,42 +94,43 @@ impl EncryptionKeyCache {
         refresh
             .get_or_init(|| async {
                 let lookup = async {
-                    // Another waiter can take over a cancelled lookup.
-                    {
-                        let mut state = self.state.lock().expect("encryption key cache poisoned");
-                        if !state
-                            .refresh
-                            .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+                    for attempt in 0..2 {
                         {
-                            return Err(KeyLookupError::NoTrustedKey);
+                            let mut state =
+                                self.state.lock().expect("encryption key cache poisoned");
+                            if !state
+                                .refresh
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+                            {
+                                return Err(KeyLookupError::NoTrustedKey);
+                            }
+                            state.candidate = None;
+                            state.retry_lookup = false;
                         }
-                        state.candidate = None;
-                        state.retry_lookup = false;
-                    }
-                    let mut key = fetch().await?;
-                    let retry = {
-                        let mut state = self.state.lock().expect("encryption key cache poisoned");
-                        if !state
-                            .refresh
-                            .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+                        let key = fetch().await?;
                         {
-                            return Err(KeyLookupError::NoTrustedKey);
+                            let mut state =
+                                self.state.lock().expect("encryption key cache poisoned");
+                            if !state
+                                .refresh
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &refresh))
+                            {
+                                return Err(KeyLookupError::NoTrustedKey);
+                            }
+                            if state.retry_lookup {
+                                // An unknown key was rejected before lookup finished. Recheck once.
+                                if attempt == 0 {
+                                    continue;
+                                }
+                                return Err(KeyLookupError::NoTrustedKey);
+                            }
+                            state.candidate = Some(key.key_id.clone());
                         }
-                        state.candidate = Some(key.key_id.clone());
-                        state.retry_lookup
-                    };
-                    if retry {
-                        // A rejection raced lookup before the candidate was known. Recheck once
-                        // before asking validators to endorse it.
-                        let checked = fetch().await?;
-                        if checked.key_id != key.key_id {
-                            return Err(KeyLookupError::NoTrustedKey);
-                        }
-                        key = checked;
+                        return endorse(key).await;
                     }
-                    endorse(key).await
+                    Err(KeyLookupError::NoTrustedKey)
                 };
                 let result = tokio::time::timeout(self.timeout, lookup)
                     .await
@@ -190,6 +191,31 @@ mod tests {
         assert!(stale.await.is_err());
         cache.invalidate(&retired.key_id);
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
+    }
+
+    #[tokio::test]
+    async fn endorsement_uses_the_replacement_returned_by_the_second_lookup() {
+        let cache = EncryptionKeyCache::default();
+        let calls = AtomicUsize::new(0);
+        let mut lookup = Box::pin(cache.get_endorsed(
+            || async {
+                let id = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    1
+                } else {
+                    2
+                };
+                tokio::task::yield_now().await;
+                Ok(TransactionEncryptionKey { key_id: vec![id], ..key() })
+            },
+            |candidate| async {
+                assert_eq!(candidate.key_id, [2]);
+                Ok(candidate)
+            },
+        ));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        cache.invalidate(&[1]);
+        assert_eq!(lookup.await.unwrap().key_id, [2]);
+        assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap().key_id, [2]);
     }
 
     #[tokio::test]

@@ -235,12 +235,13 @@ impl TestValidator {
         &self,
         request: validator::StoreValidatedPrivateRecordRequest,
     ) -> tonic::Result<()> {
-        miden_validator_v1_validator_service::StoreValidatedPrivateRecord::full(
+        let ack = miden_validator_v1_validator_service::StoreValidatedPrivateRecord::full(
             &self.server,
             tonic::Request::new(request),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        assert_eq!(ack.validator_public_key, Some(self.server.signer.public_key().into()));
+        Ok(())
     }
 
     async fn submit(
