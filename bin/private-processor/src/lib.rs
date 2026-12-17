@@ -27,6 +27,7 @@ use miden_node_proto::generated::{self as proto};
 use miden_node_proto::prost::Message;
 use miden_node_proto::server::miden_processor_v1_private_processor_service as api;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, ProvenTransactionSubmission};
+use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
 use miden_protocol::Word;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
@@ -79,8 +80,18 @@ impl PrivateProcessor {
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
+        // Tonic checks the frame length before allocating a message buffer or decoding protobuf.
+        // Only code transfers can carry a whole forest. Replay uses the public submission limit.
+        let service = api::service(self);
+        let code = service.clone().max_decoding_message_size(256 * 1024 * 1024);
+        let name = api::service_name();
+        let routes = tonic::service::Routes::default()
+            .into_axum_router()
+            .route_service(&format!("/{name}/SyncConfirmedCode"), code.clone())
+            .route_service(&format!("/{name}/SetPendingCode"), code)
+            .fallback_service(service.max_decoding_message_size(DEFAULT_MAX_DECODING_MESSAGE_SIZE));
         tonic::transport::Server::builder()
-            .add_service(api::service(self).max_decoding_message_size(256 * 1024 * 1024))
+            .add_routes(routes.into())
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
             .await?;
         Ok(())
