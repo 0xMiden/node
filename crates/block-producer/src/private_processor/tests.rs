@@ -251,37 +251,78 @@ fn capture_recovery_key<T>(
 }
 
 #[test]
-fn concurrent_retries_share_one_result_while_a_reader_holds_a_snapshot() {
-    use miden_node_private_record::{PrivateRecordChainId, test_signed_record};
+fn journal_rejects_stores_without_wal() {
+    let error = results::Journal::open(":memory:".into()).unwrap_err().to_string();
+    assert!(error.contains(":memory:"));
+    assert!(error.ends_with("returned memory"));
+}
+
+fn journal_processor() -> Processor {
+    Processor::new("http://127.0.0.1:1".parse().unwrap(), Duration::from_secs(1), 1024).unwrap()
+}
+
+#[tokio::test]
+async fn concurrent_retries_share_one_result_while_a_reader_holds_a_snapshot() {
+    use miden_node_private_record::test_signed_record;
 
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("results.sqlite3");
-    let journal = results::Journal::open(path.clone()).unwrap();
-    let reader = rusqlite::Connection::open(&path).unwrap();
+    let genesis = bootstrap(&directory).await;
+    let shutdown = CancellationToken::new();
+    let (state, writer, _proof, task) =
+        State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
+            .await
+            .unwrap()
+            .start(shutdown.clone());
+    let processor = journal_processor();
+    let replica = processor.clone().confirmed_only();
+    let (a, b) = tokio::try_join!(processor.journal(&state), replica.journal(&state)).unwrap();
+    assert!(Arc::ptr_eq(a, b));
+    let reader = rusqlite::Connection::open(state.processor_results_path()).unwrap();
     reader.execute_batch("BEGIN; SELECT * FROM results;").unwrap();
-    let genesis = Word::from([42u32; 4]);
     let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
-    let save = |journal: &results::Journal| {
+    let save = async |journal: &Arc<results::Journal>| {
         journal
-            .retain_in_journal(
-                BlockNumber::GENESIS,
-                PrivateRecordChainId::new(genesis.as_bytes()),
-                (&tx).into(),
-                test_signed_record(&tx, genesis, 1, 3),
-            )
+            .retain(&state, (&tx).into(), test_signed_record(&tx, genesis, 1, 3))
+            .await
             .unwrap()
     };
-    let first = std::thread::scope(|scope| {
-        let retries: Vec<_> = (0..8).map(|_| scope.spawn(|| save(&journal))).collect();
-        let first = save(&journal);
-        for retry in retries {
-            assert_eq!(retry.join().unwrap(), first);
-        }
-        first
-    });
+    let (first, retry) = tokio::join!(save(a), save(b));
+    assert_eq!(retry, first);
     reader.execute_batch("COMMIT").unwrap();
-    drop(journal);
-    assert_eq!(save(&results::Journal::open(path).unwrap()), first);
+    drop((reader, processor, replica));
+    assert_eq!(save(journal_processor().journal(&state).await.unwrap()).await, first);
+    shutdown.cancel();
+    writer.stop(task).await;
+}
+
+#[tokio::test]
+async fn startup_rejects_a_journal_from_another_store() {
+    let processor = journal_processor();
+    let directory = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    bootstrap(&directory).await;
+    bootstrap(&other).await;
+    let shutdown = CancellationToken::new();
+    let (state, writer, _proof, task) =
+        State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
+            .await
+            .unwrap()
+            .start(shutdown.clone());
+    processor.journal(&state).await.unwrap();
+    let (other_state, other_writer, _other_proof, other_task) =
+        State::load(other.path(), miden_node_utils::clap::StorageOptions::default())
+            .await
+            .unwrap()
+            .start(shutdown.clone());
+    let stop = CancellationToken::new();
+    stop.cancel();
+    let error = processor.run(Arc::clone(&other_state), stop).await.unwrap_err().to_string();
+    for path in [state.processor_results_path(), other_state.processor_results_path()] {
+        assert!(error.contains(path.to_str().unwrap()));
+    }
+    shutdown.cancel();
+    writer.stop(task).await;
+    other_writer.stop(other_task).await;
 }
 
 #[rstest::rstest]

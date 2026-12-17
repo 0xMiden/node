@@ -25,7 +25,7 @@ pub(super) struct InvalidJournalEntry(TransactionId);
 /// All processor clones share a single writer. SQLite still arbitrates writes across processes.
 #[derive(Debug)]
 pub(super) struct Journal {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     db: Mutex<Connection>,
 }
 
@@ -33,7 +33,14 @@ impl Journal {
     pub(super) fn open(path: PathBuf) -> anyhow::Result<Self> {
         let db = Connection::open(&path)?;
         db.busy_timeout(Duration::from_secs(5))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
+        let mode: String = db
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+            .with_context(|| format!("enabling WAL for {}", path.display()))?;
+        anyhow::ensure!(
+            mode.eq_ignore_ascii_case("wal"),
+            "expected WAL for {}, SQLite returned {mode}",
+            path.display()
+        );
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS results (
                 digest BLOB NOT NULL, writer BLOB NOT NULL, epoch BLOB NOT NULL,
@@ -51,7 +58,6 @@ impl Journal {
         transaction: ProvenTransaction,
         result: wire::SignedPrivateRecord,
     ) -> anyhow::Result<StoreValidatedPrivateRecordRequest> {
-        anyhow::ensure!(self.path == state.processor_results_path(), "processor store changed");
         let journal = Arc::clone(self);
         let tip = state.committed_tip();
         let genesis = state

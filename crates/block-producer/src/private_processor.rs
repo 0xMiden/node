@@ -81,13 +81,22 @@ impl Processor {
     }
 
     async fn journal(&self, state: &State) -> anyhow::Result<&Arc<results::Journal>> {
-        self.journal
+        let journal = self
+            .journal
             .get_or_try_init(|| async {
                 let path = state.processor_results_path();
                 spawn_blocking_in_current_span(move || results::Journal::open(path).map(Arc::new))
                     .await?
             })
-            .await
+            .await?;
+        let path = state.processor_results_path();
+        anyhow::ensure!(
+            journal.path == path,
+            "processor journal already open at {}, requested {}",
+            journal.path.display(),
+            path.display()
+        );
+        Ok(journal)
     }
 
     /// Only an explicit code miss permits a second replay. Transport failures are ambiguous.
