@@ -11,7 +11,14 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, SigningKey};
 use miden_protocol::utils::serde::Serializable;
 
 use super::super::super::{ValidatorCommand, ValidatorSigningKey, ValidatorStorageKey};
-use super::super::{CeremonyKind, CeremonyOptions, DkgCommand, DkgOptions, ParticipateOptions};
+use super::super::{
+    CeremonyAttempt,
+    CeremonyKind,
+    CeremonyOptions,
+    DkgCommand,
+    DkgOptions,
+    ParticipateOptions,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type TestResultWith<T> = Result<T, Box<dyn std::error::Error>>;
@@ -242,6 +249,26 @@ async fn direct_acceptors_require_a_fixed_listening_port(
         let error = result.err().expect("a direct acceptor needs an advertised port");
         assert!(error.to_string().contains("--bind-address with a nonzero port is required"));
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn setup_counts_towards_ceremony_timeout() -> TestResult {
+    let started = tokio::time::Instant::now();
+    let timeout = Duration::from_secs(10);
+    let (attempt, ()) = CeremonyAttempt::start(CancellationToken::new(), timeout.into(), async {
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        Ok(())
+    })
+    .await?;
+
+    // A peer that never responds should only get the remaining six seconds.
+    let error = attempt
+        .wait_for(std::future::pending::<anyhow::Result<()>>())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("storage key ceremony timed out"), "{error}");
+    assert_eq!(started.elapsed(), timeout);
     Ok(())
 }
 

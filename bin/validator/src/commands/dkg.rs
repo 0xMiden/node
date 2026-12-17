@@ -218,11 +218,18 @@ struct CeremonyAttempt {
 }
 
 impl CeremonyAttempt {
-    fn new(shutdown: CancellationToken, timeout: HumanDuration) -> anyhow::Result<Self> {
+    /// Runs setup under the same deadline as the rest of the ceremony.
+    async fn start<T>(
+        shutdown: CancellationToken,
+        timeout: HumanDuration,
+        setup: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<(Self, T)> {
         let deadline = Instant::now()
             .checked_add(timeout.into())
             .context("ceremony timeout is too large")?;
-        Ok(Self { shutdown, deadline, timeout })
+        let attempt = Self { shutdown, deadline, timeout };
+        let output = attempt.wait_for(setup).await?;
+        Ok((attempt, output))
     }
 
     async fn wait_for<T>(
@@ -291,7 +298,7 @@ impl CeremonyOptions {
         shutdown: CancellationToken,
         input: CeremonyInput<RotationOptions>,
     ) -> anyhow::Result<()> {
-        let attempt = CeremonyAttempt::new(shutdown, self.timeout)?;
+        let timeout = self.timeout;
         let setup = async {
             let (ceremony, input) = match input {
                 CeremonyInput::Participate(path) => {
@@ -308,7 +315,8 @@ impl CeremonyOptions {
             let endpoint = ceremony.bind_endpoint().await?;
             Ok::<_, anyhow::Error>((ceremony, input, endpoint))
         };
-        let (ceremony, input, endpoint) = attempt.wait_for(pin!(setup)).await?;
+        let (attempt, (ceremony, input, endpoint)) =
+            CeremonyAttempt::start(shutdown, timeout, pin!(setup)).await?;
 
         let protocol = async {
             let peers = ceremony.authenticate_peers(&endpoint).await?;
