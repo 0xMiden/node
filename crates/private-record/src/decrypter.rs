@@ -33,12 +33,6 @@ impl LocalX25519TransactionInputDecrypter {
         self.secret_key.public_key()
     }
 
-    /// Returns the opaque identifier of the current encryption key: the first 4 bytes of the public
-    /// key commitment.
-    pub fn key_id(&self) -> Vec<u8> {
-        self.public_key().to_commitment().to_bytes()[..4].to_vec()
-    }
-
     /// Returns the sealing key that clients use to encrypt messages to the processor.
     pub fn sealing_key(&self) -> SealingKey {
         SealingKey::X25519XChaCha20Poly1305(self.public_key())
@@ -46,10 +40,11 @@ impl LocalX25519TransactionInputDecrypter {
 
     /// Returns the public metadata for the current encryption key.
     pub fn encryption_key(&self) -> TransactionEncryptionKeyInfo {
+        let public_key = self.public_key();
         TransactionEncryptionKeyInfo {
             scheme: Self::SCHEME,
-            key_id: self.key_id(),
-            public_key: self.public_key().to_bytes(),
+            key_id: public_key.to_commitment().to_bytes()[..4].to_vec(),
+            public_key: public_key.to_bytes(),
             next_key: None,
         }
     }
@@ -140,9 +135,13 @@ mod tests {
     #[test]
     fn same_secret_yields_same_public_material() {
         let genesis = Word::try_from([1u64, 2, 3, 4]).unwrap();
-        let info_a = decrypter_from(&[7u8; 32]).encryption_key();
+        let decrypter = decrypter_from(&[7u8; 32]);
+        let info_a = decrypter.encryption_key();
         let info_b = decrypter_from(&[7u8; 32]).encryption_key();
 
+        let public_key = decrypter.public_key();
+        assert_eq!(info_a.public_key, public_key.to_bytes());
+        assert_eq!(info_a.key_id, public_key.to_commitment().to_bytes()[..4]);
         assert_eq!(info_a, info_b);
         assert_eq!(info_a.attestation_commitment(genesis), info_b.attestation_commitment(genesis));
     }
