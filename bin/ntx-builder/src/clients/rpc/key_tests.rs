@@ -96,7 +96,7 @@ async fn start_server(
         format!("http://{address}").parse().unwrap(),
         Word::default(),
         trusted,
-        Duration::from_secs(660),
+        Duration::from_mins(11),
         Duration::from_millis(1),
         Duration::from_millis(1),
         miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
@@ -168,7 +168,8 @@ async fn startup_deadline_bounds_the_key_lookup(
     let startup = tokio::spawn(async move { client.initialize_sealer().await });
     time::timeout(Duration::from_secs(5), rpc.waiting.notified()).await.unwrap();
     time::pause();
-    time::advance(Duration::from_secs(599) - start.elapsed()).await;
+    let remaining = Duration::from_secs(599).checked_sub(start.elapsed()).unwrap();
+    time::advance(remaining).await;
     assert!(!startup.is_finished());
     time::advance(Duration::from_secs(2)).await;
 
