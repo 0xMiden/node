@@ -2070,6 +2070,29 @@ async fn submit_rejects_unknown_reference_block() {
 }
 
 #[tokio::test]
+async fn missing_historical_reference_is_permanent() {
+    let mut tv = TestValidator::new().await;
+    for _ in 0..3 {
+        tv.apply_empty_block().await;
+    }
+    assert_eq!(
+        tv.server
+            .db
+            .execute_raw_sql("DELETE FROM blocks WHERE block_num = 1")
+            .await
+            .unwrap(),
+        1
+    );
+    let mut tx: proto::transaction::ProvenTransaction = (&dummy_proven_tx(5)).into();
+    tx.reference_block_num = Some(BlockNumber::from(1).into());
+    let tx = tx.decode_and_build_unchecked().unwrap();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "Unknown reference block");
+    tv.assert_transaction_absent(tx.id(), 0).await;
+}
+
+#[tokio::test]
 async fn submit_rejects_reference_block_commitment_mismatch() {
     let tv = TestValidator::new().await;
     let tx = dummy_proven_tx(1);

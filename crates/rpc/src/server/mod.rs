@@ -164,13 +164,14 @@ impl ValidatorClients {
     ///
     /// # Errors
     ///
-    /// Fails if `validators` is empty.
+    /// Fails if the validator list is empty or repeats an endpoint.
     pub fn new(
         processor: miden_node_block_producer::Processor,
         validators: Vec<ValidatorClient>,
         transaction_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!validators.is_empty(), "at least one validator is required");
+        miden_node_block_producer::check_validator_endpoints(&validators)?;
         Ok(Self {
             processor,
             clients: validators,

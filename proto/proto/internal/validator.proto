@@ -115,7 +115,10 @@ message StoreValidatedPrivateRecordRequest {
     miden.processor.v1.SignedPrivateRecord result = 2;
 }
 
-message StoreValidatedPrivateRecordResponse {}
+message StoreValidatedPrivateRecordResponse {
+    // The trusted internal validator endpoint identifies the signer that persisted this record.
+    primitives.PublicKey validator_public_key = 1;
+}
 
 message EndorseTransactionEncryptionKeyRequest {
     submission.TransactionEncryptionKey key = 1;

@@ -18,7 +18,8 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::Word;
 use miden_protocol::account::AccountUpdateDetails;
 use miden_protocol::batch::ProposedBatch;
-use miden_protocol::block::BlockHeader;
+use miden_protocol::block::{BlockHeader, ValidatorConfig};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, SigningKey};
 use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_protocol::testing::dummy_execution_proof;
 use miden_protocol::transaction::{
@@ -29,6 +30,7 @@ use miden_protocol::transaction::{
     TransactionCodePatch,
     TxAccountUpdate,
 };
+use miden_protocol::utils::serde::Deserializable;
 use tonic::{Code, Request, Response, Status};
 
 use crate::server::ValidatorClients;
@@ -38,6 +40,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Default)]
 struct Service {
+    identity: Arc<Mutex<Option<PublicKey>>>,
     calls: Arc<Mutex<Vec<Vec<u8>>>>,
     responses: Arc<Mutex<VecDeque<Code>>>,
     stalled: Arc<AtomicBool>,
@@ -68,7 +71,9 @@ impl ValidatorService for Service {
             };
             return Err(Status::new(code, message));
         }
-        Ok(Response::new(StoreValidatedPrivateRecordResponse {}))
+        Ok(Response::new(StoreValidatedPrivateRecordResponse {
+            validator_public_key: self.identity.lock().unwrap().as_ref().map(Into::into),
+        }))
     }
 
     async fn status(&self, _: Request<StatusRequest>) -> Result<Response<StatusResponse>, Status> {
@@ -144,6 +149,7 @@ impl Server {
             .without_auth_header()
             .without_otel_context_injection()
             .connect_lazy();
+        *service.identity.lock().unwrap() = Some(test_key(&client));
         Self { client, service, shutdown, task }
     }
 
@@ -155,6 +161,47 @@ impl Server {
         self.shutdown.cancel();
         self.task.await.unwrap();
     }
+}
+
+// Give each test endpoint a reproducible signer independent of its connection count.
+fn test_key(client: &ValidatorClient) -> PublicKey {
+    let port = client
+        .endpoint()
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let mut seed = [7; 32];
+    seed[30..].copy_from_slice(&port.to_be_bytes());
+    SigningKey::read_from_bytes(&seed).unwrap().public_key()
+}
+
+fn config(clients: &[ValidatorClient], quorum: u16) -> ValidatorConfig {
+    ValidatorConfig::new(clients.iter().map(test_key).collect(), quorum).unwrap()
+}
+
+#[tokio::test]
+async fn quorum_counts_one_validator_once_even_behind_two_endpoints() {
+    let first = Server::new(vec![], None).await;
+    let second = Server::new(vec![], None).await;
+    *second.service.identity.lock().unwrap() = Some(test_key(&first.client));
+    let clients = [first.client.clone(), second.client.clone()];
+    let repeated = [first.client.clone(), first.client.clone()];
+    assert!(miden_node_block_producer::check_validator_endpoints(&repeated).is_err());
+    for endpoints in [&clients, &repeated] {
+        let error =
+            store_records(endpoints, &[Submission::new().record(0)], REQUEST_TIMEOUT, || {
+                config(&clients, 2)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+        assert!(error.message().ends_with("received 1"));
+    }
+    first.stop().await;
+    second.stop().await;
 }
 
 /// Two consecutive private transactions with distinct sealed inputs.
@@ -254,7 +301,7 @@ impl Submission {
         } else {
             vec![self.record(0)]
         };
-        store_records(clients, &records, request_timeout, || quorum).await
+        store_records(clients, &records, request_timeout, || config(clients, quorum)).await
     }
 }
 
@@ -551,8 +598,9 @@ async fn quorum_tracks_changes_while_validators_are_processing(#[case] batch: bo
     }
     for (before, after) in [(1, 2), (2, 1)] {
         let quorum = Cell::new(before);
-        let mut submission =
-            Box::pin(store_records(&clients, &records, REQUEST_TIMEOUT, || quorum.get()));
+        let mut submission = Box::pin(store_records(&clients, &records, REQUEST_TIMEOUT, || {
+            config(&clients, quorum.get())
+        }));
         assert!(futures::poll!(&mut submission).is_pending());
         quorum.set(after);
         assert_eq!(submission.await.is_ok(), after == 1);
@@ -673,6 +721,8 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     let store = crate::tests::TestStore::start().await;
     let first = Server::new(vec![], None).await;
     let second = Server::new(vec![], None).await;
+    *first.service.identity.lock().unwrap() =
+        Some(store.state.validator_config().keys()[0].clone());
     let probe = ReplayProbe {
         genesis: store.genesis_commitment(),
         ..ReplayProbe::default()

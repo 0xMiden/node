@@ -143,6 +143,11 @@ impl State {
 
     /// Returns the validator quorum from the latest committed header without database I/O.
     pub fn validator_quorum(&self) -> u16 {
-        self.snapshots.latest().validator_quorum
+        self.snapshots.latest().validator_config.quorum()
+    }
+
+    /// Reads membership and quorum from the same committed snapshot.
+    pub fn validator_config(&self) -> miden_protocol::block::ValidatorConfig {
+        self.snapshots.latest().validator_config.clone()
     }
 }

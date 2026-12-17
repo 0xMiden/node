@@ -316,16 +316,18 @@ impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for V
 #[tonic::async_trait]
 impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Validator {
     type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
-    type Output = ();
+    type Output = proto::primitives::PublicKey;
 
     fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
         Ok(request)
     }
 
     fn encode(
-        (): Self::Output,
+        key: Self::Output,
     ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
-        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {})
+        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {
+            validator_public_key: Some(key),
+        })
     }
 
     async fn handle(
@@ -344,7 +346,7 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Valid
         let transaction =
             input.transaction.unwrap().decode_fields().unwrap().build_unchecked().unwrap();
         self.transactions.lock().unwrap().insert(transaction.id());
-        Ok(())
+        Ok((&self.signer.public_key()).into())
     }
 }
 

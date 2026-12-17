@@ -483,6 +483,10 @@ struct ValidBatchFixture {
 
 async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
     let mut mock_chain_builder = MockChainBuilder::new()
+        .validator_signing_keys(vec![
+            miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(&[7; 32])
+                .unwrap(),
+        ])
         .fee_faucet_id(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap())
         .verification_base_fee(1);
     let auth = if include_fee {
@@ -1479,6 +1483,7 @@ async fn start_source_rpc_with_store(
 /// submission recorder is set, records each submission and rejects it. Rejects all other RPCs.
 #[derive(Clone)]
 struct FixedValidator {
+    identity: proto::primitives::PublicKey,
     records:
         Arc<std::sync::Mutex<Vec<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest>>>,
     encryption_key: proto::submission::TransactionEncryptionKey,
@@ -1549,16 +1554,18 @@ impl miden_validator_v1_validator_service::Status for FixedValidator {
 #[tonic::async_trait]
 impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for FixedValidator {
     type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
-    type Output = ();
+    type Output = proto::primitives::PublicKey;
 
     fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
         Ok(request)
     }
 
     fn encode(
-        (): Self::Output,
+        key: Self::Output,
     ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
-        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {})
+        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {
+            validator_public_key: Some(key),
+        })
     }
 
     async fn handle(
@@ -1579,7 +1586,7 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Fixed
         if self.submissions.is_some() {
             return Err(tonic::Status::unimplemented("not supported by the stub validator"));
         }
-        Ok(())
+        Ok(self.identity.clone())
     }
 }
 
@@ -1655,6 +1662,12 @@ async fn start_validator(
     let call_count = Arc::new(AtomicUsize::new(0));
     let last_accept = Arc::new(std::sync::Mutex::new(None));
     let service = FixedValidator {
+        identity: miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(
+            &[7; 32],
+        )
+        .unwrap()
+        .public_key()
+        .into(),
         records: Arc::default(),
         encryption_key,
         submissions,
@@ -1975,13 +1988,8 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
     let fixture = build_valid_batch_fixture(include_fee).await;
     let (validator, _validator_call_count, _last_accept, validator_server) =
         start_validator(test_encryption_key(), None).await;
-    let mut validators = vec![validator];
-    let mut validator_servers = vec![validator_server];
-    for _ in 1..fixture.chain.latest_block_header().validator_config().quorum() {
-        let (validator, _, _, server) = start_validator(test_encryption_key(), None).await;
-        validators.push(validator);
-        validator_servers.push(server);
-    }
+    let validators = vec![validator];
+    let _validator_guard = validator_server;
     let previous = validator_clients(validators.clone());
     let (source_rpc, source_store, _source_server) = start_source_rpc_with_genesis(
         dummy_client::<NtxBuilderClient>(),
@@ -2144,7 +2152,7 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     );
 
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
-    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let validators = vec![validator];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let rpc = Rpc {
@@ -2202,7 +2210,7 @@ async fn v2_single_and_batch_preserve_submission_failures(#[case] corrupt_journa
         store.writer.apply_block(block, None).await.unwrap();
     }
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
-    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let validators = vec![validator];
     let clients = validator_clients(validators);
     if corrupt_journal {
         crate::server::api::submit_batch_to_validators(
@@ -5722,7 +5730,7 @@ async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_ver
     };
     expected.metadata_mut().insert("test-context", "sequencer".parse().unwrap());
     let (address, upstream) = start_rejecting_grpc_stub(route, vec![expected.clone()]).await;
-    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let validators = vec![validator];
     let full_node = RpcService::new(
         Arc::clone(&store.state),
         RpcBackend::full_node(

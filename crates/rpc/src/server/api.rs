@@ -103,7 +103,7 @@ async fn store_records(
         validators.as_slice(),
         records,
         validators.transaction_request_timeout(),
-        || state.validator_quorum(),
+        || state.validator_config(),
     )
     .await
 }

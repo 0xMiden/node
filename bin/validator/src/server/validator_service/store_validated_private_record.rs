@@ -18,7 +18,7 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
     const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
     type Input = Input;
-    type Output = ();
+    type Output = grpc::primitives::PublicKey;
 
     #[instrument(name = "store_validated_private_record")]
     async fn handle(
@@ -81,7 +81,8 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
             .await
             .map_err(|err| Status::internal(format!("transaction commit task failed: {err}")))?
             .or_internal("Failed to insert transaction")?;
-        admission_status(outcome)
+        admission_status(outcome)?;
+        Ok((&self.signer.public_key()).into())
     }
 
     fn decode(
@@ -103,9 +104,11 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
     }
 
     fn encode(
-        (): Self::Output,
+        key: Self::Output,
     ) -> tonic::Result<grpc::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
-        Ok(grpc::miden::validator::v1::StoreValidatedPrivateRecordResponse {})
+        Ok(grpc::miden::validator::v1::StoreValidatedPrivateRecordResponse {
+            validator_public_key: Some(key),
+        })
     }
 }
 

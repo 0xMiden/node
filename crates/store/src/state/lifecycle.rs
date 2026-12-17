@@ -313,7 +313,7 @@ impl State {
             forest
                 .reader()
                 .map_err(|e| StateInitializationError::AccountStateForestIoError(e.as_report()))?,
-            latest_header.validator_config().quorum(),
+            latest_header.validator_config().clone(),
             Arc::clone(&code_registry),
         ));
         let snapshots = Arc::new(RecentSnapshots::new(latest_block_num, initial_snapshot));

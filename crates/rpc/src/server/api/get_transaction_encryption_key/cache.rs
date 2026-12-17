@@ -14,6 +14,8 @@ type KeyResult = Result<TransactionEncryptionKey, KeyLookupError>;
 struct State {
     entry: Option<(Instant, TransactionEncryptionKey)>,
     refresh: Option<Arc<OnceCell<KeyResult>>>,
+    // A cold refresh has no entry yet. Remember a rejection until its endorsement arrives.
+    rejected: Option<Vec<u8>>,
 }
 
 /// Stores the last verified response and shares one refresh among overlapping requests.
@@ -46,7 +48,15 @@ impl EncryptionKeyCache {
         let mut state = self.state.lock().expect("encryption key cache poisoned");
         if state.entry.as_ref().is_some_and(|(_, key)| key.key_id == key_id) {
             state.entry = None;
-            state.refresh = None;
+        }
+        if state.refresh.is_some() {
+            if state.rejected.as_deref().is_some_and(|id| id != key_id) {
+                // Do not accumulate client-supplied IDs. Restart on a second distinct rejection.
+                state.refresh = None;
+                state.rejected = None;
+            } else {
+                state.rejected = Some(key_id.to_vec());
+            }
         }
     }
 
@@ -74,10 +84,14 @@ impl EncryptionKeyCache {
                 if !state.refresh.as_ref().is_some_and(|current| Arc::ptr_eq(current, &refresh)) {
                     return Err(KeyLookupError::NoTrustedKey);
                 }
+                state.refresh = None;
+                let rejected = state.rejected.take();
                 if let Ok(key) = &result {
+                    if rejected.as_ref() == Some(&key.key_id) {
+                        return Err(KeyLookupError::NoTrustedKey);
+                    }
                     state.entry = Some((Instant::now(), key.clone()));
                 }
-                state.refresh = None;
                 result
             })
             .await
@@ -95,23 +109,30 @@ mod tests {
         TransactionEncryptionKey::default()
     }
 
+    #[rstest::rstest]
+    #[case::cold(false)]
+    #[case::expired(true)]
     #[tokio::test]
-    async fn rejecting_a_key_during_refresh_cannot_restore_it_or_evict_its_replacement() {
+    async fn rejecting_a_key_during_refresh_cannot_restore_it_or_evict_its_replacement(
+        #[case] warm: bool,
+    ) {
         let cache = EncryptionKeyCache::default();
         let retired = TransactionEncryptionKey { key_id: vec![1], ..key() };
         let current = TransactionEncryptionKey { key_id: vec![2], ..key() };
-        cache.get_or_refresh(|| async { Ok(retired.clone()) }).await.unwrap();
-        cache.invalidate(&current.key_id);
-        assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), retired);
+        if warm {
+            cache.get_or_refresh(|| async { Ok(retired.clone()) }).await.unwrap();
+            cache.invalidate(&current.key_id);
+            assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), retired);
 
+            cache.state.lock().unwrap().entry.as_mut().unwrap().0 -= cache.interval;
+        }
         let (send, receive) = tokio::sync::oneshot::channel();
-        cache.state.lock().unwrap().entry.as_mut().unwrap().0 -= cache.interval;
         let mut stale = Box::pin(cache.get_or_refresh(|| async { Ok(receive.await.unwrap()) }));
         assert!(futures::poll!(&mut stale).is_pending());
         cache.invalidate(&retired.key_id);
-        cache.get_or_refresh(|| async { Ok(current.clone()) }).await.unwrap();
         send.send(retired.clone()).unwrap();
         assert!(stale.await.is_err());
+        cache.get_or_refresh(|| async { Ok(current.clone()) }).await.unwrap();
         cache.invalidate(&retired.key_id);
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
     }
