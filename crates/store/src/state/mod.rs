@@ -87,6 +87,15 @@ impl State {
         )
     }
 
+    /// Find where to resume a processor's interrupted registry transfer.
+    pub async fn code_patch_height(
+        &self,
+        root: CodeTreeRoot,
+    ) -> Result<Option<BlockNumber>, crate::DatabaseError> {
+        use miden_node_code_registry::CodePatchReader;
+        self.db.find_code_patch_height(root).await
+    }
+
     /// Reads the next page of published code. Callers bound it by their observed committed tip.
     pub async fn code_patches(
         &self,

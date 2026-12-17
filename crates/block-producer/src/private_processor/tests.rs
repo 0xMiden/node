@@ -241,7 +241,12 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     first.assert_missing(&processor, replacement).await;
     second.replay(&processor).await.unwrap();
 
-    publish(&state, &mut writer, patch(9001)).await;
+    publish(
+        &state,
+        &mut writer,
+        miden_node_code_registry::merge_code_forests([first.forest.as_ref()]).unwrap(),
+    )
+    .await;
     publish(&state, &mut writer, patch(9002)).await;
     processor.sync(&state, 3.into(), NonZeroU32::MIN).await.unwrap();
     assert_eq!(
@@ -249,15 +254,25 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
         Some(state.code_snapshot().1.as_word().into())
     );
 
-    // The cold processor cannot apply the third patch without the two earlier pages.
-    processor.client = start(commitment, shutdown.clone()).await.client;
+    // A registry too large for a snapshot can resume at an already confirmed root.
+    processor.snapshot_limit = 1;
     publish(&state, &mut writer, patch(9003)).await;
-    processor.sync(&state, 4.into(), NonZeroU32::MIN).await.unwrap();
+    processor.hydrate(&state, None).await.unwrap();
+    assert_eq!(
+        status(&processor).await.confirmed_code_tree_root,
+        Some(state.code_snapshot().1.as_word().into())
+    );
+
+    // A cold processor needs the full history before it can apply the latest patch.
+    processor.client = start(commitment, shutdown.clone()).await.client;
+    publish(&state, &mut writer, patch(9004)).await;
+    processor.propose(6.into(), replacement, Arc::clone(&second.forest));
+    processor.sync(&state, 5.into(), NonZeroU32::MIN).await.unwrap();
     let (_, root, _) = state.code_snapshot();
     let recovered = status(&processor).await;
     assert_eq!(recovered.confirmed_code_tree_root, Some(root.as_word().into()));
     assert_eq!(recovered.pending_block_commitment, Some(replacement.into()));
-    first.assert_missing(&processor, replacement).await;
+    first.replay(&processor).await.unwrap();
     second.replay(&processor).await.unwrap();
     shutdown.cancel();
     writer.stop(task).await;

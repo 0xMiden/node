@@ -46,6 +46,7 @@ url                    = { workspace = true }
 
 [dev-dependencies]
 assert_matches            = { workspace = true }
+miden-node-code-registry  = { workspace = true }
 miden-node-private-record = { features = ["testing"], workspace = true }
 miden-node-store          = { features = ["testing"], workspace = true }
 miden-node-tracing        = { features = ["testing"], workspace = true }

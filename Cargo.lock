@@ -4589,6 +4589,7 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "miden-block-prover",
+ "miden-node-code-registry",
  "miden-node-persistence",
  "miden-node-private-record",
  "miden-node-proto",
