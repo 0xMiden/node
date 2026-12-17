@@ -121,10 +121,8 @@ impl ProtocolConfigTracker {
 #[derive(Clone, Debug)]
 pub struct RpcClient {
     /// Client for the v1 service, used only for account reads.
-    ///
-    /// The v2 service has no account read methods yet. Both clients connect to the same endpoint.
     v1: RpcV1Client,
-    /// Client for the v2 service, used for every other request.
+    /// Client for all other requests, sharing the v1 client's channel and request settings.
     v2: RpcV2Client,
     /// Backoff schedule applied to repeated `block_subscription` connection attempts. Built once at
     /// construction time and cloned cheaply on each retry loop.
@@ -195,9 +193,8 @@ impl RpcClient {
             Some(value) => builder.with_auth_header_value(value),
             None => builder.without_auth_header(),
         };
-        let builder = builder.with_otel_context_injection();
-        let v1 = builder.clone().connect_lazy::<RpcV1Client>();
-        let v2 = builder.connect_lazy::<RpcV2Client>();
+        let v1 = builder.with_otel_context_injection().connect_lazy::<RpcV1Client>();
+        let v2 = v1.v2();
 
         let backoff = retry::exponential(backoff.0, backoff.1);
 
