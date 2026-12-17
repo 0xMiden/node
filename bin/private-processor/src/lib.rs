@@ -1,6 +1,5 @@
-//! Stateless private replay service. Published code is a disposable, in-memory cache.
+//! Stateless private replay service.
 
-mod code;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -10,7 +9,6 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Context;
-use code::ProcessorCodeCache;
 use miden_node_private_record::{
     GoldenSealingBundle,
     LocalX25519TransactionInputDecrypter,
@@ -46,10 +44,8 @@ pub struct PrivateProcessor {
     decrypter: Arc<LocalX25519TransactionInputDecrypter>,
     info: TransactionEncryptionKeyInfo,
     sealer: PrivateRecordSealer,
-    code: ProcessorCodeCache,
     permits: Arc<Semaphore>,
     message_size: GrpcMessageSizeOptions,
-    code_limit: usize,
 }
 
 impl PrivateProcessor {
@@ -72,40 +68,27 @@ impl PrivateProcessor {
             decrypter: Arc::new(decrypter),
             info,
             sealer: PrivateRecordSealer::from_sealing_key(bundle),
-            code: ProcessorCodeCache::default(),
             permits: Arc::new(Semaphore::new(concurrency)),
             message_size: GrpcMessageSizeOptions::default(),
-            code_limit: miden_node_proto::PROCESSOR_CODE_LIMIT,
         })
     }
 
-    /// Match the node's submission limit independently of the larger code transfers.
+    /// Match the node's submission limit.
     #[must_use]
     pub fn with_message_size(mut self, options: GrpcMessageSizeOptions) -> Self {
         self.message_size = options;
         self
     }
 
-    /// Listen on the internal interface only. Snapshots may exceed the unary gRPC default.
+    /// Listen on the internal interface only.
     pub async fn serve(
         self,
         listener: TcpListener,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> anyhow::Result<()> {
-        // Tonic checks the frame length before allocating a message buffer or decoding protobuf.
-        // Only code transfers can carry a whole forest. Replay uses the public submission limit.
-        let replay_limit = self.message_size.max_decoding_message_size.get();
-        let code_limit = self.code_limit;
-        let service = api::service(self);
-        let code = service.clone().max_decoding_message_size(code_limit);
-        let name = api::service_name();
-        let routes = tonic::service::Routes::default()
-            .into_axum_router()
-            .route_service(&format!("/{name}/SyncConfirmedCode"), code.clone())
-            .route_service(&format!("/{name}/SetPendingCode"), code)
-            .fallback_service(service.max_decoding_message_size(replay_limit));
+        let limit = self.message_size.max_decoding_message_size.get();
         tonic::transport::Server::builder()
-            .add_routes(routes.into())
+            .add_service(api::service(self).max_decoding_message_size(limit))
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
             .await?;
         Ok(())
@@ -147,12 +130,11 @@ impl PrivateProcessor {
             .acquire_owned()
             .await
             .map_err(|_| Status::unavailable("processor shutting down"))?;
-        let (confirmed, pending) = self.code.for_reference(tx.ref_block_commitment()).await;
         let genesis = PrivateRecordChainId::new(self.genesis.as_bytes());
         let signer = Arc::clone(&self.signer);
         let record_sealer = self.sealer.clone();
         // Keep the permit while the blocking verifier and VM run, even if the RPC is cancelled.
-        let result = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _permit = permit;
             let plaintext = decrypter
                 .decrypt_transaction_inputs(&sealed.ciphertext, &ad)
@@ -168,27 +150,18 @@ impl PrivateProcessor {
             })
             .await
             .map_err(worker_failure)??;
-            let validated = match validate_transaction(tx, inputs, confirmed, pending).await {
-                Ok(value) => value,
-                Err(error) if error.needs_code_sync() => return Ok(None),
-                Err(error) => {
-                    return Err(Status::invalid_argument(format!("Invalid transaction: {error}")));
-                },
-            };
+            let validated = validate_transaction(tx, inputs).await.map_err(|error| {
+                Status::invalid_argument(format!("Invalid transaction: {error}"))
+            })?;
             miden_node_tracing::spawn::spawn_blocking_in_current_span(move || {
                 validated.seal_and_sign(genesis, &record_sealer, &signer)
             })
             .await
             .map_err(worker_failure)?
-            .map(Some)
             .map_err(|_| Status::internal("Failed to protect transaction effects"))
         })
         .await
-        .map_err(worker_failure)??;
-        match result {
-            Some(value) => Ok(value),
-            None => Err(self.code.sync_required().await),
-        }
+        .map_err(worker_failure)?
     }
 }
 
@@ -207,12 +180,9 @@ impl api::Status for PrivateProcessor {
         Ok(value)
     }
     async fn handle(&self, (): (), _: &MetadataMap, _: &Extensions) -> tonic::Result<Self::Output> {
-        let state = self.code.state().await;
         Ok(wire::StatusResponse {
             version: env!("CARGO_PKG_VERSION").into(),
             processor_public_key: Some((&self.signer.public_key()).into()),
-            confirmed_code_tree_root: state.confirmed_code_tree_root,
-            pending_block_commitment: state.pending_block_commitment,
         })
     }
 }

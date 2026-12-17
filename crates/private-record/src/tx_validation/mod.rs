@@ -1,12 +1,9 @@
-use std::sync::Arc;
-
 mod data_store;
 
 #[cfg(test)]
 mod tests;
 
 pub use data_store::TransactionInputsDataStore;
-use miden_node_code_registry::CodeRegistry;
 use miden_node_tracing::spawn::{spawn_blocking_in_current_span, spawn_blocking_in_span};
 use miden_node_tracing::{Instrument, info_span, instrument};
 use miden_protocol::block::BlockNumber;
@@ -19,7 +16,7 @@ use miden_protocol::transaction::{
     TransactionInputs,
     TransactionVerifier,
 };
-use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, MastForest, Word};
+use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use miden_tx::auth::UnreachableAuth;
 use miden_tx::{TransactionExecutor, TransactionExecutorError};
 
@@ -54,14 +51,6 @@ pub enum TransactionValidationError {
 // TRANSACTION VALIDATION
 // ================================================================================================
 
-impl TransactionValidationError {
-    /// A missing VM procedure may be recoverable through a global code refresh.
-    pub fn needs_code_sync(&self) -> bool {
-        matches!(self, Self::ExecutionError(TransactionExecutorError::TransactionProgramExecutionFailed(error))
-            if matches!(error.kind(),miden_processor::ProcessorError::ProcedureNotFound { .. }))
-    }
-}
-
 /// A proven transaction paired with the effects of its successful replay.
 pub struct ValidatedTransaction {
     transaction: ProvenTransaction,
@@ -86,19 +75,16 @@ impl ValidatedTransaction {
     }
 }
 
-/// Validates a transaction using published code by verifying its proof and binding its re-execution
-/// and inputs to every public commitment, including the reference block and expiration.
+/// Verifies the proof and re-executes the transaction using only the submitted inputs, the
+/// proven code patch and built-in libraries. Returns a validated transaction if all public
+/// commitments match.
 ///
-/// Callers must authenticate the proven transaction's reference block and expiration against chain
-/// state. Returns the effects of the re-executed transaction. The effects hold the account state
-/// commitments, the account patch, the input and output notes, the reference block and the
-/// expiration block.
+/// The caller must authenticate the reference block and expiration against chain state before
+/// replay. Replay binds the supplied header and executed expiration to the proven transaction.
 #[instrument(fields(transaction.id = proven_tx.id()))]
 pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
     tx_inputs: TransactionInputs,
-    confirmed: Arc<CodeRegistry>,
-    pending: Option<Arc<MastForest>>,
 ) -> Result<ValidatedTransaction, TransactionValidationError> {
     if tx_inputs.block_header().block_num() != proven_tx.ref_block_num() {
         return Err(TransactionValidationError::ReferenceBlockNumberMismatch {
@@ -123,19 +109,16 @@ pub async fn validate_transaction(
     .await
     .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
 
-    // Create a DataStore from the transaction inputs.
-    let data_store = TransactionInputsDataStore::new(
-        tx_inputs.clone(),
-        confirmed,
-        pending,
-        proven_tx.code_patch().clone(),
-    );
+    let account_id = tx_inputs.account().id();
+    let ref_block = tx_inputs.ref_block();
+    let input_notes = tx_inputs.input_notes().clone();
+    let tx_args = replay_args(&tx_inputs);
+    let patch = proven_tx.code_patch().clone();
 
     // VM execution may not yield; run it on a dedicated blocking thread.
-    let tx_args = replay_args(&tx_inputs);
-    let (account, block_header, _, input_notes, _) = tx_inputs.into_parts();
     let execute_span = info_span!("execute").or_current();
     let executed_tx = spawn_blocking_in_current_span(move || {
+        let data_store = TransactionInputsDataStore::new(tx_inputs, patch);
         let executor: TransactionExecutor<'_, '_, _, UnreachableAuth> =
             TransactionExecutor::new(&data_store);
         tokio::runtime::Builder::new_current_thread()
@@ -143,12 +126,7 @@ pub async fn validate_transaction(
             .expect("failed to build tokio runtime")
             .block_on(
                 executor
-                    .execute_transaction(
-                        account.id(),
-                        block_header.block_num(),
-                        input_notes,
-                        tx_args,
-                    )
+                    .execute_transaction(account_id, ref_block, input_notes, tx_args)
                     .instrument(execute_span),
             )
     })

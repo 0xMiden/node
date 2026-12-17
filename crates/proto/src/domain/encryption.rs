@@ -1,9 +1,7 @@
 //! Sealing of transaction inputs against the private processor's encryption key.
 //!
-//! This module is the single definition of the associated-data transcript, so the sealing side
-//! (clients and the node's own submitters) and the unsealing side (the validator) cannot drift.
-//! A drift would not fail to compile: it would reject every submission at runtime with an opaque
-//! AEAD error, so the transcript is pinned by a golden vector in the tests below.
+//! Clients and the private processor share the associated-data transcript. A golden vector pins
+//! its encoding because a mismatch would cause every submission to fail authentication.
 
 use miden_protobuf::{DecodeMessageExt, VerifyWith};
 use miden_protocol::Word;
@@ -85,7 +83,7 @@ pub struct NextEncryptionKeyInfo {
     pub rotation_block_num: u32,
 }
 
-/// Public metadata for the transaction encryption key served by a validator.
+/// Public metadata for the processor's transaction encryption key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionEncryptionKeyInfo {
     /// Encryption scheme for the current key.
@@ -200,8 +198,7 @@ pub fn transaction_inputs_associated_data(
     );
     transcript.extend_from_slice(TX_INPUT_SEAL_DOMAIN);
     transcript.extend_from_slice(&scheme.to_le_bytes());
-    // Callers bound `key_id` to MAX_KEY_ID_LEN, so this cast cannot realistically fail. Saturate
-    // rather than panic anyway: this runs inside a request handler on the validator.
+    // Callers bound `key_id` to MAX_KEY_ID_LEN. Saturate to keep request handling panic-free.
     let key_id_len = u32::try_from(key_id.len()).unwrap_or(u32::MAX);
     transcript.extend_from_slice(&key_id_len.to_le_bytes());
     transcript.extend_from_slice(key_id);

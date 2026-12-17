@@ -5772,18 +5772,6 @@ impl wire::private_processor_service_server::PrivateProcessorService for FixedVa
             result: Some(miden_node_private_record::test_signed_record(&tx, genesis, 1, 1)),
         }))
     }
-    async fn sync_confirmed_code(
-        &self,
-        _: tonic::Request<wire::SyncConfirmedCodeRequest>,
-    ) -> tonic::Result<tonic::Response<wire::SyncConfirmedCodeResponse>> {
-        Ok(tonic::Response::new(wire::SyncConfirmedCodeResponse {}))
-    }
-    async fn set_pending_code(
-        &self,
-        _: tonic::Request<wire::SetPendingCodeRequest>,
-    ) -> tonic::Result<tonic::Response<wire::SetPendingCodeResponse>> {
-        Ok(tonic::Response::new(wire::SetPendingCodeResponse {}))
-    }
     async fn status(
         &self,
         _: tonic::Request<wire::StatusRequest>,

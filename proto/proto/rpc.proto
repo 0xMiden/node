@@ -75,14 +75,9 @@ service NodeService {
     // TRANSACTION SUBMISSION ENDPOINTS
     // --------------------------------------------------------------------------------------------
 
-    // Returns the public key that clients use to encrypt the private inputs of the transactions
-    // they submit, so that validators can decrypt and validate them.
-    //
-    // Every validator in the set is provisioned with the same encryption keypair, so the returned
-    // public key is identical regardless of which validator attests it. The key carries a list of
-    // validator attestations, currently containing a single one. Since all validators vouch for
-    // the same key, an attestation verifiable against any chain-recognized validator signing key
-    // is sufficient.
+    // Returns the private processor's public encryption key and the validator attestations for
+    // that key. Verify an attestation against a chain-recognized validator signing key before
+    // encrypting inputs.
     rpc GetTransactionEncryptionKey(GetTransactionEncryptionKeyRequest) returns (GetTransactionEncryptionKeyResponse) {}
 
     // Submits a proven transaction and its sealed inputs. Returns the node's current block height.

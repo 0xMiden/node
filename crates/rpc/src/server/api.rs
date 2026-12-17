@@ -37,13 +37,12 @@ use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend, ValidatorClient
 // ================================================================================================
 
 async fn process_submission(
-    state: &State,
     validators: &ValidatorClients,
     cache: &EncryptionKeyCache,
     request: proto::submission::ProvenTransactionSubmission,
 ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest> {
     let key_id = request.sealed_transaction_inputs.as_ref().map(|inputs| inputs.key_id.clone());
-    validators.processor.process(state, request).await.inspect_err(|err| {
+    validators.processor.process(request).await.inspect_err(|err| {
         if err.code() == tonic::Code::FailedPrecondition
             && let Some(key_id) = key_id
         {
@@ -58,7 +57,7 @@ pub(crate) async fn submit_tx_to_validators(
     request: &proto::submission::ProvenTransactionSubmission,
     cache: &EncryptionKeyCache,
 ) -> Result<(), SubmissionError> {
-    let record = process_submission(state, validators, cache, request.clone())
+    let record = process_submission(validators, cache, request.clone())
         .await
         .map_err(SubmissionError::Validator)?;
     store_records(state, validators, &[record]).await
@@ -81,7 +80,6 @@ pub(crate) async fn submit_batch_to_validators(
             proposed_batch.transactions().iter().zip(sealed_transaction_inputs).map(
                 |(tx, inputs)| {
                     process_submission(
-                        state,
                         validators,
                         cache,
                         proto::submission::ProvenTransactionSubmission {

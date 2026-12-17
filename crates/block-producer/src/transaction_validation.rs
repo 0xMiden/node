@@ -37,13 +37,10 @@ pub(crate) async fn validate_transaction(
     .context("failed to fetch the transaction encryption key")?;
     let sealed = TransactionInputsSealer::new(key).seal(transaction.id(), inputs)?;
     let request = processor
-        .process(
-            state,
-            miden_node_proto::generated::submission::ProvenTransactionSubmission {
-                transaction: Some(transaction.into()),
-                sealed_transaction_inputs: Some(sealed),
-            },
-        )
+        .process(miden_node_proto::generated::submission::ProvenTransactionSubmission {
+            transaction: Some(transaction.into()),
+            sealed_transaction_inputs: Some(sealed),
+        })
         .await?;
     store_replayed_records(state, validators, &[request], request_timeout).await?;
     Ok(())

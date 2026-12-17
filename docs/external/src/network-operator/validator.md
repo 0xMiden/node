@@ -289,11 +289,9 @@ miden-private-processor \
 ```
 
 The processor accepts replay requests up to 4 MiB by default. If you set `--grpc.max-decoding-message-size` on the node,
-set the same byte limit on the processor. Code transfers have a separate 256 MiB limit per message. For a larger
-confirmed registry the node sends individual block patches, starting after the last root the processor confirmed.
+set the same byte limit on the processor. The processor can replay submissions as soon as it starts.
 
-For local development, `--genesis genesis.dat` reads the commitment from a trusted file. The processor keeps published
-code in memory. The node repopulates that cache at startup or when replay reports missing code.
+For local development, `--genesis genesis.dat` reads the commitment from a trusted file.
 
 After validation, the validator stores the transaction ID, its public block-validation metadata (`account_id`, reference
 block number and commitment, and expiration block number), and the threshold-encrypted record. It does not store the
