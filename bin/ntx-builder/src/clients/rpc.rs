@@ -108,7 +108,7 @@ impl ProtocolConfigTracker {
 #[derive(Clone, Debug)]
 pub struct RpcClient {
     /// Client for the v2 node service.
-    v2: RpcV2Client,
+    inner: RpcV2Client,
     /// Backoff schedule applied to repeated `block_subscription` connection attempts. Built once at
     /// construction time and cloned cheaply on each retry loop.
     backoff: ExponentialBuilder,
@@ -178,12 +178,12 @@ impl RpcClient {
             Some(value) => builder.with_auth_header_value(value),
             None => builder.without_auth_header(),
         };
-        let v2 = builder.with_otel_context_injection().connect_lazy::<RpcV2Client>();
+        let inner = builder.with_otel_context_injection().connect_lazy::<RpcV2Client>();
 
         let backoff = retry::exponential(backoff.0, backoff.1);
 
         Ok(Self {
-            v2,
+            inner,
             backoff,
             genesis_commitment,
             sealer: Arc::new(RwLock::new(None)),
@@ -198,7 +198,7 @@ impl RpcClient {
         }
 
         let key = self
-            .v2
+            .inner
             .clone()
             .get_transaction_encryption_key(GetTransactionEncryptionKeyRequest {})
             .await?
@@ -232,7 +232,7 @@ impl RpcClient {
     ) -> Result<ProtocolConfig, RpcError> {
         (|| async {
             let response = self
-                .v2
+                .inner
                 .clone()
                 .get_block_header_by_number(startup_header_request(expected_header.block_num()))
                 .await
@@ -274,7 +274,7 @@ impl RpcClient {
             let request =
                 tonic::Request::new(BlockSubscriptionRequest { block_from: block_from.as_u32() });
             let stream = self
-                .v2
+                .inner
                 .clone()
                 .block_subscription(request)
                 .await
@@ -326,7 +326,7 @@ impl RpcClient {
         let stale_key = AtomicBool::new(false);
 
         (|| {
-            let mut client = self.v2.clone();
+            let mut client = self.inner.clone();
             let transaction = transaction.clone();
             let transaction_inputs = transaction_inputs.clone();
             let stale_key = &stale_key;
@@ -423,7 +423,7 @@ impl RpcClient {
         };
 
         let response = self
-            .v2
+            .inner
             .clone()
             .get_account_infos(request)
             .await
@@ -463,7 +463,7 @@ impl RpcClient {
         };
 
         let response = self
-            .v2
+            .inner
             .clone()
             .get_account_witnesses(request)
             .await
@@ -496,7 +496,7 @@ impl RpcClient {
             };
 
             let response = self
-                .v2
+                .inner
                 .clone()
                 .get_account_vault_witnesses(request)
                 .await
@@ -544,7 +544,7 @@ impl RpcClient {
         };
 
         let response = self
-            .v2
+            .inner
             .clone()
             .get_account_storage_witnesses(request)
             .await
@@ -586,7 +586,7 @@ impl RpcClient {
     ) -> Result<Option<NoteScript>, RpcError> {
         let request = GetNoteScriptByRootRequest { root: Some(script_root.into()) };
 
-        self.v2
+        self.inner
             .clone()
             .get_note_script_by_root(request)
             .await
