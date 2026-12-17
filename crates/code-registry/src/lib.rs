@@ -13,7 +13,7 @@ mod registry;
 mod restore;
 
 pub use checkpoint::{RegistryCheckpoint, spawn_checkpoint_task};
-pub use registry::{CodeRegistry, CodeRegistryError, ValidatedCodePatch};
+pub use registry::{CodeRegistry, CodeRegistryError, ValidatedCodePatch, merge_code_forests};
 pub use restore::{CodePatchReader, CodeRegistryRestoreError, CommittedCodePatch};
 
 #[cfg(test)]

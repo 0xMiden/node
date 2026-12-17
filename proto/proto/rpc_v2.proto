@@ -183,6 +183,10 @@ service NodeService {
     // reconnect from the first height whose proof is still missing locally.
     rpc ProofSubscription(ProofSubscriptionRequest) returns (stream ProofSubscriptionResponse) {}
 
+    // Returns one merged patch for the requested range. Verify the resulting code tree root
+    // against the target header authenticated by SyncChainMmr.
+    rpc SyncCodeRegistry(SyncCodeRegistryRequest) returns (SyncCodeRegistryResponse) {}
+
     // Synchronizes a public account with a bounded number of slots, map entries, and vault assets.
     // Returns a complete snapshot or a delta over the requested range. The account_entries limit
     // reported by GetLimits counts live storage slots, map entries, and vault assets at the target.
@@ -253,6 +257,19 @@ message SyncRange {
 
     // Zero or omission selects genesis.
     fixed32 to_block_inclusive = 2;
+}
+
+// SYNC CODE REGISTRY
+// ================================================================================================
+
+message SyncCodeRegistryRequest {
+    // Omit the exclusive start to include the genesis registry.
+    SyncRange range = 1;
+}
+
+message SyncCodeRegistryResponse {
+    // Always present, including an empty patch when the range contains no updates.
+    blockchain.BlockCodePatch code_patch = 1;
 }
 
 // SYNC ACCOUNT

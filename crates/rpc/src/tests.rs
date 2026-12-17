@@ -126,6 +126,7 @@ mod allowlist;
 mod error_details;
 mod status;
 mod sync_account;
+mod sync_code_registry;
 mod sync_resumption;
 mod sync_streams;
 mod transaction_logs;

@@ -307,6 +307,21 @@ fn zero_retention_serves_only_the_current_root() {
 }
 
 #[test]
+fn merged_patch_publishes_each_procedure_digest_once() {
+    let forests = [Felt::ONE, Felt::from_u32(2)].map(|error_code| {
+        let mut builder = DenseMastForestBuilder::new();
+        let root = builder
+            .push_node(BasicBlockNodeBuilder::new(vec![Operation::Assert(error_code)]))
+            .unwrap();
+        builder.mark_root(root);
+        builder.build().unwrap()
+    });
+    let patch = crate::merge_code_forests(&forests).unwrap();
+    let digest = forests[0].procedure_digests().next().unwrap();
+    assert_eq!(patch.created_procedures(), [ProcedureRoot::from_raw(digest)].into());
+}
+
+#[test]
 fn checkpoint_restores_a_forest_with_repeated_procedure_digests() {
     let mut builder = DenseMastForestBuilder::new();
     for error_code in [Felt::ONE, Felt::from_u32(2)] {

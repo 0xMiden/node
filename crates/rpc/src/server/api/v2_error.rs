@@ -246,6 +246,7 @@ impl IntoV2Status for SyncError {
                 NoteSyncError::DatabaseError(err) => database(&err),
                 _ => log_internal(&err),
             },
+            Self::CodePatch(err) => log_internal(&err),
             Self::CodeRegistry(CodeRegistryError::UnknownRoot(root)) => status(
                 Code::NotFound,
                 ErrorReason::CodeTreeRootUnavailable,
