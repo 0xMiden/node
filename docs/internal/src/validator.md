@@ -25,8 +25,9 @@ protects that key under the public key from the validators' DKG. The effects inc
 and notes but omit the execution witness. The record's `validator_id` field identifies its writer by
 the processor's compressed public key.
 
-The processor signature binds the genesis commitment and transaction ID to hashes of the canonical
-transaction and record bytes. The node distributes the same signed result to every validator. A quorum
+The processor signs the genesis commitment, transaction ID, full DKG output commitment and hashes
+of the canonical transaction and record bytes. Validators compare the signed DKG commitment with
+their local setup and public key set. The node distributes the same signed result to every validator. A quorum
 must accept the whole batch. Validators return their public keys over trusted internal RPCs.
 The node counts each member of the current validator set once, even when several endpoints reach the
 same validator. This acknowledgement covers acceptance of the metadata and record hash. It requires

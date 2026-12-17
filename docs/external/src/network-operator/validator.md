@@ -296,7 +296,9 @@ code in memory. The node repopulates that cache at startup or when replay report
 
 After validation, the validator stores the transaction ID, its public block-validation metadata (`account_id`, reference
 block number and commitment, and expiration block number), and the threshold-encrypted record. It does not store the
-client ciphertext.
+client ciphertext. Each fresh replay can add another encrypted copy before mempool admission. Monitor disk usage and
+rate-limit submissions on every RPC node that sends you records. Validators keep all accepted copies so retries through
+different nodes can still reach quorum.
 
 Use `miden-validator start --help` for the complete current option list.
 

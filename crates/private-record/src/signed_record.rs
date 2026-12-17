@@ -9,6 +9,7 @@ use miden_protocol::{Hasher, Word};
 use zeroize::Zeroizing;
 
 use crate::{
+    DkgOutputCommitment,
     PrivateRecordChainId,
     PrivateRecordContext,
     PrivateRecordError,
@@ -22,6 +23,7 @@ use crate::{
 /// The processor signs the exact bytes that validators persist and operators export.
 #[derive(Clone, Debug)]
 pub struct SignedPrivateRecord {
+    pub output_commitment: DkgOutputCommitment,
     pub record: Vec<u8>,
     pub signature: Signature,
     pub processor_public_key: PublicKey,
@@ -30,6 +32,7 @@ pub struct SignedPrivateRecord {
 impl From<SignedPrivateRecord> for wire::SignedPrivateRecord {
     fn from(value: SignedPrivateRecord) -> Self {
         Self {
+            dkg_output_commitment: value.output_commitment.as_bytes().to_vec(),
             record: value.record,
             signature: Some((&value.signature).into()),
             processor_public_key: Some((&value.processor_public_key).into()),
@@ -41,6 +44,12 @@ impl TryFrom<wire::SignedPrivateRecord> for SignedPrivateRecord {
     type Error = RecordVerificationError;
     fn try_from(value: wire::SignedPrivateRecord) -> Result<Self, Self::Error> {
         Ok(Self {
+            output_commitment: DkgOutputCommitment::from_bytes(
+                value
+                    .dkg_output_commitment
+                    .try_into()
+                    .map_err(|_| RecordVerificationError::ContextMismatch)?,
+            ),
             record: value.record,
             signature: value
                 .signature
@@ -77,8 +86,14 @@ impl ValidatedTransaction {
         )?;
         drop(payload);
         let record = miden_node_persistence::encode(&record);
-        let signature = signer.sign(commitment(genesis, tx, &record));
-        Ok(SignedPrivateRecord { record, signature, processor_public_key })
+        let output_commitment = sealer.output_commitment;
+        let signature = signer.sign(commitment(genesis, tx, &record, output_commitment));
+        Ok(SignedPrivateRecord {
+            output_commitment,
+            record,
+            signature,
+            processor_public_key,
+        })
     }
 }
 
@@ -91,6 +106,7 @@ impl SignedPrivateRecord {
         genesis: PrivateRecordChainId,
         key_epoch: StorageKeyEpoch,
         setup_context_id: [u8; 32],
+        output_commitment: DkgOutputCommitment,
     ) -> Result<StoredPrivateRecord, RecordVerificationError> {
         if !trusted.contains(&self.processor_public_key) {
             return Err(RecordVerificationError::UntrustedProcessor);
@@ -98,6 +114,7 @@ impl SignedPrivateRecord {
         let record = self.verify_integrity(tx, genesis)?;
         if record.context().key_epoch() != key_epoch
             || record.setup_context_id() != &setup_context_id
+            || self.output_commitment != output_commitment
         {
             return Err(RecordVerificationError::ContextMismatch);
         }
@@ -109,10 +126,10 @@ impl SignedPrivateRecord {
         tx: &ProvenTransaction,
         genesis: PrivateRecordChainId,
     ) -> Result<StoredPrivateRecord, RecordVerificationError> {
-        if !self
-            .signature
-            .verify(commitment(genesis, tx, &self.record), &self.processor_public_key)
-        {
+        if !self.signature.verify(
+            commitment(genesis, tx, &self.record, self.output_commitment),
+            &self.processor_public_key,
+        ) {
             return Err(RecordVerificationError::InvalidSignature);
         }
         let record: StoredPrivateRecord = miden_node_persistence::decode(&self.record)
@@ -151,15 +168,28 @@ pub fn test_signed_record(
         )
         .unwrap();
     let record = miden_node_persistence::encode(&record);
-    let signature = signer.sign(commitment(genesis, tx, &record));
-    SignedPrivateRecord { record, signature, processor_public_key }.into()
+    let output_commitment = sealer.output_commitment;
+    let signature = signer.sign(commitment(genesis, tx, &record, output_commitment));
+    SignedPrivateRecord {
+        output_commitment,
+        record,
+        signature,
+        processor_public_key,
+    }
+    .into()
 }
 
 /// A transaction ID alone does not bind reference blocks, expiration or proof bytes. All fields
 /// following the fixed domain tag are 32 bytes.
-fn commitment(genesis: PrivateRecordChainId, tx: &ProvenTransaction, record: &[u8]) -> Word {
-    let mut bytes = b"MIDEN_PRIVATE_PROCESSOR_RESULT_V1".to_vec();
+fn commitment(
+    genesis: PrivateRecordChainId,
+    tx: &ProvenTransaction,
+    record: &[u8],
+    output_commitment: DkgOutputCommitment,
+) -> Word {
+    let mut bytes = b"MIDEN_PRIVATE_PROCESSOR_RESULT_V2".to_vec();
     bytes.extend_from_slice(genesis.as_bytes());
+    bytes.extend_from_slice(output_commitment.as_bytes());
     bytes.extend_from_slice(&tx.id().as_word().as_bytes());
     bytes.extend_from_slice(&Hasher::hash(&miden_node_persistence::encode(tx)).as_bytes());
     bytes.extend_from_slice(&Hasher::hash(record).as_bytes());
@@ -187,7 +217,7 @@ mod tests {
 
     const CHAIN: PrivateRecordChainId = PrivateRecordChainId::new([7; 32]);
 
-    // V1 test vector. The proof is a dummy proof. This tests the signed transcript, independently
+    // V2 test vector. The proof is a dummy proof. This tests the signed transcript, independently
     // of replay and randomized encryption.
     const TX: &str = concat!(
         "0a8a010a180a160a090900ee000000dc000012090901cc0000000000bf12",
@@ -226,14 +256,12 @@ mod tests {
         "aa89df9d1b5978f97f3c17c57513a66aacffacbd4d364cfc007512832e75",
         "a6a3bbe0ce9d5a1ce59f5353fd4aa485e3d1738f49c9",
     );
-    const DIGEST: &str =
-        concat!("bc299845014f6c439a6be9f398e67c1d453c1dfcc0576926d04f4b0a9e8c", "f70c",);
+    const DIGEST: &str = "4d8422f91500d851fe932ca094ad5a08a53ca3478708c30e795663727ff0dd0a";
     const PUBKEY: &str =
         concat!("02531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb", "1fe337",);
     const SIGNATURE: &str = concat!(
-        "0a00439a5c5e8e751419900aadf14b25d55581223af0d8d71e46c6f82063",
-        "0a281fb7af7a038321e6300cac687b40f081348e71b9a3358d24021a1b63",
-        "724aead900",
+        "89ea4a23d7f611af6dac3cce163090edec7a8814cdc77696d145da1001813154",
+        "6b5533c38a664108f1105906661385485cea6a93be108cb5f1ed762a9514e0e801",
     );
 
     fn transaction() -> ProvenTransaction {
@@ -241,23 +269,38 @@ mod tests {
     }
 
     #[test]
-    fn result_v1_vector() {
+    fn result_v2_vector() {
         let tx = transaction();
         let record = hex::decode(RECORD).unwrap();
-        let digest = commitment(CHAIN, &tx, &record);
+        let key = crate::storage_key::tests::operator_keys().remove(0);
+        let output_commitment = key.sealing_bundle().output_commitment();
+        let digest = commitment(CHAIN, &tx, &record, output_commitment);
         assert_eq!(hex::encode(miden_node_persistence::encode(&tx)), TX);
         assert_eq!(hex::encode(digest.to_bytes()), DIGEST);
         let signature = Signature::read_from_bytes(&hex::decode(SIGNATURE).unwrap()).unwrap();
         let processor_public_key =
             PublicKey::read_from_bytes(&hex::decode(PUBKEY).unwrap()).unwrap();
-        let key = crate::storage_key::tests::operator_keys().remove(0);
         let result = SignedPrivateRecord {
+            output_commitment,
             record,
             signature,
             processor_public_key: processor_public_key.clone(),
         };
+        let mut tampered = result.clone();
+        tampered.output_commitment = DkgOutputCommitment::from_bytes([0; 32]);
+        assert_eq!(
+            tampered.verify_integrity(&tx, CHAIN),
+            Err(RecordVerificationError::InvalidSignature)
+        );
         result
-            .verify(&tx, &[processor_public_key], CHAIN, key.key_epoch(), key.setup_context_id())
+            .verify(
+                &tx,
+                &[processor_public_key],
+                CHAIN,
+                key.key_epoch(),
+                key.setup_context_id(),
+                output_commitment,
+            )
             .unwrap();
     }
     #[test]
@@ -280,8 +323,10 @@ mod tests {
             )
         };
         let verify = |record: Vec<u8>| {
-            let signature = processor_key.sign(commitment(CHAIN, &tx, &record));
+            let output_commitment = sealer.output_commitment;
+            let signature = processor_key.sign(commitment(CHAIN, &tx, &record, output_commitment));
             SignedPrivateRecord {
+                output_commitment,
                 record,
                 processor_public_key: processor_key.public_key(),
                 signature,
@@ -292,6 +337,7 @@ mod tests {
                 CHAIN,
                 key.key_epoch(),
                 key.setup_context_id(),
+                output_commitment,
             )
         };
         for bytes in [

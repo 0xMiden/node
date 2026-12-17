@@ -39,7 +39,14 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
         let genesis = self.private_record_chain_id;
         let (tx, private_record, permit) = spawn_blocking_in_current_span(move || {
             let record = signed
-                .verify(&tx, &policy.processors, genesis, policy.epoch, policy.setup_context_id)
+                .verify(
+                    &tx,
+                    &policy.processors,
+                    genesis,
+                    policy.epoch,
+                    policy.setup_context_id,
+                    policy.output_commitment,
+                )
                 .or_invalid_argument("Invalid private processor result")?;
             Ok::<_, Status>((tx, record, permit))
         })

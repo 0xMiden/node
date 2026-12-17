@@ -532,6 +532,11 @@ impl GoldenSealingBundle {
         self.key_epoch
     }
 
+    /// Identifies the complete public DKG output, including its joint key and public shares.
+    pub fn output_commitment(&self) -> DkgOutputCommitment {
+        self.encode().output_commitment()
+    }
+
     /// Returns the setup context identifier.
     pub fn setup_context_id(&self) -> [u8; 32] {
         self.setup_context.root()
@@ -940,6 +945,18 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn output_commitment_distinguishes_joint_keys_for_the_same_setup() {
+        let first = operator_key();
+        let (context, public, secret) = ceremony_values(participant(1), 29, SessionId([2; 32]));
+        let other = GoldenOperatorKey::new(EPOCH, context, public, secret).unwrap();
+        assert_eq!(first.setup_context_id(), other.setup_context_id());
+        assert_ne!(
+            first.sealing_bundle().output_commitment(),
+            other.sealing_bundle().output_commitment()
+        );
     }
 
     #[test]
