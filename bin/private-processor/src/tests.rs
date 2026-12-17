@@ -309,14 +309,13 @@ fn operator_key() -> miden_node_private_record::GoldenOperatorKey {
     .unwrap()
 }
 
-async fn test_processor() -> PrivateProcessor {
+fn test_processor() -> PrivateProcessor {
     PrivateProcessor::new(
         Word::empty(),
         SigningKey::new(),
         KeyExchangeKey::new(),
         operator_key().sealing_bundle(),
     )
-    .await
     .unwrap()
 }
 
@@ -328,7 +327,7 @@ async fn both_forest_routes_enforce_the_code_transfer_limit() {
 }
 
 async fn check_forest_limit(replay_limit: Option<usize>) {
-    let mut processor = test_processor().await;
+    let mut processor = test_processor();
     // Exercise the transport boundary without allocating a full 256 MiB snapshot.
     let limit = 6 * 1024 * 1024;
     processor.code_limit = limit;
@@ -384,7 +383,6 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
         encryption.clone(),
         operator.sealing_bundle(),
     )
-    .await
     .unwrap();
     check_permit(&processor, &tx).await;
     let (mut client, stop, task) = start(processor).await;
@@ -436,9 +434,8 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 
-    let fresh = PrivateProcessor::new(genesis, signer, encryption, operator.sealing_bundle())
-        .await
-        .unwrap();
+    let fresh =
+        PrivateProcessor::new(genesis, signer, encryption, operator.sealing_bundle()).unwrap();
     let (mut client, stop, task) = start(fresh).await;
     let miss = client.process_private_transaction(submit.clone()).await.unwrap_err();
     assert_sync_required(&miss, empty_root(), None);

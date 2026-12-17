@@ -101,8 +101,7 @@ async fn start(options: Options) -> anyhow::Result<(PrivateProcessor, TcpListene
         EncodedGoldenSealingBundle::from_bytes(&encoded)?.decode(options.sealing_key_commitment)?;
     let listener = TcpListener::bind(options.address).await?;
     let public_key = hex::encode(signer.public_key().to_bytes());
-    let processor = PrivateProcessor::new(genesis, signer, decrypter, &bundle)
-        .await?
+    let processor = PrivateProcessor::new(genesis, signer, decrypter, &bundle)?
         .with_message_size(options.message_size);
     miden_node_tracing::info!(
         "Private processor listening",

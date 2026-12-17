@@ -17,7 +17,6 @@ use miden_node_private_record::{
     PrivateRecordChainId,
     PrivateRecordSealer,
     SignedPrivateRecord,
-    TransactionInputDecrypter,
     validate_transaction,
 };
 use miden_node_proto::domain::encryption::{
@@ -54,14 +53,14 @@ pub struct PrivateProcessor {
 }
 
 impl PrivateProcessor {
-    pub async fn new(
+    pub fn new(
         genesis: Word,
         signer: SigningKey,
         encryption_key: KeyExchangeKey,
         bundle: &GoldenSealingBundle,
     ) -> anyhow::Result<Self> {
         let decrypter = LocalX25519TransactionInputDecrypter::new(encryption_key);
-        let info = decrypter.encryption_key().await?;
+        let info = decrypter.encryption_key();
         let concurrency = std::thread::available_parallelism()
             .context("determining private replay concurrency")?
             .get()
