@@ -37,10 +37,6 @@ impl DataDirectory {
         &self.0
     }
 
-    pub(crate) fn processor_results_path(&self) -> PathBuf {
-        self.0.join("miden-processor-results.sqlite3")
-    }
-
     pub fn allowlist_database_path(&self) -> PathBuf {
         self.0.join("miden-allowlist.sqlite3")
     }

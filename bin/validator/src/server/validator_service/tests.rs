@@ -2254,23 +2254,50 @@ mod proven_fixture_tests {
             .process(tx, first.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
             .await
             .unwrap();
-        let (one, two) = tokio::join!(first.store(signed.clone()), second.store(signed.clone()));
-        one.unwrap();
-        two.unwrap();
-        let bytes = signed.result.unwrap().record;
+        // The two nodes initially reach disjoint validators. Both attempts must still be
+        // recoverable once connectivity returns, including a retry in the opposite order.
+        let retry = second
+            .process(tx, second.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
+        let a = &signed.result.as_ref().unwrap().record;
+        let b = &retry.result.as_ref().unwrap().record;
+        assert_ne!(a, b);
+        first.store(signed.clone()).await.unwrap();
+        second.store(retry.clone()).await.unwrap();
+        first.store(retry.clone()).await.unwrap();
+        second.store(signed.clone()).await.unwrap();
         for validator in [&first, &second] {
-            let id = crate::PrivateRecordId::new(tx.id(), &processor_key().public_key());
-            let exported = validator.server.db.export_private_record(id).await.unwrap().unwrap();
-            assert_eq!(exported, bytes);
-            let other = crate::PrivateRecordId::new(tx.id(), &SigningKey::new().public_key());
-            assert!(validator.server.db.export_private_record(other).await.unwrap().is_none());
-            let stored = miden_node_persistence::decode(&exported).unwrap();
-            assert_eq!(open_transaction_effects(&stored).transaction_id(), tx.id());
+            use crate::db::PrivateRecordSelection;
+            let db = &validator.server.db;
+            let PrivateRecordSelection::Ambiguous(hashes) =
+                db.select_private_record(tx.id(), None).await.unwrap()
+            else {
+                panic!("expected both ciphertexts");
+            };
+            assert_eq!(hashes.len(), 2);
+            for bytes in [a, b] {
+                let digest = miden_protocol::Hasher::hash(bytes);
+                assert!(hashes.contains(&digest));
+                let PrivateRecordSelection::Found { hash, record } =
+                    db.select_private_record(tx.id(), Some(digest)).await.unwrap()
+                else {
+                    panic!("missing variant");
+                };
+                assert_eq!(hash, digest);
+                assert_eq!(&miden_node_persistence::encode(record.as_ref()), bytes);
+                assert_eq!(open_transaction_effects(&record).transaction_id(), tx.id());
+            }
+            assert_eq!(
+                db.load_validated_transactions(vec![tx.id()]).await.unwrap()[&tx.id()].len(),
+                1
+            );
+            assert_eq!(validator.validated_transaction_count().await, 1);
         }
     }
 
     #[tokio::test]
-    async fn valid_submission_stores_one_protected_record() {
+    async fn replays_preserve_the_first_ciphertext_and_count_one_transaction() {
         let tv = TestValidator::new().await;
         let fixture = proven_transaction_fixture().await;
         tv.seed_reference_header(&fixture.inputs).await;
@@ -2282,7 +2309,7 @@ mod proven_fixture_tests {
         tv.submit(tx, first.clone()).await.unwrap();
         let transaction_id = tx.id();
         let first_record = tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
-        assert_eq!(tv.submit(tx, second).await.unwrap_err().code(), tonic::Code::AlreadyExists);
+        tv.submit(tx, second).await.unwrap();
 
         assert!(tv.transaction_exists(tx.id()).await);
         let stored_record =

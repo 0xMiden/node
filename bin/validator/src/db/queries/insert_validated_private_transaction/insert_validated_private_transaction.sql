@@ -1,4 +1,4 @@
--- Inserts a validated transaction, ignoring the insert if the transaction is already recorded.
+-- Inserts a validated transaction, ignoring the insert for identical ciphertext.
 INSERT INTO validated_transactions (
     id,
     validator_id,
@@ -8,7 +8,8 @@ INSERT INTO validated_transactions (
     format_version,
     cipher_nonce,
     encrypted_record,
-    encrypted_record_key
+    encrypted_record_key,
+    record_hash
 )
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-ON CONFLICT DO NOTHING;
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+ON CONFLICT (id, record_hash) DO NOTHING;

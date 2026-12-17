@@ -3,7 +3,6 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-mod results;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +23,7 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::utils::serde::Serializable;
 use miden_protocol::{MastForest, Word};
-use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::sync::{Mutex, watch};
 use tonic::Status;
 use url::Url;
 
@@ -39,7 +38,6 @@ struct Pending {
 #[derive(Clone, Debug)]
 pub struct Processor {
     client: PrivateProcessorClient,
-    journal: Arc<OnceCell<Arc<results::Journal>>>,
     synced: Arc<Mutex<Option<BlockNumber>>>,
     pending: watch::Sender<Option<Pending>>,
     publish_pending: bool,
@@ -57,7 +55,6 @@ impl Processor {
             .connect_lazy::<PrivateProcessorClient>();
         Ok(Self {
             client,
-            journal: Arc::default(),
             synced: Arc::default(),
             pending: watch::channel(None).0,
             publish_pending: true,
@@ -109,14 +106,17 @@ impl Processor {
             .ok_or_else(|| Status::internal("missing processor result"))?;
         let transaction =
             transaction.ok_or_else(|| Status::invalid_argument("missing transaction"))?;
-        let result = self.retain(state, transaction, result).await.map_err(|error| {
-            warn!(error, "Could not retain signed processor result");
-            if let Some(recovery) = error.downcast_ref::<results::InvalidJournalEntry>() {
-                return Status::data_loss(recovery.to_string());
-            }
-            Status::internal("Could not retain signed processor result")
-        })?;
-        Ok(result)
+        let expiration = transaction
+            .expiration_block_num
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing transaction expiration"))?;
+        if expiration.block_num <= state.committed_tip().as_u32() {
+            return Err(Status::invalid_argument("Transaction has expired"));
+        }
+        Ok(StoreValidatedPrivateRecordRequest {
+            transaction: Some(transaction),
+            result: Some(result),
+        })
     }
 
     pub(crate) fn propose(&self, height: BlockNumber, commitment: Word, forest: Arc<MastForest>) {
@@ -125,7 +125,6 @@ impl Processor {
 
     /// Push a snapshot at startup, then wake only for committed blocks or new proposals.
     pub async fn run(self, state: Arc<State>, shutdown: CancellationToken) -> anyhow::Result<()> {
-        self.journal(&state).await?;
         let mut tip = state.subscribe_committed_tip();
         let mut pending = self.pending.subscribe();
         let updates = async {

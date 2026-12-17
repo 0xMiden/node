@@ -924,8 +924,8 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "pending", "process"]);
     assert_eq!(first.calls().len(), 4);
     assert_eq!(first.calls(), second.calls());
-    assert_eq!(first.calls()[0], first.calls()[1]);
-    assert_eq!(first.calls()[2], first.calls()[3]);
+    assert_ne!(first.calls()[0], first.calls()[1]);
+    assert_ne!(first.calls()[2], first.calls()[3]);
     check_code_misses(&probe, &clients.processor, &store.state, &submission).await;
     let replica = clients.processor.clone().confirmed_only();
     let mut fresh = submission.transaction(0);
@@ -941,21 +941,25 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
         replica.process(&store.state, fresh.clone()),
         replica.process(&store.state, fresh),
     );
-    assert_eq!(a.unwrap(), b.unwrap());
+    assert_ne!(a.unwrap(), b.unwrap());
     probe.events.lock().unwrap().clear();
     probe.fail.store(true, Ordering::SeqCst);
     let failure = replica.process(&store.state, submission.transaction(0)).await.unwrap_err();
     assert_eq!(failure.code(), Code::Unavailable);
     assert_eq!(*probe.events.lock().unwrap(), ["process"]);
     probe.fail.store(false, Ordering::SeqCst);
-    let db = rusqlite::Connection::open(store.state.processor_results_path()).unwrap();
-    db.execute("UPDATE results SET signed_record = x'ff'", []).unwrap();
-    let failure =
-        super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), &cache)
-            .await
-            .unwrap_err();
-    assert_eq!(failure.code(), Code::DataLoss);
-    assert!(failure.message().contains(&submission.batch.transactions()[0].id().to_string()));
+    let mut expired = submission.transaction(0);
+    expired
+        .transaction
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num = 0;
+    let error = replica.process(&store.state, expired).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "Transaction has expired");
     assert_eq!(first.calls().len(), 4);
     assert_eq!(second.calls().len(), 4);
     stop.cancel();

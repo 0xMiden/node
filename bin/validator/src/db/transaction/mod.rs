@@ -30,8 +30,7 @@ impl<'tx> ReadTransaction<'tx> {
         id: miden_protocol::transaction::TransactionId,
         metadata: super::ValidatedTransactionMetadata,
         hash: miden_protocol::Word,
-    ) -> Result<Option<super::InsertValidatedTransactionResult>, DatabaseError> {
-        use super::InsertValidatedTransactionResult::{Conflict, Stored};
+    ) -> Result<bool, DatabaseError> {
         let rows = self.inner.query(
             include_str!("../queries/insert_validated_private_transaction/record_hash.sql"),
             &[
@@ -40,16 +39,11 @@ impl<'tx> ReadTransaction<'tx> {
                 &metadata.ref_block_commitment,
                 &metadata.account_id,
                 &metadata.expiration_block_num,
+                &hash,
             ],
-            |row| row.get::<miden_protocol::Word>(0),
+            |_| Ok(()),
         )?;
-        Ok(rows.first().map(|stored| {
-            if *stored == hash {
-                Stored { inserted_count: 0 }
-            } else {
-                Conflict
-            }
-        }))
+        Ok(!rows.is_empty())
     }
 
     /// Loads the header stored at the given height from this snapshot.

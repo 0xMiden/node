@@ -104,9 +104,7 @@ impl SignedPrivateRecord {
         Ok(record)
     }
 
-    /// Checks the signature, canonical bytes and identity for node-local retry storage. Validators
-    /// must use [`Self::verify`] to enforce signer and sealing policy.
-    pub fn verify_integrity(
+    fn verify_integrity(
         &self,
         tx: &ProvenTransaction,
         genesis: PrivateRecordChainId,

@@ -338,6 +338,7 @@ access.
 | `DELETE` | `/admin/v1/validator-config/pending`              | Same JSON object used for registration                | `204` when the matching change is cancelled, `409` on a conflict.                                            |
 | `GET`    | `/admin/v1/transactions`                          | Query parameters                                      | One page of committed transactions and a `pagination` object.                                                |
 | `GET`    | `/admin/v1/transactions/{transaction_id}`         | None                                                  | The stored record of one validated transaction, or `404` if this validator did not validate it.              |
+| `POST`   | `/admin/v1/transactions/{transaction_id}/share`   | Optional `record_hash` query parameter                | `decryption_share` and `record_hash`                                                                         |
 | `POST`   | `/admin/v1/decryption-share`                      | `{"ciphertext":"<hex>","decryption_context":"<hex>"}` | `{"decryption_share":"<hex>"}`                                                                               |
 | `POST`   | `/admin/v1/transactions/{transaction_id}/decrypt` | `{"decryption_shares":["<hex>"]}`                     | `{"plaintext":"<hex>"}`                                                                                      |
 
@@ -403,15 +404,23 @@ transactions, set `block_to` below `chain_tip`, or read the tip block again from
 
 ### Get a Transaction
 
-The response has `transaction_id`, `final_ciphertext`, `cipher_nonce`, `encrypted_record_key`, and `decryption_context`
-for one validated transaction. The `transaction_id` in the path is 64 hexadecimal characters. This endpoint also serves
-a transaction that is not in a signed block.
+Use the 64-digit hexadecimal transaction ID to retrieve a record before or after block inclusion. The response includes
+`record_hash` alongside the ciphertext and its decryption context. The transaction list shows the first stored copy and
+its hash. Each replay can produce a different ciphertext.
+
+If several copies exist, the lookup, share and decryption endpoints return `409` with `record_hashes` unless you select
+one. Add `?record_hash=<hex>` to a lookup or share URL. For decryption, include `"record_hash": "<hex>"` alongside
+`decryption_shares` in the JSON body. An unknown hash returns `404`.
 
 ### Issue a Decryption Share
 
-Read the stored record from one validator. Send its `encrypted_record_key` as `ciphertext` and its original
-`decryption_context` to distinct validators in the current set. Use the same record for every request because each share
-is bound to its ciphertext. Validators that missed the transaction can contribute shares.
+Call `POST /admin/v1/transactions/{transaction_id}/share` on validators that stored the record. Check that every
+response has the same `record_hash` before combining shares.
+
+If a validator missed the transaction, use `/admin/v1/decryption-share`. Read the stored record from one validator. Send
+its `encrypted_record_key` as `ciphertext` and its original `decryption_context` to distinct validators in the current
+set. Use the same record for every request because each share is bound to its ciphertext. Validators that missed the
+transaction can contribute shares.
 
 After resharing, leave the original epoch in the context. Request fresh shares from validators using the new bundles,
 even for older records. The endpoint returns `400` for a malformed context, an epoch the bundle does not recognize, or a
@@ -464,7 +473,8 @@ For both `issue-share` and `decrypt`, use your own current private operator bund
 
 If you already have `record.bin`, use it unchanged. Otherwise, export it from any validator that stored it. Set
 `TRANSACTION_ID` to the 64-digit hexadecimal transaction ID and `PROCESSOR_ID` to the original processor's `0x`-prefixed
-signing public key. Choose a new output path for the export.
+signing public key. If the command lists multiple hashes, pass `--record-hash <hex>` to select one. Choose a new output
+path for the export.
 
 ```bash
 miden-validator privacy record export \

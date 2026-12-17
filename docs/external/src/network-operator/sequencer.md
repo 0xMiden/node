@@ -308,34 +308,9 @@ Each validator checks the signed result and persists the encrypted record before
 `Validator did not accept submission` with a deadline error, raise `--validator.transaction-request-timeout`. Neither
 request timeout can exceed `--validator.timeout`, so raise both when needed; the node refuses to start otherwise.
 
-Route retries of an unexpired transaction to the same sequencer or pre-authenticated full node. Keep
-`miden-processor-results.sqlite3` in its data directory across restarts. Each replay produces new ciphertext. The node
-reuses the first signed result it saved before contacting validators. Another node may send different ciphertext for the
-same transaction, which validators that already stored it will reject.
-
-If a submission reports `DataLoss`, check the node logs for `Invalid signed processor journal entry`. Isolate that node
-from public submissions and back up the current SQLite journal, including any pending writes.
-
-Check the transaction ID against the committed chain and the mempool. If the transaction has committed, resume traffic.
-If it has expired, the node rejects a retry before reading the journal and prunes the entry on its next write. Resume
-traffic without resubmitting it. A pending transaction can still leave the mempool before it commits, so recover its
-entry while it remains valid.
-
-1. Locate the affected row in `results` using all four hexadecimal values from the log. Match `journal.digest`,
-   `journal.writer`, `journal.epoch` and `journal.setup` to the binary columns `digest`, `writer`, `epoch` and `setup`.
-2. Find the same row in a trusted backup from this node. In a transaction, update only its `signed_record` column in the
-   current journal. Roll back unless both databases contain exactly one matching row and the update changes that row.
-   Keep all newer entries.
-3. Use the original processor signing key and the same Golden epoch and setup. Enable info logs on the isolated node and
-   retry the original unexpired submission. Look for `Verified signed processor journal entry` for that transaction.
-   Match all four lookup fields against the original warning. A different signing key or setup selects another row, so
-   validator acknowledgements alone cannot confirm recovery.
-4. Resume traffic once verification succeeds. `TRANSACTION_ALREADY_PENDING` needs no new admission. For
-   `TRANSACTION_STATE_CONFLICT`, check whether the transaction committed during recovery. If it committed or expired,
-   resume traffic even if the retry stopped before verification. A state conflict alone does not confirm either outcome.
-
-If verification fails, preserve both copies for investigation. Losing the original signed bytes can cause a ciphertext
-conflict on that transaction until it expires.
+Clients can retry an unexpired transaction through any node. Each replay seals a fresh copy of the transaction effects.
+The node sends the same copy to all validators for that attempt. Validators retain each distinct copy, so repeated
+submissions consume additional storage.
 
 Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
 which recovers from a stuck connection without holding the block for the full validator timeout.

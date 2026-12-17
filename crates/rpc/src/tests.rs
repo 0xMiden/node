@@ -1484,8 +1484,6 @@ async fn start_source_rpc_with_store(
 #[derive(Clone)]
 struct FixedValidator {
     identity: proto::primitives::PublicKey,
-    records:
-        Arc<std::sync::Mutex<Vec<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest>>>,
     encryption_key: proto::submission::TransactionEncryptionKey,
     call_count: Arc<AtomicUsize>,
     last_accept: Arc<std::sync::Mutex<Option<String>>>,
@@ -1575,14 +1573,6 @@ impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for Fixed
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
         assert!(input.result.is_some());
-        let mut stored = self.records.lock().unwrap();
-        if stored
-            .iter()
-            .any(|old| old.transaction == input.transaction && old.result != input.result)
-        {
-            return Err(tonic::Status::already_exists("conflicting signed record"));
-        }
-        stored.push(input);
         if self.submissions.is_some() {
             return Err(tonic::Status::unimplemented("not supported by the stub validator"));
         }
@@ -1668,7 +1658,6 @@ async fn start_validator(
         .unwrap()
         .public_key()
         .into(),
-        records: Arc::default(),
         encryption_key,
         submissions,
         call_count: Arc::clone(&call_count),
@@ -1997,8 +1986,7 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
         Some(&fixture.chain),
     )
     .await;
-    // Interrupt after validator persistence, before mempool admission. The RPC retry uses another
-    // processor client and must recover the original bytes from the node journal.
+    // A second submission can reach the same validators with freshly sealed effects.
     crate::server::api::submit_batch_to_validators(
         &source_store.state,
         &previous,
@@ -2193,17 +2181,14 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     assert_eq!(info.metadata["currentCommitment"], current_commitment.to_hex());
 }
 
-#[rstest::rstest]
-#[case::committed(false)]
-#[case::corrupt_journal(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_single_and_batch_preserve_submission_failures(#[case] corrupt_journal: bool) {
+async fn v2_single_and_batch_preserve_submission_failures() {
     use v2::node_service_server::NodeService as V2Api;
 
     let mut fixture = build_valid_batch_fixture(true).await;
     let mut store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let transaction = fixture.proposed_batch.transactions()[0].as_ref();
-    if !corrupt_journal {
+    {
         fixture.chain.add_pending_proven_transaction(transaction.clone());
         let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
         let block = SignedBlock::new(header, body, signatures).unwrap();
@@ -2212,19 +2197,6 @@ async fn v2_single_and_batch_preserve_submission_failures(#[case] corrupt_journa
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
     let validators = vec![validator];
     let clients = validator_clients(validators);
-    if corrupt_journal {
-        crate::server::api::submit_batch_to_validators(
-            &store.state,
-            &clients,
-            &fixture.proposed_batch,
-            &fixture.request.sealed_transaction_inputs,
-            &EncryptionKeyCache::default(),
-        )
-        .await
-        .unwrap();
-        let db = rusqlite::Connection::open(store.state.processor_results_path()).unwrap();
-        assert_eq!(db.execute("UPDATE results SET signed_record = x'ff'", []).unwrap(), 1);
-    }
     let guard = TestServerGuard(CancellationToken::new());
     let producer = BlockProducerApi::new(
         Arc::clone(&store.state),
@@ -2262,15 +2234,9 @@ async fn v2_single_and_batch_preserve_submission_failures(#[case] corrupt_journa
     .await
     .unwrap_err();
     for status in [single, batch] {
-        if corrupt_journal {
-            assert_eq!(status.code(), Code::DataLoss);
-            assert_eq!(status.message(), "The node could not verify stored transaction data.");
-            assert!(error_info(&status, "INTERNAL_ERROR").metadata.is_empty());
-        } else {
-            assert_eq!(status.code(), Code::Aborted, "{status}");
-            let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
-            assert!(!info.metadata.contains_key("currentCommitment"));
-        }
+        assert_eq!(status.code(), Code::Aborted, "{status}");
+        let info = error_info(&status, "TRANSACTION_STATE_CONFLICT");
+        assert!(!info.metadata.contains_key("currentCommitment"));
     }
 }
 

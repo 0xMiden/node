@@ -33,16 +33,11 @@ same validator. This acknowledgement covers acceptance of the metadata and recor
 no signing call and stays off chain. Each validator checks the signature and Golden setup before consulting
 its database. It authenticates the reference block locally and measures expiration against its confirmed tip.
 
-Each replay uses fresh randomness. Before contacting validators, the node saves the first signed
-result in `miden-processor-results.sqlite3`. It checks the signature on fresh and cached records. The
-journal distinguishes proven transactions by processor key, Golden epoch and setup. Concurrent
-submissions and retries on the same node reuse those bytes after successful replay. The journal
-contains no submission inputs. The next write removes expired entries. Retrying through another node
-or losing the journal can still cause a ciphertext conflict.
-
-An exact record and metadata retry at a validator can succeed after expiration. Different ciphertext for the same
-metadata conflicts. A renewal adds a metadata row with its own record hash and keeps the original
-ciphertext so existing decryption shares remain usable.
+Every replay uses fresh randomness. A validator stores each distinct encrypted record under the
+transaction ID and the hash of its canonical bytes. Two nodes can retry through different validators
+and reach quorum without sharing a journal. Transaction counts and block checks ignore duplicate
+metadata. A validator can acknowledge an exact retry after expiration. New ciphertexts and renewals
+must pass the chain checks again. Previously issued shares still identify the original ciphertext.
 
 Before signing a proposed block, validators check the parent and the transactions against local chain
 state and admission metadata. A block backup pauses signing while transaction admission continues.

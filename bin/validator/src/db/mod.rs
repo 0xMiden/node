@@ -98,6 +98,17 @@ pub(crate) struct BlockTransactionData {
     pub commitments: HashMap<BlockNumber, Word>,
 }
 
+/// Result of looking up one ciphertext in a single validator database snapshot.
+#[derive(Debug)]
+pub enum PrivateRecordSelection {
+    Missing,
+    Found {
+        hash: Word,
+        record: Box<StoredPrivateRecord>,
+    },
+    Ambiguous(Vec<Word>),
+}
+
 impl ValidatorDbReader {
     /// Runs the caller's queries against one read-only snapshot.
     pub(crate) async fn read<R, E>(
@@ -252,28 +263,49 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// Exports the canonical record only when the requested processor produced it.
-    pub async fn export_private_record(
+    /// Select a stored ciphertext. Only an unambiguous transaction can omit the hash.
+    pub async fn select_private_record(
         &self,
-        id: crate::PrivateRecordId,
-    ) -> Result<Option<Vec<u8>>, DatabaseError> {
-        Ok(self
-            .load_private_record(id.transaction_id())
-            .await?
-            .filter(|record| record.record_id() == id)
-            .map(|record| miden_node_persistence::encode(&record)))
+        transaction_id: TransactionId,
+        hash: Option<Word>,
+    ) -> Result<PrivateRecordSelection, DatabaseError> {
+        self.reader.read("select_private_record", move |tx| {
+            let hash = if let Some(hash) = hash {
+                hash
+            } else {
+                let hashes = tx.query(
+                    "SELECT record_hash FROM validated_transactions WHERE id = ?1 ORDER BY record_hash",
+                    &[&transaction_id], |row| row.get::<Word>(0),
+                )?;
+                match hashes.as_slice() {
+                    [] => return Ok(PrivateRecordSelection::Missing),
+                    [hash] => *hash,
+                    _ => return Ok(PrivateRecordSelection::Ambiguous(hashes)),
+                }
+            };
+            Ok(match queries::load_private_record(tx, transaction_id, hash)? {
+                Some(record) => PrivateRecordSelection::Found { hash, record: Box::new(record) },
+                None => PrivateRecordSelection::Missing,
+            })
+        }).await
     }
 
-    /// Loads one encrypted private record by transaction id.
-    pub async fn load_private_record(
+    /// Inspect the first ciphertext to check that a retry never overwrites it.
+    #[cfg(test)]
+    pub(crate) async fn load_private_record(
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<StoredPrivateRecord>, DatabaseError> {
-        self.reader
-            .read("load_private_record", move |tx| {
-                queries::load_private_record(tx, transaction_id)
-            })
-            .await
+        self.reader.read("load_private_record", move |tx| {
+            let hashes = tx.query(
+                "SELECT record_hash FROM validated_transactions WHERE id = ?1 ORDER BY insertion_sequence LIMIT 1",
+                &[&transaction_id], |row| row.get::<Word>(0),
+            )?;
+            match hashes.first() {
+                Some(hash) => queries::load_private_record(tx, transaction_id, *hash),
+                None => Ok(None),
+            }
+        }).await
     }
 
     /// Loads the encrypted private records sealed under one storage key epoch.
@@ -393,7 +425,11 @@ impl ValidatorDbWriter {
     ) -> Result<usize, DatabaseError> {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
-                queries::insert_validated_private_transaction(tx, &record)
+                queries::insert_validated_private_transaction(
+                    tx,
+                    &record,
+                    miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record)),
+                )
             })
             .await
     }
@@ -1113,13 +1149,12 @@ mod tests {
         );
         assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
 
-        // An exact duplicate reaching the writer (e.g. from concurrent submissions) is a no-op that
-        // preserves the original ciphertext and single metadata variant.
+        // Independent replays retain both ciphertexts without double counting the transaction.
         let duplicate_record = private_record(valid_id, 4);
         assert_ne!(duplicate_record, valid_record);
         assert_eq!(
             db.insert_validated_transaction(duplicate_record, valid_meta).await.unwrap(),
-            InsertValidatedTransactionResult::Conflict,
+            InsertValidatedTransactionResult::Stored { inserted_count: 0 },
         );
         assert_eq!(
             db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
@@ -1381,6 +1416,9 @@ mod tests {
                 .await
                 .unwrap();
         }
+        db.insert_validated_private_transaction(private_record(transaction_ids[1], 7))
+            .await
+            .unwrap();
         // Blocks 1 and 2 include two transactions each; the fifth is never committed. The later
         // insertion is committed in the earlier block, to prove the listing follows committed order
         // rather than insertion order.
@@ -1516,7 +1554,7 @@ mod tests {
             .join("\n");
 
         assert!(schema.contains("insertion_sequence    INTEGER PRIMARY KEY AUTOINCREMENT"));
-        assert!(schema.contains("id                    BLOB NOT NULL UNIQUE"));
+        assert!(schema.contains("UNIQUE (id, record_hash)"));
         assert!(schema.contains("idx_validated_transactions_key_epoch"));
         assert!(schema.contains("idx_validated_transactions_setup_context_id"));
         assert!(schema.contains("PRIMARY KEY (block_num, block_tx_index)"));
