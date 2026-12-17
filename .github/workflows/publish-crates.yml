@@ -100,4 +100,6 @@ jobs:
           echo "Publishing crates that are not yet on crates.io:"
           printf '  %s\n' "${remaining_crates[@]}"
 
-          cargo publish --workspace --no-verify --locked "${exclude_args[@]}"
+          # Retries resolve crates published earlier in this release from crates.io.
+          CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow \
+            cargo publish --workspace --no-verify --locked "${exclude_args[@]}"
