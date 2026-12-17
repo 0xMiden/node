@@ -77,6 +77,7 @@ impl TestCeremony {
             let mut peers = configured_peers.clone();
             peers.remove(&endpoint.id());
             let ceremony = Ceremony {
+                kind: super::super::CeremonyKind::Participate,
                 validator_set: validator_set.clone(),
                 endpoint_secret,
                 enable_public_relay: false,
@@ -175,7 +176,7 @@ async fn ceremony_succeeds(
             ceremony.persist(&output_file, output.clone())?;
             tokio::time::timeout(
                 Duration::from_secs(10),
-                ceremony.confirm_completion(&mut participants, completion),
+                participants.confirm_completion(completion),
             )
             .await
             .context("DKG test completion exchange timed out")??;

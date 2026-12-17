@@ -18,6 +18,10 @@ impl DkgDealingsCommitment {
     pub const BYTES: usize = 32;
     const DOMAIN: &'static [u8] = b"miden-validator-dkg-p2p-dealings-v1";
 
+    pub(in crate::commands::dkg::ceremony) fn as_bytes(&self) -> [u8; 32] {
+        self.0
+    }
+
     fn from_dealings(participants: &DkgParticipants, dealings: &UnconfirmedDkgDealings) -> Self {
         let mut transcript = Vec::new();
         transcript.extend_from_slice(Self::DOMAIN);

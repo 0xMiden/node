@@ -1,6 +1,18 @@
 use super::*;
 use crate::commands::dkg::ceremony::session::{CeremonyNonce, SessionId};
 
+#[test]
+fn registry_rejects_another_keys_proof() -> anyhow::Result<()> {
+    let first = DkgSecretKey::random(&mut OsRng).public_key()?;
+    let second = DkgSecretKey::random(&mut OsRng).public_key()?;
+    let mut bytes = first.encode();
+    let width = StorageGroup::ELEMENT_REPR_BYTES;
+    bytes[..width].copy_from_slice(&second.encode()[..width]);
+    let entry = DkgPublicKey::decode(&bytes)?.into_entry(ParticipantIndex::new(1)?);
+    assert!(ParticipantRegistry::<StorageGroup>::new(vec![entry]).is_err());
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Round {
     Decryption,

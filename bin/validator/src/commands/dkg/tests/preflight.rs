@@ -11,7 +11,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, SigningKey};
 use miden_protocol::utils::serde::Serializable;
 
 use super::super::super::{ValidatorCommand, ValidatorSigningKey, ValidatorStorageKey};
-use super::super::{DkgCommand, DkgOptions, ParticipateOptions};
+use super::super::{CeremonyKind, CeremonyOptions, DkgCommand, DkgOptions, ParticipateOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type TestResultWith<T> = Result<T, Box<dyn std::error::Error>>;
@@ -33,19 +33,21 @@ impl ParticipateOptions {
     ) -> Self {
         Self {
             output_file: output_file.to_path_buf(),
-            endpoint_secret: endpoint_secret.to_path_buf(),
-            enable_public_relay: false,
-            bind_address: Some("127.0.0.1:0".parse().unwrap()),
-            peers: peers
-                .into_iter()
-                .flat_map(|(key, id)| [key.to_string(), format!("{id}@127.0.0.1:9")])
-                .collect(),
-            timeout: Duration::from_secs(30).into(),
-            threshold: NonZeroUsize::new(threshold).expect("test threshold must be nonzero"),
-            epoch: "09".repeat(32),
-            signing_key: ValidatorSigningKey {
-                signing_key: Some(hex::encode(signing_key.to_bytes())),
-                signing_key_kms_id: None,
+            ceremony: CeremonyOptions {
+                endpoint_secret: endpoint_secret.to_path_buf(),
+                enable_public_relay: false,
+                bind_address: Some("127.0.0.1:0".parse().unwrap()),
+                peers: peers
+                    .into_iter()
+                    .flat_map(|(key, id)| [key.to_string(), format!("{id}@127.0.0.1:9")])
+                    .collect(),
+                timeout: Duration::from_secs(30).into(),
+                threshold: NonZeroUsize::new(threshold).expect("test threshold must be nonzero"),
+                epoch: "09".repeat(32),
+                signing_key: ValidatorSigningKey {
+                    signing_key: Some(hex::encode(signing_key.to_bytes())),
+                    signing_key_kms_id: None,
+                },
             },
         }
     }
@@ -157,13 +159,13 @@ async fn peer_socket_is_required_without_public_relay(
         Vec::new(),
         1,
     );
-    options.enable_public_relay = enable_public_relay;
-    options.peers = vec![
+    options.ceremony.enable_public_relay = enable_public_relay;
+    options.ceremony.peers = vec![
         signing_keys[1].public_key().to_string(),
         IrohSecretKey::generate().public().to_string(),
     ];
 
-    let result = options.validate().await;
+    let result = options.ceremony.validate(CeremonyKind::Participate).await;
     if enable_public_relay {
         result?;
     } else {
@@ -183,7 +185,7 @@ async fn peer_socket_is_required_without_public_relay(
 #[case::ipv6("@[::1]:9000")]
 fn peer_endpoint_parses_optional_socket(#[case] suffix: &str) -> TestResult {
     let id = IrohSecretKey::generate().public();
-    let peer = ParticipateOptions::parse_peer_endpoint(&format!("{id}{suffix}"))?;
+    let peer = CeremonyOptions::parse_peer_endpoint(&format!("{id}{suffix}"))?;
     assert_eq!(peer.id, id);
     let expected = suffix.strip_prefix('@').map(str::parse).transpose()?;
     assert_eq!(
@@ -200,7 +202,7 @@ fn peer_endpoint_parses_optional_socket(#[case] suffix: &str) -> TestResult {
 #[case::multicast("224.0.0.1:9000")]
 fn peer_endpoint_rejects_unusable_socket(#[case] socket: &str) {
     let id = IrohSecretKey::generate().public();
-    assert!(ParticipateOptions::parse_peer_endpoint(&format!("{id}@{socket}")).is_err());
+    assert!(CeremonyOptions::parse_peer_endpoint(&format!("{id}@{socket}")).is_err());
 }
 
 #[rstest::rstest]
@@ -230,10 +232,10 @@ async fn direct_acceptors_require_a_fixed_listening_port(
         vec![(SigningKey::new().public_key(), endpoints[1 - local].1)],
         2,
     );
-    options.enable_public_relay = enable_public_relay;
-    options.bind_address = port.map(|port| (Ipv4Addr::LOCALHOST, port).into());
+    options.ceremony.enable_public_relay = enable_public_relay;
+    options.ceremony.bind_address = port.map(|port| (Ipv4Addr::LOCALHOST, port).into());
 
-    let result = options.validate().await;
+    let result = options.ceremony.validate(CeremonyKind::Participate).await;
     if valid {
         result?;
     } else {
@@ -263,7 +265,7 @@ async fn cancellation_releases_listening_socket(#[case] local_is_dialer: bool) -
     );
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     let address = socket.local_addr()?;
-    options.bind_address = Some(address);
+    options.ceremony.bind_address = Some(address);
     drop(socket);
     let shutdown = CancellationToken::new();
     let command = ValidatorCommand::Privacy(crate::commands::privacy::PrivacyOptions {
@@ -324,7 +326,7 @@ async fn ceremony_refuses_to_overwrite_bundle() -> TestResult {
     let original = fs_err::read(&output_file)?;
     let mut options =
         ParticipateOptions::for_tests(&output_file, &signing_key, &endpoint_secret, Vec::new(), 1);
-    options.epoch = "0a".repeat(32);
+    options.ceremony.epoch = "0a".repeat(32);
     let error = options
         .handle(CancellationToken::new())
         .await
@@ -359,9 +361,9 @@ async fn ceremony_times_out_waiting_for_a_peer(#[case] local_is_dialer: bool) ->
         vec![(signing_keys[1].public_key(), peer)],
         2,
     );
-    options.timeout = Duration::from_millis(100).into();
+    options.ceremony.timeout = Duration::from_millis(100).into();
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    options.bind_address = Some(socket.local_addr()?);
+    options.ceremony.bind_address = Some(socket.local_addr()?);
     drop(socket);
 
     let started = Instant::now();
@@ -396,7 +398,8 @@ async fn participate_rejects_repeated_validator_keys(#[case] local_key: bool) ->
         ],
         2,
     )
-    .validate()
+    .ceremony
+    .validate(CeremonyKind::Participate)
     .await
     .err()
     .expect("validation should fail");
@@ -434,11 +437,16 @@ async fn participate_rejects_an_invalid_peer_endpoint_set() -> TestResult {
             2,
         );
         // Distinct socket addresses must not make duplicate endpoint identities acceptable.
-        for (index, pair) in options.peers.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            let id = ParticipateOptions::parse_peer_endpoint(&pair[1])?.id;
+        for (index, pair) in options.ceremony.peers.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let id = CeremonyOptions::parse_peer_endpoint(&pair[1])?.id;
             pair[1] = format!("{id}@127.0.0.1:{}", 9000 + index);
         }
-        let error = options.validate().await.err().expect("validation should fail");
+        let error = options
+            .ceremony
+            .validate(CeremonyKind::Participate)
+            .await
+            .err()
+            .expect("validation should fail");
         let error = format!("{error:#}");
         assert!(error.contains(expected), "expected {expected:?} in {error:?}");
     }
@@ -463,7 +471,8 @@ async fn participate_rejects_a_threshold_exceeding_the_validator_set() -> TestRe
         ],
         4,
     )
-    .validate()
+    .ceremony
+    .validate(CeremonyKind::Participate)
     .await
     .err()
     .expect("validation should fail");

@@ -1,7 +1,8 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Cursor;
 
-use golden_core::{GoldenGroup, ParticipantIndex};
+use golden_core::{GoldenGroup, ParticipantIndex, TranscriptBuilder};
 use golden_ehtdh1::wire::{from_wire_bytes, to_wire_bytes};
 use golden_ehtdh1::{
     Ciphertext,
@@ -27,11 +28,122 @@ use zeroize::Zeroizing;
 use crate::private_record::CONTENT_KEY_BYTES;
 use crate::{PrivateRecordError, PrivateRecordShareRequest, StoredPrivateRecord};
 
+pub(crate) mod reshare;
+pub use reshare::StorageKeyPredecessor;
+
+pub(crate) type EpochSetups = BTreeMap<StorageKeyEpoch, [u8; 32]>;
+
+/// Public metadata retained across accepted rotations.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ReshareHistory {
+    // Each prior setup records its root and the number of recipients when it was created. Exactly
+    // one epoch came from initial DKG and has no VESS registrations.
+    setups: BTreeMap<StorageKeyEpoch, ([u8; 32], u32)>,
+    recipient_keys: BTreeSet<[u8; 33]>,
+    commitment: [u8; 32],
+}
+
+impl ReshareHistory {
+    /// Binds the accepted setup to the exact public history. The trusted operator bundle and the
+    /// independently distributed public state anchor this value.
+    fn commitment_for(&self, setup: &SetupContext) -> [u8; 32] {
+        let mut transcript =
+            TranscriptBuilder::with_prefix(b"miden-validator-reshare-v1", b"history");
+        transcript.bytes(b"setup", &setup.root());
+        transcript.bytes(b"epochs", &self.setups.to_bytes());
+        transcript.bytes(b"recipients", &self.recipient_keys.to_bytes());
+        transcript.root()
+    }
+
+    /// Each transition adds a key and a zero registration per incoming validator.
+    fn validate(&self, setup: &SetupContext) -> Result<(), GoldenOperatorKeyError> {
+        if self.setups.is_empty() {
+            return Ok(());
+        }
+        let mut initial = 0;
+        let mut recipients = setup.participants.len() as u64;
+        for (_, count) in self.setups.values() {
+            if *count == 0 {
+                initial += 1;
+            }
+            recipients += u64::from(*count);
+        }
+        if initial != 1 {
+            return Err(StorageKeyHistoryError::InitialEpochs { actual: initial }.into());
+        }
+        let actual = self.recipient_keys.len() as u64;
+        if recipients * 2 != actual {
+            return Err(
+                StorageKeyHistoryError::RecipientKeys { expected: recipients * 2, actual }.into()
+            );
+        }
+        let expected = self.commitment_for(setup);
+        if self.commitment != expected {
+            return Err(
+                StorageKeyHistoryError::Commitment { expected, actual: self.commitment }.into()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Serializable for ReshareHistory {
+    fn write_into<W: ByteWriter>(&self, target: &mut W) {
+        self.setups.write_into(target);
+        self.recipient_keys.write_into(target);
+        if !self.setups.is_empty() {
+            target.write_bytes(&self.commitment);
+        }
+    }
+}
+
+impl Deserializable for ReshareHistory {
+    fn read_from<R: ByteReader>(source: &mut R) -> Result<Self, DeserializationError> {
+        let setups = BTreeMap::<StorageKeyEpoch, ([u8; 32], u32)>::read_from(source)?;
+        let maximum = golden_vess::params::MAX_RECIPIENTS;
+        for (epoch, (_, count)) in &setups {
+            if *count as usize > maximum {
+                return Err(DeserializationError::InvalidValue(format!(
+                    "epoch {} has {count} historical recipients, maximum {maximum}",
+                    hex::encode(epoch.as_bytes())
+                )));
+            }
+        }
+        let recipient_keys = BTreeSet::<[u8; 33]>::read_from(source)?;
+        if !recipient_keys.len().is_multiple_of(2)
+            || setups.is_empty() != recipient_keys.is_empty()
+            || recipient_keys.len() / 2 < setups.len()
+        {
+            return Err(DeserializationError::InvalidValue(
+                "incomplete storage key history".into(),
+            ));
+        }
+        for bytes in &recipient_keys {
+            let key = StorageGroup::decode_element(bytes).map_err(|_| {
+                DeserializationError::InvalidValue("invalid historical VESS recipient".into())
+            })?;
+            if bool::from(StorageGroup::is_identity(&key))
+                || StorageGroup::encode_element(&key) != *bytes
+            {
+                return Err(DeserializationError::InvalidValue(
+                    "invalid historical VESS recipient".into(),
+                ));
+            }
+        }
+        let commitment = if setups.is_empty() {
+            [0; 32]
+        } else {
+            source.read_array()?
+        };
+        Ok(Self { setups, recipient_keys, commitment })
+    }
+}
+
 /// Golden group used for validator storage keys.
 type StorageGroup = Secp256k1GoldenGroup;
 
 /// Identifier for one version of the validator storage key.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct StorageKeyEpoch([u8; 32]);
 
 impl StorageKeyEpoch {
@@ -224,10 +336,14 @@ fn ensure_end(source: &mut impl ByteReader) -> Result<(), DeserializationError> 
     Ok(())
 }
 
+/// Original DKG bundle fields. Reshared bundles also require their history.
+type InitialBundleParts = (StorageKeyEpoch, Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>);
+
 /// Encoded public setup and private share for one validator.
 pub struct EncodedGoldenOperatorKey {
     bundle: EncodedGoldenSealingBundle,
     secret_share: Zeroizing<Vec<u8>>,
+    previous: ReshareHistory,
 }
 
 impl fmt::Debug for EncodedGoldenOperatorKey {
@@ -237,6 +353,7 @@ impl fmt::Debug for EncodedGoldenOperatorKey {
             .field("key_epoch", &self.bundle.key_epoch)
             .field("setup_context_bytes", &self.bundle.setup_context.len())
             .field("public_key_set_bytes", &self.bundle.public_key_set.len())
+            .field("previous", &self.previous.setups.len())
             .field("secret_share", &"<redacted>")
             .finish()
     }
@@ -244,13 +361,23 @@ impl fmt::Debug for EncodedGoldenOperatorKey {
 
 impl EncodedGoldenOperatorKey {
     const BUNDLE_HEADER: &[u8] = b"miden-validator-storage-key\x01";
+    const RESHARED_HEADER: &[u8] = b"miden-validator-storage-key\x04";
 
-    /// Encodes the version header and epoch, followed by the setup context, public key set, and
-    /// secret share. Each Golden wire value has a little-endian `u32` byte-length prefix.
+    /// Encodes the operator bundle, including the rotation history after the epoch for reshared keys.
     ///
     /// The output contains the private share, so its buffer is cleared on drop.
     pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut bytes = Zeroizing::new(self.bundle.encode_with_header(Self::BUNDLE_HEADER));
+        let bytes = if self.previous.setups.is_empty() {
+            self.bundle.encode_with_header(Self::BUNDLE_HEADER)
+        } else {
+            let mut bytes = Self::RESHARED_HEADER.to_vec();
+            bytes.extend_from_slice(self.bundle.key_epoch.as_bytes());
+            self.previous.write_into(&mut bytes);
+            write_field(&mut bytes, &self.bundle.setup_context);
+            write_field(&mut bytes, &self.bundle.public_key_set);
+            bytes
+        };
+        let mut bytes = Zeroizing::new(bytes);
         write_field(&mut bytes, &self.secret_share);
         bytes
     }
@@ -258,10 +385,39 @@ impl EncodedGoldenOperatorKey {
     /// Parses one complete operator bundle. Call [`Self::decode`] to validate the key material.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, DeserializationError> {
         let mut source = Cursor::new(bytes);
-        let bundle = EncodedGoldenSealingBundle::read_public(&mut source, Self::BUNDLE_HEADER)?;
+        let header = source.read_slice(Self::BUNDLE_HEADER.len())?;
+        if header != Self::BUNDLE_HEADER && header != Self::RESHARED_HEADER {
+            return Err(DeserializationError::InvalidValue(
+                "unsupported storage key bundle format".into(),
+            ));
+        }
+        let reshared = header == Self::RESHARED_HEADER;
+        let key_epoch = StorageKeyEpoch::read_from(&mut source)?;
+        let previous = if reshared {
+            let start = source.position() as usize;
+            let history = ReshareHistory::read_from(&mut source)?;
+            if bytes[start..source.position() as usize] != history.to_bytes() {
+                return Err(DeserializationError::InvalidValue(
+                    "noncanonical storage key history".into(),
+                ));
+            }
+            if history.setups.is_empty() || history.setups.contains_key(&key_epoch) {
+                return Err(DeserializationError::InvalidValue(
+                    "invalid storage key history".into(),
+                ));
+            }
+            history
+        } else {
+            ReshareHistory::default()
+        };
+        let bundle = EncodedGoldenSealingBundle {
+            key_epoch,
+            setup_context: read_field(&mut source)?,
+            public_key_set: read_field(&mut source)?,
+        };
         let secret_share = Zeroizing::new(read_field(&mut source)?);
         ensure_end(&mut source)?;
-        Ok(Self { bundle, secret_share })
+        Ok(Self { bundle, secret_share, previous })
     }
 
     /// Collects the epoch and encoded Golden values into a storage-key bundle.
@@ -274,23 +430,29 @@ impl EncodedGoldenOperatorKey {
         Self {
             bundle: EncodedGoldenSealingBundle { key_epoch, setup_context, public_key_set },
             secret_share: Zeroizing::new(secret_share),
+            previous: ReshareHistory::default(),
         }
     }
 
-    /// Splits the bundle into its epoch, setup, public key set, and protected secret share.
-    pub fn into_parts(self) -> (StorageKeyEpoch, Vec<u8>, Vec<u8>, Zeroizing<Vec<u8>>) {
+    /// Extracts initial DKG material. Returns the intact bundle if it also contains rotation
+    /// history.
+    pub fn into_parts(self) -> Result<InitialBundleParts, Box<Self>> {
+        if !self.previous.setups.is_empty() {
+            return Err(Box::new(self));
+        }
         let EncodedGoldenSealingBundle { key_epoch, setup_context, public_key_set } = self.bundle;
-        (key_epoch, setup_context, public_key_set, self.secret_share)
+        Ok((key_epoch, setup_context, public_key_set, self.secret_share))
     }
 
     /// Decodes and validates the operator key.
     pub fn decode(self) -> Result<GoldenOperatorKey, GoldenOperatorKeyError> {
         let bundle = self.bundle.decode_material()?;
+        self.previous.validate(bundle.setup_context())?;
         let secret_share = from_wire_bytes(&self.secret_share).map_err(|source| {
             GoldenOperatorKeyError::InvalidWireValue { field: "secret share", source }
         })?;
 
-        GoldenOperatorKey::with_share(bundle, secret_share)
+        GoldenOperatorKey::with_share(bundle, secret_share, self.previous)
     }
 }
 
@@ -395,7 +557,8 @@ impl GoldenSealingBundle {
 /// Validated Golden material held by one validator operator.
 pub struct GoldenOperatorKey {
     bundle: GoldenSealingBundle,
-    secret_share: SecretShare<StorageGroup>,
+    secret_share: Zeroizing<SecretShare<StorageGroup>>,
+    previous: ReshareHistory,
 }
 
 impl fmt::Debug for GoldenOperatorKey {
@@ -403,6 +566,7 @@ impl fmt::Debug for GoldenOperatorKey {
         formatter
             .debug_struct("GoldenOperatorKey")
             .field("bundle", &self.bundle)
+            .field("previous", &self.previous.setups.len())
             .field("secret_share", &"<redacted>")
             .finish()
     }
@@ -417,13 +581,15 @@ impl GoldenOperatorKey {
         secret_share: SecretShare<StorageGroup>,
     ) -> Result<Self, GoldenOperatorKeyError> {
         let bundle = GoldenSealingBundle::new(key_epoch, setup_context, public_key_set)?;
-        Self::with_share(bundle, secret_share)
+        Self::with_share(bundle, secret_share, ReshareHistory::default())
     }
 
     fn with_share(
         bundle: GoldenSealingBundle,
         secret_share: SecretShare<StorageGroup>,
+        previous: ReshareHistory,
     ) -> Result<Self, GoldenOperatorKeyError> {
+        let secret_share = Zeroizing::new(secret_share);
         let public_share = bundle.public_key_set.public_share(secret_share.participant).ok_or(
             GoldenOperatorKeyError::UnknownLocalParticipant(secret_share.participant.get()),
         )?;
@@ -432,14 +598,31 @@ impl GoldenOperatorKey {
         {
             return Err(GoldenOperatorKeyError::SecretShareMismatch);
         }
-        Ok(Self { bundle, secret_share })
+        Ok(Self { bundle, secret_share, previous })
     }
 
     /// Returns canonical values that can restore this operator key.
     pub fn encode(&self) -> EncodedGoldenOperatorKey {
         EncodedGoldenOperatorKey {
             bundle: self.bundle.encode(),
-            secret_share: Zeroizing::new(to_wire_bytes(&self.secret_share)),
+            secret_share: Zeroizing::new(to_wire_bytes(&*self.secret_share)),
+            previous: self.previous.clone(),
+        }
+    }
+
+    /// Maps retained record epochs to the setup used when sealing them.
+    pub(crate) fn record_setups(&self) -> EpochSetups {
+        let mut setups: EpochSetups =
+            self.previous.setups.iter().map(|(epoch, (root, _))| (*epoch, *root)).collect();
+        setups.insert(self.key_epoch(), self.setup_context_id());
+        setups
+    }
+
+    pub(crate) fn record_setup(&self, epoch: StorageKeyEpoch) -> Option<[u8; 32]> {
+        if epoch == self.key_epoch() {
+            Some(self.setup_context_id())
+        } else {
+            self.previous.setups.get(&epoch).map(|(root, _)| *root)
         }
     }
 
@@ -481,7 +664,7 @@ impl GoldenOperatorKey {
     }
 
     /// Returns the participant that owns this operator key.
-    pub const fn participant(&self) -> ParticipantIndex {
+    pub fn participant(&self) -> ParticipantIndex {
         self.secret_share.participant
     }
 
@@ -504,7 +687,7 @@ impl GoldenOperatorKey {
             .verify_with_associated_data(context)
             .map_err(PrivateRecordError::InvalidGoldenEncoding)?;
 
-        let share = UnsealingShare::new(self.secret_share.clone())
+        let share = Zeroizing::new(UnsealingShare::new((*self.secret_share).clone()))
             .decrypt_share_with_associated_data(
                 rng,
                 self.setup_context(),
@@ -526,14 +709,35 @@ impl GoldenOperatorKey {
     where
         R: RngCore + CryptoRng,
     {
-        record.validate_share_request(request, self.key_epoch(), self.setup_context_id())?;
+        record.validate_share_request(request, self.record_setup(request.key_epoch()))?;
         self.issue_decryption_share(rng, record.encrypted_record_key(), request.context())
     }
+}
+
+/// A discrepancy between the saved rotation history and the current storage setup.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StorageKeyHistoryError {
+    /// Only the initial DKG epoch lacks VESS recipients.
+    #[error("invalid storage key history initial DKG epochs, expected 1, got {actual}")]
+    InitialEpochs { actual: usize },
+    /// Each recipient needs two distinct encryption keys.
+    #[error("invalid storage key history recipient keys, expected {expected}, got {actual}")]
+    RecipientKeys { expected: u64, actual: u64 },
+    /// The persisted commitment differs from the digest of the loaded setup and history.
+    #[error(
+        "invalid storage key history commitment, expected {}, got {}",
+        hex::encode(expected),
+        hex::encode(actual)
+    )]
+    Commitment { expected: [u8; 32], actual: [u8; 32] },
 }
 
 /// Error raised while loading public or private Golden key material.
 #[derive(Debug, thiserror::Error)]
 pub enum GoldenOperatorKeyError {
+    /// The persisted history disagrees with the accepted storage setup.
+    #[error(transparent)]
+    InvalidHistory(#[from] StorageKeyHistoryError),
     /// The public bundle differs from the output confirmed by the intended ceremony.
     #[error("sealing bundle DKG output commitment mismatch: expected {expected}, got {actual}")]
     OutputCommitmentMismatch {
@@ -792,7 +996,7 @@ pub(crate) mod tests {
     #[test]
     fn bundle_rejects_unknown_format() {
         let mut bytes = operator_key().encode().to_bytes();
-        bytes[EncodedGoldenOperatorKey::BUNDLE_HEADER.len() - 1] = 2;
+        bytes[EncodedGoldenOperatorKey::BUNDLE_HEADER.len() - 1] = 0xff;
         assert!(matches!(
             EncodedGoldenOperatorKey::from_bytes(&bytes),
             Err(DeserializationError::InvalidValue(_)),
@@ -824,7 +1028,7 @@ pub(crate) mod tests {
     fn restart_bundle_exposes_persisted_parts() {
         let expected = operator_key();
         let (key_epoch, setup_context, public_key_set, secret_share) =
-            expected.encode().into_parts();
+            expected.encode().into_parts().unwrap();
         let decoded_setup = from_wire_bytes::<SetupContext>(&setup_context).unwrap();
         let decoded_public_key_set =
             from_wire_bytes::<PublicKeySet<StorageGroup>>(&public_key_set).unwrap();

@@ -29,8 +29,8 @@ pub(super) async fn issue_decryption_share(
 
     let context = PrivateRecordContext::try_from_bytes(&decryption_context)
         .map_err(|error| map_share_error(&error))?;
-    // A share from this validator's key opens only records sealed under the same key epoch.
-    if context.key_epoch() != service.operator_key.key_epoch() {
+    // Retain the original associated data when issuing a share after resharing.
+    if service.operator_key.record_setup(context.key_epoch()).is_none() {
         return Err(map_share_error(&PrivateRecordError::KeyEpochMismatch));
     }
 

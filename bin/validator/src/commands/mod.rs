@@ -609,7 +609,7 @@ mod tests {
         }
     }
 
-    fn test_operator_keys(epoch: u8, setup_marker: u8) -> Vec<GoldenOperatorKey> {
+    pub(super) fn test_operator_keys(epoch: u8, setup_marker: u8) -> Vec<GoldenOperatorKey> {
         let participants = [1, 2, 3].map(|value| ParticipantIndex::new(value).unwrap());
         let decryption_secret = Secp256k1Scalar::from_u64(11).unwrap();
         let decryption_coefficient = Secp256k1Scalar::from_u64(7).unwrap();
@@ -897,7 +897,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let file = root.path().join("operator.bundle");
         let (_, setup_context, public_key_set, secret_share) =
-            test_operator_keys(9, 3).remove(0).encode().into_parts();
+            test_operator_keys(9, 3).remove(0).encode().into_parts().unwrap();
         let bundle = EncodedGoldenOperatorKey::new(
             StorageKeyEpoch::new([10; 32]),
             setup_context,

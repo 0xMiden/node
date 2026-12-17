@@ -12,7 +12,7 @@ use rand_core_06::OsRng;
 use super::super::wire::WireCodec;
 use super::ceremony_config::CeremonyConfig;
 use super::session::{CeremonyNonce, SessionId};
-use super::{Ceremony, ParticipantRegistry};
+use super::{Ceremony, CeremonyKind, ParticipantRegistry};
 
 mod authentication;
 mod configuration;
@@ -25,14 +25,53 @@ fn test_signing_key(seed: u8) -> SigningKey {
     SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key must decode")
 }
 
-#[test]
-fn ceremony_config_codec_roundtrip() {
-    let expected =
-        CeremonyConfig::new(&[SigningKey::new().public_key()], 1, StorageKeyEpoch::new([9; 32]));
-    let encoded = expected.encode();
-    let decoded = CeremonyConfig::decode(&encoded).unwrap();
+#[rstest::rstest]
+#[case::participate(CeremonyKind::Participate, 0)]
+#[case::reshare(CeremonyKind::Reshare, 1)]
+fn ceremony_config_v4_encoding(#[case] kind: CeremonyKind, #[case] tag: u8) {
+    let expected = CeremonyConfig::new(
+        &[test_signing_key(1).public_key(), test_signing_key(2).public_key()],
+        2,
+        StorageKeyEpoch::new(std::array::from_fn(|i| u8::try_from(i).unwrap())),
+        kind,
+    );
+    let mut encoded = hex::decode(concat!(
+        "aa0d5c2e2729fb7d11ec031b3f2b9d26b73e8d46c3fd560777a4175d34b8fd5a",
+        "02000000",
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    ))
+    .unwrap();
+    encoded.push(tag);
+    assert_eq!(CeremonyConfig::decode(&encoded).unwrap(), expected);
+    assert_eq!(expected.encode(), encoded);
 
-    assert_eq!(decoded, expected);
+    let last = encoded.len() - 1;
+    assert!(CeremonyConfig::decode(&encoded[..last]).is_err());
+    encoded.push(0);
+    assert!(CeremonyConfig::decode(&encoded).is_err());
+    encoded.pop();
+    encoded[last] = 2;
+    assert_eq!(
+        CeremonyConfig::decode(&encoded).unwrap_err().to_string(),
+        "unknown ceremony mode 2"
+    );
+}
+
+#[test]
+fn ceremony_config_roundtrip() -> TestResult {
+    let keys = (1..=5).map(|seed| test_signing_key(seed).public_key()).collect::<Vec<_>>();
+    for (i, _) in keys.iter().enumerate() {
+        for threshold in 1..=u32::try_from(i + 1)? {
+            for kind in [CeremonyKind::Participate, CeremonyKind::Reshare] {
+                let epoch = StorageKeyEpoch::new(std::array::from_fn(|offset| {
+                    u8::try_from(offset + i * 32).unwrap()
+                }));
+                let config = CeremonyConfig::new(&keys[..=i], threshold, epoch, kind);
+                assert_eq!(CeremonyConfig::decode(&config.encode())?, config);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn test_ceremony(
@@ -43,6 +82,7 @@ fn test_ceremony(
     let mut validator_set = vec![signing_key.public_key()];
     validator_set.extend(peers.iter().map(|(_, key)| key.clone()));
     Ceremony {
+        kind: CeremonyKind::Participate,
         validator_set,
         endpoint_secret,
         enable_public_relay: false,
@@ -112,12 +152,12 @@ async fn registry_confirmation_rejects_different_registry_roots() -> TestResult 
 
     let mut entries = participants_b
         .registry
-        .entries()
-        .map(|(index, public_key)| (index, *public_key))
+        .entries_with_proofs()
+        .map(|(index, public_key, proof)| (index, *public_key, proof.clone()))
         .collect::<Vec<_>>();
-    let first_public_key = entries[0].1;
-    entries[0].1 = entries[1].1;
-    entries[1].1 = first_public_key;
+    let first_index = entries[0].0;
+    entries[0].0 = entries[1].0;
+    entries[1].0 = first_index;
     participants_b.registry = ParticipantRegistry::new(entries)?;
 
     let (result_a, result_b) = tokio::join!(

@@ -35,6 +35,7 @@ golden-core            = { workspace = true }
 golden-ehtdh1          = { workspace = true }
 golden-evrf            = { workspace = true }
 golden-halo2curves     = { workspace = true }
+golden-vess            = { workspace = true }
 hex                    = { workspace = true }
 iroh                   = { workspace = true }
 miden-node-db          = { workspace = true }

@@ -14,6 +14,7 @@ use miden_protocol::utils::serde::{Deserializable, DeserializationError, Seriali
 use rand_core_06::{CryptoRng, RngCore};
 use zeroize::Zeroizing;
 
+use crate::storage_key::EpochSetups;
 use crate::{GoldenOperatorKey, GoldenSealingBundle, StorageKeyEpoch};
 
 /// Supported private record formats.
@@ -325,8 +326,7 @@ impl PrivateRecordSealer {
 /// Public Golden setup used to verify shares and open private records.
 #[derive(Clone, Debug)]
 pub struct PrivateRecordCombiner {
-    key_epoch: StorageKeyEpoch,
-    setup_context_id: [u8; 32],
+    record_setups: EpochSetups,
     combiner: Combiner<StorageGroup>,
 }
 
@@ -339,8 +339,7 @@ impl PrivateRecordCombiner {
         )
         .map_err(PrivateRecordError::InvalidCombinerSetup)?;
         Ok(Self {
-            key_epoch: operator_key.key_epoch(),
-            setup_context_id: operator_key.setup_context_id(),
+            record_setups: operator_key.record_setups(),
             combiner,
         })
     }
@@ -352,7 +351,10 @@ impl PrivateRecordCombiner {
         record: &StoredPrivateRecord,
         share_bytes: &[Vec<u8>],
     ) -> Result<Zeroizing<Vec<u8>>, PrivateRecordError> {
-        record.validate_share_request(request, self.key_epoch, self.setup_context_id)?;
+        record.validate_share_request(
+            request,
+            self.record_setups.get(&request.key_epoch()).copied(),
+        )?;
         let ciphertext = record.decode_encrypted_record_key()?;
         let shares = share_bytes
             .iter()
@@ -520,20 +522,19 @@ impl StoredPrivateRecord {
         Ok(ciphertext)
     }
 
-    /// Checks that a share request, stored record, and active Golden key name the same values.
+    /// Checks the request against the record and its original sealing setup.
     pub(crate) fn validate_share_request(
         &self,
         request: &PrivateRecordShareRequest,
-        key_epoch: StorageKeyEpoch,
-        setup_context_id: [u8; 32],
+        setup_context_id: Option<[u8; 32]>,
     ) -> Result<(), PrivateRecordError> {
         if request.record_id() != self.record_id {
             return Err(PrivateRecordError::RecordIdMismatch);
         }
-        if request.key_epoch() != self.context.key_epoch() || request.key_epoch() != key_epoch {
+        if request.key_epoch() != self.context.key_epoch() {
             return Err(PrivateRecordError::KeyEpochMismatch);
         }
-        if self.setup_context_id != setup_context_id {
+        if self.setup_context_id != setup_context_id.ok_or(PrivateRecordError::KeyEpochMismatch)? {
             return Err(PrivateRecordError::SetupContextMismatch);
         }
         if request.context() != self.context.to_bytes() {
@@ -610,7 +611,7 @@ impl ProtobufValue for StoredPrivateRecord {
 /// Error raised while sealing or reading a private record.
 #[derive(Debug, thiserror::Error)]
 pub enum PrivateRecordError {
-    /// The record, request, and active storage key name different epochs.
+    /// The request names a different epoch or the key has no setup for that epoch.
     #[error("private record key epoch does not match")]
     KeyEpochMismatch,
     /// The share request names a different private record.

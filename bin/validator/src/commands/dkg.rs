@@ -1,7 +1,7 @@
 //! Runs live storage-key ceremonies over a direct mesh of authenticated validators.
 //!
 //! Validators compare transcript commitments and abort on conflicting views of the ceremony.
-//! Completion requires every configured validator to persist its bundle and confirm with peers.
+//! Completion requires every recipient to persist its bundle and every peer to confirm.
 //! Any participant can prevent completion by withholding messages. The ceremony cannot exclude a
 //! faulty participant and continue with a smaller set.
 
@@ -19,7 +19,10 @@ use miden_node_utils::clap::HumanDuration;
 use miden_node_utils::shutdown::CancellationToken;
 use zeroize::Zeroizing;
 
+use self::ceremony::CeremonyKind;
 use self::ceremony::completion::Completion;
+use self::ceremony::reshare::{Rotation, RotationOptions};
+use super::privacy::persist_bundle;
 use super::{ValidatorSigningKey, ValidatorStorageKey};
 
 mod ceremony;
@@ -48,6 +51,25 @@ enum DkgCommand {
     /// Runs a live peer-to-peer DKG ceremony and writes this validator's storage-key bundle.
     Participate(Box<ParticipateOptions>),
 
+    /// Exports the public state for a rotation. Distribute this file through a trusted channel.
+    ExportPublic {
+        /// This validator's accepted private bundle.
+        #[arg(long, value_name = "FILE")]
+        bundle_file: PathBuf,
+
+        /// New file to receive the common public state.
+        #[arg(long, value_name = "FILE")]
+        output_file: PathBuf,
+    },
+
+    /// Reshares the storage key from an old threshold to all incoming validators.
+    Reshare {
+        #[command(flatten)]
+        ceremony: Box<CeremonyOptions>,
+        #[command(flatten)]
+        rotation: Box<RotationOptions>,
+    },
+
     /// Checks a local-development fixture against its expected participant index.
     ///
     /// This check does not authenticate the fixture against genesis or a ceremony transcript.
@@ -70,6 +92,19 @@ struct ParticipateOptions {
     #[arg(long, value_name = "FILE")]
     output_file: PathBuf,
 
+    #[command(flatten)]
+    ceremony: CeremonyOptions,
+}
+
+/// The rotation starts as CLI options and becomes a validated rotation before the endpoint binds.
+enum CeremonyInput<R> {
+    Participate(PathBuf),
+    Reshare(Box<R>),
+}
+
+/// Mesh participants and target storage-key settings shared by both ceremonies.
+#[derive(clap::Args)]
+struct CeremonyOptions {
     /// File containing this validator's persistent peer-to-peer endpoint secret.
     ///
     /// Reusing this secret keeps the advertised endpoint ID stable across ceremonies.
@@ -136,6 +171,18 @@ impl DkgOptions {
                 Ok(())
             },
             DkgCommand::Participate(options) => Box::pin(options.handle(shutdown)).await,
+            DkgCommand::ExportPublic { bundle_file, output_file } => {
+                let operator = ValidatorStorageKey { file: bundle_file }.load()?;
+                let public = operator.predecessor();
+                persist_bundle(&output_file, &public.to_bytes()).with_context(|| {
+                    format!("failed to export public state to {}", output_file.display())
+                })?;
+                println!("Storage public state fingerprint: {}", public.fingerprint());
+                Ok(())
+            },
+            DkgCommand::Reshare { ceremony, rotation } => {
+                Box::pin(ceremony.run(shutdown, CeremonyInput::Reshare(rotation))).await
+            },
             DkgCommand::ValidateFixture { bundle_file, expected_participant } => {
                 let expected_participant = ParticipantIndex::new(expected_participant)?;
                 let operator_key = ValidatorStorageKey { file: bundle_file }.load()?;
@@ -156,6 +203,12 @@ impl DkgOptions {
 }
 
 impl ParticipateOptions {
+    async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+        self.ceremony.run(shutdown, CeremonyInput::Participate(self.output_file)).await
+    }
+}
+
+impl CeremonyOptions {
     /// Parses a peer identity and its optional direct UDP address.
     fn parse_peer_endpoint(value: &str) -> anyhow::Result<EndpointAddr> {
         let (id, socket) = match value.split_once('@') {
@@ -179,30 +232,30 @@ impl ParticipateOptions {
     ///
     /// Attempt state is not saved for resumption. A single validator follows the same steps with
     /// no peer exchanges, so it still generates and persists a one-of-one storage key.
-    async fn handle(self, shutdown: CancellationToken) -> anyhow::Result<()> {
+    async fn run(
+        self,
+        shutdown: CancellationToken,
+        input: CeremonyInput<RotationOptions>,
+    ) -> anyhow::Result<()> {
         let timeout = self.timeout;
-        let output_file = self.output_file.clone();
-        let parent = output_file
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        ensure!(
-            fs_err::metadata(parent)?.is_dir(),
-            "storage key output parent is not a directory: {}",
-            parent.display(),
-        );
-        ensure!(
-            !output_file.fs_err_try_exists()?,
-            "storage key bundle already exists: {}",
-            output_file.display(),
-        );
-        let (ceremony, endpoint) = tokio::select! {
+        let (ceremony, input, endpoint) = tokio::select! {
             biased;
             () = shutdown.cancelled() => anyhow::bail!("DKG ceremony cancelled"),
             result = async {
-                let ceremony = self.validate().await?;
+                let (ceremony, input) = match input {
+                    CeremonyInput::Participate(path) => {
+                        check_output_file(&path)?;
+                        let ceremony = self.validate(CeremonyKind::Participate).await?;
+                        (ceremony, CeremonyInput::Participate(path))
+                    },
+                    CeremonyInput::Reshare(options) => {
+                        let ceremony = self.validate(CeremonyKind::Reshare).await?;
+                        let rotation = Rotation::new(&ceremony, *options)?;
+                        (ceremony, CeremonyInput::Reshare(Box::new(rotation)))
+                    },
+                };
                 let endpoint = ceremony.bind_endpoint().await?;
-                Ok::<_, anyhow::Error>((ceremony, endpoint))
+                Ok::<_, anyhow::Error>((ceremony, input, endpoint))
             } => result?,
         };
         let attempt = tokio::time::timeout(timeout.into(), async {
@@ -214,6 +267,10 @@ impl ParticipateOptions {
                 "DKG peer session established",
                 dkg.session_id = session.id().to_string() #[nonstandard]
             );
+            let output_file = match input {
+                CeremonyInput::Participate(path) => path,
+                CeremonyInput::Reshare(rotation) => return rotation.run(&ceremony, session).await,
+            };
             let participants = ceremony.exchange_dkg_public_keys(session).await?;
             let mut participants = ceremony.confirm_dkg_registry(participants).await?;
             info!(
@@ -251,12 +308,8 @@ impl ParticipateOptions {
             // A file on disk is not proof of ceremony success. If peer confirmation fails, the
             // bundle remains on disk but must not be used.
             ceremony.persist(&output_file, output)?;
-            info!(
-                "Local storage key bundle written",
-                dkg.storage_key_file = output_file #[nonstandard]
-            );
-            ceremony
-                .confirm_completion(&mut participants, completion)
+            participants
+                .confirm_completion(completion)
                 .await
                 .context("local bundle was written, but peer completion was not confirmed")?;
             let commitment = completion.output_commitment();
@@ -278,4 +331,22 @@ impl ParticipateOptions {
         endpoint.close().await;
         result
     }
+}
+
+fn check_output_file(output_file: &Path) -> anyhow::Result<()> {
+    let parent = output_file
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    ensure!(
+        fs_err::metadata(parent)?.is_dir(),
+        "storage key output parent is not a directory: {}",
+        parent.display(),
+    );
+    ensure!(
+        !output_file.fs_err_try_exists()?,
+        "storage key bundle already exists: {}",
+        output_file.display(),
+    );
+    Ok(())
 }

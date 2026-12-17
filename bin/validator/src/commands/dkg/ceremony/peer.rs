@@ -153,6 +153,13 @@ impl AuthenticatedPeer {
             .await
             .context("failed to read ceremony config")?;
         ensure!(
+            peer_config.kind == local.kind,
+            "ceremony mode mismatch with {}: local {:?}, peer {:?}",
+            self.validator_public_key(),
+            local.kind,
+            peer_config.kind,
+        );
+        ensure!(
             &peer_config == local,
             "peer ceremony config does not match: local {local:?}, peer {peer_config:?}",
         );
@@ -186,10 +193,10 @@ impl AuthenticatedPeer {
         &mut self,
         local: &DkgPublicKey,
     ) -> anyhow::Result<DkgPublicKey> {
-        self.send.write(local).await.context("failed to send DKG public key")?;
+        let len = self.send.write(local).await.context("failed to send DKG public key")?;
         let peer_dkg_public_key = self
             .receive
-            .read_exact::<DkgPublicKey>(DkgPublicKey::BYTES)
+            .read_exact::<DkgPublicKey>(len)
             .await
             .context("failed to read DKG public key")?;
         Ok(peer_dkg_public_key)
@@ -251,10 +258,26 @@ impl AuthenticatedPeer {
             .read_exact::<Completion>(Completion::BYTES)
             .await
             .context("failed to read peer ceremony completion")?;
+        self.receive
+            .expect_eof()
+            .await
+            .context("invalid end of peer ceremony completion")?;
         self.send.wait_for_delivery().await.with_context(|| {
             format!("failed to deliver ceremony completion to {}", self.connection.endpoint_id())
         })?;
         Ok(peer_completion)
+    }
+
+    /// Exchange bounded VESS messages concurrently so large proofs cannot exhaust both send
+    /// windows.
+    pub async fn exchange_reshare(
+        &mut self,
+        local: &[u8],
+        limit: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let ((), bytes) =
+            tokio::try_join!(self.send.write_frame(local), self.receive.read_frame(limit))?;
+        Ok(bytes)
     }
 
     pub fn validator_public_key(&self) -> &PublicKey {

@@ -474,8 +474,34 @@ async fn get_transaction_returns_the_full_record() {
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 }
 
-/// A share from this validator's key opens only records sealed under the same key epoch, so the
-/// share endpoint refuses a context that names another epoch.
+#[tokio::test]
+async fn recovery_after_two_rotations_uses_the_latest_shares() -> anyhow::Result<()> {
+    use crate::EncodedGoldenOperatorKey;
+    use crate::storage_key::reshare::tests::reshare_to_one;
+
+    let old = operator_keys();
+    let middle = reshare_to_one(&old, 10)?;
+    let latest = reshare_to_one(std::slice::from_ref(&middle), 11)?;
+    let bytes = latest.encode().into_parts().unwrap_err().to_bytes();
+    let current = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
+    let combiner = PrivateRecordCombiner::from_operator_key(&current)?;
+    let (_directory, _writer, reader) = test_database().await;
+    let service = ValidatorAdminService::new(latest, reader);
+    let tx = TransactionId::from_raw(Word::from([1u32, 2, 3, 4]));
+    for key in [&old[0], &middle, &current] {
+        let record = target_record(key, tx, 6, b"retained inputs");
+        let request = PrivateRecordShareRequest::for_record(&record);
+        let online = issue(&service, share_request(&record)).await.unwrap();
+        let offline =
+            current.issue_private_record_share(&mut rand_core_06::OsRng, &request, &record)?;
+        for share in [hex::decode(online.decryption_share)?, offline] {
+            assert_eq!(combiner.open(&request, &record, &[share])?.as_slice(), b"retained inputs");
+        }
+    }
+    Ok(())
+}
+
+/// The share endpoint rejects epochs outside the storage key's history.
 #[tokio::test]
 async fn share_refused_for_another_key_epoch() {
     let mut keys = operator_keys();

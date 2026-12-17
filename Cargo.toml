@@ -95,10 +95,11 @@ deadpool           = { default-features = false, version = "0.12" }
 deadpool-sync      = { default-features = false, version = "0.1" }
 fs-err             = { version = "3" }
 futures            = { version = "0.3" }
-golden-core        = { version = "0.4.0" }
-golden-ehtdh1      = { version = "0.4.0" }
-golden-evrf        = { features = ["halo2curves-secp256k1"], version = "0.4.0" }
-golden-halo2curves = { features = ["halo2curves-secp256k1"], version = "0.4.0" }
+golden-core        = { version = "0.5.0" }
+golden-ehtdh1      = { features = ["vess-bridge"], version = "0.5.0" }
+golden-evrf        = { features = ["halo2curves-secp256k1"], version = "0.5.0" }
+golden-halo2curves = { features = ["halo2curves-secp256k1"], version = "0.5.0" }
+golden-vess        = { version = "0.5.0" }
 h2                 = { version = "0.4" }
 hex                = { version = "0.4" }
 http               = { version = "1.3" }

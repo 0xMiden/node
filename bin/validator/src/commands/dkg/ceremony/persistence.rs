@@ -3,10 +3,12 @@ use std::path::Path;
 use anyhow::{Context, ensure};
 use fs_err::PathExt;
 use golden_ehtdh1::Ehtdh1Material;
+use miden_node_tracing::info;
 use miden_validator::GoldenOperatorKey;
 
 use super::Ceremony;
 use super::dkg::StorageGroup;
+use crate::commands::privacy::persist_bundle;
 
 impl Ceremony {
     /// Writes a validated storage-key bundle to a new file without replacing an existing file.
@@ -30,8 +32,18 @@ impl Ceremony {
             output.secret_share,
         )
         .context("generated invalid storage key material")?;
-        let bytes = operator_key.encode().to_bytes();
+        Self::persist_key(output_file, &operator_key)
+    }
 
-        crate::commands::privacy::persist_bundle(output_file, &bytes)
+    pub(super) fn persist_key(
+        output_file: &Path,
+        operator_key: &GoldenOperatorKey,
+    ) -> anyhow::Result<()> {
+        persist_bundle(output_file, &operator_key.encode().to_bytes())?;
+        info!(
+            "Local storage key bundle written",
+            dkg.storage_key_file = output_file #[nonstandard]
+        );
+        Ok(())
     }
 }
