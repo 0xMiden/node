@@ -66,9 +66,9 @@ pub async fn store_records(
     let config = config();
     // A complete response from a trusted endpoint takes precedence over a partial one for the same
     // signer.
-    let mut signers: Vec<(PublicKey, tonic::Result<()>)> = vec![];
-    let mut responses = Vec::new();
-    for ((identity, result), validator) in replies.into_iter().zip(validators) {
+    let mut responses: Vec<(usize, Option<PublicKey>, tonic::Result<()>)> = Vec::new();
+    for (index, ((identity, result), validator)) in replies.into_iter().zip(validators).enumerate()
+    {
         let endpoint = validator.endpoint();
         if let Err(error) = &result {
             warn!(
@@ -79,7 +79,7 @@ pub async fn store_records(
             );
         }
         let Some(key) = identity else {
-            responses.push(result);
+            responses.push((index, None, result));
             continue;
         };
         if !config.keys().contains(&key) {
@@ -89,20 +89,35 @@ pub async fn store_records(
             );
             continue;
         }
-        if let Some((_, previous)) = signers.iter_mut().find(|(signer, _)| *signer == key) {
+        if let Some(previous) =
+            responses.iter_mut().find(|(_, signer, _)| signer.as_ref() == Some(&key))
+        {
             warn!("Duplicate validator {key}", dependency.endpoint = endpoint);
-            if previous.is_err() && (result.is_ok() || result.as_ref().is_err_and(permanent)) {
-                *previous = result;
+            if priority(&result) > priority(&previous.2) {
+                *previous = (index, Some(key), result);
             }
             continue;
         }
         if result.is_ok() {
             debug!("Validator {key} accepted submission", dependency.endpoint = endpoint);
         }
-        signers.push((key, result));
+        responses.push((index, Some(key), result));
     }
-    responses.extend(signers.into_iter().map(|(_, result)| result));
-    check_validator_responses(config.quorum(), &responses)
+    responses.sort_unstable_by_key(|(index, ..)| *index);
+    let rejected = responses
+        .iter()
+        .filter(|(_, signer, result)| signer.is_some() && result.as_ref().is_err_and(permanent))
+        .count();
+    let responses = responses.into_iter().map(|(_, _, result)| result).collect::<Vec<_>>();
+    check_validator_responses(config.quorum(), &responses, config.len() - rejected)
+}
+
+fn priority(response: &tonic::Result<()>) -> u8 {
+    match response {
+        Ok(()) => 2,
+        Err(error) if permanent(error) => 1,
+        Err(_) => 0,
+    }
 }
 
 async fn submit_records(
@@ -110,14 +125,17 @@ async fn submit_records(
     records: &[StoreValidatedPrivateRecordRequest],
     timeout: Duration,
 ) -> (Option<PublicKey>, tonic::Result<()>) {
-    let mut identity = None;
+    let mut identity: Option<PublicKey> = None;
     for record in records {
         match validator.store_private_record(record, timeout).await {
             Err(error) => return (identity, Err(error)),
             Ok(key) if identity.as_ref().is_some_and(|previous| *previous != key) => {
+                let previous = identity.as_ref().unwrap().to_string();
                 return (
                     identity,
-                    Err(Status::unavailable("validator identity changed during the batch")),
+                    Err(Status::unavailable(format!(
+                        "validator identity changed from {previous} to {key} during the batch"
+                    ))),
                 );
             },
             Ok(key) => identity = Some(key),
@@ -153,7 +171,11 @@ pub fn check_validator_endpoints(validators: &[ValidatorClient]) -> anyhow::Resu
 ///
 /// Input and precondition errors are preserved when their rejections prevent quorum even if
 /// every other validator recovers. Otherwise, a missing quorum is reported as unavailable.
-fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> tonic::Result<()> {
+fn check_validator_responses(
+    quorum: u16,
+    responses: &[tonic::Result<()>],
+    possible: usize,
+) -> tonic::Result<()> {
     let accepted = responses.iter().flatten().count();
     if accepted >= usize::from(quorum) {
         return Ok(());
@@ -166,7 +188,9 @@ fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> to
         .filter_map(|response| response.as_ref().err())
         .filter(|error| permanent(error))
         .collect();
-    if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
+    if !rejections.is_empty()
+        && (responses.len() - rejections.len()).min(possible) < usize::from(quorum)
+    {
         return Err(rejections[0].clone());
     }
     Err(Status::unavailable(format!(
@@ -179,14 +203,14 @@ fn permanent_conflicts_only_win_when_quorum_is_impossible() {
     use tonic::Code;
     let conflict = || Err(Status::already_exists("conflicting record"));
     let timeout = || Err(Status::unavailable("timed out"));
-    check_validator_responses(2, &[Ok(()), conflict(), Ok(())]).unwrap();
-    let error = check_validator_responses(2, &[Ok(()), conflict(), timeout()]).unwrap_err();
+    check_validator_responses(2, &[Ok(()), conflict(), Ok(())], 3).unwrap();
+    let error = check_validator_responses(2, &[Ok(()), conflict(), timeout()], 3).unwrap_err();
     assert_eq!(error.code(), Code::Unavailable);
     assert_eq!(
         error.message(),
         "transaction validation requires 2 validator acknowledgements, received 1"
     );
-    let error = check_validator_responses(2, &[conflict(), timeout(), conflict()]).unwrap_err();
+    let error = check_validator_responses(2, &[conflict(), timeout(), conflict()], 3).unwrap_err();
     assert_eq!(error.code(), Code::AlreadyExists);
     assert_eq!(error.message(), "conflicting record");
 }

@@ -15,7 +15,8 @@ struct State {
     entry: Option<(Instant, TransactionEncryptionKey)>,
     refresh: Option<Arc<OnceCell<KeyResult>>>,
     candidate: Option<Vec<u8>>,
-    retry_lookup: bool,
+    // During lookup the candidate is unknown. Bound storage for concurrent rejections.
+    rejected: std::collections::BTreeSet<Vec<u8>>,
 }
 
 /// Stores the last verified response and shares one refresh among overlapping requests.
@@ -53,11 +54,13 @@ impl EncryptionKeyCache {
         if state.refresh.is_some() {
             match &state.candidate {
                 Some(id) if id != key_id => (),
-                None if !cached => state.retry_lookup = true,
+                None if state.rejected.len() < 64 => {
+                    state.rejected.insert(key_id.to_vec());
+                },
                 _ => {
                     state.refresh = None;
                     state.candidate = None;
-                    state.retry_lookup = false;
+                    state.rejected.clear();
                 },
             }
         }
@@ -106,7 +109,7 @@ impl EncryptionKeyCache {
                                 return Err(KeyLookupError::NoTrustedKey);
                             }
                             state.candidate = None;
-                            state.retry_lookup = false;
+                            state.rejected.clear();
                         }
                         let key = fetch().await?;
                         {
@@ -119,8 +122,7 @@ impl EncryptionKeyCache {
                             {
                                 return Err(KeyLookupError::NoTrustedKey);
                             }
-                            if state.retry_lookup {
-                                // An unknown key was rejected before lookup finished. Recheck once.
+                            if state.rejected.contains(&key.key_id) {
                                 if attempt == 0 {
                                     continue;
                                 }
@@ -141,7 +143,7 @@ impl EncryptionKeyCache {
                 }
                 state.refresh = None;
                 state.candidate = None;
-                state.retry_lookup = false;
+                state.rejected.clear();
                 if let Ok(key) = &result {
                     state.entry = Some((Instant::now(), key.clone()));
                 }
@@ -214,6 +216,9 @@ mod tests {
         ));
         assert!(futures::poll!(&mut lookup).is_pending());
         cache.invalidate(&[1]);
+        cache.invalidate(&[3]);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        cache.invalidate(&[4]);
         assert_eq!(lookup.await.unwrap().key_id, [2]);
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap().key_id, [2]);
     }
@@ -235,11 +240,11 @@ mod tests {
         cache.invalidate(&[1]);
         cache.invalidate(&[2]);
         assert!(futures::poll!(&mut lookup).is_pending());
-        assert!(futures::poll!(&mut lookup).is_pending());
         cache.invalidate(&[3]);
         cache.invalidate(&[4]);
         assert_eq!(lookup.await.unwrap(), key());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), key());
     }
 
     #[tokio::test(start_paused = true)]

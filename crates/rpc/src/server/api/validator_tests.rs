@@ -277,6 +277,68 @@ async fn partial_duplicate_cannot_mask_a_permanent_conflict() {
 }
 
 #[tokio::test]
+async fn partial_responses_preserve_permanent_rejections_in_endpoint_order() {
+    let submission = Submission::new();
+    let records = [submission.record(0), submission.record(1)];
+    let first = Server::new(vec![Code::Ok, Code::InvalidArgument], None).await;
+    let unknown = Server::new(vec![Code::Internal], None).await;
+    let later = Server::new(vec![Code::AlreadyExists], None).await;
+    let clients = [first.client.clone(), unknown.client.clone(), later.client.clone()];
+    let error = store_records(&clients, &records, REQUEST_TIMEOUT, || config(&clients[..2], 2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "invalid transaction inputs");
+    first.stop().await;
+    unknown.stop().await;
+    later.stop().await;
+}
+
+#[tokio::test]
+async fn unknown_timeout_cannot_replace_a_known_rejecting_member() {
+    let submission = Submission::new();
+    let records = [submission.record(0), submission.record(1)];
+    let first = Server::new(vec![Code::Ok, Code::InvalidArgument], None).await;
+    let second = Server::new(vec![], None).await;
+    let unknown = Server::new(vec![Code::Internal], None).await;
+    let clients = [first.client.clone(), second.client.clone(), unknown.client.clone()];
+    let error = store_records(&clients, &records, REQUEST_TIMEOUT, || config(&clients[..2], 2))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert_eq!(error.message(), "invalid transaction inputs");
+    first.stop().await;
+    second.stop().await;
+    unknown.stop().await;
+}
+
+#[rstest::rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn duplicate_endpoints_keep_the_strongest_response(#[case] reverse: bool) {
+    let submission = Submission::new();
+    let records = [submission.record(0), submission.record(1)];
+    for (winner, expected) in [(Code::Ok, Code::Ok), (Code::InvalidArgument, Code::InvalidArgument)]
+    {
+        let first = Server::new(vec![Code::Ok, winner], None).await;
+        let partial = Server::new(vec![Code::Ok, Code::Internal], None).await;
+        *partial.service.identity.lock().unwrap() = Some(test_key(&first.client));
+        let mut clients = [first.client.clone(), partial.client.clone()];
+        if reverse {
+            clients.reverse();
+        }
+        let result = store_records(&clients, &records, REQUEST_TIMEOUT, || {
+            config(std::slice::from_ref(&first.client), 1)
+        })
+        .await;
+        assert_eq!(result.err().map_or(Code::Ok, |err| err.code()), expected);
+        first.stop().await;
+        partial.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn duplicate_ack_cannot_mask_a_permanent_conflict() {
     let first = Server::new(vec![], None).await;
     let other = Server::new(vec![Code::AlreadyExists], None).await;
