@@ -39,6 +39,7 @@ pub fn install_tls_provider() -> anyhow::Result<()> {
 }
 
 fn tls_provider() -> rustls::crypto::CryptoProvider {
+    #[expect(deprecated, reason = "We add hybrid key exchange to ring via noq-proto.")]
     let mut provider = rustls::crypto::ring::default_provider();
     provider.kx_groups.insert(0, noq_proto::crypto::rustls::X25519MLKEM768);
     provider
