@@ -486,7 +486,7 @@ impl NtxBuilderConfig {
                 self.max_decoding_message_size,
             ),
         }?;
-        rpc.sealer()
+        rpc.initialize_sealer()
             .await
             .context("failed to initialize the transaction inputs sealer")?;
 

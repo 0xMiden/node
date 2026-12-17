@@ -339,9 +339,11 @@ impl NtxBuilderCommand {
             None => config,
         };
 
-        config
-            .build(shutdown.clone())
-            .await
+        let Some(builder) = shutdown.run_until_cancelled(config.build(shutdown.clone())).await
+        else {
+            return Ok(());
+        };
+        builder
             .context("failed to initialize ntx builder")?
             .run(listener, shutdown)
             .await
