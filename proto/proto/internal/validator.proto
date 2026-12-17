@@ -116,7 +116,8 @@ message StoreValidatedPrivateRecordRequest {
 }
 
 message StoreValidatedPrivateRecordResponse {
-    // The trusted internal validator endpoint identifies the signer that persisted this record.
+    // The trusted validator accepted the metadata and record hash. Renewals retain
+    // the first ciphertext so the existing decryption shares still apply.
     primitives.PublicKey validator_public_key = 1;
 }
 
