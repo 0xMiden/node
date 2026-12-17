@@ -395,10 +395,10 @@ struct Submission {
 
 impl Submission {
     fn new() -> Self {
-        Self::expiring_at(100)
+        Self::expiring_at([100; 2])
     }
 
-    fn expiring_at(expiration: u32) -> Self {
+    fn expiring_at(expirations: [u32; 2]) -> Self {
         let chain = PartialBlockchain::default();
         let header = BlockHeader::mock(0_u32, Some(chain.peaks().hash_peaks()), None, &[]);
         let transactions = (1_u32..=2)
@@ -425,7 +425,7 @@ impl Submission {
                         std::iter::empty::<OutputNote>(),
                         header.block_num(),
                         header.commitment(),
-                        expiration.into(),
+                        expirations[usize::from(i == 2)].into(),
                         dummy_execution_proof(),
                         log_details,
                         TransactionCodePatch::default(),
@@ -889,9 +889,28 @@ async fn check_expired_replays(
     clients: &ValidatorClients,
     probe: &ReplayProbe,
 ) {
-    for batch in [false, true] {
+    let mut missing = Submission::new().record(0);
+    missing.transaction.as_mut().unwrap().expiration_block_num = None;
+    let status = super::store_records(&store.state, clients, &[missing])
+        .await
+        .unwrap_err()
+        .into_v2_status();
+    assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(
+        crate::tests::error_info(&status, "INVALID_REQUEST").metadata["field"],
+        "expiration_block_num"
+    );
+    assert_eq!(
+        status.details(),
+        super::v2_error::invalid_request("expiration_block_num")
+            .into_v2_status()
+            .details()
+    );
+    for (batch, index) in [(false, 0), (true, 0), (true, 1)] {
         let expiration = store.state.committed_tip().as_u32() + 1;
-        let submission = Submission::expiring_at(expiration);
+        let mut expirations = [expiration + 10; 2];
+        expirations[index] = expiration;
+        let submission = Submission::expiring_at(expirations);
         let cache = super::EncryptionKeyCache::default();
         let state = Arc::clone(&store.state);
         let barrier = Arc::new(tokio::sync::Barrier::new(2));

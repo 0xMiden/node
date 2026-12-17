@@ -111,7 +111,13 @@ async fn store_records(
     )
     .await
     .map_err(|error| match error {
-        RecordSubmissionError::Expired(error) => error.into(),
+        RecordSubmissionError::Expired { expired_at, limit } => {
+            MempoolSubmissionError::Expired { expired_at, limit }.into()
+        },
+        RecordSubmissionError::MissingExpiration => SubmissionError::Invalid {
+            field: "expiration_block_num",
+            message: "missing transaction expiration".into(),
+        },
         RecordSubmissionError::Validator(error) => SubmissionError::Validator(error),
     })
 }
