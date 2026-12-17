@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 // TEST HELPERS
 // ================================================================================================
-use miden_node_private_record::{LocalX25519TransactionInputDecrypter, TransactionInputDecrypter};
+use miden_node_private_record::LocalX25519TransactionInputDecrypter;
 use miden_node_proto::domain::encryption::{
     TransactionEncryptionScheme,
     TrustedTransactionEncryptionState,
@@ -145,9 +145,8 @@ impl TestValidator {
                 KeyExchangeKey::read_from_bytes(&TEST_ENCRYPTION_SECRET).unwrap(),
                 operator_keys()[0].sealing_bundle(),
             )
-            .await
             .unwrap(),
-            encryption_key_info: test_decrypter().encryption_key().await.unwrap(),
+            encryption_key_info: test_decrypter().encryption_key(),
             server: ValidatorService::new(
                 signer,
                 db,
@@ -1548,7 +1547,7 @@ async fn transaction_encryption_key_is_attested() {
     let genesis = tv.chain_tip.commitment();
     let response = tv.call_get_transaction_encryption_key().await;
 
-    let info = test_decrypter().encryption_key().await.expect("key info should be available");
+    let info = test_decrypter().encryption_key();
     let scheme = TransactionEncryptionScheme::try_from(response.scheme).unwrap();
     assert_eq!(scheme, info.scheme);
     assert_eq!(response.key_id, info.key_id);

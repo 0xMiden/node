@@ -36,7 +36,6 @@ miden-tx                 = { features = ["concurrent"], workspace = true }
 rand_core_06             = { workspace = true }
 thiserror                = { workspace = true }
 tokio                    = { features = ["macros", "net", "rt-multi-thread"], workspace = true }
-tonic                    = { default-features = true, features = ["transport"], workspace = true }
 zeroize                  = { workspace = true }
 
 [dev-dependencies]

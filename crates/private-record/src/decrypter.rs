@@ -13,23 +13,7 @@ use miden_protocol::crypto::ies::{SealedMessage, SealingKey, UnsealingKey};
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use zeroize::Zeroizing;
 
-/// Decrypts client submissions inside the private processor.
-#[tonic::async_trait]
-pub trait TransactionInputDecrypter: Send + Sync {
-    /// Returns the public metadata of the current encryption key.
-    async fn encryption_key(&self) -> anyhow::Result<TransactionEncryptionKeyInfo>;
-
-    /// Decrypts transaction inputs sealed against the current encryption key.
-    ///
-    /// The ciphertext is a serialized [`SealedMessage`].
-    async fn decrypt_transaction_inputs(
-        &self,
-        ciphertext: &[u8],
-        associated_data: &[u8],
-    ) -> anyhow::Result<Zeroizing<Vec<u8>>>;
-}
-
-/// [`TransactionInputDecrypter`] backed by a locally provisioned X25519 shared secret.
+/// Decrypts submissions with a locally provisioned X25519 key.
 pub struct LocalX25519TransactionInputDecrypter {
     secret_key: KeyExchangeKey,
 }
@@ -59,20 +43,19 @@ impl LocalX25519TransactionInputDecrypter {
     pub fn sealing_key(&self) -> SealingKey {
         SealingKey::X25519XChaCha20Poly1305(self.public_key())
     }
-}
 
-#[tonic::async_trait]
-impl TransactionInputDecrypter for LocalX25519TransactionInputDecrypter {
-    async fn encryption_key(&self) -> anyhow::Result<TransactionEncryptionKeyInfo> {
-        Ok(TransactionEncryptionKeyInfo {
+    /// Returns the public metadata for the current encryption key.
+    pub fn encryption_key(&self) -> TransactionEncryptionKeyInfo {
+        TransactionEncryptionKeyInfo {
             scheme: Self::SCHEME,
             key_id: self.key_id(),
             public_key: self.public_key().to_bytes(),
             next_key: None,
-        })
+        }
     }
 
-    async fn decrypt_transaction_inputs(
+    /// Opens the sealed message and authenticates its associated data.
+    pub async fn decrypt_transaction_inputs(
         &self,
         ciphertext: &[u8],
         associated_data: &[u8],
@@ -111,22 +94,22 @@ mod tests {
 
     /// Loading the same shared secret must yield the same key metadata and attestation commitment
     /// on every processor instance.
-    #[tokio::test]
-    async fn same_secret_yields_same_public_material() {
+    #[test]
+    fn same_secret_yields_same_public_material() {
         let genesis = Word::try_from([1u64, 2, 3, 4]).unwrap();
-        let info_a = decrypter_from(&[7u8; 32]).encryption_key().await.unwrap();
-        let info_b = decrypter_from(&[7u8; 32]).encryption_key().await.unwrap();
+        let info_a = decrypter_from(&[7u8; 32]).encryption_key();
+        let info_b = decrypter_from(&[7u8; 32]).encryption_key();
 
         assert_eq!(info_a, info_b);
         assert_eq!(info_a.attestation_commitment(genesis), info_b.attestation_commitment(genesis));
     }
 
     /// Different secrets must yield different public keys and key ids.
-    #[tokio::test]
-    async fn different_secrets_yield_different_public_material() {
+    #[test]
+    fn different_secrets_yield_different_public_material() {
         let genesis = Word::try_from([1u64, 2, 3, 4]).unwrap();
-        let info_a = decrypter_from(&[7u8; 32]).encryption_key().await.unwrap();
-        let info_b = decrypter_from(&[8u8; 32]).encryption_key().await.unwrap();
+        let info_a = decrypter_from(&[7u8; 32]).encryption_key();
+        let info_b = decrypter_from(&[8u8; 32]).encryption_key();
 
         assert_eq!(info_a.scheme, info_b.scheme);
         assert_ne!(info_a.public_key, info_b.public_key);

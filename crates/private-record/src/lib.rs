@@ -12,7 +12,7 @@ mod signed_record;
 mod storage_key;
 mod tx_validation;
 
-pub use decrypter::{LocalX25519TransactionInputDecrypter, TransactionInputDecrypter};
+pub use decrypter::LocalX25519TransactionInputDecrypter;
 #[cfg(feature = "testing")]
 pub use private_record::test_private_record_sealer;
 pub use private_record::{

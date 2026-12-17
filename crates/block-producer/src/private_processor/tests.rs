@@ -33,7 +33,6 @@ async fn start(genesis: Word, shutdown: CancellationToken) -> Processor {
         KeyExchangeKey::read_from_bytes(&[11; 32]).unwrap(),
         operator.sealing_bundle(),
     )
-    .await
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
