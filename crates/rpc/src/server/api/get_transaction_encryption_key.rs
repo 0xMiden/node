@@ -190,15 +190,18 @@ fn endorsement_may_only_change_attestations() {
         TransactionEncryptionKey,
         ValidatorKeyAttestation,
     };
+    let next = NextTransactionEncryptionKey {
+        scheme: 1,
+        key_id: vec![2],
+        public_key: vec![3; 32],
+        rotation_block_num: 123,
+    };
     let processor = TransactionEncryptionKey {
         scheme: 1,
         key_id: vec![1],
         public_key: vec![2; 32],
         attestations: vec![ValidatorKeyAttestation::default()],
-        next_key: Some(NextTransactionEncryptionKey {
-            rotation_block_num: 123,
-            ..Default::default()
-        }),
+        next_key: Some(next.clone()),
     };
     let mut endorsed = processor.clone();
     endorsed.attestations.clear();
@@ -211,11 +214,16 @@ fn endorsement_may_only_change_attestations() {
             ..endorsed.clone()
         },
         TransactionEncryptionKey { next_key: None, ..endorsed.clone() },
-        TransactionEncryptionKey {
-            next_key: Some(NextTransactionEncryptionKey::default()),
-            ..endorsed
-        },
     ] {
         assert!(!same_key_metadata(&processor, &modified));
+    }
+    for modified in [
+        NextTransactionEncryptionKey { scheme: 0, ..next.clone() },
+        NextTransactionEncryptionKey { key_id: vec![3], ..next.clone() },
+        NextTransactionEncryptionKey { public_key: vec![4; 32], ..next.clone() },
+        NextTransactionEncryptionKey { rotation_block_num: 124, ..next },
+    ] {
+        endorsed.next_key = Some(modified);
+        assert!(!same_key_metadata(&processor, &endorsed));
     }
 }
