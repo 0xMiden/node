@@ -315,20 +315,40 @@ fn operator_key() -> miden_node_private_record::GoldenOperatorKey {
     .unwrap()
 }
 
-#[tokio::test]
-async fn replay_has_a_smaller_transport_limit_than_code_transfers() {
-    let processor = PrivateProcessor::new(
+fn assert_transport_limit(error: &Status, limit: usize) {
+    assert_eq!(error.code(), Code::OutOfRange);
+    assert_eq!(
+        error.message(),
+        format!(
+            "Error, decoded message length too large: found {} bytes, the limit is: {limit} bytes",
+            limit + 1
+        )
+    );
+}
+
+// All payload lengths here use the same protobuf varint width, including the nested fields.
+fn sized_request<M: Message>(size: usize, build: impl Fn(usize) -> M) -> M {
+    let overhead = build(size).encoded_len() - size;
+    let message = build(size - overhead);
+    assert_eq!(message.encoded_len(), size);
+    message
+}
+
+async fn test_processor() -> PrivateProcessor {
+    PrivateProcessor::new(
         Word::empty(),
         SigningKey::new(),
         KeyExchangeKey::new(),
         operator_key().sealing_bundle(),
     )
     .await
-    .unwrap();
-    let (mut client, stop, task) = start(processor).await;
-    // An incomplete submission at the limit reaches the handler. One extra byte must fail at the
-    // transport before the handler sees it.
-    let limit = DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+    .unwrap()
+}
+
+#[tokio::test]
+async fn replay_enforces_default_and_configured_transport_limits() {
+    use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+
     let submission = |len| wire::ProcessPrivateTransactionRequest {
         submission: Some(proto::submission::ProvenTransactionSubmission {
             transaction: None,
@@ -338,31 +358,65 @@ async fn replay_has_a_smaller_transport_limit_than_code_transfers() {
             }),
         }),
     };
-    let overhead = submission(limit).encoded_len() - limit;
-    for (size, expected) in [(limit, Code::InvalidArgument), (limit + 1, Code::OutOfRange)] {
-        let request = submission(size - overhead);
-        assert_eq!(request.encoded_len(), size);
-        assert_eq!(client.process_private_transaction(request).await.unwrap_err().code(), expected);
-    }
-
-    // Both forest messages exceed the replay limit but reach forest decoding.
-    let confirmed = wire::SyncConfirmedCodeRequest {
-        block_num: 0,
-        code_tree_root: Some(empty_root().into()),
-        update: Some(Update::Snapshot(vec![0; limit])),
-    };
-    let pending = wire::SetPendingCodeRequest {
-        pending: Some(wire::PendingCode {
-            block_commitment: Some(Word::empty().into()),
-            forest: vec![0; limit],
-        }),
-    };
-    for error in [
-        client.sync_confirmed_code(confirmed).await.unwrap_err(),
-        client.set_pending_code(pending).await.unwrap_err(),
-    ] {
+    let ty = std::any::type_name::<proto::submission::ProvenTransactionSubmission>();
+    let missing = format!("field {ty}::transaction is missing");
+    let diagnostic = format!(
+        "failed to decode: transaction: {missing}\ncaused by: transaction: {missing}\ncaused by: {missing}"
+    );
+    for limit in [DEFAULT_MAX_DECODING_MESSAGE_SIZE, 5 * 1024 * 1024] {
+        let mut processor = test_processor().await;
+        if limit != DEFAULT_MAX_DECODING_MESSAGE_SIZE {
+            processor = processor.with_message_size(GrpcMessageSizeOptions {
+                max_decoding_message_size: limit.try_into().unwrap(),
+            });
+        }
+        let (mut client, stop, task) = start(processor).await;
+        let error = client
+            .process_private_transaction(sized_request(limit, submission))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), Code::InvalidArgument);
-        assert_eq!(error.message(), "invalid forest encoding");
+        assert_eq!(error.message(), diagnostic);
+        let error = client
+            .process_private_transaction(sized_request(limit + 1, submission))
+            .await
+            .unwrap_err();
+        assert_transport_limit(&error, limit);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn both_forest_routes_enforce_the_code_transfer_limit() {
+    let mut processor = test_processor().await;
+    // Exercise the transport boundary without allocating a full 256 MiB snapshot.
+    let limit = 6 * 1024 * 1024;
+    processor.code_limit = limit;
+    let (mut client, stop, task) = start(processor).await;
+    for size in [limit, limit + 1] {
+        let confirmed = sized_request(size, |len| wire::SyncConfirmedCodeRequest {
+            block_num: 0,
+            code_tree_root: Some(empty_root().into()),
+            update: Some(Update::Snapshot(vec![0; len])),
+        });
+        let pending = sized_request(size, |len| wire::SetPendingCodeRequest {
+            pending: Some(wire::PendingCode {
+                block_commitment: Some(Word::empty().into()),
+                forest: vec![0; len],
+            }),
+        });
+        for error in [
+            client.sync_confirmed_code(confirmed).await.unwrap_err(),
+            client.set_pending_code(pending).await.unwrap_err(),
+        ] {
+            if size == limit {
+                assert_eq!(error.code(), Code::InvalidArgument);
+                assert_eq!(error.message(), "invalid forest encoding");
+            } else {
+                assert_transport_limit(&error, limit);
+            }
+        }
     }
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

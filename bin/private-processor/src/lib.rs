@@ -27,7 +27,7 @@ use miden_node_proto::generated::{self as proto};
 use miden_node_proto::prost::Message;
 use miden_node_proto::server::miden_processor_v1_private_processor_service as api;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, ProvenTransactionSubmission};
-use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+use miden_node_utils::clap::GrpcMessageSizeOptions;
 use miden_protocol::Word;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
@@ -47,6 +47,8 @@ pub struct PrivateProcessor {
     sealer: PrivateRecordSealer,
     code: ProcessorCodeCache,
     permits: Arc<Semaphore>,
+    message_size: GrpcMessageSizeOptions,
+    code_limit: usize,
 }
 
 impl PrivateProcessor {
@@ -71,7 +73,16 @@ impl PrivateProcessor {
             sealer: PrivateRecordSealer::from_sealing_key(bundle),
             code: ProcessorCodeCache::default(),
             permits: Arc::new(Semaphore::new(concurrency)),
+            message_size: GrpcMessageSizeOptions::default(),
+            code_limit: 256 * 1024 * 1024,
         })
+    }
+
+    /// Match the node's submission limit independently of the larger code transfers.
+    #[must_use]
+    pub fn with_message_size(mut self, options: GrpcMessageSizeOptions) -> Self {
+        self.message_size = options;
+        self
     }
 
     /// Listen on the internal interface only. Snapshots may exceed the unary gRPC default.
@@ -82,14 +93,16 @@ impl PrivateProcessor {
     ) -> anyhow::Result<()> {
         // Tonic checks the frame length before allocating a message buffer or decoding protobuf.
         // Only code transfers can carry a whole forest. Replay uses the public submission limit.
+        let replay_limit = self.message_size.max_decoding_message_size.get();
+        let code_limit = self.code_limit;
         let service = api::service(self);
-        let code = service.clone().max_decoding_message_size(256 * 1024 * 1024);
+        let code = service.clone().max_decoding_message_size(code_limit);
         let name = api::service_name();
         let routes = tonic::service::Routes::default()
             .into_axum_router()
             .route_service(&format!("/{name}/SyncConfirmedCode"), code.clone())
             .route_service(&format!("/{name}/SetPendingCode"), code)
-            .fallback_service(service.max_decoding_message_size(DEFAULT_MAX_DECODING_MESSAGE_SIZE));
+            .fallback_service(service.max_decoding_message_size(replay_limit));
         tonic::transport::Server::builder()
             .add_routes(routes.into())
             .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)

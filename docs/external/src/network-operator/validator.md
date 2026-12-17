@@ -288,6 +288,9 @@ miden-private-processor \
   --sealing-key-commitment <trusted-commitment-hex>
 ```
 
+The processor accepts replay requests up to 4 MiB by default. If you set `--grpc.max-decoding-message-size` on the node,
+set the same byte limit on the processor. Confirmed and pending code transfers have a separate 256 MiB limit.
+
 For local development, `--genesis genesis.dat` reads the commitment from a trusted file. The processor keeps published
 code in memory. The node repopulates that cache at startup or when replay reports missing code.
 
