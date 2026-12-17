@@ -39,6 +39,7 @@ zeroize                = { workspace = true }
 [dev-dependencies]
 fs-err             = { workspace = true }
 miden-node-utils   = { features = ["testing-prover"], workspace = true }
+miden-processor    = { workspace = true }
 miden-protocol     = { default-features = true, features = ["testing"], workspace = true }
 miden-standards    = { workspace = true }
 miden-testing      = { workspace = true }

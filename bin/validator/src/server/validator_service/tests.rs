@@ -1665,6 +1665,7 @@ async fn sealed_inputs_omit_builtin_dependencies_and_replay_foreign_calls() -> a
     let incomplete = wire.decode_and_build_unchecked()?;
     let error = tv.process(&tx, sealer.seal(tx.id(), &incomplete)?).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "Invalid transaction: transaction could not be re-executed");
     assert_eq!(error.details(), b"");
     Ok(())
 }
