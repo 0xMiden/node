@@ -85,7 +85,7 @@ impl ValidatorClient {
         key: proto::submission::TransactionEncryptionKey,
         trusted: TrustedTransactionEncryptionState<'_>,
     ) -> anyhow::Result<VerifiedTransactionEncryptionKey> {
-        let endorsed = self
+        let attestation = self
             .clone()
             .endorse_transaction_encryption_key(
                 proto::miden::validator::v1::EndorseTransactionEncryptionKeyRequest {
@@ -94,11 +94,10 @@ impl ValidatorClient {
             )
             .await?
             .into_inner()
-            .key
-            .ok_or_else(|| tonic::Status::internal("missing encryption key"))?;
-        let mut expected = key;
-        expected.attestations.clone_from(&endorsed.attestations);
-        anyhow::ensure!(expected == endorsed, "validator endorsed a different encryption key");
+            .attestation
+            .ok_or_else(|| tonic::Status::internal("missing validator attestation"))?;
+        let endorsed =
+            proto::submission::TransactionEncryptionKey { attestations: vec![attestation], ..key };
         Ok(endorsed.verify_with(trusted)?)
     }
 

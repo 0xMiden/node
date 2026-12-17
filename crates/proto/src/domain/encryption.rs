@@ -653,6 +653,17 @@ mod tests {
             rotation_block_num: 100,
         });
 
+        let mut rotating = injected_next_key.clone();
+        let (info, _) = rotating.decode_key_info().unwrap();
+        rotating.attestations[0].signature =
+            Some(signer.sign(info.attestation_commitment(genesis())).into());
+        rotating.clone().verify_with(trusted).unwrap();
+        rotating.next_key.as_mut().unwrap().rotation_block_num += 1;
+        assert_matches!(
+            rotating.verify_with(trusted),
+            Err(TransactionEncryptionKeyError::InvalidAttestation)
+        );
+
         for changed in [changed_scheme, changed_key_id, changed_public_key, injected_next_key] {
             assert!(changed.verify_with(trusted).is_err());
         }

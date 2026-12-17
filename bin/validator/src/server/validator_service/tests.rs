@@ -376,15 +376,20 @@ impl TestValidator {
         )
         .await
         .unwrap()
-        .key;
-        miden_validator_v1_validator_service::EndorseTransactionEncryptionKey::full(
-            &self.server,
-            tonic::Request::new(validator::EndorseTransactionEncryptionKeyRequest { key }),
-        )
-        .await
-        .expect("encryption key should always be available")
         .key
-        .expect("transaction encryption key")
+        .unwrap();
+        let attestation =
+            miden_validator_v1_validator_service::EndorseTransactionEncryptionKey::full(
+                &self.server,
+                tonic::Request::new(validator::EndorseTransactionEncryptionKeyRequest {
+                    key: Some(key.clone()),
+                }),
+            )
+            .await
+            .expect("encryption key should always be available")
+            .attestation
+            .expect("validator attestation");
+        proto::submission::TransactionEncryptionKey { attestations: vec![attestation], ..key }
     }
 
     /// Asserts that opening a backup subscription is rejected with `resource_exhausted`. The
@@ -2046,13 +2051,19 @@ async fn changing_validator_keys_is_rejected_even_with_a_registered_quorum() {
     assert!(error.message().contains("changing the validator key set is unsupported"));
 }
 
+async fn admit_dummy_transaction(tv: &TestValidator, tx: &ProvenTransaction) -> tonic::Result<()> {
+    let record = block_checks::private_record_for(tv, tx.id());
+    let outcome = tv.server.db.insert_validated_transaction(record, tx.into()).await.unwrap();
+    super::store_validated_private_record::admission_status(outcome)
+}
+
 #[tokio::test]
 async fn submit_rejects_unknown_reference_block() {
     let tv = TestValidator::new().await;
     let mut tx: proto::transaction::ProvenTransaction = (&dummy_proven_tx(1)).into();
     tx.reference_block_num = Some(BlockNumber::from(1).into());
     let tx = tx.decode_and_build_unchecked().unwrap();
-    let error = tv.server.authenticate_transaction_chain_state(&tx).await.unwrap_err();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable);
     assert!(error.message().contains("Unknown reference block"));
     tv.assert_transaction_absent(tx.id(), 0).await;
@@ -2062,7 +2073,7 @@ async fn submit_rejects_unknown_reference_block() {
 async fn submit_rejects_reference_block_commitment_mismatch() {
     let tv = TestValidator::new().await;
     let tx = dummy_proven_tx(1);
-    let error = tv.server.authenticate_transaction_chain_state(&tx).await.unwrap_err();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(error.message().contains("Reference block commitment mismatch"));
     tv.assert_transaction_absent(tx.id(), 0).await;
@@ -2080,7 +2091,7 @@ async fn submit_rejects_expiration_at_or_before_confirmed_tip(#[case] tip: u32) 
     for _ in 0..=tip {
         tv.apply_empty_block().await;
     }
-    let error = tv.server.authenticate_transaction_chain_state(&tx).await.unwrap_err();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(error.message().contains("expired"));
     tv.assert_transaction_absent(tx.id(), 0).await;

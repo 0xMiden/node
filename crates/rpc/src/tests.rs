@@ -119,7 +119,7 @@ use tonic::{Code, Request};
 use url::Url;
 
 use crate::server::RpcBackend;
-use crate::server::api::{RpcService, SequencerInternalService};
+use crate::server::api::{EncryptionKeyCache, RpcService, SequencerInternalService};
 use crate::{AccountAdmission, PreAuthSubmission, Rpc, RpcMode, ValidatorClients};
 
 mod allowlist;
@@ -1502,7 +1502,7 @@ impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for F
         output: Self::Output,
     ) -> tonic::Result<proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse> {
         Ok(proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse {
-            key: Some(output),
+            attestation: output.attestations.into_iter().next(),
         })
     }
 
@@ -1996,7 +1996,7 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
         &previous,
         &fixture.proposed_batch,
         &fixture.request.sealed_transaction_inputs,
-        source_store.state.validator_quorum(),
+        &EncryptionKeyCache::default(),
     )
     .await
     .unwrap();
@@ -2210,7 +2210,7 @@ async fn v2_single_and_batch_preserve_submission_failures(#[case] corrupt_journa
             &clients,
             &fixture.proposed_batch,
             &fixture.request.sealed_transaction_inputs,
-            store.state.validator_quorum(),
+            &EncryptionKeyCache::default(),
         )
         .await
         .unwrap();

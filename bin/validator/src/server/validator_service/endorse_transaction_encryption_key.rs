@@ -9,7 +9,7 @@ impl grpc::server::miden_validator_v1_validator_service::EndorseTransactionEncry
     for ValidatorService
 {
     type Input = grpc::submission::TransactionEncryptionKey;
-    type Output = grpc::submission::TransactionEncryptionKey;
+    type Output = grpc::submission::ValidatorKeyAttestation;
 
     fn decode(
         request: grpc::miden::validator::v1::EndorseTransactionEncryptionKeyRequest,
@@ -23,19 +23,18 @@ impl grpc::server::miden_validator_v1_validator_service::EndorseTransactionEncry
         output: Self::Output,
     ) -> tonic::Result<grpc::miden::validator::v1::EndorseTransactionEncryptionKeyResponse> {
         Ok(grpc::miden::validator::v1::EndorseTransactionEncryptionKeyResponse {
-            key: Some(output),
+            attestation: Some(output),
         })
     }
 
     #[instrument(name = "endorse_transaction_encryption_key")]
     async fn handle(
         &self,
-        mut key: Self::Input,
+        key: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
     ) -> tonic::Result<Self::Output> {
         let verified = key
-            .clone()
             .verify_with(TrustedTransactionEncryptionState::new(
                 self.genesis_commitment,
                 &self.private_records.processors,
@@ -46,10 +45,9 @@ impl grpc::server::miden_validator_v1_validator_service::EndorseTransactionEncry
             .sign_commitment(verified.info().attestation_commitment(self.genesis_commitment))
             .await
             .map_err(|_| tonic::Status::internal("Failed to endorse encryption key"))?;
-        key.attestations = vec![grpc::submission::ValidatorKeyAttestation {
+        Ok(grpc::submission::ValidatorKeyAttestation {
             validator_public_key: Some((&self.signer.public_key()).into()),
             signature: Some((&signature).into()),
-        }];
-        Ok(key)
+        })
     }
 }

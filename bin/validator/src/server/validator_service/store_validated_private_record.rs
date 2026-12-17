@@ -37,24 +37,15 @@ impl grpc::server::miden_validator_v1_validator_service::StoreValidatedPrivateRe
             .or_internal("validation semaphore closed")?;
         let policy = self.private_records.clone();
         let genesis = self.private_record_chain_id;
-        let (tx, private_record, hash, permit) = spawn_blocking_in_current_span(move || {
+        let (tx, private_record, permit) = spawn_blocking_in_current_span(move || {
             let record = signed
                 .verify(&tx, &policy.processors, genesis, policy.epoch, policy.setup_context_id)
                 .or_invalid_argument("Invalid private processor result")?;
-            Ok::<_, Status>((tx, record, miden_protocol::Hasher::hash(&signed.record), permit))
+            Ok::<_, Status>((tx, record, permit))
         })
         .await
         .or_internal("Record verification task failed")??;
         let tx_metadata = ValidatedTransactionMetadata::from(&tx);
-        let existing = self
-            .db
-            .read("existing_record", move |db| db.existing_record(tx_id, tx_metadata, hash))
-            .await
-            .or_internal("Failed to query transaction")?;
-        if let Some(previous) = existing {
-            return admission_status(previous);
-        }
-        self.authenticate_transaction_chain_state(&tx).await?;
 
         // Keep the validation permit until the write and status update finish, even if the
         // submitting RPC is cancelled while waiting for SQLite.
@@ -123,50 +114,18 @@ pub struct Input {
     signed: SignedPrivateRecord,
 }
 
-impl ValidatorService {
-    /// Authenticates the reference block and expiration against one chain-state snapshot.
-    #[instrument(fields(transaction.reference_block.number = tx.ref_block_num()))]
-    pub(super) async fn authenticate_transaction_chain_state(
-        &self,
-        tx: &ProvenTransaction,
-    ) -> tonic::Result<()> {
-        let ref_block_num = tx.ref_block_num();
-        let (header, chain) = self
-            .db
-            .read("authenticate_transaction_chain_state", move |db| {
-                Ok::<_, miden_node_db::DatabaseError>((
-                    db.select_block_header(ref_block_num)?,
-                    db.select_chain_state()?,
-                ))
-            })
-            .await
-            .or_internal("Failed to load transaction chain state")?;
-        let chain = chain.ok_or_else(|| Status::internal("Validator has no chain tip"))?;
-        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
-        miden_span_record!(tip.number = latest.block_num());
-        let Some(header) = header else {
-            if ref_block_num > latest.block_num() {
-                return Err(Status::unavailable("Unknown reference block"));
-            }
-            return Err(Status::invalid_argument("Unknown reference block"));
-        };
-        if header.commitment() != tx.ref_block_commitment() {
-            return Err(Status::invalid_argument("Reference block commitment mismatch"));
-        }
-        // A pending child can be replaced, so only the confirmed tip determines expiration.
-        if tx.expiration_block_num() <= chain.tip.block_num() {
-            return Err(Status::invalid_argument("Transaction has expired"));
-        }
-        Ok(())
-    }
-}
-
-fn admission_status(outcome: InsertValidatedTransactionResult) -> tonic::Result<()> {
+pub(super) fn admission_status(outcome: InsertValidatedTransactionResult) -> tonic::Result<()> {
     match outcome {
         InsertValidatedTransactionResult::Stored { .. } => Ok(()),
         InsertValidatedTransactionResult::Conflict => Err(Status::already_exists(
             "Conflicting private record for validated transaction metadata",
         )),
+        InsertValidatedTransactionResult::FutureReferenceBlock => {
+            Err(Status::unavailable("Unknown reference block"))
+        },
+        InsertValidatedTransactionResult::UnknownReferenceBlock => {
+            Err(Status::invalid_argument("Unknown reference block"))
+        },
         InsertValidatedTransactionResult::StaleReferenceBlock => {
             Err(Status::invalid_argument("Reference block commitment mismatch"))
         },

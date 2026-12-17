@@ -164,7 +164,7 @@ impl RpcService {
                     validators,
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
-                    self.state.validator_quorum(),
+                    &self.encryption_key_cache,
                 )
                 .await
                 .map_err(SubmissionError::Validator)?;
@@ -243,7 +243,7 @@ impl RpcService {
             validators,
             &proposed_batch,
             sealed_transaction_inputs,
-            self.state.validator_quorum(),
+            &self.encryption_key_cache,
         )
         .await
         .map_err(SubmissionError::Validator)?;

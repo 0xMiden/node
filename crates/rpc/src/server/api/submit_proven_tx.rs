@@ -170,7 +170,7 @@ impl RpcService {
                     &self.state,
                     validators,
                     &request,
-                    self.state.validator_quorum(),
+                    &self.encryption_key_cache,
                 )
                 .await
                 .map_err(SubmissionError::Validator)?;
@@ -249,7 +249,7 @@ impl RpcService {
         let authenticated_tx = TransactionCandidate::new_unchecked(rebuilt_tx.into(), tx_inputs)
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
-        submit_tx_to_validators(&self.state, validators, &request, self.state.validator_quorum())
+        submit_tx_to_validators(&self.state, validators, &request, &self.encryption_key_cache)
             .await
             .map_err(SubmissionError::Validator)?;
 

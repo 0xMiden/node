@@ -32,6 +32,7 @@ mod rpc_sync;
 pub mod store;
 mod transaction_validation;
 pub use private_processor::Processor;
+pub use transaction_validation::store_records;
 pub mod validator_config;
 
 #[cfg(feature = "testing")]

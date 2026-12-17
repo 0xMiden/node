@@ -44,7 +44,10 @@ fn body_with_tx(header: TransactionHeader) -> BlockBody {
     )
 }
 
-fn private_record_for(tv: &TestValidator, tx_id: TransactionId) -> crate::StoredPrivateRecord {
+pub(super) fn private_record_for(
+    tv: &TestValidator,
+    tx_id: TransactionId,
+) -> crate::StoredPrivateRecord {
     let record_id = crate::PrivateRecordId::new(tx_id, &tv.server.signer.public_key());
     let context = crate::PrivateRecordContext::new(
         tv.server.private_record_chain_id,

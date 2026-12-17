@@ -2,7 +2,6 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Context as AnyhowContext;
-use futures::FutureExt;
 use miden_node_block_producer::{BlockProducerApi, MempoolSubmissionError};
 use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::clients::NtxBuilderClient;
@@ -14,7 +13,7 @@ use miden_node_proto::{DecodeMessage, DecodeMessageExt, Verify};
 use miden_node_store::read::ReadTransaction;
 use miden_node_store::state::State;
 use miden_node_store::{DatabaseError, NoteSyncError};
-use miden_node_tracing::{debug, instrument, warn};
+use miden_node_tracing::instrument;
 use miden_node_utils::limiter::QueryParamLimiter;
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
@@ -31,20 +30,36 @@ use tonic::{Request, Status};
 use self::error_codes::SyncErrorCode;
 pub(crate) use self::error_codes::log_internal_error;
 use crate::SyncAccountConfig;
-use crate::server::api::get_transaction_encryption_key::cache::EncryptionKeyCache;
+pub(crate) use crate::server::api::get_transaction_encryption_key::cache::EncryptionKeyCache;
 use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend, ValidatorClients};
 
 // VALIDATOR FAN-OUT
 // ================================================================================================
 
+async fn process_submission(
+    state: &State,
+    validators: &ValidatorClients,
+    cache: &EncryptionKeyCache,
+    request: proto::submission::ProvenTransactionSubmission,
+) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest> {
+    let key_id = request.sealed_transaction_inputs.as_ref().map(|inputs| inputs.key_id.clone());
+    validators.processor.process(state, request).await.inspect_err(|err| {
+        if err.code() == tonic::Code::FailedPrecondition
+            && let Some(key_id) = key_id
+        {
+            cache.invalidate(&key_id);
+        }
+    })
+}
+
 pub(crate) async fn submit_tx_to_validators(
     state: &State,
     validators: &ValidatorClients,
     request: &proto::submission::ProvenTransactionSubmission,
-    quorum: u16,
+    cache: &EncryptionKeyCache,
 ) -> tonic::Result<()> {
-    let record = validators.processor.process(state, request.clone()).await?;
-    store_records(validators, &[record], quorum).await
+    let record = process_submission(state, validators, cache, request.clone()).await?;
+    store_records(state, validators, &[record]).await
 }
 
 pub(crate) async fn submit_batch_to_validators(
@@ -52,7 +67,7 @@ pub(crate) async fn submit_batch_to_validators(
     validators: &ValidatorClients,
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
-    quorum: u16,
+    cache: &EncryptionKeyCache,
 ) -> tonic::Result<()> {
     if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
         return Err(Status::invalid_argument(
@@ -63,8 +78,10 @@ pub(crate) async fn submit_batch_to_validators(
         futures::future::try_join_all(
             proposed_batch.transactions().iter().zip(sealed_transaction_inputs).map(
                 |(tx, inputs)| {
-                    validators.processor.process(
+                    process_submission(
                         state,
+                        validators,
+                        cache,
                         proto::submission::ProvenTransactionSubmission {
                             transaction: Some(tx.as_ref().into()),
                             sealed_transaction_inputs: Some(inputs.clone()),
@@ -74,77 +91,21 @@ pub(crate) async fn submit_batch_to_validators(
             ),
         )
         .await?;
-    store_records(validators, &records, quorum).await
+    store_records(state, validators, &records).await
 }
 
-/// Count validators which accepted the entire batch, including all retries of each signed record.
 async fn store_records(
+    state: &State,
     validators: &ValidatorClients,
     records: &[proto::miden::validator::v1::StoreValidatedPrivateRecordRequest],
-    quorum: u16,
 ) -> tonic::Result<()> {
-    let request_timeout = validators.transaction_request_timeout();
-    let responses =
-        futures::future::join_all(validators.as_slice().iter().map(|validator| async move {
-            for record in records {
-                validator
-                    .store_private_record(record, request_timeout)
-                    .inspect(|response| log_validator_response(validator.endpoint(), response))
-                    .await?;
-            }
-            Ok(())
-        }))
-        .await;
-    check_validator_responses(quorum, &responses)
-}
-
-/// Logs a validator's response when its request completes.
-fn log_validator_response(endpoint: &str, response: &tonic::Result<()>) {
-    match response {
-        Ok(()) => debug!(
-            "Validator accepted submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-        Err(error) => warn!(
-            error,
-            "Validator did not accept submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-    }
-}
-
-/// Checks whether a quorum accepted the submission.
-///
-/// Input and precondition errors are preserved when their rejections prevent quorum even if
-/// every other validator recovers. Otherwise, a missing quorum is reported as unavailable.
-fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> tonic::Result<()> {
-    let accepted = responses.iter().flatten().count();
-    if accepted >= usize::from(quorum) {
-        return Ok(());
-    }
-    warn!(
-        "Transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-    );
-    let rejections: Vec<_> = responses
-        .iter()
-        .filter_map(|response| response.as_ref().err())
-        .filter(|error| {
-            matches!(
-                error.code(),
-                tonic::Code::InvalidArgument
-                    | tonic::Code::FailedPrecondition
-                    | tonic::Code::AlreadyExists
-            )
-        })
-        .collect();
-    if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
-        return Err(rejections[0].clone());
-    }
-    Err(Status::unavailable(format!(
-        "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-    )))
+    miden_node_block_producer::store_records(
+        validators.as_slice(),
+        records,
+        validators.transaction_request_timeout(),
+        || state.validator_quorum(),
+    )
+    .await
 }
 
 // ================================================================================================

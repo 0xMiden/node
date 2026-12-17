@@ -279,7 +279,7 @@ impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for V
         output: Self::Output,
     ) -> tonic::Result<proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse> {
         Ok(proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse {
-            key: Some(output),
+            attestation: output.attestations.into_iter().next(),
         })
     }
 
