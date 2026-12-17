@@ -119,7 +119,7 @@ impl RpcService {
         accept: Option<AsciiMetadataValue>,
     ) -> Result<proto::submission::TransactionEncryptionKey, KeyLookupError> {
         let genesis = self.genesis_commitment.ok_or(KeyLookupError::MissingGenesis)?;
-        let mut processor_key =
+        let processor_key =
             validators.processor.encryption_key().await.map_err(KeyLookupError::Upstream)?;
         let mut requests: FuturesUnordered<_> = validators
             .as_slice()
@@ -140,19 +140,39 @@ impl RpcService {
             let Some(key) = response.ok().and_then(|response| response.into_inner().key) else {
                 continue;
             };
+            if !same_key_metadata(&processor_key, &key) {
+                continue;
+            }
             let header = self
                 .get_block_header(self.state.committed_tip())
                 .await
                 .map_err(KeyLookupError::Header)?;
             let trusted =
                 TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
-            processor_key.attestations.clone_from(&key.attestations);
-            if key == processor_key && key.clone().verify_with(trusted).is_ok() {
+            if key.clone().verify_with(trusted).is_ok() {
                 return Ok(key);
             }
         }
         Err(KeyLookupError::NoTrustedKey)
     }
+}
+
+// Validators replace the processor attestation while endorsing the same key and rotation.
+fn same_key_metadata(
+    processor: &proto::submission::TransactionEncryptionKey,
+    endorsed: &proto::submission::TransactionEncryptionKey,
+) -> bool {
+    let proto::submission::TransactionEncryptionKey {
+        scheme,
+        key_id,
+        public_key,
+        next_key,
+        attestations: _,
+    } = processor;
+    *scheme == endorsed.scheme
+        && *key_id == endorsed.key_id
+        && *public_key == endorsed.public_key
+        && *next_key == endorsed.next_key
 }
 
 fn with_accept<T>(message: T, accept: Option<AsciiMetadataValue>) -> Request<T> {
@@ -161,4 +181,41 @@ fn with_accept<T>(message: T, accept: Option<AsciiMetadataValue>) -> Request<T> 
         request.metadata_mut().insert(http::header::ACCEPT.as_str(), accept);
     }
     request
+}
+
+#[test]
+fn endorsement_may_only_change_attestations() {
+    use proto::submission::{
+        NextTransactionEncryptionKey,
+        TransactionEncryptionKey,
+        ValidatorKeyAttestation,
+    };
+    let processor = TransactionEncryptionKey {
+        scheme: 1,
+        key_id: vec![1],
+        public_key: vec![2; 32],
+        attestations: vec![ValidatorKeyAttestation::default()],
+        next_key: Some(NextTransactionEncryptionKey {
+            rotation_block_num: 123,
+            ..Default::default()
+        }),
+    };
+    let mut endorsed = processor.clone();
+    endorsed.attestations.clear();
+    assert!(same_key_metadata(&processor, &endorsed));
+    for modified in [
+        TransactionEncryptionKey { scheme: 0, ..endorsed.clone() },
+        TransactionEncryptionKey { key_id: vec![3], ..endorsed.clone() },
+        TransactionEncryptionKey {
+            public_key: vec![4; 32],
+            ..endorsed.clone()
+        },
+        TransactionEncryptionKey { next_key: None, ..endorsed.clone() },
+        TransactionEncryptionKey {
+            next_key: Some(NextTransactionEncryptionKey::default()),
+            ..endorsed
+        },
+    ] {
+        assert!(!same_key_metadata(&processor, &modified));
+    }
 }

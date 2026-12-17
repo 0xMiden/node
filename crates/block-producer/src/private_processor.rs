@@ -7,6 +7,7 @@ mod results;
 #[cfg(test)]
 mod tests;
 
+use miden_node_proto::DecodeMessage;
 use miden_node_proto::clients::{Builder, PrivateProcessorClient};
 use miden_node_proto::generated::miden::processor::v1::sync_confirmed_code_request::Update;
 use miden_node_proto::generated::miden::processor::v1::{self as wire};
@@ -90,15 +91,18 @@ impl Processor {
         let request = wire::ProcessPrivateTransactionRequest { submission: Some(submission) };
         let mut client = self.client.clone();
         let response = match client.process_private_transaction(request.clone()).await {
-            Err(error) if sync_required(&error) => {
-                self.hydrate(state).await.map_err(|error| {
+            Err(error) => {
+                let Some(root) = code_sync_root(&error) else {
+                    return Err(error);
+                };
+                self.hydrate(state, Some(root)).await.map_err(|error| {
                     warn!(error, "Could not hydrate private processor");
                     Status::unavailable("Private processor code sync unavailable")
                 })?;
-                client.process_private_transaction(request).await
+                client.process_private_transaction(request).await?
             },
-            other => other,
-        }?;
+            Ok(response) => response,
+        };
         let result = response
             .into_inner()
             .result
@@ -186,8 +190,17 @@ impl Processor {
         self.push_pending(state).await
     }
 
-    pub(crate) async fn hydrate(&self, state: &State) -> anyhow::Result<()> {
+    pub(crate) async fn hydrate(
+        &self,
+        state: &State,
+        reported_root: Option<Word>,
+    ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
+        // A matching root proves no snapshot is needed for this retry. It says nothing about the
+        // last applied height, so leave the incremental sync cursor alone.
+        if reported_root.is_some_and(|root| root == state.code_snapshot().1.as_word()) {
+            return self.push_pending(state).await;
+        }
         self.snapshot(state, &mut synced).await
     }
 
@@ -231,9 +244,13 @@ impl Processor {
     }
 }
 
-fn sync_required(error: &Status) -> bool {
-    error.code() == tonic::Code::Unavailable
-        && error.message() == "CodeSyncRequired"
-        && wire::CodeSyncRequired::decode(error.details())
-            .is_ok_and(|d| d.confirmed_code_tree_root.is_some())
+fn code_sync_root(error: &Status) -> Option<Word> {
+    if error.code() != tonic::Code::Unavailable || error.message() != "CodeSyncRequired" {
+        return None;
+    }
+    wire::CodeSyncRequired::decode(error.details())
+        .ok()?
+        .confirmed_code_tree_root?
+        .decode_fields()
+        .ok()
 }

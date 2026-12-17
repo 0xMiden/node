@@ -563,8 +563,17 @@ fn permanent_conflicts_only_win_when_quorum_is_impossible() {
 struct ReplayProbe {
     genesis: Word,
     events: Arc<Mutex<Vec<&'static str>>>,
-    cold: Arc<AtomicBool>,
+    misses: Arc<Mutex<VecDeque<wire::CodeSyncRequired>>>,
     fail: Arc<AtomicBool>,
+}
+
+impl ReplayProbe {
+    fn miss(&self, root: Word) {
+        self.misses.lock().unwrap().push_back(wire::CodeSyncRequired {
+            confirmed_code_tree_root: Some(root.into()),
+            pending_block_commitment: None,
+        });
+    }
 }
 
 #[tonic::async_trait]
@@ -580,11 +589,7 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         if self.fail.load(Ordering::SeqCst) {
             return Err(Status::unavailable("connection interrupted"));
         }
-        if self.cold.swap(false, Ordering::SeqCst) {
-            let details = wire::CodeSyncRequired {
-                confirmed_code_tree_root: Some(Word::empty().into()),
-                pending_block_commitment: None,
-            };
+        if let Some(details) = self.misses.lock().unwrap().pop_front() {
             return Err(Status::with_details(
                 Code::Unavailable,
                 "CodeSyncRequired",
@@ -684,7 +689,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(first.calls().len(), 3);
     assert_eq!(first.calls(), second.calls());
     probe.events.lock().unwrap().clear();
-    probe.cold.store(true, Ordering::SeqCst);
+    probe.miss(Word::empty());
     super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(1), 2)
         .await
         .unwrap();
@@ -693,12 +698,8 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(first.calls(), second.calls());
     assert_eq!(first.calls()[0], first.calls()[1]);
     assert_eq!(first.calls()[2], first.calls()[3]);
+    check_code_misses(&probe, &clients.processor, &store.state, &submission).await;
     let replica = clients.processor.clone().confirmed_only();
-    probe.events.lock().unwrap().clear();
-    probe.cold.store(true, Ordering::SeqCst);
-    replica.process(&store.state, submission.transaction(0)).await.unwrap();
-    assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "process"]);
-    probe.events.lock().unwrap().clear();
     let mut fresh = submission.transaction(0);
     fresh
         .transaction
@@ -733,4 +734,41 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     server.await.unwrap().unwrap();
     first.stop().await;
     second.stop().await;
+}
+
+async fn check_code_misses(
+    probe: &ReplayProbe,
+    processor: &miden_node_block_producer::Processor,
+    state: &miden_node_store::State,
+    submission: &Submission,
+) {
+    let replica = processor.clone().confirmed_only();
+    probe.events.lock().unwrap().clear();
+    probe.miss(Word::empty());
+    replica.process(state, submission.transaction(0)).await.unwrap();
+    assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "process"]);
+    probe.events.lock().unwrap().clear();
+    let root = state.code_snapshot().1.as_word();
+    probe.miss(root);
+    processor.process(state, submission.transaction(0)).await.unwrap();
+    assert_eq!(*probe.events.lock().unwrap(), ["process", "pending", "process"]);
+    probe.events.lock().unwrap().clear();
+    probe.miss(root);
+    replica.process(state, submission.transaction(0)).await.unwrap();
+    assert_eq!(*probe.events.lock().unwrap(), ["process", "process"]);
+    probe.events.lock().unwrap().clear();
+    // A second miss is returned to the caller, even when the roots still match.
+    probe.miss(root);
+    probe.miss(root);
+    let error = processor.process(state, submission.transaction(0)).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "CodeSyncRequired");
+    assert_eq!(*probe.events.lock().unwrap(), ["process", "pending", "process"]);
+    probe.events.lock().unwrap().clear();
+    probe.misses.lock().unwrap().push_back(wire::CodeSyncRequired::default());
+    let error = processor.process(state, submission.transaction(0)).await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(error.message(), "CodeSyncRequired");
+    assert_eq!(*probe.events.lock().unwrap(), ["process"]);
+    probe.events.lock().unwrap().clear();
 }

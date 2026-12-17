@@ -64,7 +64,7 @@ pub async fn deploy_fee_collector(
     miden_span_record!(transaction.id = deployment.transaction.id());
     let processor =
         crate::Processor::new(processor_url, validator_timeouts.total, max_decoding_message_size)?;
-    processor.hydrate(state).await?;
+    processor.hydrate(state, None).await?;
     deployment
         .validate(state, &processor, &validators, validator_timeouts.transaction_request)
         .await?;
