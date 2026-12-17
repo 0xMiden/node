@@ -6,6 +6,7 @@ use std::time::Duration;
 use miden_node_block_producer::store_records;
 use miden_node_proto::DecodeMessageExt;
 use miden_node_proto::clients::{Builder, GrpcClient, ValidatorClient};
+use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
 use miden_node_proto::generated::miden::processor::v1 as wire;
 use miden_node_proto::generated::miden::validator::v1::validator_service_server::ValidatorService;
 use miden_node_proto::generated::miden::validator::v1::*;
@@ -873,6 +874,32 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
     }
 }
 
+async fn check_expired_replays(
+    state: &super::State,
+    clients: &ValidatorClients,
+    submission: &Submission,
+) {
+    let mut expired = submission.record(1);
+    expired
+        .transaction
+        .as_mut()
+        .unwrap()
+        .expiration_block_num
+        .as_mut()
+        .unwrap()
+        .block_num = 0;
+    for records in [vec![expired.clone()], vec![submission.record(0), expired]] {
+        let error = super::store_records(state, clients, &records)
+            .await
+            .unwrap_err()
+            .into_v2_status();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        let info = crate::tests::error_info(&error, "TRANSACTION_EXPIRED");
+        assert_eq!(info.metadata["expirationBlock"], "0");
+        assert_eq!(info.metadata["expirationLimit"], "0");
+    }
+}
+
 async fn check_key_rotation(
     state: &super::State,
     clients: &ValidatorClients,
@@ -893,7 +920,7 @@ async fn check_key_rotation(
     let err = super::submit_tx_to_validators(state, clients, &retired, cache)
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(err.into_v1_status().code(), Code::FailedPrecondition);
     assert_eq!(get(1).await.unwrap().key_id, [1]);
 }
 
@@ -981,18 +1008,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(failure.code(), Code::Unavailable);
     assert_eq!(*probe.events.lock().unwrap(), ["process"]);
     probe.fail.store(false, Ordering::SeqCst);
-    let mut expired = submission.transaction(0);
-    expired
-        .transaction
-        .as_mut()
-        .unwrap()
-        .expiration_block_num
-        .as_mut()
-        .unwrap()
-        .block_num = 0;
-    let error = replica.process(&store.state, expired).await.unwrap_err();
-    assert_eq!(error.code(), Code::InvalidArgument);
-    assert_eq!(error.message(), "Transaction has expired");
+    check_expired_replays(&store.state, &clients, &submission).await;
     assert_eq!(first.calls().len(), 4);
     assert_eq!(second.calls().len(), 4);
     stop.cancel();

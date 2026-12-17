@@ -1139,6 +1139,7 @@ mod tests {
         assert_ne!(records[1].encrypted_record_key(), records[2].encrypted_record_key());
 
         let target = records.remove(2);
+        store_private_record(&db_path, &records[1]);
         store_private_record(&db_path, &target);
         let target_file = directory.path().join("target-record.bin");
         let encoded_transaction_id = hex::encode(transaction_id.as_word().to_bytes());

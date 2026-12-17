@@ -106,13 +106,6 @@ impl Processor {
             .ok_or_else(|| Status::internal("missing processor result"))?;
         let transaction =
             transaction.ok_or_else(|| Status::invalid_argument("missing transaction"))?;
-        let expiration = transaction
-            .expiration_block_num
-            .as_ref()
-            .ok_or_else(|| Status::invalid_argument("missing transaction expiration"))?;
-        if expiration.block_num <= state.committed_tip().as_u32() {
-            return Err(Status::invalid_argument("Transaction has expired"));
-        }
         Ok(StoreValidatedPrivateRecordRequest {
             transaction: Some(transaction),
             result: Some(result),

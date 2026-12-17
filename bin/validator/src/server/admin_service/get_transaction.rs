@@ -60,7 +60,7 @@ impl ValidatorAdminService {
         use crate::db::PrivateRecordSelection;
         let transaction_id = TransactionId::from_raw(parse_word("transaction_id", transaction_id)?);
         let hash = record_hash.map(|value| parse_word("record_hash", value)).transpose()?;
-        match self.reader.select_private_record(transaction_id, hash).await? {
+        match self.reader.select_private_record(transaction_id, hash, None).await? {
             PrivateRecordSelection::Found { hash, record } => Ok((hash, *record)),
             PrivateRecordSelection::Missing => Err(ApiError::not_found("transaction not found")),
             PrivateRecordSelection::Ambiguous(hashes) => {

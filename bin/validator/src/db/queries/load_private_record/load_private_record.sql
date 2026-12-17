@@ -8,6 +8,7 @@ SELECT
     format_version,
     cipher_nonce,
     encrypted_record,
-    encrypted_record_key
+    encrypted_record_key,
+    record_hash
 FROM validated_transactions
 WHERE id = ?1 AND record_hash = ?2;

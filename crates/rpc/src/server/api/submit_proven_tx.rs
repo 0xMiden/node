@@ -172,8 +172,7 @@ impl RpcService {
                     &request,
                     &self.encryption_key_cache,
                 )
-                .await
-                .map_err(SubmissionError::Validator)?;
+                .await?;
                 block_producer
                     .submit_proven_tx(rebuilt_tx)
                     .await
@@ -250,8 +249,7 @@ impl RpcService {
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
         submit_tx_to_validators(&self.state, validators, &request, &self.encryption_key_cache)
-            .await
-            .map_err(SubmissionError::Validator)?;
+            .await?;
 
         let transaction = Some(authenticated_tx.into());
         let block_num = match api {
