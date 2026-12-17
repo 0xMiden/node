@@ -92,3 +92,34 @@ async fn sync_code_registry_validates_the_range_even_for_an_empty_delta() {
         error_info(&error, reason);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_account_infos_reconstructs_code_from_synced_registry() {
+    use miden_protocol::account::{AccountCode, AccountHeader, AccountProcedureRoot};
+    use v2::get_account_infos_response::account_info::Result as Info;
+
+    let (mut client, _, store, _guard) = start_rpc_v2().await;
+    let registry = sync(&mut client, None, 0).await;
+    let mut response = client
+        .get_account_infos(v2::GetAccountInfosRequest {
+            block_num: 0,
+            accounts: vec![v2::get_account_infos_request::AccountQuery {
+                account_id: Some(store.fee_asset_id().await.faucet_id().into()),
+                known_commitment: None,
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(Info::Headers(headers)) = response.accounts.pop().unwrap().result else {
+        panic!("expected genesis faucet headers");
+    };
+    let header: AccountHeader = headers.account_header.unwrap().decode_and_verify().unwrap();
+    let roots = headers
+        .procedure_roots
+        .into_iter()
+        .map(|root| AccountProcedureRoot::from_raw(root.decode_fields().unwrap()))
+        .collect();
+    let code = AccountCode::from_parts(registry.mast().clone(), roots).unwrap();
+    assert_eq!(code.commitment(), header.code_commitment());
+}

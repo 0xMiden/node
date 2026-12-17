@@ -58,13 +58,12 @@ impl QueryParamLimiter for QueryParamAccountIdLimit {
 
 /// Bounds the accounts in one `GetAccountInfos` request.
 ///
-/// Each result can carry a full storage header. With 255 slots and 255-byte slot names, one
-/// header encodes to about 76 KiB, so this limit keeps a response of worst-case accounts within
-/// the 4 MiB message budget.
+/// With 255 storage slots, 255-byte slot names and 256 procedure roots, a result can reach
+/// 83 KiB. At most 49 such results fit within the 4 MiB response budget.
 pub struct QueryParamAccountInfoLimit;
 impl QueryParamLimiter for QueryParamAccountInfoLimit {
     const PARAM_NAME: &str = "account_id";
-    const LIMIT: usize = 50;
+    const LIMIT: usize = 49;
 }
 
 /// Used for the following RPC endpoints:

@@ -119,7 +119,7 @@ async fn reconstruct(
     let (state, full) = payload(&response);
     let rpc = service(store, 1000);
     let block_num = response.block_num;
-    let (header, storage_header) = account_headers_at(&rpc, id, block_num).await;
+    let (header, storage_header) = account_headers_at(&rpc, id, block_num, cached).await;
     let mut maps: BTreeMap<_, BTreeMap<StorageMapKey, Word>> = BTreeMap::new();
     let mut vault = BTreeMap::new();
     if !full {
@@ -921,6 +921,28 @@ async fn state_read_transactions_validate_the_requested_block_range() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_account_infos_missing_code_is_internal() {
+    let initial = account(1, 0, 1);
+    let (store, ..) = fixture(&initial).await;
+    let db = DataDirectory::load(store.data_directory.clone()).unwrap().database_path();
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM account_codes;")
+        .unwrap();
+    let error = service(&store, 100)
+        .get_account_infos(Request::new(v2::GetAccountInfosRequest {
+            block_num: 0,
+            accounts: vec![v2::get_account_infos_request::AccountQuery {
+                account_id: Some(initial.id().into()),
+                known_commitment: None,
+            }],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_account_infos() {
     use v2::get_account_infos_request::AccountQuery;
     use v2::get_account_infos_response::account_info::Result as Info;
@@ -933,6 +955,11 @@ async fn v2_account_infos() {
         account_id: Some(id.into()),
         known_commitment: known.map(Into::into),
     };
+    let limits = V2Api::get_limits(&rpc, Request::new(v2::GetLimitsRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(limits.endpoints["GetAccountInfos"].parameters["account_id"], 49);
     let existing = query(initial.id(), None);
     let absent = query(AccountId::try_from(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1).unwrap(), None);
     let call = |height, accounts| {
@@ -953,6 +980,14 @@ async fn v2_account_infos() {
             Info::Headers(headers) => {
                 assert_ne!(known, Some(initial.to_commitment()));
                 assert_eq!(headers.account_header, Some(AccountHeader::from(&initial).into()));
+                assert_eq!(
+                    headers.procedure_roots,
+                    initial
+                        .code()
+                        .procedure_roots()
+                        .map(proto::primitives::Word::from)
+                        .collect::<Vec<_>>()
+                );
             },
             Info::NotFound(()) => panic!("genesis account should exist"),
         }
@@ -1311,6 +1346,7 @@ async fn account_headers_at(
     rpc: &RpcService,
     id: AccountId,
     block_num: u32,
+    code: &AccountCode,
 ) -> (AccountHeader, AccountStorageHeader) {
     let account_id = Some(id.into());
     let info = rpc
@@ -1331,6 +1367,10 @@ async fn account_headers_at(
     else {
         panic!("account headers required");
     };
+    assert_eq!(
+        headers.procedure_roots,
+        code.procedure_roots().map(proto::primitives::Word::from).collect::<Vec<_>>()
+    );
     let header: AccountHeader =
         headers.account_header.unwrap().decode_fields().unwrap().verify().unwrap();
     let storage_header: AccountStorageHeader =

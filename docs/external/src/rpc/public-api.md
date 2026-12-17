@@ -153,12 +153,19 @@ resulting root against the target header before saving the update. An unchanged 
 Vault, storage-map, and nullifier stream items report the block of their last update in `last_updated_at`. This is a
 block number, not a timestamp or the authenticated target.
 
-Use `GetAccountInfos` to fetch public account and storage headers at N. Each ID receives a result in request order. A
-matching known commitment yields `unchanged`. An account absent at N yields `not_found`. `GetAccountWitnesses` returns a
-single partial SMT for the requested public or private IDs, including absent IDs. For selective reads, verify the proof
-from `GetAccountVaultWitnesses` against the account header’s vault root. `GetAccountStorageWitnesses` returns a proof
-for each named map in request order. Verify each against the matching storage slot root. Both methods prove absence as
-well as inclusion.
+Use `GetAccountInfos` to fetch public account headers, storage headers and procedure roots at N. Batch up to
+`GetLimits.endpoints["GetAccountInfos"].parameters["account_id"]` IDs per request (currently 49). Results follow request
+order. A matching `known_commitment` yields `unchanged`. An account absent at N yields `not_found`.
+
+Each `headers` result includes `procedure_roots` in protocol order, with the authentication procedure first. Use these
+roots in the order received with the registry synced through N to reconstruct `AccountCode`. Verify its commitment
+against the account header's code commitment. If your cache lacks the roots, omit `known_commitment` to fetch them. An
+empty list from an older node cannot be used to reconstruct the code.
+
+`GetAccountWitnesses` returns a single partial SMT for the requested public or private IDs, including absent IDs. For
+selective reads, verify the proof from `GetAccountVaultWitnesses` against the account header’s vault root.
+`GetAccountStorageWitnesses` returns a proof for each named map in request order. Verify each against the matching
+storage slot root. Both methods prove absence as well as inclusion.
 
 Verify account witnesses against the target header's account root. Compare each proven commitment with the local account
 header. For divergent public accounts, use [complete account synchronization](#complete-account-synchronization).
