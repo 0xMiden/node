@@ -50,14 +50,15 @@ impl UpstreamStatusCache {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::Status for RpcService {
+    type Error = std::convert::Infallible;
     type Input = ();
     type Output = proto::miden::node::v1::StatusResponse;
 
-    fn decode(_request: proto::miden::node::v1::StatusRequest) -> tonic::Result<Self::Input> {
+    fn decode(_request: proto::miden::node::v1::StatusRequest) -> Result<Self::Input, Self::Error> {
         Ok(())
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<proto::miden::node::v1::StatusResponse> {
+    fn encode(output: Self::Output) -> Result<proto::miden::node::v1::StatusResponse, Self::Error> {
         Ok(output)
     }
 
@@ -67,7 +68,7 @@ impl proto::server::miden_node_v1_node_service::Status for RpcService {
         _input: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         let block_producer_status = match &self.backend {
             RpcBackend::Sequencer { block_producer, .. } => {
                 Some(block_producer_status_to_proto(block_producer.status().await))

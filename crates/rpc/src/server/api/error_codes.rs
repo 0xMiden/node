@@ -2,8 +2,11 @@
 //!
 //! These values are part of the client API. Do not renumber or reuse them.
 
+use miden_node_proto::errors::IntoV1Status;
 use miden_node_tracing::error;
 use tonic::{Code, Status};
+
+use super::{HeaderReadError, SubmissionError};
 
 macro_rules! error_codes {
     ($name:ident { $($variant:ident = $value:literal),* $(,)? }) => {
@@ -85,45 +88,31 @@ pub(crate) fn log_internal_error<E: std::error::Error + 'static>(err: &E) -> Sta
     internal_error(err.to_string())
 }
 
-// Finite synchronization streams number their codes independently of the unary methods.
+impl IntoV1Status for HeaderReadError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::Database(err) => super::database_error_to_status(&err),
+            Self::Unknown(_) => Status::invalid_argument(self.to_string()),
+        }
+    }
+}
 
-error_codes!(SyncAccountVaultV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    HistoryUnavailable = 4,
-    AccountNotPublic = 6,
-});
-
-error_codes!(SyncAccountStorageMapsV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    HistoryUnavailable = 4,
-    AccountNotPublic = 6,
-});
-
-error_codes!(SyncNotesV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-});
-
-error_codes!(GetTransactionsByIdErrorCode {
-    DeserializationFailed = 1,
-    MissingTarget = 2,
-    FutureTarget = 3,
-});
-
-error_codes!(SyncTransactionsV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-});
-
-error_codes!(SyncNullifiersV2ErrorCode {
-    DeserializationFailed = 1,
-    InvalidRange = 2,
-    FutureTarget = 3,
-    InvalidPrefixLength = 6,
-});
+impl IntoV1Status for SubmissionError {
+    fn into_v1_status(self) -> Status {
+        match self {
+            Self::Mempool(err) => err.into(),
+            Self::Database(err) => super::database_error_to_status(&err),
+            Self::Header(err) => err.into_v1_status(),
+            Self::Admission(err) => log_internal_error(&err),
+            Self::Unregistered(_) => Status::permission_denied(self.to_string()),
+            Self::Decode { source, .. } | Self::ProofDecode(source) => source.into_status(),
+            Self::VerificationTask { .. } => Status::internal(self.to_string()),
+            Self::Validator(err) | Self::Forwarded(err) => err,
+            Self::Invalid { .. }
+            | Self::InvalidProof(_)
+            | Self::InvalidSealedInputs
+            | Self::NetworkAccount
+            | Self::ReferenceMismatch { .. } => Status::invalid_argument(self.to_string()),
+        }
+    }
+}

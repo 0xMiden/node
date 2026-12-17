@@ -175,7 +175,12 @@ fn fetch_public_account_details(
     let should_apply_response_budget =
         matches!(&storage_request, AccountStorageRequest::AllStorageMaps);
     let storage_requests = expand_account_storage_request(storage_request, &storage_header);
-    validate_storage_map_requests(account_id, block_num, &storage_requests, &storage_header)?;
+    validate_storage_map_slots(
+        account_id,
+        block_num,
+        storage_requests.iter().map(|request| &request.slot_name),
+        &storage_header,
+    )?;
 
     let account_code = match code_commitment {
         Some(commitment) if commitment == account_header.code_commitment() => None,
@@ -289,13 +294,13 @@ fn expand_account_storage_request(
 ///
 /// A request for a missing slot or a value slot is a client error. The forest has no map root for
 /// such a slot, so a forest lookup cannot tell this case apart from a missing storage root.
-fn validate_storage_map_requests(
+pub(in crate::server::api) fn validate_storage_map_slots<'a>(
     account_id: AccountId,
     block_num: BlockNumber,
-    requests: &[StorageMapRequest],
+    slots: impl IntoIterator<Item = &'a StorageSlotName>,
     storage_header: &AccountStorageHeader,
 ) -> Result<(), GetAccountError> {
-    for StorageMapRequest { slot_name, .. } in requests {
+    for slot_name in slots {
         let slot = storage_header.find_slot_header_by_name(slot_name).ok_or_else(|| {
             GetAccountError::StorageSlotNotFound {
                 account_id,

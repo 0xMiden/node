@@ -1,13 +1,13 @@
 //! Provides transaction inputs to validator transaction execution.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use miden_node_code_registry::CodeRegistry;
+use miden_node_proto::domain::transaction_code::builtin_procedure;
 use miden_protocol::account::{AccountId, PartialAccount, StorageMapKey, StorageMapWitness};
 use miden_protocol::asset::{AssetId, AssetWitness};
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
-use miden_protocol::code::{CodeRegistry as PendingCode, ProcedureRoot};
+use miden_protocol::code::ProcedureRoot;
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
     AccountInputs,
@@ -17,13 +17,7 @@ use miden_protocol::transaction::{
 };
 use miden_protocol::vm::FutureMaybeSend;
 use miden_protocol::{MastForest, Word};
-use miden_tx::{
-    DataStore,
-    DataStoreError,
-    LoadedMastForest,
-    MastForestStore,
-    TransactionMastStore,
-};
+use miden_tx::{DataStore, DataStoreError, LoadedMastForest};
 
 // TRANSACTION INPUTS DATA STORE
 // ================================================================================================
@@ -31,33 +25,24 @@ use miden_tx::{
 /// A [`DataStore`] implementation that wraps [`TransactionInputs`]
 pub struct TransactionInputsDataStore {
     tx_inputs: TransactionInputs,
-    mast_store: TransactionMastStore,
-    pending: Option<PendingCode>,
-    confirmed: Arc<CodeRegistry>,
+    procedures: BTreeMap<Word, LoadedMastForest>,
     patch: TransactionCodePatch,
 }
 
 impl TransactionInputsDataStore {
-    pub fn new(
-        tx_inputs: TransactionInputs,
-        confirmed: Arc<CodeRegistry>,
-        pending: Option<Arc<MastForest>>,
-        patch: TransactionCodePatch,
-    ) -> Self {
-        let mast_store = TransactionMastStore::new();
-        let pending = pending.map(PendingCode::new);
-        mast_store.insert(Arc::clone(patch.mast()));
-        mast_store.load_account_code(tx_inputs.account().code());
-        for account in tx_inputs.foreign_accounts().values() {
-            mast_store.load_account_code(account.code());
+    pub fn new(tx_inputs: TransactionInputs, patch: TransactionCodePatch) -> Self {
+        let mut procedures = BTreeMap::new();
+        let forests = [
+            LoadedMastForest::new(Arc::clone(patch.mast())),
+            tx_inputs.account().code().loaded_mast_forest(),
+        ];
+        let foreign = tx_inputs.foreign_accounts().values().map(|a| a.code().loaded_mast_forest());
+        for forest in forests.into_iter().chain(foreign) {
+            for root in forest.mast_forest().local_procedure_digests() {
+                procedures.insert(root, forest.clone());
+            }
         }
-        Self {
-            tx_inputs,
-            mast_store,
-            pending,
-            confirmed,
-            patch,
-        }
+        Self { tx_inputs, procedures, patch }
     }
 
     fn account(&self, id: AccountId) -> Result<&PartialAccount, DataStoreError> {
@@ -202,12 +187,8 @@ impl DataStore for TransactionInputsDataStore {
         procedure_root: ProcedureRoot,
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
         async move {
-            let digest = procedure_root.as_word();
-            Ok(self
-                .mast_store
-                .get(&digest)
-                .or_else(|| self.pending.as_ref()?.get(&digest))
-                .or_else(|| self.confirmed.resolve(&procedure_root).map(LoadedMastForest::new)))
+            let root = procedure_root.as_word();
+            Ok(self.procedures.get(&root).cloned().or_else(|| builtin_procedure(&root)))
         }
     }
 }

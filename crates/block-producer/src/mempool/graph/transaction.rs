@@ -268,7 +268,7 @@ impl TransactionGraph {
         batch: &[Arc<TransactionCandidate>],
         parameters: BatchParameters,
         proof: Arc<ProvenBatch>,
-    ) -> Result<(), StateConflict> {
+    ) -> Result<(), (TransactionId, StateConflict)> {
         let batch_id =
             BatchId::from_transactions(batch.iter().map(|tx| tx.raw_proven_transaction()));
 
@@ -282,7 +282,7 @@ impl TransactionGraph {
                     assert_eq!(reverted[0].id(), tx.id());
                 }
 
-                return Err(err);
+                return Err((tx.id(), err));
             }
         }
 

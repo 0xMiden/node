@@ -770,6 +770,36 @@ fn transactions_from_reverted_batches_are_requeued() {
     assert_eq!(uut, reference);
 }
 
+fn pass_through_tx() -> Arc<TransactionCandidate> {
+    let commitment = Word::from([1_u32, 2, 3, 4]);
+    let tx = MockProvenTxBuilder::with_account(mock_account_id(1), commitment, commitment)
+        .nullifiers_range(1..2)
+        .build();
+    Arc::new(MockTransactionCandidateBuilder::new(tx).build())
+}
+
+#[test]
+fn pass_through_retry_is_pending_only_until_commit() {
+    let (mut mempool, _) = Mempool::for_tests();
+    let tx = pass_through_tx();
+    mempool.add_transaction(tx.clone()).unwrap();
+    mempool.select_any_batch().unwrap();
+    assert_matches!(
+        mempool.add_transaction(tx.clone()),
+        Err(MempoolSubmissionError::StateConflict(StateConflict::TransactionAlreadyPending))
+    );
+
+    mempool.commit_batch(Arc::new(mock_proven_batch_with_fee_collection([
+        tx.raw_proven_transaction()
+    ])));
+    let block = mempool.select_block();
+    mempool.commit_block(&BlockHeader::mock(block.block_number, None, None, &[]));
+    assert_matches!(
+        mempool.add_transaction(tx),
+        Err(MempoolSubmissionError::StateConflict(StateConflict::NullifiersAlreadyExist(_)))
+    );
+}
+
 /// This test checks that pass through transactions can successfully be added to an empty mempool,
 /// and that they work as expected.
 #[test]

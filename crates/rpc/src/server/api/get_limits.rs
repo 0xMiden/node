@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 
 use miden_node_proto::generated as proto;
 use miden_node_proto::generated::miden::node::{v1, v2};
 use miden_node_tracing::{debug, instrument};
 use miden_node_utils::limiter::{
     QueryParamAccountIdLimit as AccountId,
+    QueryParamAccountInfoLimit as AccountInfo,
     QueryParamLimiter,
     QueryParamNoteIdLimit as NoteId,
     QueryParamNoteTagLimit as NoteTag,
@@ -29,7 +31,7 @@ fn limit<L: QueryParamLimiter>() -> (String, u32) {
 }
 
 impl RpcLimits {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(account_entries: NonZeroU32) -> Self {
         let shared = [
             ("GetNotesById", HashMap::from([limit::<NoteId>()])),
             ("SyncNotes", HashMap::from([limit::<NoteTag>()])),
@@ -55,6 +57,17 @@ impl RpcLimits {
             endpoints: shared
                 .into_iter()
                 .chain([
+                    (
+                        "SyncAccount",
+                        HashMap::from([("account_entries".into(), account_entries.get())]),
+                    ),
+                    ("GetAccountInfos", HashMap::from([limit::<AccountInfo>()])),
+                    ("GetAccountWitnesses", HashMap::from([limit::<AccountId>()])),
+                    (
+                        "GetAccountStorageWitnesses",
+                        HashMap::from([limit::<StorageMapKeyTotal>(), limit::<StorageMapSlot>()]),
+                    ),
+                    ("GetAccountVaultWitnesses", HashMap::from([limit::<VaultAsset>()])),
                     ("GetTransactionsById", HashMap::from([limit::<TransactionId>()])),
                     ("GetCodeWitnesses", HashMap::from([limit::<ProcedureRoot>()])),
                 ])
@@ -67,14 +80,15 @@ impl RpcLimits {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetLimits for RpcService {
+    type Error = std::convert::Infallible;
     type Input = ();
     type Output = v1::GetLimitsResponse;
 
-    fn decode(_request: v1::GetLimitsRequest) -> tonic::Result<Self::Input> {
+    fn decode(_request: v1::GetLimitsRequest) -> Result<Self::Input, Self::Error> {
         Ok(())
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v1::GetLimitsResponse> {
+    fn encode(output: Self::Output) -> Result<v1::GetLimitsResponse, Self::Error> {
         Ok(output)
     }
 
@@ -84,7 +98,7 @@ impl proto::server::miden_node_v1_node_service::GetLimits for RpcService {
         _input: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!("Getting limits");
 
         Ok(self.limits.v1.clone())
@@ -93,14 +107,15 @@ impl proto::server::miden_node_v1_node_service::GetLimits for RpcService {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v2_node_service::GetLimits for RpcService {
+    type Error = std::convert::Infallible;
     type Input = ();
     type Output = v2::GetLimitsResponse;
 
-    fn decode(_request: v2::GetLimitsRequest) -> tonic::Result<Self::Input> {
+    fn decode(_request: v2::GetLimitsRequest) -> Result<Self::Input, Self::Error> {
         Ok(())
     }
 
-    fn encode(output: Self::Output) -> tonic::Result<v2::GetLimitsResponse> {
+    fn encode(output: Self::Output) -> Result<v2::GetLimitsResponse, Self::Error> {
         Ok(output)
     }
 
@@ -110,7 +125,7 @@ impl proto::server::miden_node_v2_node_service::GetLimits for RpcService {
         _input: Self::Input,
         _metadata: &tonic::metadata::MetadataMap,
         _extensions: &tonic::codegen::http::Extensions,
-    ) -> tonic::Result<Self::Output> {
+    ) -> Result<Self::Output, Self::Error> {
         debug!("Getting limits");
 
         Ok(self.limits.v2.clone())

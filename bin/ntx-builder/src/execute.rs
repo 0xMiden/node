@@ -62,11 +62,14 @@ use crate::db::NtxDbReader;
 use crate::tx_args::NetworkTxArgs;
 
 mod proving;
+mod replay;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NtxError {
     #[error("note inputs were invalid")]
     InputNotes(#[source] TransactionInputError),
+    #[error("failed to load note code for replay")]
+    ReplayCode(#[source] anyhow::Error),
     #[error("failed to filter notes")]
     NoteFilter(#[source] NoteCheckerError),
     #[error("all notes failed to be executed")]
@@ -458,6 +461,10 @@ impl NtxContext {
             }
         }
 
+        let successful_notes = data_store
+            .include_replay_code(successful_notes)
+            .await
+            .map_err(NtxError::ReplayCode)?;
         let successful = InputNotes::from_unauthenticated_notes(successful_notes)
             .map_err(NtxError::InputNotes)?;
 

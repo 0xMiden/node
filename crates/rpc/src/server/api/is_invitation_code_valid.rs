@@ -9,6 +9,7 @@ use super::{RpcBackend, RpcService, log_internal_error};
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::IsInvitationCodeValid for RpcService {
+    type Error = tonic::Status;
     type Input = String;
     type Output = InvitationCodeValidity;
 

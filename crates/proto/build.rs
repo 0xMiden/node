@@ -11,7 +11,7 @@ use miden_node_proto_build::{
     remote_prover_api_descriptor,
     rpc_api_descriptor,
     rpc_v2_api_descriptor,
-    sequencer_api_descriptor,
+    sequencer_v2_api_descriptor,
     validator_api_descriptor,
 };
 use miette::{Context, IntoDiagnostic};
@@ -35,7 +35,7 @@ fn main() -> miette::Result<()> {
         remote_prover_api_descriptor(),
         validator_api_descriptor(),
         ntx_builder_api_descriptor(),
-        sequencer_api_descriptor(),
+        sequencer_v2_api_descriptor(),
     ];
 
     for file_descriptors in &descriptor_sets {
@@ -390,12 +390,18 @@ impl Service {
         module.push_impl(self.blanket_impl());
         module.push_impl(self.tonic_impl());
 
+        let errors = match self.package.as_str() {
+            "miden::node::v1" | "miden::sequencer::v1" => MethodErrors::V1,
+            "miden::node::v2" | "miden::sequencer::v2" => MethodErrors::V2,
+            _ => MethodErrors::Tonic,
+        };
+
         for method in &self.unary_methods {
-            module.push_trait(method.as_trait());
+            module.push_trait(method.as_trait(errors));
         }
 
         for stream in &self.server_streams {
-            module.push_trait(stream.as_trait());
+            module.push_trait(stream.as_trait(errors));
         }
 
         module
@@ -418,11 +424,11 @@ impl Service {
         ret.vis("pub");
 
         for method in &self.unary_methods {
-            ret.parent(method.as_trait().ty());
+            ret.parent(method.name.as_str());
         }
 
         for stream in &self.server_streams {
-            ret.parent(stream.as_trait().ty());
+            ret.parent(stream.name.as_str());
         }
 
         ret
@@ -445,11 +451,11 @@ impl Service {
         ret.generic("T").impl_trait(self.service_trait().ty());
 
         for method in &self.unary_methods {
-            ret.bound("T", method.as_trait().ty());
+            ret.bound("T", method.name.as_str());
         }
 
         for stream in &self.server_streams {
-            ret.bound("T", stream.as_trait().ty());
+            ret.bound("T", stream.name.as_str());
         }
 
         ret
@@ -573,56 +579,24 @@ impl UnaryMethod {
         ret
     }
 
-    /// This method's trait definition.
-    ///
-    /// ```rust
-    /// trait <Method::name> {
-    ///     const DECODE_EXECUTION: crate::DecodeExecution = crate::DecodeExecution::Inline;
-    ///     type Input: Send + 'static;
-    ///     type Output;
-    ///
-    ///     fn decode(request: <Method::request>) -> tonic::Result<Self::Input>;
-    ///     fn encode(output: Self::Output) -> tonic::Result<Method::response>;
-    ///     async fn handle(
-    ///         &self,
-    ///         input: Self::Input,
-    ///         metadata: &tonic::metadata::MetadataMap,
-    ///         extensions: &tonic::codegen::http::Extensions,
-    ///     ) -> tonic::Result<Self::Output>;
-    ///
-    ///     async fn full(
-    ///         &self,
-    ///         request: tonic::Request<<Method::Request>>,
-    ///     ) -> tonic::Result<<Method::response>> {
-    ///         let (metadata, extensions, message) = request.into_parts();
-    ///         miden_node_tracing::Span::current().record("rpc.request.size", prost::Message::encoded_len(&message));
-    ///         let input = Self::DECODE_EXECUTION.run(move || Self::decode(message)).await?;
-    ///         let output = self.handle(input, &metadata, &extensions).await?;
-    ///         let response = Self::encode(output)?;
-    ///         miden_node_tracing::Span::current().record("rpc.response.size", prost::Message::encoded_len(&response));
-    ///         Ok(response)
-    ///     }
-    /// }
-    // /// ```
-    fn as_trait(&self) -> Trait {
-        let mut ret = Trait::new(&self.name);
-        ret.vis("pub");
-        ret.attr("tonic::async_trait");
-        add_decode_policy(&mut ret);
+    /// Generates the unary method and its tonic dispatcher.
+    fn as_trait(&self, errors: MethodErrors) -> Trait {
+        let mut ret = method_trait(&self.name, errors);
+        let map = errors.map_err();
         ret.associated_type("Output");
         ret.new_fn("check_admission")
             .doc("Checks whether the service can accept the request before domain decoding.")
             .arg_ref_self()
-            .ret("tonic::Result<()>")
+            .ret(errors.result("()"))
             .line("Ok(())");
 
         ret.new_fn("decode")
             .arg("request", &self.request)
-            .ret("tonic::Result<Self::Input>");
+            .ret(errors.result("Self::Input"));
 
         ret.new_fn("encode")
             .arg("output", "Self::Output")
-            .ret(format!("tonic::Result<{}>", self.response));
+            .ret(errors.result(&self.response));
 
         ret.new_fn("handle")
             .set_async(true)
@@ -630,7 +604,7 @@ impl UnaryMethod {
             .arg("input", "Self::Input")
             .arg("metadata", "&tonic::metadata::MetadataMap")
             .arg("extensions", "&tonic::codegen::http::Extensions")
-            .ret("tonic::Result<Self::Output>");
+            .ret(errors.result("Self::Output"));
 
         ret.new_fn("full")
             .set_async(true)
@@ -641,10 +615,10 @@ impl UnaryMethod {
             .line(
                 r#"miden_node_tracing::Span::current().record("rpc.request.size", prost::Message::encoded_len(&message));"#,
             )
-            .line("self.check_admission()?;")
-            .line("let input = Self::DECODE_EXECUTION.run(move || Self::decode(message)).await?;")
-            .line("let output = self.handle(input, &metadata, &extensions).await?;")
-            .line("let response = Self::encode(output)?;")
+            .line(format!("self.check_admission(){map}?;"))
+            .line(format!("let input = Self::DECODE_EXECUTION.run(move || Self::decode(message){map}).await?;"))
+            .line(format!("let output = self.handle(input, &metadata, &extensions).await{map}?;"))
+            .line(format!("let response = Self::encode(output){map}?;"))
             .line(
                 r#"miden_node_tracing::Span::current().record("rpc.response.size", prost::Message::encoded_len(&response));"#,
             )
@@ -654,14 +628,51 @@ impl UnaryMethod {
     }
 }
 
-/// Adds the execution policy shared by unary and server-streaming request decoders.
-fn add_decode_policy(method: &mut Trait) {
+/// Node and sequencer methods share typed failures across API versions. Other services return tonic
+/// statuses directly.
+#[derive(Clone, Copy)]
+enum MethodErrors {
+    Tonic,
+    V1,
+    V2,
+}
+
+impl MethodErrors {
+    fn result(self, output: &str) -> String {
+        match self {
+            Self::Tonic => format!("tonic::Result<{output}>"),
+            Self::V1 | Self::V2 => format!("Result<{output}, Self::Error>"),
+        }
+    }
+
+    fn map_err(self) -> &'static str {
+        match self {
+            Self::Tonic => "",
+            Self::V1 => ".map_err(crate::errors::IntoV1Status::into_v1_status)",
+            Self::V2 => ".map_err(crate::errors::IntoV2Status::into_v2_status)",
+        }
+    }
+}
+
+fn method_trait(name: &str, errors: MethodErrors) -> Trait {
+    let mut method = Trait::new(name);
+    method.vis("pub").attr("tonic::async_trait");
+    match errors {
+        MethodErrors::Tonic => {},
+        MethodErrors::V1 => {
+            method.associated_type("Error").bound("crate::errors::IntoV1Status");
+        },
+        MethodErrors::V2 => {
+            method.associated_type("Error").bound("crate::errors::IntoV2Status");
+        },
+    }
     // codegen emits the text after the colon verbatim, including the default initializer.
     method.associated_const(
         "DECODE_EXECUTION",
         "crate::DecodeExecution = crate::DecodeExecution::Inline",
     );
     method.associated_type("Input").bound("Send").bound("'static");
+    method
 }
 
 impl ServerStream {
@@ -674,46 +685,17 @@ impl ServerStream {
         Self { name, request, response }
     }
 
-    /// This stream's per-method trait definition.
-    ///
-    /// ```rust
-    /// trait <Method::name> {
-    ///     const DECODE_EXECUTION: crate::DecodeExecution = crate::DecodeExecution::Inline;
-    ///     type Input: Send + 'static;
-    ///     type Item;
-    ///     type ItemStream: Stream<Item = tonic::Result<Self::Item>> + Send + 'static;
-    ///
-    ///     fn decode(request: <Method::request>) -> tonic::Result<Self::Input>;
-    ///     fn encode(item: Self::Item) -> tonic::Result<Method::response>;
-    ///     async fn handle(
-    ///         &self,
-    ///         input: Self::Input,
-    ///         metadata: &tonic::metadata::MetadataMap,
-    ///         extensions: &tonic::codegen::http::Extensions,
-    ///     ) -> tonic::Result<Self::ItemStream>;
-    ///
-    ///     async fn full(&self, request: tonic::Request<<Method::request>>) -> tonic::Result<Pin<Box<dyn Stream<...>>>> {
-    ///         use tokio_stream::StreamExt as _;
-    ///         let (metadata, extensions, message) = request.into_parts();
-    ///         miden_node_tracing::Span::current().record("rpc.request.size", prost::Message::encoded_len(&message));
-    ///         let input = Self::DECODE_EXECUTION.run(move || Self::decode(message)).await?;
-    ///         let stream = self.handle(input, &metadata, &extensions).await?;
-    ///         Ok(Box::pin(stream.map(|item| item.and_then(Self::encode))))
-    ///     }
-    /// }
-    /// ```
-    fn as_trait(&self) -> Trait {
+    /// Converts stream opening, item and encoding errors at the same boundary.
+    fn as_trait(&self, errors: MethodErrors) -> Trait {
+        let mut ret = method_trait(&self.name, errors);
+        let map = errors.map_err();
         let stream_bound =
-            "tonic::codegen::tokio_stream::Stream<Item = tonic::Result<Self::Item>>".to_string();
+            format!("tonic::codegen::tokio_stream::Stream<Item = {}>", errors.result("Self::Item"));
         let boxed_stream = format!(
             "std::pin::Pin<Box<dyn tonic::codegen::tokio_stream::Stream<Item = tonic::Result<{}>> + Send + 'static>>",
             self.response
         );
 
-        let mut ret = Trait::new(&self.name);
-        ret.vis("pub");
-        ret.attr("tonic::async_trait");
-        add_decode_policy(&mut ret);
         ret.associated_type("Item");
         ret.associated_type("ItemStream")
             .bound(&stream_bound)
@@ -722,11 +704,11 @@ impl ServerStream {
 
         ret.new_fn("decode")
             .arg("request", &self.request)
-            .ret("tonic::Result<Self::Input>");
+            .ret(errors.result("Self::Input"));
 
         ret.new_fn("encode")
             .arg("item", "Self::Item")
-            .ret(format!("tonic::Result<{}>", self.response));
+            .ret(errors.result(&self.response));
 
         ret.new_fn("handle")
             .set_async(true)
@@ -734,7 +716,7 @@ impl ServerStream {
             .arg("input", "Self::Input")
             .arg("metadata", "&tonic::metadata::MetadataMap")
             .arg("extensions", "&tonic::codegen::http::Extensions")
-            .ret("tonic::Result<Self::ItemStream>");
+            .ret(errors.result("Self::ItemStream"));
 
         ret.new_fn("full")
             .set_async(true)
@@ -746,9 +728,9 @@ impl ServerStream {
             .line(
                 r#"miden_node_tracing::Span::current().record("rpc.request.size", prost::Message::encoded_len(&message));"#,
             )
-            .line("let input = Self::DECODE_EXECUTION.run(move || Self::decode(message)).await?;")
-            .line("let stream = self.handle(input, &metadata, &extensions).await?;")
-            .line("Ok(Box::pin(stream.map(|item| item.and_then(Self::encode))))");
+            .line(format!("let input = Self::DECODE_EXECUTION.run(move || Self::decode(message){map}).await?;"))
+            .line(format!("let stream = self.handle(input, &metadata, &extensions).await{map}?;"))
+            .line(format!("Ok(Box::pin(stream.map(|item| item.and_then(Self::encode){map})))"));
 
         ret
     }

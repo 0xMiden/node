@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use anyhow::ensure;
 use miden_protocol::account::{Account, AccountComponentCode, AccountPatch, AccountUpdateDetails};
-use miden_protocol::assembly::mast::SparseMastForest;
 use miden_protocol::block::account_tree::{AccountIdKey, AccountTree};
 use miden_protocol::block::code_tree::CodeTree;
 use miden_protocol::block::{
@@ -22,7 +21,7 @@ use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::Nullifier;
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{PublicTransactionLogs, TransactionKernel};
-use miden_protocol::{CoreLibrary, MastForest, ProtocolLib, Word};
+use miden_protocol::{CoreLibrary, ProtocolLib, Word};
 use miden_standards::StandardsLib;
 use miden_standards::account::components::StandardAccountComponent;
 
@@ -170,18 +169,13 @@ fn genesis_code_patch(accounts: &[Account]) -> anyhow::Result<BlockCodePatch> {
     let components = StandardAccountComponent::all_codes()
         .iter()
         .map(AccountComponentCode::mast_forest);
-    let (forest, _) = MastForest::merge(
+    let patch = miden_node_code_registry::merge_code_forests(
         libraries
             .iter()
             .map(|library| library.mast_forest().as_ref())
             .chain(components)
             .chain(forests.iter().map(Arc::as_ref)),
     )?;
-    // TODO(0xMiden/miden-vm#4338): Revisit this extraction once merging deduplicates procedure
-    // roots by digest. A block code patch can publish each digest only once.
-    let selected = SparseMastForest::from_procedure_roots(&forest, forest.procedure_roots())?;
-    let (forest, _) = selected.to_mast_forest_with_externals()?;
-    let patch = BlockCodePatch::new(Arc::new(forest))?;
     ensure!(patch.dependencies().is_empty(), "unresolved genesis code dependencies");
     let created = patch.created_procedures();
     for root in public.flat_map(|account| account.code().procedure_roots()) {
