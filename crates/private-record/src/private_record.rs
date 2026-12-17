@@ -253,6 +253,7 @@ impl PrivateRecordShareRequest {
 /// Public Golden key used to seal private records for one epoch.
 #[derive(Clone, Debug)]
 pub struct PrivateRecordSealer {
+    pub(crate) output_commitment: crate::DkgOutputCommitment,
     key_epoch: StorageKeyEpoch,
     setup_context_id: [u8; 32],
     sealing_key: SealingKey<StorageGroup>,
@@ -267,6 +268,7 @@ impl PrivateRecordSealer {
     /// Creates a sealer using only the public setup for the storage epoch.
     pub fn from_sealing_key(bundle: &GoldenSealingBundle) -> Self {
         Self {
+            output_commitment: bundle.output_commitment(),
             key_epoch: bundle.key_epoch(),
             setup_context_id: bundle.setup_context_id(),
             sealing_key: bundle.sealing_key().clone(),
@@ -402,6 +404,7 @@ pub fn test_private_record_sealer(
 
     let scalar = Secp256k1Scalar::from_u64(11).expect("test scalar is valid");
     PrivateRecordSealer {
+        output_commitment: crate::DkgOutputCommitment::from_bytes(setup_context_id),
         key_epoch,
         setup_context_id,
         sealing_key: SealingKey::new(StorageGroup::mul_generator(&scalar))

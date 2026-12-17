@@ -24,6 +24,7 @@ pub struct PrivateRecordPolicy {
     processors: Vec<PublicKey>,
     epoch: StorageKeyEpoch,
     setup_context_id: [u8; 32],
+    output_commitment: crate::DkgOutputCommitment,
 }
 
 impl PrivateRecordPolicy {
@@ -35,6 +36,7 @@ impl PrivateRecordPolicy {
             processors,
             epoch: bundle.key_epoch(),
             setup_context_id: bundle.setup_context_id(),
+            output_commitment: bundle.output_commitment(),
         }
     }
 }

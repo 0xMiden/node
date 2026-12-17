@@ -68,6 +68,10 @@ pub fn insert_validated_private_transaction(
 }
 
 /// Check chain state before accepting any new combination of metadata and encrypted record.
+///
+/// Replays can consume unbounded storage before mempool admission. Rate-limit submissions at
+/// ingress. Capping variants per transaction can strand a quorum if validators fill their slots
+/// with different ciphertexts. Keep every accepted variant so previously issued shares remain usable.
 pub fn insert_validated_transaction(
     tx: &WriteTx<'_>,
     record: &StoredPrivateRecord,

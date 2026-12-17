@@ -38,6 +38,8 @@ message SignedPrivateRecord {
     bytes record = 1;
     primitives.Signature signature = 2;
     primitives.PublicKey processor_public_key = 3;
+    // Commits to both the Golden setup context and the public key set.
+    bytes dkg_output_commitment = 4;
 }
 
 // Details of an UNAVAILABLE error. Never identify individual procedures.

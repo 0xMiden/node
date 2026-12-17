@@ -309,8 +309,9 @@ Each validator checks the signed result and persists the encrypted record before
 request timeout can exceed `--validator.timeout`, so raise both when needed; the node refuses to start otherwise.
 
 Clients can retry an unexpired transaction through any node. Each replay seals a fresh copy of the transaction effects.
-The node sends the same copy to all validators for that attempt. Validators retain each distinct copy, so repeated
-submissions consume additional storage.
+The node sends the same copy to all validators for that attempt. Validators retain each distinct copy. Rate-limit single
+and batch submissions at every public RPC ingress. A client can cause unbounded storage growth by replaying valid
+submissions, even when the mempool declines the duplicates.
 
 Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
 which recovers from a stuck connection without holding the block for the full validator timeout.

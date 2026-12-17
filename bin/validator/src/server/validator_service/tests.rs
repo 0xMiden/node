@@ -2227,6 +2227,13 @@ mod proven_fixture_tests {
             tonic::Code::InvalidArgument
         );
         tv.server.private_records = test_policy();
+        tv.server.private_records.output_commitment =
+            crate::DkgOutputCommitment::from_bytes([0; 32]);
+        assert_eq!(
+            tv.store(request.clone()).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        tv.server.private_records = test_policy();
         tv.server.private_records.setup_context_id[0] ^= 1;
         assert_eq!(
             tv.store(request.clone()).await.unwrap_err().code(),

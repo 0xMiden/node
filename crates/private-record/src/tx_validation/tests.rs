@@ -595,6 +595,7 @@ async fn two_operators_recover_the_signed_replay_effects() {
             genesis,
             keys[0].key_epoch(),
             keys[0].setup_context_id(),
+            keys[0].sealing_bundle().output_commitment(),
         )
         .unwrap();
     let request = PrivateRecordShareRequest::for_record(&record);
@@ -647,20 +648,21 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
     let sealer = PrivateRecordSealer::from_operator_key(&key);
     let epoch = key.key_epoch();
     let setup = key.setup_context_id();
+    let output = key.sealing_bundle().output_commitment();
     let validated = validate_transaction(tx.clone(), inputs.clone(), Arc::clone(code), None)
         .await
         .unwrap();
     let mut signed = validated.seal_and_sign(genesis, &sealer, &processor_key).unwrap();
     let trusted = [processor_key.public_key()];
-    let record = signed.verify(tx, &trusted, genesis, epoch, setup).unwrap();
+    let record = signed.verify(tx, &trusted, genesis, epoch, setup, output).unwrap();
     assert_eq!(record.record_id().transaction_id(), tx.id());
     assert_eq!(
-        signed.verify(tx, &[], genesis, epoch, setup).unwrap_err(),
+        signed.verify(tx, &[], genesis, epoch, setup, output).unwrap_err(),
         RecordVerificationError::UntrustedProcessor
     );
     assert_eq!(
         signed
-            .verify(tx, &trusted, genesis, StorageKeyEpoch::new([42; 32]), setup)
+            .verify(tx, &trusted, genesis, StorageKeyEpoch::new([42; 32]), setup, output)
             .unwrap_err(),
         RecordVerificationError::ContextMismatch
     );
@@ -685,7 +687,7 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
     ] {
         assert_eq!(other.id(), tx.id());
         assert_eq!(
-            signed.verify(&other, &trusted, genesis, epoch, setup).unwrap_err(),
+            signed.verify(&other, &trusted, genesis, epoch, setup, output).unwrap_err(),
             RecordVerificationError::InvalidSignature
         );
         let reference = other.ref_block_num();
@@ -708,17 +710,17 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
     }
     assert_eq!(
         signed
-            .verify(tx, &trusted, PrivateRecordChainId::new([8; 32]), epoch, setup)
+            .verify(tx, &trusted, PrivateRecordChainId::new([8; 32]), epoch, setup, output)
             .unwrap_err(),
         RecordVerificationError::InvalidSignature
     );
     assert_eq!(
-        signed.verify(tx, &trusted, genesis, epoch, [0; 32]).unwrap_err(),
+        signed.verify(tx, &trusted, genesis, epoch, [0; 32], output).unwrap_err(),
         RecordVerificationError::ContextMismatch
     );
     signed.record[0] ^= 1;
     assert_eq!(
-        signed.verify(tx, &trusted, genesis, epoch, setup).unwrap_err(),
+        signed.verify(tx, &trusted, genesis, epoch, setup, output).unwrap_err(),
         RecordVerificationError::InvalidSignature
     );
 }
