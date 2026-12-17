@@ -57,11 +57,13 @@ pub async fn store_records(
     request_timeout: Duration,
     config: impl FnOnce() -> ValidatorConfig,
 ) -> tonic::Result<()> {
-    let replies = futures::future::join_all(
-        validators
-            .iter()
-            .map(|validator| submit_records(validator, records, request_timeout)),
-    )
+    let replies = futures::future::join_all(validators.iter().map(|validator| {
+        submit_records(
+            records
+                .iter()
+                .map(move |record| validator.store_private_record(record, request_timeout)),
+        )
+    }))
     .await;
     let config = config();
     // A complete response from a trusted endpoint takes precedence over a partial one for the same
@@ -121,13 +123,11 @@ fn priority(response: &tonic::Result<()>) -> u8 {
 }
 
 async fn submit_records(
-    validator: &ValidatorClient,
-    records: &[StoreValidatedPrivateRecordRequest],
-    timeout: Duration,
+    replies: impl Iterator<Item = impl Future<Output = tonic::Result<PublicKey>>>,
 ) -> (Option<PublicKey>, tonic::Result<()>) {
     let mut identity: Option<PublicKey> = None;
-    for record in records {
-        match validator.store_private_record(record, timeout).await {
+    for reply in replies {
+        match reply.await {
             Err(error) => return (identity, Err(error)),
             Ok(key) if identity.as_ref().is_some_and(|previous| *previous != key) => {
                 let previous = identity.as_ref().unwrap().to_string();
@@ -145,6 +145,22 @@ async fn submit_records(
         return (None, Err(Status::invalid_argument("empty transaction batch")));
     }
     (identity, Ok(()))
+}
+
+#[tokio::test]
+async fn changed_identity_reports_both_validator_keys() {
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+    let first = SigningKey::new().public_key();
+    let second = SigningKey::new().public_key();
+    let replies = [Ok(first.clone()), Ok(second.clone())].into_iter().map(std::future::ready);
+    let (identity, result) = submit_records(replies).await;
+    assert_eq!(identity.as_ref(), Some(&first));
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(
+        error.message(),
+        format!("validator identity changed from {first} to {second} during the batch")
+    );
 }
 
 fn permanent(error: &Status) -> bool {

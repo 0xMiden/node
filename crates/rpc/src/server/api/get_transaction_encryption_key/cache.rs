@@ -8,6 +8,8 @@ use tokio::time::Instant;
 
 use super::KeyLookupError;
 
+const MAX_REJECTED: usize = 64;
+
 type KeyResult = Result<TransactionEncryptionKey, KeyLookupError>;
 
 #[derive(Default)]
@@ -17,6 +19,7 @@ struct State {
     candidate: Option<Vec<u8>>,
     // During lookup the candidate is unknown. Bound storage for concurrent rejections.
     rejected: std::collections::BTreeSet<Vec<u8>>,
+    overflow: bool,
 }
 
 /// Stores the last verified response and shares one refresh among overlapping requests.
@@ -54,13 +57,21 @@ impl EncryptionKeyCache {
         if state.refresh.is_some() {
             match &state.candidate {
                 Some(id) if id != key_id => (),
-                None if state.rejected.len() < 64 => {
-                    state.rejected.insert(key_id.to_vec());
+                None if !cached => {
+                    if state.rejected.len() < MAX_REJECTED {
+                        state.rejected.insert(key_id.to_vec());
+                    } else if !state.overflow && !state.rejected.contains(key_id) {
+                        state.overflow = true;
+                        miden_node_tracing::warn!(
+                            "Too many rejected encryption keys during lookup, rechecking processor key"
+                        );
+                    }
                 },
                 _ => {
                     state.refresh = None;
                     state.candidate = None;
                     state.rejected.clear();
+                    state.overflow = false;
                 },
             }
         }
@@ -110,6 +121,7 @@ impl EncryptionKeyCache {
                             }
                             state.candidate = None;
                             state.rejected.clear();
+                            state.overflow = false;
                         }
                         let key = fetch().await?;
                         {
@@ -122,7 +134,7 @@ impl EncryptionKeyCache {
                             {
                                 return Err(KeyLookupError::NoTrustedKey);
                             }
-                            if state.rejected.contains(&key.key_id) {
+                            if state.overflow || state.rejected.contains(&key.key_id) {
                                 if attempt == 0 {
                                     continue;
                                 }
@@ -144,6 +156,7 @@ impl EncryptionKeyCache {
                 state.refresh = None;
                 state.candidate = None;
                 state.rejected.clear();
+                state.overflow = false;
                 if let Ok(key) = &result {
                     state.entry = Some((Instant::now(), key.clone()));
                 }
@@ -193,6 +206,47 @@ mod tests {
         assert!(stale.await.is_err());
         cache.invalidate(&retired.key_id);
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejecting_expired_key_detaches_stalled_lookup() {
+        let cache = EncryptionKeyCache::default();
+        let retired = TransactionEncryptionKey { key_id: vec![1], ..key() };
+        let current = TransactionEncryptionKey { key_id: vec![2], ..key() };
+        cache.get_or_refresh(|| async { Ok(retired.clone()) }).await.unwrap();
+        tokio::time::advance(cache.interval).await;
+        let release = tokio::sync::Notify::new();
+        let mut stalled = Box::pin(cache.get_or_refresh(|| async {
+            release.notified().await;
+            Ok(retired.clone())
+        }));
+        assert!(futures::poll!(&mut stalled).is_pending());
+        cache.invalidate(&retired.key_id);
+        assert_eq!(cache.get_or_refresh(|| async { Ok(current.clone()) }).await.unwrap(), current);
+        release.notify_one();
+        assert!(matches!(stalled.await, Err(KeyLookupError::NoTrustedKey)));
+        assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
+    }
+
+    #[rstest::rstest]
+    #[case::duplicate(0, 1)]
+    #[case::overflow(MAX_REJECTED, 2)]
+    #[tokio::test]
+    async fn rejection_limit_only_rechecks_a_new_id(#[case] extra: usize, #[case] expected: usize) {
+        let cache = EncryptionKeyCache::default();
+        let calls = AtomicUsize::new(0);
+        let mut lookup = Box::pin(cache.get_or_refresh(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok(key())
+        }));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        for id in (0..MAX_REJECTED).chain([extra]) {
+            cache.invalidate(&id.to_le_bytes());
+        }
+        assert_eq!(lookup.await.unwrap(), key());
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+        assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), key());
     }
 
     #[tokio::test]

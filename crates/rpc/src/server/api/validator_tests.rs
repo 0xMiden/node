@@ -227,6 +227,15 @@ async fn quorum_ignores_inconsistent_missing_and_unknown_signers() {
     let mut malformed = ack(&foreign);
     malformed.validator_public_key =
         Some(miden_node_proto::generated::primitives::PublicKey::default());
+    server.service.override_ack.lock().unwrap().push_back(malformed.clone());
+    let cause = malformed.validator_public_key.clone().unwrap().decode_and_verify().unwrap_err();
+    let error = server
+        .client
+        .store_private_record(&records[0], REQUEST_TIMEOUT)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Internal);
+    assert_eq!(error.message(), format!("invalid validator identity: {cause}"));
     for replies in [
         vec![StoreValidatedPrivateRecordResponse::default()],
         vec![malformed],
@@ -319,10 +328,21 @@ async fn unknown_timeout_cannot_replace_a_known_rejecting_member() {
 async fn duplicate_endpoints_keep_the_strongest_response(#[case] reverse: bool) {
     let submission = Submission::new();
     let records = [submission.record(0), submission.record(1)];
-    for (winner, expected) in [(Code::Ok, Code::Ok), (Code::InvalidArgument, Code::InvalidArgument)]
-    {
+    for (winner, other, expected) in [
+        (Code::Ok, Code::Internal, Code::Ok),
+        (Code::InvalidArgument, Code::Internal, Code::InvalidArgument),
+        (
+            Code::InvalidArgument,
+            Code::FailedPrecondition,
+            if reverse {
+                Code::FailedPrecondition
+            } else {
+                Code::InvalidArgument
+            },
+        ),
+    ] {
         let first = Server::new(vec![Code::Ok, winner], None).await;
-        let partial = Server::new(vec![Code::Ok, Code::Internal], None).await;
+        let partial = Server::new(vec![Code::Ok, other], None).await;
         *partial.service.identity.lock().unwrap() = Some(test_key(&first.client));
         let mut clients = [first.client.clone(), partial.client.clone()];
         if reverse {
@@ -332,7 +352,20 @@ async fn duplicate_endpoints_keep_the_strongest_response(#[case] reverse: bool) 
             config(std::slice::from_ref(&first.client), 1)
         })
         .await;
-        assert_eq!(result.err().map_or(Code::Ok, |err| err.code()), expected);
+        if expected == Code::Ok {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), expected);
+            assert_eq!(
+                error.message(),
+                if expected == Code::FailedPrecondition {
+                    "re-fetch the encryption key and seal the inputs again"
+                } else {
+                    "invalid transaction inputs"
+                }
+            );
+        }
         first.stop().await;
         partial.stop().await;
     }
