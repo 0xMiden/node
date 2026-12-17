@@ -51,7 +51,7 @@ pub(super) fn private_record_for(
     let record_id = crate::PrivateRecordId::new(tx_id, &tv.server.signer.public_key());
     let context = crate::PrivateRecordContext::new(
         tv.server.private_record_chain_id,
-        tv.server.private_records.epoch,
+        tv.server.private_records.key_epoch(),
         tx_id,
     );
     PrivateRecordSealer::from_operator_key(&operator_keys().remove(0))

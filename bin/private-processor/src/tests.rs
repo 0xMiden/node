@@ -411,9 +411,7 @@ async fn replay_uses_only_matching_pending_or_confirmed_code() {
                 &tx,
                 &trusted,
                 PrivateRecordChainId::new(genesis.as_bytes()),
-                operator.key_epoch(),
-                operator.setup_context_id(),
-                operator.sealing_bundle().output_commitment(),
+                &PrivateRecordSealer::from_operator_key(&operator),
             )
             .unwrap();
     };

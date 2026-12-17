@@ -860,9 +860,23 @@ pub(crate) mod tests {
         secret: u64,
         decryption_session_id: SessionId,
     ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        with_shares(local_participant, secret, decryption_session_id, 7)
+    }
+
+    pub(crate) fn other_shares() -> GoldenOperatorKey {
+        let (context, public, secret) = with_shares(participant(1), 11, SessionId([2; 32]), 17);
+        GoldenOperatorKey::new(EPOCH, context, public, secret).unwrap()
+    }
+
+    fn with_shares(
+        local_participant: ParticipantIndex,
+        secret: u64,
+        decryption_session_id: SessionId,
+        coefficient: u64,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
         let participants = [participant(1), participant(2), participant(3)];
         let decryption_secret = scalar(secret);
-        let decryption_coefficient = scalar(7);
+        let decryption_coefficient = scalar(coefficient);
         let context_coefficient = scalar(13);
         let mut public_shares = BTreeMap::new();
         let mut local_secret_share = None;
@@ -945,6 +959,22 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn output_commitment_distinguishes_different_shares_of_the_same_joint_key() {
+        let first = operator_key();
+        let other = other_shares();
+        assert_eq!(first.setup_context_id(), other.setup_context_id());
+        assert_eq!(
+            first.public_key_set().joint_public_key,
+            other.public_key_set().joint_public_key
+        );
+        assert_ne!(first.public_key_set().public_shares, other.public_key_set().public_shares);
+        assert_ne!(
+            first.sealing_bundle().output_commitment(),
+            other.sealing_bundle().output_commitment()
+        );
     }
 
     #[test]

@@ -255,7 +255,7 @@ impl PrivateRecordShareRequest {
 pub struct PrivateRecordSealer {
     pub(crate) output_commitment: crate::DkgOutputCommitment,
     key_epoch: StorageKeyEpoch,
-    setup_context_id: [u8; 32],
+    pub(crate) setup_context_id: [u8; 32],
     sealing_key: SealingKey<StorageGroup>,
 }
 
