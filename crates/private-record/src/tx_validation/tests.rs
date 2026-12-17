@@ -359,22 +359,69 @@ async fn validation_rejects_reference_block_commitment_mismatch() {
     } if proven == commitment && actual == inputs.block_header().commitment()));
 }
 
-#[tokio::test]
-async fn validation_does_not_reuse_code_from_an_earlier_submission() {
+fn with_native_roots_only(inputs: &TransactionInputs) -> TransactionInputs {
     use miden_node_proto::DecodeMessageExt;
     use miden_node_proto::generated::transaction;
     use miden_node_proto::generated::transaction::transaction_inputs::Version;
-
-    let (tx, inputs) = expiration_fixture().await;
-    validate_transaction(tx.clone(), inputs.clone()).await.unwrap();
 
     // Minimal code has the same commitment but omits the procedure bodies needed for replay.
     let mut wire = transaction::TransactionInputs::from(inputs);
     let Version::V1(v1) = wire.version.as_mut().unwrap();
     v1.account.as_mut().unwrap().code = Some(inputs.account().code().to_minimal().into());
-    let minimal = wire.decode_and_build_unchecked().unwrap();
-    let error = validate_transaction(tx.clone(), minimal).await.unwrap_err();
-    assert!(matches!(error, TransactionValidationError::ExecutionError(_)), "{error:?}");
+    wire.decode_and_build_unchecked().unwrap()
+}
+
+#[tokio::test]
+async fn validation_does_not_reuse_code_from_an_earlier_submission() {
+    use miden_processor::ProcessorError;
+
+    let (tx, inputs) = expiration_fixture().await;
+    validate_transaction(tx.clone(), inputs.clone()).await.unwrap();
+
+    let auth_root = inputs.account().code().procedures()[0].mast_root();
+    let error = validate_transaction(tx.clone(), with_native_roots_only(inputs))
+        .await
+        .unwrap_err();
+    let TransactionValidationError::ExecutionError(
+        TransactionExecutorError::TransactionProgramExecutionFailed(vm),
+    ) = error
+    else {
+        panic!("expected a VM execution failure, got {error:?}");
+    };
+    let ProcessorError::ProcedureNotFound { root_digest } = vm.kind() else {
+        panic!("expected a missing procedure, got {vm:?}");
+    };
+    assert_eq!(root_digest, auth_root);
+}
+
+#[tokio::test]
+async fn replay_resolves_new_account_authentication_from_the_proven_patch() -> anyhow::Result<()> {
+    use miden_protocol::code::ProcedureRoot;
+    use miden_tx::DataStore;
+
+    let mut builder = MockChainBuilder::new();
+    let account = builder.create_new_wallet(Auth::IncrNonce)?;
+    let chain = builder.build()?;
+    let execution = Box::pin(
+        chain
+            .build_transaction(account)
+            .tx_script(expiration_script(5))
+            .build()?
+            .execute_provable(),
+    )
+    .await?;
+    let inputs = with_native_roots_only(execution.executed_transaction().tx_inputs());
+    let expected = TransactionEffects::from(execution.executed_transaction().clone());
+    let tx = miden_tx::LocalTransactionProver::default().prove(execution)?;
+
+    let auth = *inputs.account().code().procedures()[0].mast_root();
+    assert!(tx.code_patch().mast().local_procedure_digests().any(|root| root == auth));
+    let without_patch =
+        TransactionInputsDataStore::new(inputs.clone(), TransactionCodePatch::default());
+    assert!(without_patch.get_mast_forest(ProcedureRoot::from_raw(auth)).await?.is_none());
+    let validated = validate_transaction(tx, inputs).await?;
+    assert_eq!(validated.effects(), &expected);
+    Ok(())
 }
 
 #[tokio::test]
