@@ -8,7 +8,7 @@ use anyhow::Context;
 use miden_node_tracing::{error, info, instrument};
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
-use miden_protocol::account::{AccountCode, AccountId, PartialAccount};
+use miden_protocol::account::{AccountId, PartialAccount};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{Note, NoteScript, Nullifier};
 use miden_protocol::transaction::TransactionId;
@@ -67,8 +67,6 @@ pub struct NetworkTransactionContext {
     pub db: NtxDbReader,
     /// Shared LRU cache for note scripts retrieved over RPC.
     pub script_cache: LruCache<Word, NoteScript>,
-    /// Shared LRU cache of account code retrieved over RPC, keyed by account ID.
-    pub code_cache: LruCache<AccountId, AccountCode>,
     /// Expiration script attached to every network transaction, which bounds how long a submitted
     /// transaction stays valid.
     pub expiration_script: ExpirationTransactionScript,
@@ -107,7 +105,6 @@ impl NetworkTransactionContext {
             },
             db: db.clone(),
             script_cache: LruCache::new(NonZeroUsize::new(1).unwrap()),
-            code_cache: LruCache::new(NonZeroUsize::new(1).unwrap()),
             expiration_script: ExpirationTransactionScript::new(
                 std::num::NonZeroU16::new(30).expect("literal is non-zero"),
             ),
@@ -277,7 +274,6 @@ impl NetworkTransactionContext {
             self.clients.prover.clone(),
             self.clients.rpc.clone(),
             self.script_cache.clone(),
-            self.code_cache.clone(),
             self.db.clone(),
             self.config.max_cycles,
             self.expiration_script,

@@ -4,22 +4,24 @@ use std::time::Duration;
 
 use backon::ExponentialBuilder;
 use miden_node_code_registry::CodeRegistry;
+use miden_node_proto::domain::account::AccountHeaders;
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, info, instrument, miden_span_record, warn};
 use miden_node_utils::lru_cache::LruCache;
 use miden_node_utils::retry::{self, Retryable};
 use miden_protocol::account::{
-    AccountCode,
     AccountId,
     AccountStorageHeader,
     PartialAccount,
+    PartialStorage,
     StorageMapKey,
     StorageMapWitness,
     StorageSlotName,
     StorageSlotType,
 };
-use miden_protocol::asset::{AssetId, AssetWitness};
+use miden_protocol::asset::{AssetId, AssetWitness, PartialVault};
+use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
 use miden_protocol::code::ProcedureRoot;
@@ -95,7 +97,7 @@ pub enum NtxError {
 
 type NtxResult<T> = Result<T, NtxError>;
 
-/// Errors raised while loading the native account from the RPC service.
+/// Errors raised while loading an account at the reference block.
 ///
 /// None of these are attributable to the notes of the transaction, so the caller aborts the attempt
 /// without penalizing any note.
@@ -103,6 +105,10 @@ type NtxResult<T> = Result<T, NtxError>;
 pub enum AccountLoadError {
     #[error("failed to fetch the account from the RPC service")]
     Rpc(#[source] RpcError),
+    #[error("account does not exist at the reference block")]
+    NotFound,
+    #[error("account headers and code do not form a valid account")]
+    InvalidAccount(#[source] AccountError),
     #[error("account witness is malformed")]
     MalformedWitness(#[source] SmtProofError),
     #[error("account witness does not open to the account root of the reference block")]
@@ -158,8 +164,16 @@ fn resolve_submission_failure(tx_id: TransactionId, status: tonic::Status) -> Nt
 
 /// Returns `true` for `RpcError`s that originate from a transient gRPC condition. All other RPC
 /// errors (deserialization, missing fields) are content errors and are not retried.
+///
+/// A read at a block the RPC service has not applied yet is also retried. It happens when the
+/// service that answers the read lags behind the one that streamed the block.
 fn is_transient_rpc_error(err: &RpcError) -> bool {
-    matches!(err, RpcError::GrpcClientError(status) if is_transient_status(status))
+    matches!(
+        err,
+        RpcError::GrpcClientError(status)
+            if is_transient_status(status)
+                || ErrorReason::from_status(status) == Some(ErrorReason::FutureTarget)
+    )
 }
 
 /// Maximum number of retries applied to a single transient request before the error is propagated
@@ -219,9 +233,6 @@ pub struct NtxContext {
     /// LRU cache for storing retrieved note scripts to avoid repeated RPC calls.
     script_cache: LruCache<Word, NoteScript>,
 
-    /// LRU cache of account code by account ID, used to avoid re-downloading unchanged code.
-    code_cache: LruCache<AccountId, AccountCode>,
-
     /// Local database for persistent note script caching.
     db: NtxDbReader,
 
@@ -246,7 +257,6 @@ impl NtxContext {
         prover: RemoteTransactionProver,
         rpc: RpcClient,
         script_cache: LruCache<Word, NoteScript>,
-        code_cache: LruCache<AccountId, AccountCode>,
         db: NtxDbReader,
         max_cycles: u32,
         expiration_script: ExpirationTransactionScript,
@@ -258,7 +268,6 @@ impl NtxContext {
             prover,
             rpc,
             script_cache,
-            code_cache,
             db,
             max_cycles,
             expiration_script,
@@ -271,11 +280,11 @@ impl NtxContext {
         self.request_backoff
     }
 
-    /// Loads the native account at the reference block from the RPC service.
+    /// Loads the native account at the reference block.
     ///
     /// The store only changes through committed blocks, so reading the account at the block the
     /// transaction builds against gives exactly the state the transaction must start from. The
-    /// response is checked against the reference block header rather than trusted: its witness must
+    /// account is checked against the reference block header rather than trusted: its witness must
     /// open to the block's account root, and the account state must match the witness.
     #[instrument(name = "load_account", err)]
     pub async fn load_account(
@@ -285,13 +294,11 @@ impl NtxContext {
     ) -> Result<PartialAccount, AccountLoadError> {
         let inputs = fetch_account_inputs(
             &self.rpc,
-            &self.code_cache,
             self.request_backoff(),
             account_id,
             reference_block.block_num(),
         )
-        .await
-        .map_err(AccountLoadError::Rpc)?;
+        .await?;
 
         verify_account_inputs(&inputs, reference_block)?;
 
@@ -665,42 +672,72 @@ fn partition_cycle_limited(failed: Vec<FailedNote>) -> (Vec<FailedNote>, Vec<Fai
 // ACCOUNT LOADING
 // ================================================================================================
 
-/// Fetches an account's inputs at `ref_block` from the RPC service, retrying transient failures.
+/// Fetches an account's inputs at `ref_block`, retrying transient RPC failures.
 ///
-/// Account code is cached by account ID. The cached code's commitment is sent with the request, so
-/// the RPC service only returns the code when the account's code has changed since it was cached.
+/// The headers carry the minimal code of the account, whose procedures the code registry resolves.
 async fn fetch_account_inputs(
     rpc: &RpcClient,
-    code_cache: &LruCache<AccountId, AccountCode>,
     backoff: ExponentialBuilder,
     account_id: AccountId,
     ref_block: BlockNumber,
-) -> Result<AccountInputs, RpcError> {
-    let cached_code = code_cache.get(&account_id);
+) -> Result<AccountInputs, AccountLoadError> {
+    let (headers, witness) = tokio::try_join!(
+        fetch_account_headers(rpc, backoff, account_id, ref_block),
+        fetch_account_witness(rpc, backoff, account_id, ref_block),
+    )
+    .map_err(AccountLoadError::Rpc)?;
+    let AccountHeaders { account_header, storage_header, code } =
+        headers.ok_or(AccountLoadError::NotFound)?;
 
-    let inputs =
-        (|| async { rpc.get_account_inputs(account_id, ref_block, cached_code.as_ref()).await })
-            .retry(backoff)
-            .when(is_transient_rpc_error)
-            .notify(|err, dur| {
-                log_transient_retry("rpc.get_account_inputs", err, dur);
-            })
-            .await?;
+    let storage =
+        PartialStorage::new(storage_header, []).map_err(AccountLoadError::InvalidAccount)?;
+    let account = PartialAccount::new(
+        account_header.id(),
+        account_header.nonce(),
+        code,
+        storage,
+        PartialVault::new(account_header.vault_root()),
+        None,
+    )
+    .map_err(AccountLoadError::InvalidAccount)?;
 
-    let code = inputs.code();
-    if cached_code.is_none_or(|cached| cached.commitment() != code.commitment()) {
-        code_cache.put(account_id, code.clone());
-    }
+    Ok(AccountInputs::new(account, witness))
+}
 
-    Ok(inputs)
+/// Fetches an account's headers at `ref_block`, retrying transient RPC failures.
+async fn fetch_account_headers(
+    rpc: &RpcClient,
+    backoff: ExponentialBuilder,
+    account_id: AccountId,
+    ref_block: BlockNumber,
+) -> Result<Option<AccountHeaders>, RpcError> {
+    (|| rpc.get_account_headers(account_id, ref_block))
+        .retry(backoff)
+        .when(is_transient_rpc_error)
+        .notify(|err, dur| log_transient_retry("rpc.get_account_headers", err, dur))
+        .await
+}
+
+/// Fetches an account's witness at `ref_block`, retrying transient RPC failures.
+async fn fetch_account_witness(
+    rpc: &RpcClient,
+    backoff: ExponentialBuilder,
+    account_id: AccountId,
+    ref_block: BlockNumber,
+) -> Result<AccountWitness, RpcError> {
+    (|| rpc.get_account_witness(account_id, ref_block))
+        .retry(backoff)
+        .when(is_transient_rpc_error)
+        .notify(|err, dur| log_transient_retry("rpc.get_account_witness", err, dur))
+        .await
 }
 
 /// Checks that account inputs fetched from the RPC service describe the account state committed in
 /// `reference_block`.
 ///
 /// The witness must open to the block's account root, and the partial account must hash to the
-/// state commitment in the witness. The second check also catches cached account code that no
-/// longer matches the account.
+/// state commitment in the witness. The second check binds the headers and the code to the
+/// authenticated account state.
 fn verify_account_inputs(
     inputs: &AccountInputs,
     reference_block: &BlockHeader,
@@ -740,8 +777,6 @@ struct NtxDataStore {
     rpc: RpcClient,
     /// LRU cache for storing retrieved note scripts to avoid repeated RPC calls.
     script_cache: LruCache<Word, NoteScript>,
-    /// LRU cache of account code by account ID, used when loading foreign accounts.
-    code_cache: LruCache<AccountId, AccountCode>,
     /// Local database for persistent note script.
     db: NtxDbReader,
     /// Scripts fetched from the remote RPC service during execution. They are reported in the
@@ -808,7 +843,6 @@ impl NtxDataStore {
             code_registry,
             rpc: ctx.rpc.clone(),
             script_cache: ctx.script_cache.clone(),
-            code_cache: ctx.code_cache.clone(),
             db: ctx.db.clone(),
             fetched_scripts: Arc::new(Mutex::new(Vec::new())),
             storage_slots: Arc::new(Mutex::new(HashMap::default())),
@@ -895,17 +929,12 @@ impl DataStore for NtxDataStore {
         async move {
             debug_assert_eq!(ref_block, self.reference_block.block_num());
 
-            let account_inputs = fetch_account_inputs(
-                &self.rpc,
-                &self.code_cache,
-                self.rpc_backoff(),
-                foreign_account_id,
-                ref_block,
-            )
-            .await
-            .map_err(|err| {
-                DataStoreError::other_with_source("failed to get account inputs", err)
-            })?;
+            let account_inputs =
+                fetch_account_inputs(&self.rpc, self.rpc_backoff(), foreign_account_id, ref_block)
+                    .await
+                    .map_err(|err| {
+                        DataStoreError::other_with_source("failed to get account inputs", err)
+                    })?;
 
             // Ensure foreign account procedures are available to the executor via the mast store.
             // This assumes the code was not loaded from before
@@ -981,7 +1010,9 @@ impl DataStore for NtxDataStore {
                 let slot_name = slot_name.clone();
                 async move {
                     self.rpc
-                        .get_storage_map_witness(account_id, slot_name, map_key, Some(ref_block))
+                        .get_storage_map_witness(
+                            account_id, slot_name, map_root, map_key, ref_block,
+                        )
                         .await
                 }
             })
@@ -1449,6 +1480,21 @@ mod tests {
         let non_grpc =
             RpcError::Conversion(miden_node_proto::errors::ConversionError::message("bad input"));
         assert!(!is_transient_rpc_error(&non_grpc));
+    }
+
+    /// A read at a block the RPC service has not applied yet succeeds once it catches up. A read
+    /// below the retained history never succeeds.
+    #[rstest]
+    #[case::future_target(ErrorReason::FutureTarget, true)]
+    #[case::history_unavailable(ErrorReason::HistoryUnavailable, false)]
+    #[case::request_limit_exceeded(ErrorReason::RequestLimitExceeded, false)]
+    fn out_of_range_reads_are_retried_only_for_future_targets(
+        #[case] reason: ErrorReason,
+        #[case] retried: bool,
+    ) {
+        let err = RpcError::GrpcClientError(mock_v2_error(Code::OutOfRange, reason));
+
+        assert_eq!(is_transient_rpc_error(&err), retried);
     }
 
     /// Smoke-test that the predicates used by the request-level retry wrappers compile and select
