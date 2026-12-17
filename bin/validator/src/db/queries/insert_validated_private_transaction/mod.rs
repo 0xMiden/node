@@ -76,7 +76,9 @@ pub fn insert_validated_transaction(
     let transaction_id = record.context().transaction_id();
     let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(record));
     let read = ReadTransaction::new(tx);
-    if read.existing_record(transaction_id, metadata, hash)? {
+    // Acknowledging a retry also promises that the original ciphertext is still recoverable.
+    let stored = crate::db::queries::load_private_record(tx, transaction_id, hash)?;
+    if stored.is_some() && read.existing_record(transaction_id, metadata, hash)? {
         return Ok(InsertValidatedTransactionResult::Stored { inserted_count: 0 });
     }
     let Some(chain) = read.select_chain_state()? else {

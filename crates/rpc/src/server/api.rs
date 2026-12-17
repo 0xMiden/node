@@ -57,8 +57,10 @@ pub(crate) async fn submit_tx_to_validators(
     validators: &ValidatorClients,
     request: &proto::submission::ProvenTransactionSubmission,
     cache: &EncryptionKeyCache,
-) -> tonic::Result<()> {
-    let record = process_submission(state, validators, cache, request.clone()).await?;
+) -> Result<(), SubmissionError> {
+    let record = process_submission(state, validators, cache, request.clone())
+        .await
+        .map_err(SubmissionError::Validator)?;
     store_records(state, validators, &[record]).await
 }
 
@@ -68,11 +70,11 @@ pub(crate) async fn submit_batch_to_validators(
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
     cache: &EncryptionKeyCache,
-) -> tonic::Result<()> {
+) -> Result<(), SubmissionError> {
     if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
-        return Err(Status::invalid_argument(
+        return Err(SubmissionError::Validator(Status::invalid_argument(
             "transaction inputs do not match the batch's transactions",
-        ));
+        )));
     }
     let records =
         futures::future::try_join_all(
@@ -90,7 +92,8 @@ pub(crate) async fn submit_batch_to_validators(
                 },
             ),
         )
-        .await?;
+        .await
+        .map_err(SubmissionError::Validator)?;
     store_records(state, validators, &records).await
 }
 
@@ -98,7 +101,21 @@ async fn store_records(
     state: &State,
     validators: &ValidatorClients,
     records: &[proto::miden::validator::v1::StoreValidatedPrivateRecordRequest],
-) -> tonic::Result<()> {
+) -> Result<(), SubmissionError> {
+    // Replay can outlive a transaction. Check the entire batch before starting any writes.
+    let mut expiration = BlockNumber::from(u32::MAX);
+    for record in records {
+        let height = record
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.expiration_block_num.as_ref())
+            .ok_or_else(|| SubmissionError::Invalid {
+                field: "expiration_block_num",
+                message: "missing transaction expiration".into(),
+            })?;
+        expiration = expiration.min(BlockNumber::from(height.block_num));
+    }
+    submit_proven_tx::ensure_not_expired(state, expiration)?;
     miden_node_block_producer::store_records(
         validators.as_slice(),
         records,
@@ -106,6 +123,7 @@ async fn store_records(
         || state.validator_config(),
     )
     .await
+    .map_err(SubmissionError::Validator)
 }
 
 // ================================================================================================

@@ -20,16 +20,5 @@ pub fn load_private_record(
         .query(SQL, &[&transaction_id, &hash], private_record_from_row)?
         .into_iter()
         .next();
-    if let Some(record) = &record
-        && miden_protocol::Hasher::hash(&miden_node_persistence::encode(record)) != hash
-    {
-        return Err(DatabaseError::deserialization(
-            "StoredPrivateRecord",
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("record hash mismatch for transaction {transaction_id}"),
-            ),
-        ));
-    }
     Ok(record)
 }

@@ -62,9 +62,6 @@ impl EncryptionKeyCache {
                         state.rejected.insert(key_id.to_vec());
                     } else if !state.overflow && !state.rejected.contains(key_id) {
                         state.overflow = true;
-                        miden_node_tracing::warn!(
-                            "Too many rejected encryption keys during lookup, rechecking processor key"
-                        );
                     }
                 },
                 _ => {
@@ -133,6 +130,13 @@ impl EncryptionKeyCache {
                                 .is_some_and(|current| Arc::ptr_eq(current, &refresh))
                             {
                                 return Err(KeyLookupError::NoTrustedKey);
+                            }
+                            if state.overflow {
+                                if attempt == 0 {
+                                    miden_node_tracing::warn!("Exceeded {MAX_REJECTED} rejected key IDs, retrying processor lookup");
+                                } else {
+                                    miden_node_tracing::warn!("Exceeded {MAX_REJECTED} rejected key IDs again, processor lookup exhausted");
+                                }
                             }
                             if state.overflow || state.rejected.contains(&key.key_id) {
                                 if attempt == 0 {
@@ -222,7 +226,14 @@ mod tests {
         }));
         assert!(futures::poll!(&mut stalled).is_pending());
         cache.invalidate(&retired.key_id);
-        assert_eq!(cache.get_or_refresh(|| async { Ok(current.clone()) }).await.unwrap(), current);
+        let replacement = cache.get_or_refresh(|| async { Ok(current.clone()) });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), replacement)
+                .await
+                .unwrap()
+                .unwrap(),
+            current
+        );
         release.notify_one();
         assert!(matches!(stalled.await, Err(KeyLookupError::NoTrustedKey)));
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), current);
@@ -247,6 +258,27 @@ mod tests {
         assert_eq!(lookup.await.unwrap(), key());
         assert_eq!(calls.load(Ordering::SeqCst), expected);
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), key());
+    }
+
+    #[tokio::test]
+    async fn repeated_overflow_exhausts_one_retry_and_allows_a_fresh_lookup() {
+        let cache = EncryptionKeyCache::default();
+        let calls = AtomicUsize::new(0);
+        let result = cache
+            .get_endorsed(
+                || async {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    for id in 0..=MAX_REJECTED {
+                        cache.invalidate(&id.to_le_bytes());
+                    }
+                    Ok(key())
+                },
+                |_| async { panic!("an ambiguous lookup must not be endorsed") },
+            )
+            .await;
+        assert!(matches!(result, Err(KeyLookupError::NoTrustedKey)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(cache.get_or_refresh(|| async { Ok(key()) }).await.unwrap(), key());
     }
 
     #[tokio::test]

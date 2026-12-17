@@ -166,8 +166,7 @@ impl RpcService {
                     &submission.sealed_transaction_inputs,
                     &self.encryption_key_cache,
                 )
-                .await
-                .map_err(SubmissionError::Validator)?;
+                .await?;
                 block_producer
                     .submit_proven_tx_batch(submission.batch, submission.proposed_batch)
                     .await
@@ -245,8 +244,7 @@ impl RpcService {
             sealed_transaction_inputs,
             &self.encryption_key_cache,
         )
-        .await
-        .map_err(SubmissionError::Validator)?;
+        .await?;
 
         let mut auth_inputs = Vec::with_capacity(proposed_batch.transactions().len());
         for tx in proposed_batch.transactions() {

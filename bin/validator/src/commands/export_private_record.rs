@@ -33,18 +33,20 @@ pub(super) async fn export(options: PrivateRecordExportOptions) -> anyhow::Resul
         })
         .transpose()?;
     let record = match db
-        .select_private_record(transaction_id, hash)
+        .select_private_record(transaction_id, hash, Some(*record_id.validator_id()))
         .await
         .context("failed to load private record")?
     {
-        PrivateRecordSelection::Found { record, .. } if record.record_id() == record_id => {
+        PrivateRecordSelection::Found { record, .. } => {
             miden_node_persistence::encode(record.as_ref())
         },
         PrivateRecordSelection::Ambiguous(hashes) => {
             let hashes = hashes.iter().map(|hash| hex::encode(hash.as_bytes())).collect::<Vec<_>>();
             anyhow::bail!("select --record-hash from {}", hashes.join(", "));
         },
-        _ => anyhow::bail!("private record ({transaction_id}, {processor_id}) was not found"),
+        PrivateRecordSelection::Missing => {
+            anyhow::bail!("private record ({transaction_id}, {processor_id}) was not found")
+        },
     };
 
     super::privacy::persist_bundle(&output, &record)

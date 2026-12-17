@@ -747,16 +747,32 @@ async fn stored_shares_select_one_ciphertext_across_replays() {
     let (_dir, writer, reader) = test_database().await;
     let tx = TransactionId::from_raw(Word::from([8u32, 7, 6, 5]));
     let path = format!("/admin/v1/transactions/{}", hex::encode(tx.as_word().to_bytes()));
+    let app = router(keys.pop().unwrap(), reader.clone());
     let mut hashes = Vec::new();
+    let mut ciphertexts = Vec::new();
     for seed in [10, 11] {
         let record = target_record(&keys[0], tx, seed, b"effects");
         hashes.push(hex::encode(
             miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record)).as_bytes(),
         ));
+        ciphertexts.push(hex::encode(record.encrypted_record()));
         writer.insert_validated_private_transaction(record).await.unwrap();
     }
+    for (hash, ciphertext) in hashes.iter().zip(ciphertexts) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("{path}?record_hash={hash}")).body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["record_hash"], *hash);
+        assert_eq!(json["final_ciphertext"], ciphertext);
+    }
     hashes.sort();
-    let app = router(keys.pop().unwrap(), reader.clone());
     let (status, body) =
         decrypt_http(app.clone(), &hex::encode(tx.as_word().to_bytes()), &[]).await;
     assert_eq!(status, StatusCode::CONFLICT);

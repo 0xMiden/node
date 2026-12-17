@@ -2271,7 +2271,7 @@ mod proven_fixture_tests {
             use crate::db::PrivateRecordSelection;
             let db = &validator.server.db;
             let PrivateRecordSelection::Ambiguous(hashes) =
-                db.select_private_record(tx.id(), None).await.unwrap()
+                db.select_private_record(tx.id(), None, None).await.unwrap()
             else {
                 panic!("expected both ciphertexts");
             };
@@ -2280,7 +2280,7 @@ mod proven_fixture_tests {
                 let digest = miden_protocol::Hasher::hash(bytes);
                 assert!(hashes.contains(&digest));
                 let PrivateRecordSelection::Found { hash, record } =
-                    db.select_private_record(tx.id(), Some(digest)).await.unwrap()
+                    db.select_private_record(tx.id(), Some(digest), None).await.unwrap()
                 else {
                     panic!("missing variant");
                 };
