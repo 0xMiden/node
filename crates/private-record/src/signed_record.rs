@@ -15,7 +15,6 @@ use crate::{
     PrivateRecordError,
     PrivateRecordId,
     PrivateRecordSealer,
-    StorageKeyEpoch,
     StoredPrivateRecord,
     ValidatedTransaction,
 };
@@ -45,10 +44,9 @@ impl TryFrom<wire::SignedPrivateRecord> for SignedPrivateRecord {
     fn try_from(value: wire::SignedPrivateRecord) -> Result<Self, Self::Error> {
         Ok(Self {
             output_commitment: DkgOutputCommitment::from_bytes(
-                value
-                    .dkg_output_commitment
-                    .try_into()
-                    .map_err(|_| RecordVerificationError::ContextMismatch)?,
+                value.dkg_output_commitment.try_into().map_err(|bytes: Vec<u8>| {
+                    RecordVerificationError::CommitmentLength(bytes.len())
+                })?,
             ),
             record: value.record,
             signature: value
@@ -104,19 +102,22 @@ impl SignedPrivateRecord {
         tx: &ProvenTransaction,
         trusted: &[PublicKey],
         genesis: PrivateRecordChainId,
-        key_epoch: StorageKeyEpoch,
-        setup_context_id: [u8; 32],
-        output_commitment: DkgOutputCommitment,
+        sealer: &PrivateRecordSealer,
     ) -> Result<StoredPrivateRecord, RecordVerificationError> {
         if !trusted.contains(&self.processor_public_key) {
             return Err(RecordVerificationError::UntrustedProcessor);
         }
         let record = self.verify_integrity(tx, genesis)?;
-        if record.context().key_epoch() != key_epoch
-            || record.setup_context_id() != &setup_context_id
-            || self.output_commitment != output_commitment
+        if record.context().key_epoch() != sealer.key_epoch()
+            || record.setup_context_id() != &sealer.setup_context_id
         {
             return Err(RecordVerificationError::ContextMismatch);
+        }
+        if self.output_commitment != sealer.output_commitment {
+            return Err(RecordVerificationError::OutputMismatch {
+                expected: sealer.output_commitment,
+                received: self.output_commitment,
+            });
         }
         Ok(record)
     }
@@ -157,7 +158,8 @@ pub fn test_signed_record(
     use miden_protocol::utils::serde::Deserializable;
     let signer = SigningKey::read_from_bytes(&[42; 32]).unwrap();
     let processor_public_key = signer.public_key();
-    let sealer = crate::test_private_record_sealer(StorageKeyEpoch::new([epoch; 32]), [setup; 32]);
+    let sealer =
+        crate::test_private_record_sealer(crate::StorageKeyEpoch::new([epoch; 32]), [setup; 32]);
     let genesis = PrivateRecordChainId::new(genesis.as_bytes());
     let record = sealer
         .seal(
@@ -198,6 +200,13 @@ fn commitment(
 
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
 pub enum RecordVerificationError {
+    #[error("expected a 32-byte DKG output commitment, received {0} bytes")]
+    CommitmentLength(usize),
+    #[error("expected DKG output commitment {expected}, received {received}")]
+    OutputMismatch {
+        expected: DkgOutputCommitment,
+        received: DkgOutputCommitment,
+    },
     #[error("untrusted private processor")]
     UntrustedProcessor,
     #[error("invalid private processor signature")]
@@ -286,6 +295,23 @@ mod tests {
             signature,
             processor_public_key: processor_public_key.clone(),
         };
+        for length in [0, 31, 33] {
+            let mut wire = wire::SignedPrivateRecord::from(result.clone());
+            wire.dkg_output_commitment.resize(length, 0);
+            assert_eq!(
+                SignedPrivateRecord::try_from(wire).unwrap_err(),
+                RecordVerificationError::CommitmentLength(length)
+            );
+        }
+        let other = crate::storage_key::tests::other_shares();
+        let trusted = std::slice::from_ref(&processor_public_key);
+        assert_eq!(
+            result.verify(&tx, trusted, CHAIN, &PrivateRecordSealer::from_operator_key(&other)),
+            Err(RecordVerificationError::OutputMismatch {
+                expected: other.sealing_bundle().output_commitment(),
+                received: output_commitment
+            })
+        );
         let mut tampered = result.clone();
         tampered.output_commitment = DkgOutputCommitment::from_bytes([0; 32]);
         assert_eq!(
@@ -297,9 +323,7 @@ mod tests {
                 &tx,
                 &[processor_public_key],
                 CHAIN,
-                key.key_epoch(),
-                key.setup_context_id(),
-                output_commitment,
+                &PrivateRecordSealer::from_operator_key(&key),
             )
             .unwrap();
     }
@@ -335,9 +359,7 @@ mod tests {
                 &tx,
                 &[processor_key.public_key()],
                 CHAIN,
-                key.key_epoch(),
-                key.setup_context_id(),
-                output_commitment,
+                &PrivateRecordSealer::from_operator_key(&key),
             )
         };
         for bytes in [

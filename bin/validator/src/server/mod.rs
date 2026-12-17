@@ -22,21 +22,17 @@ use crate::{GoldenSealingBundle, StorageKeyEpoch, ValidatorSigner};
 #[derive(Clone, Debug)]
 pub struct PrivateRecordPolicy {
     processors: Vec<PublicKey>,
-    epoch: StorageKeyEpoch,
-    setup_context_id: [u8; 32],
-    output_commitment: crate::DkgOutputCommitment,
+    sealer: crate::PrivateRecordSealer,
 }
 
 impl PrivateRecordPolicy {
     pub fn key_epoch(&self) -> StorageKeyEpoch {
-        self.epoch
+        self.sealer.key_epoch()
     }
     pub fn new(processors: Vec<PublicKey>, bundle: &GoldenSealingBundle) -> Self {
         Self {
             processors,
-            epoch: bundle.key_epoch(),
-            setup_context_id: bundle.setup_context_id(),
-            output_commitment: bundle.output_commitment(),
+            sealer: crate::PrivateRecordSealer::from_sealing_key(bundle),
         }
     }
 }

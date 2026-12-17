@@ -2221,25 +2221,12 @@ mod proven_fixture_tests {
             tonic::Code::InvalidArgument
         );
         tv.server.private_records = test_policy();
-        tv.server.private_records.epoch = crate::StorageKeyEpoch::new([0; 32]);
-        assert_eq!(
-            tv.store(request.clone()).await.unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-        tv.server.private_records = test_policy();
-        tv.server.private_records.output_commitment =
-            crate::DkgOutputCommitment::from_bytes([0; 32]);
-        assert_eq!(
-            tv.store(request.clone()).await.unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-        tv.server.private_records = test_policy();
-        tv.server.private_records.setup_context_id[0] ^= 1;
-        assert_eq!(
-            tv.store(request.clone()).await.unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-        tv.server.private_records = test_policy();
+        let mut malformed = request.clone();
+        malformed.result.as_mut().unwrap().dkg_output_commitment.clear();
+        assert_eq!(tv.store(malformed).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        let mut tampered = request.clone();
+        tampered.result.as_mut().unwrap().dkg_output_commitment[0] ^= 1;
+        assert_eq!(tv.store(tampered).await.unwrap_err().code(), tonic::Code::InvalidArgument);
         tv.server.private_record_chain_id = crate::PrivateRecordChainId::new([0; 32]);
         assert_eq!(tv.store(request).await.unwrap_err().code(), tonic::Code::InvalidArgument);
         assert_eq!(tv.validated_transaction_count().await, 1);
