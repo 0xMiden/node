@@ -22,10 +22,50 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 #[error("restore the signed processor result for transaction {0} from backup")]
 pub(super) struct InvalidJournalEntry(TransactionId);
 
+impl super::Processor {
+    pub(super) async fn journal(&self, state: &State) -> anyhow::Result<&Arc<Journal>> {
+        let journal = self
+            .journal
+            .get_or_try_init(|| async {
+                let path = state.processor_results_path();
+                spawn_blocking_in_current_span(move || Journal::open(path).map(Arc::new)).await?
+            })
+            .await?;
+        let path = state.processor_results_path();
+        anyhow::ensure!(
+            journal.path == path,
+            "processor journal already open at {}, requested {}",
+            journal.path.display(),
+            path.display()
+        );
+        Ok(journal)
+    }
+
+    pub(super) async fn retain(
+        &self,
+        state: &State,
+        transaction: ProvenTransaction,
+        result: wire::SignedPrivateRecord,
+    ) -> anyhow::Result<StoreValidatedPrivateRecordRequest> {
+        let journal = Arc::clone(self.journal(state).await?);
+        let tip = state.committed_tip();
+        let genesis = state
+            .read(|view| view.select_block_header(BlockNumber::GENESIS))
+            .await?
+            .context("missing genesis header")?
+            .commitment();
+        let genesis = PrivateRecordChainId::new(genesis.as_bytes());
+        spawn_blocking_in_current_span(move || {
+            journal.retain_in_journal(tip, genesis, transaction, result)
+        })
+        .await?
+    }
+}
+
 /// All processor clones share a single writer. SQLite still arbitrates writes across processes.
 #[derive(Debug)]
 pub(super) struct Journal {
-    pub(super) path: PathBuf,
+    path: PathBuf,
     db: Mutex<Connection>,
 }
 
@@ -50,26 +90,6 @@ impl Journal {
             CREATE INDEX IF NOT EXISTS by_expiration ON results(expires);",
         )?;
         Ok(Self { path, db: Mutex::new(db) })
-    }
-
-    pub(super) async fn retain(
-        self: &Arc<Self>,
-        state: &State,
-        transaction: ProvenTransaction,
-        result: wire::SignedPrivateRecord,
-    ) -> anyhow::Result<StoreValidatedPrivateRecordRequest> {
-        let journal = Arc::clone(self);
-        let tip = state.committed_tip();
-        let genesis = state
-            .read(|view| view.select_block_header(BlockNumber::GENESIS))
-            .await?
-            .context("missing genesis header")?
-            .commitment();
-        let genesis = PrivateRecordChainId::new(genesis.as_bytes());
-        spawn_blocking_in_current_span(move || {
-            journal.retain_in_journal(tip, genesis, transaction, result)
-        })
-        .await?
     }
 
     pub(super) fn retain_in_journal(

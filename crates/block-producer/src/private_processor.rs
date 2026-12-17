@@ -80,25 +80,6 @@ impl Processor {
             .ok_or_else(|| Status::internal("missing processor encryption key"))
     }
 
-    async fn journal(&self, state: &State) -> anyhow::Result<&Arc<results::Journal>> {
-        let journal = self
-            .journal
-            .get_or_try_init(|| async {
-                let path = state.processor_results_path();
-                spawn_blocking_in_current_span(move || results::Journal::open(path).map(Arc::new))
-                    .await?
-            })
-            .await?;
-        let path = state.processor_results_path();
-        anyhow::ensure!(
-            journal.path == path,
-            "processor journal already open at {}, requested {}",
-            journal.path.display(),
-            path.display()
-        );
-        Ok(journal)
-    }
-
     /// Only an explicit code miss permits a second replay. Transport failures are ambiguous.
     pub async fn process(
         &self,
@@ -124,15 +105,13 @@ impl Processor {
             .ok_or_else(|| Status::internal("missing processor result"))?;
         let transaction =
             transaction.ok_or_else(|| Status::invalid_argument("missing transaction"))?;
-        let result = async { self.journal(state).await?.retain(state, transaction, result).await }
-            .await
-            .map_err(|error| {
-                warn!(error, "Could not retain signed processor result");
-                if let Some(recovery) = error.downcast_ref::<results::InvalidJournalEntry>() {
-                    return Status::data_loss(recovery.to_string());
-                }
-                Status::internal("Could not retain signed processor result")
-            })?;
+        let result = self.retain(state, transaction, result).await.map_err(|error| {
+            warn!(error, "Could not retain signed processor result");
+            if let Some(recovery) = error.downcast_ref::<results::InvalidJournalEntry>() {
+                return Status::data_loss(recovery.to_string());
+            }
+            Status::internal("Could not retain signed processor result")
+        })?;
         Ok(result)
     }
 

@@ -253,8 +253,7 @@ fn capture_recovery_key<T>(
 #[test]
 fn journal_rejects_stores_without_wal() {
     let error = results::Journal::open(":memory:".into()).unwrap_err().to_string();
-    assert!(error.contains(":memory:"));
-    assert!(error.ends_with("returned memory"));
+    assert_eq!(error, "expected WAL for :memory:, SQLite returned memory");
 }
 
 fn journal_processor() -> Processor {
@@ -280,17 +279,17 @@ async fn concurrent_retries_share_one_result_while_a_reader_holds_a_snapshot() {
     let reader = rusqlite::Connection::open(state.processor_results_path()).unwrap();
     reader.execute_batch("BEGIN; SELECT * FROM results;").unwrap();
     let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
-    let save = async |journal: &Arc<results::Journal>| {
-        journal
+    let save = async |client: &Processor| {
+        client
             .retain(&state, (&tx).into(), test_signed_record(&tx, genesis, 1, 3))
             .await
             .unwrap()
     };
-    let (first, retry) = tokio::join!(save(a), save(b));
+    let (first, retry) = tokio::join!(save(&processor), save(&replica));
     assert_eq!(retry, first);
     reader.execute_batch("COMMIT").unwrap();
     drop((reader, processor, replica));
-    assert_eq!(save(journal_processor().journal(&state).await.unwrap()).await, first);
+    assert_eq!(save(&journal_processor()).await, first);
     shutdown.cancel();
     writer.stop(task).await;
 }
@@ -301,7 +300,7 @@ async fn startup_rejects_a_journal_from_another_store() {
     let directory = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     bootstrap(&directory).await;
-    bootstrap(&other).await;
+    let genesis = bootstrap(&other).await;
     let shutdown = CancellationToken::new();
     let (state, writer, _proof, task) =
         State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
@@ -314,12 +313,19 @@ async fn startup_rejects_a_journal_from_another_store() {
             .await
             .unwrap()
             .start(shutdown.clone());
+    let expected = format!(
+        "processor journal already open at {}, requested {}",
+        state.processor_results_path().display(),
+        other_state.processor_results_path().display(),
+    );
+    let tx = crate::test_utils::MockProvenTxBuilder::with_account_index(1).build();
+    let record = miden_node_private_record::test_signed_record(&tx, genesis, 1, 3);
+    let error = processor.retain(&other_state, (&tx).into(), record).await.unwrap_err();
+    assert_eq!(error.to_string(), expected);
     let stop = CancellationToken::new();
     stop.cancel();
-    let error = processor.run(Arc::clone(&other_state), stop).await.unwrap_err().to_string();
-    for path in [state.processor_results_path(), other_state.processor_results_path()] {
-        assert!(error.contains(path.to_str().unwrap()));
-    }
+    let error = processor.run(Arc::clone(&other_state), stop).await.unwrap_err();
+    assert_eq!(error.to_string(), expected);
     shutdown.cancel();
     writer.stop(task).await;
     other_writer.stop(other_task).await;
