@@ -889,23 +889,32 @@ async fn check_expired_replays(
     clients: &ValidatorClients,
     probe: &ReplayProbe,
 ) {
-    let mut missing = Submission::new().record(0);
-    missing.transaction.as_mut().unwrap().expiration_block_num = None;
-    let status = super::store_records(&store.state, clients, &[missing])
-        .await
-        .unwrap_err()
-        .into_v2_status();
-    assert_eq!(status.code(), Code::InvalidArgument);
-    assert_eq!(
-        crate::tests::error_info(&status, "INVALID_REQUEST").metadata["field"],
-        "expiration_block_num"
-    );
-    assert_eq!(
-        status.details(),
-        super::v2_error::invalid_request("expiration_block_num")
-            .into_v2_status()
-            .details()
-    );
+    for field in ["transaction", "expiration_block_num"] {
+        let mut missing = Submission::new().record(0);
+        if field == "transaction" {
+            missing.transaction = None;
+        } else {
+            missing.transaction.as_mut().unwrap().expiration_block_num = None;
+        }
+        let status = super::store_records(&store.state, clients, &[missing])
+            .await
+            .unwrap_err()
+            .into_v2_status();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert_eq!(crate::tests::error_info(&status, "INVALID_REQUEST").metadata["field"], field);
+        let rich = tonic_types::pb::Status::decode(status.details()).unwrap();
+        let violation = rich
+            .details
+            .iter()
+            .find(|detail| detail.type_url == "type.googleapis.com/google.rpc.BadRequest")
+            .unwrap();
+        let details = tonic_types::pb::BadRequest::decode(violation.value.as_slice()).unwrap();
+        let [violation] = details.field_violations.as_slice() else {
+            panic!("expected one field violation")
+        };
+        assert_eq!(violation.field, field);
+        assert_eq!(violation.description, "Provide a valid value for this field.");
+    }
     for (batch, index) in [(false, 0), (true, 0), (true, 1)] {
         let expiration = store.state.committed_tip().as_u32() + 1;
         let mut expirations = [expiration + 10; 2];

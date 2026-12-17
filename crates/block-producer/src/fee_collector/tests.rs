@@ -267,16 +267,20 @@ async fn deployment_expiring_during_replay_never_reaches_storage() -> anyhow::Re
         pause.wait().await;
         anyhow::Ok(())
     };
-    let (result, advanced) =
-        Box::pin(tokio::time::timeout(timeout, async { tokio::join!(validate, advance) })).await?;
-    advanced?;
-    let error = result.unwrap_err();
-    assert!(
-        matches!(error.downcast_ref::<crate::RecordSubmissionError>(),
-        Some(crate::RecordSubmissionError::Expired { expired_at, limit })
-        if *expired_at == tx.expiration_block_num() && *limit == state.committed_tip()),
-        "{error:?}"
-    );
+    let expect_expiration = async {
+        let error = validate.await.unwrap_err();
+        anyhow::ensure!(
+            matches!(error.downcast_ref::<crate::RecordSubmissionError>(),
+            Some(crate::RecordSubmissionError::Expired { expired_at, limit })
+            if *expired_at == tx.expiration_block_num() && *limit == state.committed_tip()),
+            "{error:?}"
+        );
+        anyhow::Ok(())
+    };
+    Box::pin(tokio::time::timeout(timeout, async {
+        tokio::try_join!(expect_expiration, advance)
+    }))
+    .await??;
     assert!(validator.transactions.lock().unwrap().is_empty());
     shutdown.cancel();
     server.await?;

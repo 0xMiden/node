@@ -56,6 +56,8 @@ pub enum RecordSubmissionError {
         expired_at: BlockNumber,
         limit: BlockNumber,
     },
+    #[error("missing transaction")]
+    MissingTransaction,
     #[error("missing transaction expiration")]
     MissingExpiration,
     #[error(transparent)]
@@ -75,7 +77,9 @@ pub async fn store_replayed_records(
         let height = record
             .transaction
             .as_ref()
-            .and_then(|tx| tx.expiration_block_num.as_ref())
+            .ok_or(RecordSubmissionError::MissingTransaction)?
+            .expiration_block_num
+            .as_ref()
             .ok_or(RecordSubmissionError::MissingExpiration)?;
         expired_at = expired_at.min(BlockNumber::from(height.block_num));
     }
