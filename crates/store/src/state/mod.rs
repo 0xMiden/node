@@ -77,6 +77,13 @@ pub struct State {
 }
 
 impl State {
+    /// Model the interval between publishing a snapshot and notifying tip subscribers. Only this
+    /// test reader loses notifications. The block writer keeps its original channel.
+    #[cfg(feature = "testing")]
+    pub fn freeze_tip_notifications(&mut self) {
+        self.committed_tip_tx = Arc::new(watch::Sender::new(self.committed_tip()));
+    }
+
     /// Returns a consistent height, commitment and executable code for processor hydration.
     pub fn code_snapshot(&self) -> (BlockNumber, CodeTreeRoot, Arc<MastForest>) {
         let snapshot = self.snapshots.latest();

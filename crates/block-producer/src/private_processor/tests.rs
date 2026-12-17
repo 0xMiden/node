@@ -283,7 +283,7 @@ async fn recovery_resumes_after_a_partial_transfer_without_new_patches() {
     let directory = tempfile::tempdir().unwrap();
     let commitment = bootstrap(&directory).await;
     let shutdown = CancellationToken::new();
-    let (state, mut writer, _proof, task) =
+    let (mut state, mut writer, _, task) =
         State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
             .await
             .unwrap()
@@ -306,6 +306,7 @@ async fn recovery_resumes_after_a_partial_transfer_without_new_patches() {
     processor.hydrate(&state, None).await.unwrap();
     assert_eq!(status(&processor).await.confirmed_code_tree_root, Some(root.as_word().into()));
 
+    Arc::get_mut(&mut state).unwrap().freeze_tip_notifications();
     // Another miss waits for the lock while the store publishes a new code root.
     processor.snapshot_limit = bytes - 1;
     {
@@ -313,6 +314,8 @@ async fn recovery_resumes_after_a_partial_transfer_without_new_patches() {
         let mut waiter = Box::pin(processor.hydrate(&state, Some((Word::empty(), observed))));
         assert!(futures::poll!(&mut waiter).is_pending());
         publish(&state, &mut writer, patch(9002)).await;
+        assert_eq!(state.committed_tip(), first);
+        assert_eq!(state.code_snapshot().0, first.child());
         drop(lock);
         waiter.await.unwrap();
     }
@@ -347,6 +350,35 @@ async fn recovery_resumes_after_a_partial_transfer_without_new_patches() {
         status(&processor).await.confirmed_code_tree_root,
         Some(expected.as_word().into())
     );
+    check_cancelled_recovery(&state, processor, shutdown.clone(), commitment).await;
     shutdown.cancel();
     writer.stop(task).await;
+}
+
+async fn check_cancelled_recovery(
+    state: &State,
+    mut processor: Processor,
+    shutdown: CancellationToken,
+    commitment: Word,
+) {
+    let (height, root, _) = state.code_snapshot();
+    assert_eq!(*processor.synced.lock().await, Some(height));
+
+    // Accept the connection but never reply to the snapshot RPC.
+    processor.snapshot_limit = usize::MAX;
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
+        processor.client = Processor::new(url, Duration::from_secs(10), 1024).unwrap().client;
+        tokio::select! {
+            result = processor.hydrate(state, None) => panic!("unexpected recovery result {result:?}"),
+            connection = listener.accept() => { connection.unwrap(); },
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("snapshot RPC never connected"),
+        }
+    }
+    assert_eq!(*processor.synced.lock().await, None);
+    processor.client = start(commitment, shutdown).await.client;
+    processor.sync(state, height, NonZeroU32::MIN).await.unwrap();
+    assert_eq!(*processor.synced.lock().await, Some(height));
+    assert_eq!(status(&processor).await.confirmed_code_tree_root, Some(root.as_word().into()));
 }
