@@ -2,6 +2,7 @@ use std::net::{Ipv4Addr, UdpSocket};
 use std::path::Path;
 
 use clap::Parser;
+use golden_ehtdh1::CombineError;
 use iroh::SecretKey as IrohSecretKey;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::Word;
@@ -22,7 +23,12 @@ use miden_validator::{
 };
 use rand_core_06::OsRng;
 
-use crate::commands::{ValidatorCommand, ValidatorStorageKey};
+use crate::commands::{
+    ValidatorCommand,
+    ValidatorStorageKey,
+    decrypt_private_record,
+    issue_private_record_share,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum Scenario {
@@ -32,7 +38,8 @@ enum Scenario {
 }
 
 /// The old set is A, B, C. B is offline, A leaves, and C moves from index three to index one. C, D
-/// and E must all contribute to decrypt a record sealed before the transition.
+/// and E must all contribute to recover a record sealed before the threshold rose from two to
+/// three.
 #[rstest::rstest]
 #[case::success(Scenario::Success)]
 #[case::disagreement(Scenario::DisagreeOnOfflineValidator)]
@@ -46,6 +53,7 @@ async fn rotate_storage_key_over_direct_connections(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/testdata/insecure-storage-key");
     let bundle = |index| fixture.join(format!("validator-{index}/storage-key.bundle"));
     let old = ValidatorStorageKey { file: bundle(1) }.load()?;
+    assert_eq!(old.setup_context().threshold, 2);
     let public = root.path().join("previous.public");
     let first_bundle = bundle(1);
     let export = || {
@@ -115,6 +123,9 @@ async fn rotate_storage_key_over_direct_connections(
         },
     }
     let output = |member| root.path().join(format!("new-{member}.bundle"));
+    let record_file = root.path().join("record.bin");
+    fs_err::write(&record_file, miden_node_persistence::encode(&record))?;
+    let mut share_files = Vec::new();
     let mut shares = Vec::new();
     let first = ValidatorStorageKey { file: output(2) }.load()?;
     assert!(first.public_state().check_epoch(old.key_epoch()).is_err());
@@ -124,8 +135,25 @@ async fn rotate_storage_key_over_direct_connections(
         assert_eq!(key.sealing_key(), old.sealing_key());
         assert_eq!(key.public_state(), first.public_state());
         assert_eq!(key.participant().get() as usize, member - 1);
-        shares.push(key.issue_private_record_share(&mut OsRng, &request, &record)?);
+        let share_file = root.path().join(format!("share-{}.bin", key.participant().get()));
+        issue_private_record_share::issue(&record_file, &share_file, &key)?;
+        shares.push(fs_err::read(&share_file)?);
+        share_files.push(share_file);
     }
+    let plaintext = root.path().join("plaintext.bin");
+    let decrypt = |files| decrypt_private_record::decrypt(&record_file, files, &plaintext, &first);
+    let error = decrypt(&share_files[..2]).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<PrivateRecordError>(),
+        Some(PrivateRecordError::ShareCombination(CombineError::InsufficientShares {
+            required: 3,
+            provided: 2,
+        }))
+    ));
+    assert!(!plaintext.exists());
+    decrypt(&share_files)?;
+    assert_eq!(fs_err::read(&plaintext)?, b"sealed before rotation");
+
     let current = StorageKeyPublicState::from_bytes(&first.public_state().to_bytes())?;
     let combiner = PrivateRecordCombiner::from_public_state(&current)?;
     assert_eq!(combiner.open(&request, &record, &shares)?.as_slice(), b"sealed before rotation");
