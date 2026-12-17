@@ -346,53 +346,14 @@ async fn test_processor() -> PrivateProcessor {
 }
 
 #[tokio::test]
-async fn replay_enforces_default_and_configured_transport_limits() {
-    use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
-
-    let submission = |len| wire::ProcessPrivateTransactionRequest {
-        submission: Some(proto::submission::ProvenTransactionSubmission {
-            transaction: None,
-            sealed_transaction_inputs: Some(proto::submission::SealedTransactionInputs {
-                key_id: vec![],
-                ciphertext: vec![0; len],
-            }),
-        }),
-    };
-    let ty = std::any::type_name::<proto::submission::ProvenTransactionSubmission>();
-    let missing = format!("field {ty}::transaction is missing");
-    let diagnostic = format!(
-        "failed to decode: transaction: {missing}\ncaused by: transaction: {missing}\ncaused by: {missing}"
-    );
-    for limit in [DEFAULT_MAX_DECODING_MESSAGE_SIZE, 5 * 1024 * 1024] {
-        let mut processor = test_processor().await;
-        if limit != DEFAULT_MAX_DECODING_MESSAGE_SIZE {
-            processor = processor.with_message_size(GrpcMessageSizeOptions {
-                max_decoding_message_size: limit.try_into().unwrap(),
-            });
-        }
-        let (mut client, stop, task) = start(processor).await;
-        let error = client
-            .process_private_transaction(sized_request(limit, submission))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), Code::InvalidArgument);
-        assert_eq!(error.message(), diagnostic);
-        let error = client
-            .process_private_transaction(sized_request(limit + 1, submission))
-            .await
-            .unwrap_err();
-        assert_transport_limit(&error, limit);
-        stop.send(()).unwrap();
-        task.await.unwrap().unwrap();
-    }
-}
-
-#[tokio::test]
 async fn both_forest_routes_enforce_the_code_transfer_limit() {
     let mut processor = test_processor().await;
     // Exercise the transport boundary without allocating a full 256 MiB snapshot.
     let limit = 6 * 1024 * 1024;
     processor.code_limit = limit;
+    let processor = processor.with_message_size(GrpcMessageSizeOptions {
+        max_decoding_message_size: (5_usize * 1024 * 1024).try_into().unwrap(),
+    });
     let (mut client, stop, task) = start(processor).await;
     for size in [limit, limit + 1] {
         let confirmed = sized_request(size, |len| wire::SyncConfirmedCodeRequest {

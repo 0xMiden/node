@@ -156,6 +156,8 @@ const STRING_FIELD_NAMES: &[&str] = &[
     "operation.name",
     "path",
     "pow.challenge.prefix",
+    "processor.listen",
+    "processor.public_key",
     "prover",
     "prover.kind",
     "prover.timeout",
