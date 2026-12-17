@@ -546,14 +546,31 @@ mod tests {
         executed: ProvableTransaction,
         chain: &MockChain,
     ) -> anyhow::Result<ProvenTransaction> {
+        use miden_node_proto::generated::miden::processor::v1::ProcessPrivateTransactionRequest;
+        use miden_node_proto::generated::submission::ProvenTransactionSubmission;
+        use miden_node_proto::prost::Message;
+        use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+
         let inputs = executed.executed_transaction().tx_inputs().clone();
         let transaction = FeeCollectorTransactionBuilder::prove(executed)?;
-        let (_, inputs) = miden_node_private_record::test_round_trip_inputs(
+        let (sealed, inputs) = miden_node_private_record::test_round_trip_inputs(
             transaction.id(),
             &inputs,
             chain.genesis_block_header().commitment(),
         )
         .await?;
+        let request = ProcessPrivateTransactionRequest {
+            submission: Some(ProvenTransactionSubmission {
+                transaction: Some((&transaction).into()),
+                sealed_transaction_inputs: Some(sealed),
+            }),
+        };
+        let size = request.encoded_len();
+        assert!(
+            size <= DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+            "fee transaction {} needs {size} bytes, processor limit is {DEFAULT_MAX_DECODING_MESSAGE_SIZE}",
+            transaction.id()
+        );
         miden_node_private_record::validate_transaction(transaction.clone(), inputs).await?;
         Ok(transaction)
     }
