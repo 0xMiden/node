@@ -116,11 +116,11 @@ async fn store_records(
         },
         RecordSubmissionError::MissingTransaction => SubmissionError::Invalid {
             field: "transaction",
-            message: "missing transaction".into(),
+            message: error.to_string(),
         },
         RecordSubmissionError::MissingExpiration => SubmissionError::Invalid {
             field: "expiration_block_num",
-            message: "missing transaction expiration".into(),
+            message: error.to_string(),
         },
         RecordSubmissionError::Validator(error) => SubmissionError::Validator(error),
     })
