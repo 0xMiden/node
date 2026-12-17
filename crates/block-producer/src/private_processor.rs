@@ -22,6 +22,7 @@ use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::warn;
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::BlockNumber;
+use miden_protocol::block::code_tree::CodeTreeRoot;
 use miden_protocol::utils::serde::Serializable;
 use miden_protocol::{MastForest, Word};
 use tokio::sync::{Mutex, watch};
@@ -155,7 +156,7 @@ impl Processor {
     ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
         let Some(start) = *synced else {
-            return self.snapshot(state, &mut synced).await;
+            return self.snapshot(state, &mut synced, state.code_snapshot()).await;
         };
         if let Err(error) = self.push_patches(state, start.as_u64() + 1, through, page_size).await {
             *synced = None;
@@ -163,7 +164,7 @@ impl Processor {
                 .downcast_ref::<Status>()
                 .is_some_and(|status| status.code() == tonic::Code::FailedPrecondition)
             {
-                return self.snapshot(state, &mut synced).await;
+                return self.snapshot(state, &mut synced, state.code_snapshot()).await;
             }
             return Err(error);
         }
@@ -209,36 +210,33 @@ impl Processor {
         miss: Option<(Word, u64)>,
     ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
+        let snapshot = state.code_snapshot();
+        let (tip, confirmed, _) = snapshot;
         // A matching root proves no snapshot is needed for this retry. It says nothing about the
         // last applied height, so leave the incremental sync cursor alone.
         if let Some((root, observed)) = miss
-            && (root == state.code_snapshot().1.as_word()
+            && (root == confirmed.as_word()
                 || (observed != self.generation.load(Ordering::Acquire)
-                    && synced.is_some_and(|height| height >= state.committed_tip())))
+                    && synced.is_some_and(|height| height >= tip)))
         {
             return self.push_pending(state).await;
         }
-        self.snapshot(state, &mut synced).await
+        self.snapshot(state, &mut synced, snapshot).await
     }
 
     async fn snapshot(
         &self,
         state: &State,
         synced: &mut Option<BlockNumber>,
+        (height, root, forest): (BlockNumber, CodeTreeRoot, Arc<MastForest>),
     ) -> anyhow::Result<()> {
-        let (height, root, forest) = state.code_snapshot();
+        // A restarted processor may have lost everything. On cancellation or a partial transfer the
+        // next background sync must resume recovery, even if there are no new patches.
+        *synced = None;
         let limit = self.snapshot_limit;
         let expected = root.as_word();
         let request = spawn_blocking_in_current_span(move || {
-            if forest.get_size_hint() > limit {
-                return None;
-            }
-            let request = wire::SyncConfirmedCodeRequest {
-                block_num: height.as_u32(),
-                code_tree_root: Some(expected.into()),
-                update: Some(Update::Snapshot(forest.to_bytes())),
-            };
-            (request.encoded_len() <= limit).then_some(request)
+            snapshot_request(height, expected, &forest, limit)
         })
         .await?;
         if let Some(request) = request {
@@ -259,7 +257,7 @@ impl Processor {
         height: BlockNumber,
         expected: Word,
     ) -> anyhow::Result<()> {
-        use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+        use miden_protocol::block::code_tree::CodeTree;
         let mut client = self.client.clone();
         let current: Word = client
             .status(wire::StatusRequest {})
@@ -278,10 +276,13 @@ impl Processor {
                 .as_u64()
                 + 1
         };
-        let restored = self.push_patches(state, next, height, NonZeroU32::MIN).await?;
+        let actual = self
+            .push_patches(state, next, height, NonZeroU32::MIN)
+            .await?
+            .unwrap_or(current);
         anyhow::ensure!(
-            restored.unwrap_or(current) == expected,
-            "processor code root does not match published history"
+            actual == expected,
+            "processor code root mismatch at block {height}: expected {expected}, got {actual}"
         );
         Ok(())
     }
@@ -305,6 +306,23 @@ impl Processor {
             .await?;
         Ok(())
     }
+}
+
+fn snapshot_request(
+    height: BlockNumber,
+    root: Word,
+    forest: &MastForest,
+    limit: usize,
+) -> Option<wire::SyncConfirmedCodeRequest> {
+    if forest.get_size_hint() > limit {
+        return None;
+    }
+    let request = wire::SyncConfirmedCodeRequest {
+        block_num: height.as_u32(),
+        code_tree_root: Some(root.into()),
+        update: Some(Update::Snapshot(forest.to_bytes())),
+    };
+    (request.encoded_len() <= limit).then_some(request)
 }
 
 fn code_sync_root(error: &Status) -> Option<Word> {

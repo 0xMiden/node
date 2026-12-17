@@ -277,3 +277,76 @@ async fn paged_updates_and_restart_preserve_the_sequencers_proposal() {
     shutdown.cancel();
     writer.stop(task).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_resumes_after_a_partial_transfer_without_new_patches() {
+    let directory = tempfile::tempdir().unwrap();
+    let commitment = bootstrap(&directory).await;
+    let shutdown = CancellationToken::new();
+    let (state, mut writer, _proof, task) =
+        State::load(directory.path(), miden_node_utils::clap::StorageOptions::default())
+            .await
+            .unwrap()
+            .start(shutdown.clone());
+    let mut processor = start(commitment, shutdown.clone()).await;
+    publish(&state, &mut writer, patch(9001)).await;
+    let (first, root, forest) = state.code_snapshot();
+    let bytes = wire::SyncConfirmedCodeRequest {
+        block_num: first.as_u32(),
+        code_tree_root: Some(root.as_word().into()),
+        update: Some(Update::Snapshot(forest.to_bytes())),
+    }
+    .encoded_len();
+    assert!(forest.to_bytes().len() < bytes);
+    assert!(snapshot_request(first, root.as_word(), &forest, bytes).is_some());
+    assert!(snapshot_request(first, root.as_word(), &forest, bytes - 1).is_none());
+
+    processor.snapshot_limit = bytes;
+    let observed = processor.generation.load(Ordering::Acquire);
+    processor.hydrate(&state, None).await.unwrap();
+    assert_eq!(status(&processor).await.confirmed_code_tree_root, Some(root.as_word().into()));
+
+    // Another miss waits for the lock while the store publishes a new code root.
+    processor.snapshot_limit = bytes - 1;
+    {
+        let lock = processor.synced.lock().await;
+        let mut waiter = Box::pin(processor.hydrate(&state, Some((Word::empty(), observed))));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        publish(&state, &mut writer, patch(9002)).await;
+        drop(lock);
+        waiter.await.unwrap();
+    }
+    let (height, expected, _) = state.code_snapshot();
+    assert_ne!(root, expected);
+    assert_eq!(
+        status(&processor).await.confirmed_code_tree_root,
+        Some(expected.as_word().into())
+    );
+
+    // Simulate an interrupted history by exposing only the first patch for the target root.
+    processor.client = start(commitment, shutdown.clone()).await.client;
+    {
+        let mut cursor = processor.synced.lock().await;
+        assert_eq!(*cursor, Some(height));
+        let error = processor
+            .snapshot(&state, &mut cursor, (first, expected, forest))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "processor code root mismatch at block {first}: expected {expected}, got {root}"
+            )
+        );
+        assert_eq!(*cursor, None);
+    }
+    assert_eq!(status(&processor).await.confirmed_code_tree_root, Some(root.as_word().into()));
+    processor.sync(&state, height, NonZeroU32::MIN).await.unwrap();
+    assert_eq!(*processor.synced.lock().await, Some(height));
+    assert_eq!(
+        status(&processor).await.confirmed_code_tree_root,
+        Some(expected.as_word().into())
+    );
+    shutdown.cancel();
+    writer.stop(task).await;
+}
