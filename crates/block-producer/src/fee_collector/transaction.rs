@@ -358,7 +358,7 @@ mod tests {
         ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
         ACCOUNT_ID_SENDER,
     };
-    use miden_protocol::transaction::{OutputNote, TransactionVerifier};
+    use miden_protocol::transaction::OutputNote;
     use miden_standards::account::access::{Authority, Pausable};
     use miden_standards::account::faucets::{FungibleFaucet, TokenName};
     use miden_standards::account::policies::{
@@ -407,9 +407,7 @@ mod tests {
         assert!(builder.account.is_new());
         assert!(builder.account.vault().is_empty());
         let executed = execute_at_latest_block(&builder, Vec::new(), &chain, &state).await?;
-        let deployment = FeeCollectorTransactionBuilder::prove(executed)?;
-        let _outcome = TransactionVerifier::new(miden_protocol::MIN_PROOF_SECURITY_LEVEL)
-            .verify(&deployment)?;
+        let deployment = prove_and_replay(executed).await?;
         assert_eq!(deployment.account_update().initial_state_commitment(), Word::empty());
         assert_eq!(deployment.input_notes().num_notes(), 0);
         assert_eq!(deployment.output_notes().num_notes(), 0);
@@ -442,10 +440,7 @@ mod tests {
                 InputNotes::from_unauthenticated_notes(notes.clone())?.commitment(),
             );
             let executed = execute_at_latest_block(&builder, notes, &chain, &state).await?;
-            let transaction = FeeCollectorTransactionBuilder::prove(executed)?;
-            let _outcome = TransactionVerifier::new(miden_protocol::MIN_PROOF_SECURITY_LEVEL)
-                .verify(&transaction)?;
-
+            let transaction = prove_and_replay(executed).await?;
             assert_eq!(transaction.account_id(), builder.account.id());
             assert_eq!(
                 transaction.account_update().initial_state_commitment(),
@@ -527,8 +522,9 @@ mod tests {
                     let error = result.unwrap_err().downcast::<TransactionExecutorError>()?;
                     assert_transaction_executor_error!(Err::<(), _>(error), ERR_ACCOUNT_IS_BLOCKED);
                 } else {
-                    let executed = result?;
-                    let executed = executed.executed_transaction();
+                    let provable = result?;
+                    let executed = provable.executed_transaction();
+                    assert!(executed.tx_inputs().foreign_accounts().contains_key(&faucet.id()));
                     assert_eq!(
                         executed.final_account().to_commitment(),
                         builder.account.to_commitment()
@@ -539,10 +535,18 @@ mod tests {
                         note.assets().iter().copied().collect::<Vec<_>>(),
                         vec![asset.into()]
                     );
+                    prove_and_replay(provable).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn prove_and_replay(executed: ProvableTransaction) -> anyhow::Result<ProvenTransaction> {
+        let inputs = executed.executed_transaction().tx_inputs().clone();
+        let transaction = FeeCollectorTransactionBuilder::prove(executed)?;
+        miden_node_private_record::validate_transaction(transaction.clone(), inputs).await?;
+        Ok(transaction)
     }
 
     async fn execute_at_latest_block(

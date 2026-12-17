@@ -72,16 +72,11 @@ async fn replay_uses_captured_signatures_without_an_authenticator() {
 async fn replay_rejects_missing_signatures() {
     let executed = captured_execution().await;
     let inputs = executed.tx_inputs();
-    let unsigned = TransactionInputs::builder()
-        .account(inputs.account().clone())
-        .block_header(inputs.block_header().clone())
-        .protocol_config(inputs.protocol_config().clone())
-        .blockchain(inputs.blockchain().clone())
-        .input_notes(inputs.input_notes().clone())
-        .tx_args(inputs.tx_args().clone())
-        .build()
-        .unwrap();
-    assert!(replay(unsigned).await.is_err());
+    let unsigned = modify_inputs(inputs, |wire| wire.signatures.clear());
+    assert!(matches!(
+        replay(unsigned).await,
+        Err(TransactionExecutorError::MissingAuthenticator)
+    ));
 }
 
 #[tokio::test]
@@ -230,17 +225,23 @@ async fn replay_validates_captured_foreign_state_with_a_real_proof() {
 async fn replay_rejects_missing_foreign_account() {
     let (executed, ..) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs();
-    let incomplete = TransactionInputs::builder()
-        .account(inputs.account().clone())
-        .block_header(inputs.block_header().clone())
-        .protocol_config(inputs.protocol_config().clone())
-        .blockchain(inputs.blockchain().clone())
-        .input_notes(inputs.input_notes().clone())
-        .tx_args(inputs.tx_args().clone())
-        .signatures(inputs.signatures().to_vec())
-        .build()
-        .unwrap();
-    assert!(replay(incomplete).await.is_err());
+    let expected = *inputs.foreign_accounts().keys().next().unwrap();
+    let incomplete = modify_inputs(inputs, |wire| wire.foreign_accounts.clear());
+    let TransactionExecutorError::TransactionProgramExecutionFailed(vm) =
+        replay(incomplete).await.unwrap_err()
+    else {
+        panic!("expected a foreign account lookup failure");
+    };
+    let miden_processor::ProcessorError::Event { source, .. } = vm.kind() else {
+        panic!("expected a host event error, got {vm:?}");
+    };
+    assert!(
+        matches!(source.downcast_ref::<miden_tx::TransactionKernelError>(),
+        Some(miden_tx::TransactionKernelError::GetForeignAccountInputs {
+            foreign_account_id, source: miden_tx::DataStoreError::AccountNotFound(id), ..
+        }) if *foreign_account_id == expected && *id == expected),
+        "{vm:?}"
+    );
 }
 
 async fn expiration_fixture() -> &'static (ProvenTransaction, TransactionInputs) {
@@ -359,22 +360,169 @@ async fn validation_rejects_reference_block_commitment_mismatch() {
     } if proven == commitment && actual == inputs.block_header().commitment()));
 }
 
-fn with_native_roots_only(inputs: &TransactionInputs) -> TransactionInputs {
+fn modify_inputs(
+    inputs: &TransactionInputs,
+    modify: impl FnOnce(&mut miden_node_proto::generated::transaction::TransactionInputsV1),
+) -> TransactionInputs {
     use miden_node_proto::DecodeMessageExt;
     use miden_node_proto::generated::transaction;
     use miden_node_proto::generated::transaction::transaction_inputs::Version;
 
-    // Minimal code has the same commitment but omits the procedure bodies needed for replay.
     let mut wire = transaction::TransactionInputs::from(inputs);
     let Version::V1(v1) = wire.version.as_mut().unwrap();
-    v1.account.as_mut().unwrap().code = Some(inputs.account().code().to_minimal().into());
+    modify(v1);
     wire.decode_and_build_unchecked().unwrap()
+}
+
+fn with_native_roots_only(inputs: &TransactionInputs) -> TransactionInputs {
+    modify_inputs(inputs, |wire| {
+        wire.account.as_mut().unwrap().code = Some(inputs.account().code().to_minimal().into());
+    })
+}
+
+async fn round_trip_sealed(
+    tx: &ProvenTransaction,
+    inputs: &TransactionInputs,
+    chain: &miden_testing::MockChain,
+) -> anyhow::Result<TransactionInputs> {
+    use miden_node_proto::VerifyWith;
+    use miden_node_proto::domain::encryption::{
+        TransactionInputsSealer,
+        TrustedTransactionEncryptionState,
+        transaction_inputs_associated_data,
+    };
+    use miden_node_proto::generated::submission::{
+        ProvenTransactionSubmission,
+        TransactionEncryptionKey,
+        ValidatorKeyAttestation,
+    };
+    use miden_node_proto::prost::Message;
+    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
+    use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
+    use miden_protocol::utils::serde::Deserializable;
+
+    let genesis = chain.genesis_block_header().commitment();
+    let decrypt = crate::LocalX25519TransactionInputDecrypter::new(
+        KeyExchangeKey::read_from_bytes(&[7; 32])?,
+    );
+    let info = decrypt.encryption_key();
+    let signer = SigningKey::new();
+    let signature = signer.sign(info.attestation_commitment(genesis));
+    let key = TransactionEncryptionKey {
+        scheme: info.scheme.as_i32(),
+        key_id: info.key_id,
+        public_key: info.public_key,
+        next_key: None,
+        attestations: vec![ValidatorKeyAttestation {
+            validator_public_key: Some(signer.public_key().into()),
+            signature: Some(signature.into()),
+        }],
+    }
+    .verify_with(TrustedTransactionEncryptionState::new(genesis, &[signer.public_key()]))?;
+    let sealed = TransactionInputsSealer::new(key).seal(tx.id(), inputs)?;
+    let ad =
+        transaction_inputs_associated_data(info.scheme.as_u32(), &sealed.key_id, genesis, tx.id());
+    let bytes = decrypt.decrypt_transaction_inputs(&sealed.ciphertext, &ad).await?;
+    let submission = ProvenTransactionSubmission {
+        transaction: Some(tx.into()),
+        sealed_transaction_inputs: Some(sealed.clone()),
+    };
+    let proposal = chain.propose_transaction_batch([tx.clone()])?;
+    let execution = miden_tx_batch::BatchExecutor::new().execute(proposal.clone())?;
+    let proof = miden_tx_batch::LocalBatchProver::default().prove(execution)?;
+    let batch = miden_node_proto::generated::submission::TransactionBatch {
+        batch: Some((&proof).into()),
+        proposed_batch: Some((&proposal).into()),
+        sealed_transaction_inputs: vec![sealed],
+    };
+    let limit = miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+    assert!(
+        submission.encoded_len() <= limit && batch.encoded_len() <= limit,
+        "single {} bytes, batch {} bytes, limit {limit}",
+        submission.encoded_len(),
+        batch.encoded_len()
+    );
+    Ok(miden_node_persistence::decode(&bytes)?)
+}
+
+#[tokio::test]
+async fn replay_requires_the_custom_script_in_the_sealed_notes() -> anyhow::Result<()> {
+    use miden_node_proto::generated::transaction::input_note;
+    use miden_protocol::note::NoteScript;
+    use miden_standards::testing::note::NoteBuilder;
+
+    let mut builder = MockChainBuilder::new();
+    let wallet = builder.add_existing_wallet(Auth::IncrNonce)?;
+    let first = NoteBuilder::new(ACCOUNT_ID_SENDER.try_into()?, rand::rng())
+        .code("@note_script pub proc main push.123456 drop end")
+        .build()?;
+    let root = first.script().root();
+    let second = NoteBuilder::new(ACCOUNT_ID_SENDER.try_into()?, rand::rng())
+        .script(NoteScript::from_root(root))
+        .build()?;
+    builder.add_output_note(RawOutputNote::Full(first.clone()));
+    builder.add_output_note(RawOutputNote::Full(second.clone()));
+    let chain = builder.build()?;
+    let execution = Box::pin(
+        chain
+            .build_transaction(wallet)
+            .authenticated_input_note(first)
+            .authenticated_input_note(second)
+            .build()?
+            .execute_provable(),
+    )
+    .await?;
+    let expected = TransactionEffects::from(execution.executed_transaction().clone());
+    let inputs = execution.executed_transaction().tx_inputs().clone();
+    let tx = miden_tx::LocalTransactionProver::default().prove(execution)?;
+    assert!(
+        miden_node_proto::domain::transaction_code::builtin_procedure(&root.as_word()).is_none()
+    );
+    assert!(
+        !tx.code_patch()
+            .mast()
+            .local_procedure_digests()
+            .any(|digest| digest == root.as_word())
+    );
+    let inputs = round_trip_sealed(&tx, &inputs, &chain).await?;
+    let notes = inputs.input_notes();
+    assert_eq!(notes.num_notes(), 2);
+    for index in 0..2 {
+        let script = notes.get_note(index).note().script();
+        assert_eq!(script.root(), root);
+        assert_eq!(
+            script.mast().local_procedure_digests().any(|digest| digest == root.as_word()),
+            index == 0
+        );
+    }
+    let incomplete = modify_inputs(&inputs, |wire| {
+        let first = wire.input_notes.as_mut().unwrap().notes[0].note.as_mut().unwrap();
+        let input_note::Note::Authenticated(input) = first else {
+            panic!("expected authenticated input")
+        };
+        input
+            .note
+            .as_mut()
+            .unwrap()
+            .note_details
+            .as_mut()
+            .unwrap()
+            .recipient
+            .as_mut()
+            .unwrap()
+            .script = Some(NoteScript::from_root(root).into());
+    });
+    let validated = validate_transaction(tx.clone(), inputs).await?;
+    assert_eq!(validated.effects(), &expected);
+    assert_missing_procedure(
+        validate_transaction(tx, incomplete).await.unwrap_err(),
+        &root.as_word(),
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn validation_does_not_reuse_code_from_an_earlier_submission() {
-    use miden_processor::ProcessorError;
-
     let (tx, inputs) = expiration_fixture().await;
     validate_transaction(tx.clone(), inputs.clone()).await.unwrap();
 
@@ -382,6 +530,11 @@ async fn validation_does_not_reuse_code_from_an_earlier_submission() {
     let error = validate_transaction(tx.clone(), with_native_roots_only(inputs))
         .await
         .unwrap_err();
+    assert_missing_procedure(error, auth_root);
+}
+
+fn assert_missing_procedure(error: TransactionValidationError, auth_root: &Word) {
+    use miden_processor::ProcessorError;
     let TransactionValidationError::ExecutionError(
         TransactionExecutorError::TransactionProgramExecutionFailed(vm),
     ) = error

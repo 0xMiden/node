@@ -15,15 +15,15 @@ use miden_node_store::state::State;
 use miden_node_utils::clap::StorageOptions;
 use miden_node_utils::genesis::GenesisBlock;
 use miden_node_utils::shutdown::CancellationToken;
+use miden_protocol::Word;
 use miden_protocol::asset::AssetId;
 use miden_protocol::block::{BlockNumber, FeeParameters, ValidatorConfig};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
 use miden_protocol::crypto::ies::{SealedMessage, UnsealingKey};
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::{TransactionId, TransactionInputs, TransactionVerifier};
+use miden_protocol::transaction::{TransactionId, TransactionInputs};
 use miden_protocol::utils::serde::{Deserializable, Serializable};
-use miden_protocol::{MIN_PROOF_SECURITY_LEVEL, Word};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codegen::http::Extensions;
@@ -163,7 +163,7 @@ async fn collector_deployment_uses_a_quorum_with_the_first_validator_unavailable
     }
 
     tokio::time::timeout(
-        Duration::from_secs(30),
+        Duration::from_secs(90),
         Box::pin(deploy_fee_collector(
             &state,
             &mut writer,
@@ -573,9 +573,9 @@ impl wire::private_processor_service_server::PrivateProcessorService for Validat
         assert_eq!(inputs.account().id(), transaction.account_id());
         assert!(transaction.input_notes().is_empty());
         assert!(transaction.output_notes().is_empty());
-        // Batch proving settles any remaining precompile work.
-        let _outcome =
-            TransactionVerifier::new(MIN_PROOF_SECURITY_LEVEL).verify(&transaction).unwrap();
+        miden_node_private_record::validate_transaction(transaction.clone(), inputs)
+            .await
+            .unwrap();
 
         if let Some(pause) = &self.pause_replay {
             pause.wait().await;

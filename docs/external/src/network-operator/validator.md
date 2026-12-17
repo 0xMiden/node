@@ -288,6 +288,9 @@ miden-private-processor \
   --sealing-key-commitment <trusted-commitment-hex>
 ```
 
+Upgrade the node and private processor together. Clients must supply the code needed to replay each transaction in its
+sealed inputs. The processor has no registry synchronization endpoint.
+
 The processor accepts replay requests up to 4 MiB by default. If you set `--grpc.max-decoding-message-size` on the node,
 set the same byte limit on the processor. The processor can replay submissions as soon as it starts.
 

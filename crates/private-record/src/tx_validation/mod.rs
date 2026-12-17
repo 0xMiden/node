@@ -79,8 +79,9 @@ impl ValidatedTransaction {
 /// proven code patch and built-in libraries. Returns a validated transaction if all public
 /// commitments match.
 ///
-/// The caller must authenticate the reference block and expiration against chain state before
-/// replay. Replay binds the supplied header and executed expiration to the proven transaction.
+/// Replay binds the supplied header and executed expiration to the proven transaction.
+/// After replay, each validator authenticates the reference block and checks expiration against
+/// its own chain state before accepting a new record.
 #[instrument(fields(transaction.id = proven_tx.id()))]
 pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
