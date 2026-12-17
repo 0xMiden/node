@@ -91,8 +91,8 @@ processor rejects submissions with missing code.
 
 For a public account, use v1 `GetAccount` and set `details.code_commitment` to a value different from the current
 commitment, such as `Some(Word::default().into())` in Rust. Omitting the field or sending the current commitment skips
-the code. The v2 `GetAccountInfos` response contains commitments only. Use v1 or a locally synchronized code registry to
-obtain executable procedures.
+the code. For changed accounts, v2 `GetAccountInfos` returns account and storage headers without executable code. Use v1
+or a locally synchronized code registry to obtain executable procedures.
 
 The private processor holds the submission encryption key. A validator verifies the processor's signature and attests to
 the public key returned by `GetTransactionEncryptionKey`. Clients verify that attestation against a validator signing
