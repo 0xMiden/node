@@ -7,7 +7,7 @@ use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::WriteTx;
 
 use crate::StoredPrivateRecord;
-use crate::db::{ReadTransaction, ValidatedTransactionMetadata, queries};
+use crate::db::{ReadTransaction, ValidatedTransactionMetadata};
 
 const SQL_INSERT_RECORD: &str = include_str!("insert_validated_private_transaction.sql");
 const SQL_UPSERT_METADATA: &str = include_str!("upsert_validated_transaction_metadata.sql");
@@ -20,6 +20,10 @@ pub enum InsertValidatedTransactionResult {
     /// `inserted_count` is `1` when the transaction ID was inserted for the first time and `0`
     /// when it already existed.
     Stored { inserted_count: usize },
+    /// The validator may still receive this block.
+    FutureReferenceBlock,
+    /// The requested block is missing below the latest known height.
+    UnknownReferenceBlock,
     /// The submission's reference block is no longer canonical in SQLite (for example, a pending
     /// block was replaced while proof verification was running).
     StaleReferenceBlock,
@@ -72,12 +76,11 @@ pub fn insert_validated_transaction(
 ) -> Result<InsertValidatedTransactionResult, DatabaseError> {
     let transaction_id = record.context().transaction_id();
     let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(record));
-    if let Some(previous) =
-        ReadTransaction::new(tx).existing_record(transaction_id, metadata, hash)?
-    {
+    let read = ReadTransaction::new(tx);
+    if let Some(previous) = read.existing_record(transaction_id, metadata, hash)? {
         return Ok(previous);
     }
-    let Some(chain) = ReadTransaction::new(tx).select_chain_state()? else {
+    let Some(chain) = read.select_chain_state()? else {
         return Err(DatabaseError::deserialization(
             "ChainState",
             io::Error::new(
@@ -87,8 +90,15 @@ pub fn insert_validated_transaction(
         ));
     };
 
-    let ref_header = queries::load_block_header(tx, metadata.ref_block_num)?;
-    if ref_header.is_none_or(|header| header.commitment() != metadata.ref_block_commitment) {
+    let Some(header) = read.select_block_header(metadata.ref_block_num)? else {
+        let latest = chain.pending.as_ref().unwrap_or(&chain.tip);
+        return Ok(if metadata.ref_block_num > latest.block_num() {
+            InsertValidatedTransactionResult::FutureReferenceBlock
+        } else {
+            InsertValidatedTransactionResult::UnknownReferenceBlock
+        });
+    };
+    if header.commitment() != metadata.ref_block_commitment {
         return Ok(InsertValidatedTransactionResult::StaleReferenceBlock);
     }
     if metadata.expiration_block_num <= chain.tip.block_num() {

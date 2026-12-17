@@ -122,5 +122,6 @@ message EndorseTransactionEncryptionKeyRequest {
 }
 
 message EndorseTransactionEncryptionKeyResponse {
-    submission.TransactionEncryptionKey key = 1;
+    // Covers the request's key metadata and any scheduled rotation.
+    submission.ValidatorKeyAttestation attestation = 1;
 }

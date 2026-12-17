@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use miden_node_block_producer::store_records;
 use miden_node_proto::DecodeMessageExt;
 use miden_node_proto::clients::{Builder, GrpcClient, ValidatorClient};
 use miden_node_proto::generated::miden::processor::v1 as wire;
@@ -30,7 +31,6 @@ use miden_protocol::transaction::{
 };
 use tonic::{Code, Request, Response, Status};
 
-use super::store_records;
 use crate::server::ValidatorClients;
 
 /// Deadline for one transaction-validation request unless a test overrides it.
@@ -249,20 +249,12 @@ impl Submission {
         quorum: u16,
         request_timeout: Duration,
     ) -> Result<(), Status> {
-        let processor = miden_node_block_producer::Processor::new(
-            "http://127.0.0.1:0".parse().unwrap(),
-            REQUEST_TIMEOUT,
-            1024,
-        )
-        .unwrap();
-        let validators =
-            ValidatorClients::new(processor, clients.to_vec(), request_timeout).unwrap();
         let records = if batch {
             vec![self.record(0), self.record(1)]
         } else {
             vec![self.record(0)]
         };
-        store_records(&validators, &records, quorum).await
+        store_records(clients, &records, request_timeout, || quorum).await
     }
 }
 
@@ -542,21 +534,31 @@ async fn a_rejection_does_not_override_a_possible_or_successful_quorum() {
     }
 }
 
-#[test]
-fn permanent_conflicts_only_win_when_quorum_is_impossible() {
-    let conflict = || Err(Status::already_exists("conflicting record"));
-    let timeout = || Err(Status::unavailable("timed out"));
-    super::check_validator_responses(2, &[Ok(()), conflict(), Ok(())]).unwrap();
-    let error = super::check_validator_responses(2, &[Ok(()), conflict(), timeout()]).unwrap_err();
-    assert_eq!(error.code(), Code::Unavailable);
-    assert_eq!(
-        error.message(),
-        "transaction validation requires 2 validator acknowledgements, received 1"
-    );
-    let error =
-        super::check_validator_responses(2, &[conflict(), timeout(), conflict()]).unwrap_err();
-    assert_eq!(error.code(), Code::AlreadyExists);
-    assert_eq!(error.message(), "conflicting record");
+#[rstest::rstest]
+#[case::single(false)]
+#[case::batch(true)]
+#[tokio::test]
+async fn quorum_tracks_changes_while_validators_are_processing(#[case] batch: bool) {
+    use std::cell::Cell;
+
+    let first = Server::new(vec![], None).await;
+    let second = Server::new(vec![Code::InvalidArgument; 2], None).await;
+    let clients = [first.client.clone(), second.client.clone()];
+    let submission = Submission::new();
+    let mut records = vec![submission.record(0)];
+    if batch {
+        records.push(submission.record(1));
+    }
+    for (before, after) in [(1, 2), (2, 1)] {
+        let quorum = Cell::new(before);
+        let mut submission =
+            Box::pin(store_records(&clients, &records, REQUEST_TIMEOUT, || quorum.get()));
+        assert!(futures::poll!(&mut submission).is_pending());
+        quorum.set(after);
+        assert_eq!(submission.await.is_ok(), after == 1);
+    }
+    first.task.abort();
+    second.task.abort();
 }
 
 #[derive(Clone, Default)]
@@ -583,7 +585,9 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         request: Request<wire::ProcessPrivateTransactionRequest>,
     ) -> tonic::Result<Response<wire::ProcessPrivateTransactionResponse>> {
         let submission = request.into_inner().submission.unwrap();
-        assert!(submission.sealed_transaction_inputs.is_some());
+        if submission.sealed_transaction_inputs.unwrap().key_id == [0] {
+            return Err(Status::failed_precondition("Unknown encryption key"));
+        }
         let mut events = self.events.lock().unwrap();
         events.push("process");
         if self.fail.load(Ordering::SeqCst) {
@@ -639,6 +643,30 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
     }
 }
 
+async fn check_key_rotation(
+    state: &super::State,
+    clients: &ValidatorClients,
+    submission: &Submission,
+    cache: &super::EncryptionKeyCache,
+) {
+    let mut retired = submission.transaction(0);
+    retired.sealed_transaction_inputs.as_mut().unwrap().key_id = vec![0];
+    let get = |id| {
+        cache.get_or_refresh(move || async move {
+            Ok(super::proto::submission::TransactionEncryptionKey {
+                key_id: vec![id],
+                ..Default::default()
+            })
+        })
+    };
+    assert_eq!(get(0).await.unwrap().key_id, [0]);
+    let err = super::submit_tx_to_validators(state, clients, &retired, cache)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert_eq!(get(1).await.unwrap().key_id, [1]);
+}
+
 #[expect(deprecated, reason = "Transport tests use the raw processor service.")]
 #[tokio::test]
 async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
@@ -673,7 +701,9 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     )
     .unwrap();
     let submission = Submission::new();
-    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), 2)
+    let cache = super::EncryptionKeyCache::default();
+    check_key_rotation(&store.state, &clients, &submission, &cache).await;
+    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), &cache)
         .await
         .unwrap();
     super::submit_batch_to_validators(
@@ -681,7 +711,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
         &clients,
         &submission.batch,
         &submission.sealed,
-        2,
+        &cache,
     )
     .await
     .unwrap();
@@ -690,7 +720,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(first.calls(), second.calls());
     probe.events.lock().unwrap().clear();
     probe.miss(Word::empty());
-    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(1), 2)
+    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(1), &cache)
         .await
         .unwrap();
     assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "pending", "process"]);
@@ -723,7 +753,7 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     let db = rusqlite::Connection::open(store.state.processor_results_path()).unwrap();
     db.execute("UPDATE results SET signed_record = x'ff'", []).unwrap();
     let failure =
-        super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), 2)
+        super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), &cache)
             .await
             .unwrap_err();
     assert_eq!(failure.code(), Code::DataLoss);
