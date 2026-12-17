@@ -306,17 +306,74 @@ async fn exercise_pending(
     assert_sync_required(&cleared, empty_root(), None);
 }
 
+fn operator_key() -> miden_node_private_record::GoldenOperatorKey {
+    EncodedGoldenOperatorKey::from_bytes(include_bytes!(
+        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
+    ))
+    .unwrap()
+    .decode()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn replay_has_a_smaller_transport_limit_than_code_transfers() {
+    let processor = PrivateProcessor::new(
+        Word::empty(),
+        SigningKey::new(),
+        KeyExchangeKey::new(),
+        operator_key().sealing_bundle(),
+    )
+    .await
+    .unwrap();
+    let (mut client, stop, task) = start(processor).await;
+    // An incomplete submission at the limit reaches the handler. One extra byte must fail at the
+    // transport before the handler sees it.
+    let limit = DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+    let submission = |len| wire::ProcessPrivateTransactionRequest {
+        submission: Some(proto::submission::ProvenTransactionSubmission {
+            transaction: None,
+            sealed_transaction_inputs: Some(proto::submission::SealedTransactionInputs {
+                key_id: vec![],
+                ciphertext: vec![0; len],
+            }),
+        }),
+    };
+    let overhead = submission(limit).encoded_len() - limit;
+    for (size, expected) in [(limit, Code::InvalidArgument), (limit + 1, Code::OutOfRange)] {
+        let request = submission(size - overhead);
+        assert_eq!(request.encoded_len(), size);
+        assert_eq!(client.process_private_transaction(request).await.unwrap_err().code(), expected);
+    }
+
+    // Both forest messages exceed the replay limit but reach forest decoding.
+    let confirmed = wire::SyncConfirmedCodeRequest {
+        block_num: 0,
+        code_tree_root: Some(empty_root().into()),
+        update: Some(Update::Snapshot(vec![0; limit])),
+    };
+    let pending = wire::SetPendingCodeRequest {
+        pending: Some(wire::PendingCode {
+            block_commitment: Some(Word::empty().into()),
+            forest: vec![0; limit],
+        }),
+    };
+    for error in [
+        client.sync_confirmed_code(confirmed).await.unwrap_err(),
+        client.set_pending_code(pending).await.unwrap_err(),
+    ] {
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert_eq!(error.message(), "invalid forest encoding");
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn replay_uses_only_matching_pending_or_confirmed_code() {
     let (tx, inputs, genesis, forest, wallet) = transaction().await;
     let signer = SigningKey::new();
     let trusted = [signer.public_key()];
-    let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
-        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
-    ))
-    .unwrap()
-    .decode()
-    .unwrap();
+    let operator = operator_key();
     let encryption = KeyExchangeKey::new();
     let processor = PrivateProcessor::new(
         genesis,

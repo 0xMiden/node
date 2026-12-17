@@ -1,3 +1,7 @@
+miden_node_tracing::declare_targets! {
+    default: "miden::process",
+}
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -60,6 +64,7 @@ fn secret(value: String) -> anyhow::Result<Zeroizing<[u8; 32]>> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse();
+    let _guard = miden_node_tracing::setup_tracing(miden_node_tracing::OpenTelemetry::Disabled)?;
     let signing = secret(options.signing_key)?;
     let encryption = secret(options.encryption_key)?;
     anyhow::ensure!(
@@ -85,12 +90,13 @@ async fn main() -> anyhow::Result<()> {
     let bundle =
         EncodedGoldenSealingBundle::from_bytes(&encoded)?.decode(options.sealing_key_commitment)?;
     let listener = TcpListener::bind(options.address).await?;
-    println!(
-        "Private processor listening on {} with public key 0x{}",
-        listener.local_addr()?,
-        hex::encode(signer.public_key().to_bytes())
-    );
+    let public_key = hex::encode(signer.public_key().to_bytes());
     let processor = PrivateProcessor::new(genesis, signer, decrypter, &bundle).await?;
+    miden_node_tracing::info!(
+        "Private processor listening",
+        processor.listen = listener.local_addr()?.to_string(),
+        processor.public_key = public_key
+    );
     miden_node_utils::shutdown::run_with_shutdown("private-processor", |shutdown| {
         processor.serve(listener, shutdown.cancelled_owned())
     })
