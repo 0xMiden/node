@@ -292,7 +292,7 @@ impl Mempool {
         // Insert the transaction node.
         self.transactions
             .append(Arc::clone(&tx))
-            .map_err(MempoolSubmissionError::StateConflict)?;
+            .map_err(|err| self.submission_conflict(tx.id(), err))?;
         let telemetry = self.telemetry();
         miden_span_record!(
             transaction.id = tx.id(),
@@ -346,7 +346,7 @@ impl Mempool {
 
         self.transactions
             .append_user_batch(txs, parameters, proof)
-            .map_err(MempoolSubmissionError::StateConflict)?;
+            .map_err(|(id, err)| self.submission_conflict(id, err))?;
         self.promote_user_batches();
 
         let telemetry = self.telemetry();
@@ -810,6 +810,27 @@ impl Mempool {
                 note_ids,
             })
         }
+    }
+
+    /// Distinguishes retries of pending transactions from conflicts with other transactions.
+    ///
+    /// Check membership after a failed batch has been rolled back so a duplicate within the
+    /// batch cannot be mistaken for a previously accepted transaction.
+    fn submission_conflict(
+        &self,
+        id: TransactionId,
+        conflict: StateConflict,
+    ) -> MempoolSubmissionError {
+        let conflict = match conflict {
+            StateConflict::NullifiersAlreadyExist(_)
+            | StateConflict::OutputNotesAlreadyExist(_)
+                if self.transactions.contains(&id) && !self.transaction_is_committed(id) =>
+            {
+                StateConflict::TransactionAlreadyPending
+            },
+            other => other,
+        };
+        MempoolSubmissionError::StateConflict(conflict)
     }
 
     fn transaction_is_committed(&self, transaction_id: TransactionId) -> bool {

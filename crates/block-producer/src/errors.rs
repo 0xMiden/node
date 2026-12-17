@@ -132,6 +132,8 @@ pub enum StateConflict {
     },
     #[error("the ID prefix of new account {0} already exists")]
     AccountIdPrefixAlreadyExists(AccountId),
+    #[error("transaction is already pending")]
+    TransactionAlreadyPending,
 }
 
 impl From<TransactionAuthenticationError> for StateConflict {

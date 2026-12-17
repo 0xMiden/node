@@ -16,6 +16,7 @@ use miden_node_proto::server::{
     miden_node_v1_node_service,
     miden_node_v2_node_service,
     miden_sequencer_v1_sequencer_service,
+    miden_sequencer_v2_sequencer_service,
 };
 use miden_node_proto_build::{rpc_api_descriptor, rpc_v2_api_descriptor};
 use miden_node_store::state::{BlockWriter, ProofWriter, State};
@@ -55,6 +56,7 @@ pub struct Rpc {
     pub grpc_options: GrpcOptions,
     pub transaction_encryption_key_refresh_interval: std::time::Duration,
     pub network_tx_auth: Option<AsciiMetadataValue>,
+    pub sync_account: crate::SyncAccountConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -300,6 +302,7 @@ impl Rpc {
             self.ntx_builder.clone(),
             NonZeroUsize::new(1_000_000).unwrap(),
             self.network_tx_auth.map(NetworkTxAuth),
+            self.sync_account,
         );
 
         api.configure_encryption_key_cache(
@@ -456,9 +459,8 @@ fn log_node_synchronizing(mode: &str, endpoint: impl Display, readiness_threshol
 
 /// The internal Sequencer server.
 ///
-/// Serves the private `miden.sequencer.v1.SequencerService` gRPC service, which accepts already-authenticated
-/// transactions from full nodes and submits them directly to the mempool *without*
-/// re-verification.
+/// Serves both versions of the private sequencer gRPC API. It accepts transactions already
+/// authenticated by full nodes and submits them directly to the mempool without re-verification.
 ///
 /// This must only ever be exposed on a private, network-isolated listener: callers can inject
 /// transactions that the sequencer will not independently verify.
@@ -500,7 +502,13 @@ impl SequencerInternal {
             .layer(grpc_trace_layer())
             .timeout(self.grpc_options.request_timeout.into())
             .add_service(
-                miden_sequencer_v1_sequencer_service::service(service).max_decoding_message_size(
+                miden_sequencer_v1_sequencer_service::service(service.clone())
+                    .max_decoding_message_size(
+                        self.grpc_options.message_size.max_decoding_message_size.get(),
+                    ),
+            )
+            .add_service(
+                miden_sequencer_v2_sequencer_service::service(service).max_decoding_message_size(
                     self.grpc_options.message_size.max_decoding_message_size.get(),
                 ),
             )

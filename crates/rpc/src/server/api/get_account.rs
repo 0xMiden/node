@@ -25,7 +25,7 @@ use tonic::Status;
 use super::error_codes::GetAccountErrorCode;
 use super::{RpcService, check};
 
-mod read;
+pub(super) mod read;
 #[cfg(test)]
 pub(crate) use read::get_account as read_account;
 
@@ -63,6 +63,7 @@ pub(crate) enum GetAccountError {
 
 #[tonic::async_trait]
 impl proto::server::miden_node_v1_node_service::GetAccount for RpcService {
+    type Error = tonic::Status;
     type Input = GetAccountRequest;
     type Output = GetAccountResponse;
 
@@ -150,7 +151,7 @@ fn check_duplicate_slots(storage_request: &AccountStorageRequest) -> Result<(), 
     Ok(())
 }
 
-fn get_account_error_to_status(err: GetAccountError) -> Status {
+pub(super) fn get_account_error_to_status(err: GetAccountError) -> Status {
     let message = err.to_string();
     match err {
         GetAccountError::DatabaseError(err) => super::database_error_to_status(&err),

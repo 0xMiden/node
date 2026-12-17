@@ -43,7 +43,7 @@ pub use domain::transaction::{
     ensure_transaction_has_fee,
     validate_transaction_code,
 };
-pub use errors::MempoolSubmissionError;
+pub use errors::{MempoolSubmissionError, StateConflict};
 pub use fee_collector::deploy_fee_collector;
 pub use proof_scheduler::{DEFAULT_MAX_CONCURRENT_PROOFS, prove_pending_blocks};
 pub use rpc_sync::{RpcReadiness, RpcSync};
