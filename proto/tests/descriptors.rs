@@ -181,6 +181,7 @@ fn node_service_versions_expose_their_sync_contracts() {
                 ("GetAccountStorageWitnesses", false),
                 ("GetTransactionsById", true),
                 ("SyncAccount", false),
+                ("SyncCodeRegistry", false),
                 ("SyncChainMmr", false),
                 ("SyncAccountStorageMaps", true),
                 ("SyncAccountVault", true),
@@ -204,6 +205,7 @@ fn node_service_versions_expose_their_sync_contracts() {
             | "GetAccountVaultWitnesses"
             | "GetAccountStorageWitnesses"
             | "SyncAccount"
+            | "SyncCodeRegistry"
             | "GetTransactionsById" => {
                 assert!(!v1.iter().any(|(v, _)| v == name));
             },

@@ -162,6 +162,7 @@ mod sync_account_storage_maps_v2;
 mod sync_account_vault;
 mod sync_account_vault_v2;
 mod sync_chain_mmr;
+mod sync_code_registry;
 mod sync_notes;
 mod sync_notes_v2;
 mod sync_nullifiers;
@@ -368,6 +369,8 @@ pub enum SyncError {
     Note(#[from] NoteSyncError),
     #[error(transparent)]
     Asset(#[from] AssetError),
+    #[error(transparent)]
+    CodePatch(#[from] miden_protocol::errors::CodePatchError),
     #[error(transparent)]
     CodeRegistry(#[from] CodeRegistryError),
     #[error(transparent)]

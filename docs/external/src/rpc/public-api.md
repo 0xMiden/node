@@ -133,11 +133,16 @@ validation.
 | ------------------------ | ------------------------------------------------------------------------------------------- |
 | `SyncAccount`            | Returns a complete account snapshot or delta for accounts within the advertised size limit. |
 | `SyncNotes`              | Streams block frames and compact matching notes with target-anchored block paths.           |
+| `SyncCodeRegistry`       | Returns one merged code patch for the requested block range.                                |
 | `SyncNullifiers`         | Streams every matching 16-bit-prefix consumption through the target.                        |
 | `SyncAccountVault`       | Streams the final target value of every changed vault key.                                  |
 | `SyncAccountStorageMaps` | Streams the final target value of every changed storage-map key.                            |
 | `GetTransactionsById`    | Streams requested transactions committed at or before `target_block_num`.                   |
 | `SyncTransactions`       | Streams complete account transaction events in block and execution order.                   |
+
+Skip `SyncCodeRegistry` when your local code tree root matches the authenticated target header. Otherwise, request
+changes since the block represented by your local registry. Apply the returned `code_patch` once and verify the
+resulting root against the target header before saving the update. An unchanged range returns an empty patch.
 
 Vault, storage-map, and nullifier stream items report the block of their last update in `last_updated_at`. This is a
 block number, not a timestamp or the authenticated target.
