@@ -165,7 +165,6 @@ impl Sequencer {
         let block_builder = BlockBuilder::new(
             Arc::clone(&state),
             self.block_writer,
-            self.processor.clone(),
             validators.clone(),
             self.block_interval,
             self.signature_collection_window,

@@ -217,12 +217,8 @@ impl PreAuthSubmission {
         transaction_request_timeout: Duration,
         sequencer: SequencerClient,
     ) -> anyhow::Result<Self> {
-        let validators = ValidatorClients::new(
-            processor.confirmed_only(),
-            validators,
-            transaction_request_timeout,
-        )
-        .context("pre-authenticated submission requires at least one validator")?;
+        let validators = ValidatorClients::new(processor, validators, transaction_request_timeout)
+            .context("pre-authenticated submission requires at least one validator")?;
         Ok(Self {
             validators,
             sequencer: Box::new(sequencer),
@@ -239,13 +235,6 @@ impl PreAuthSubmission {
 }
 
 impl RpcMode {
-    fn validators(&self) -> Option<&ValidatorClients> {
-        match self {
-            Self::Sequencer { validators, .. } => Some(validators),
-            Self::FullNode { pre_auth, .. } => pre_auth.as_ref().map(PreAuthSubmission::validators),
-        }
-    }
-
     pub fn sequencer(
         block_producer: BlockProducerApi,
         validators: ValidatorClients,
@@ -344,13 +333,6 @@ impl Rpc {
             .max_decoding_message_size(max_decoding_message_size);
 
         let mut tasks = Tasks::new();
-
-        if let Some(validators) = self.mode.validators() {
-            tasks.spawn(
-                "private processor code sync",
-                validators.processor.clone().run(Arc::clone(&self.state), shutdown.clone()),
-            );
-        }
 
         // Initialize health reporter and sync service based on the RPC mode.
         let (health_reporter, health_service) = tonic_health::server::health_reporter();

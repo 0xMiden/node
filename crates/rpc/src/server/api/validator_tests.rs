@@ -798,17 +798,7 @@ struct ReplayProbe {
     pause: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
     genesis: Word,
     events: Arc<Mutex<Vec<&'static str>>>,
-    misses: Arc<Mutex<VecDeque<wire::CodeSyncRequired>>>,
     fail: Arc<AtomicBool>,
-}
-
-impl ReplayProbe {
-    fn miss(&self, root: Word) {
-        self.misses.lock().unwrap().push_back(wire::CodeSyncRequired {
-            confirmed_code_tree_root: Some(root.into()),
-            pending_block_commitment: None,
-        });
-    }
 }
 
 #[tonic::async_trait]
@@ -831,39 +821,10 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         if self.fail.load(Ordering::SeqCst) {
             return Err(Status::unavailable("connection interrupted"));
         }
-        if let Some(details) = self.misses.lock().unwrap().pop_front() {
-            return Err(Status::with_details(
-                Code::Unavailable,
-                "CodeSyncRequired",
-                details.encode_to_vec().into(),
-            ));
-        }
         let tx = submission.transaction.unwrap().decode_and_build_unchecked().unwrap();
         Ok(Response::new(wire::ProcessPrivateTransactionResponse {
             result: Some(miden_node_private_record::test_signed_record(&tx, self.genesis, 1, 1)),
         }))
-    }
-
-    async fn sync_confirmed_code(
-        &self,
-        request: Request<wire::SyncConfirmedCodeRequest>,
-    ) -> tonic::Result<Response<wire::SyncConfirmedCodeResponse>> {
-        let request = request.into_inner();
-        assert!(request.code_tree_root.is_some());
-        assert!(
-            matches!(request.update,Some(wire::sync_confirmed_code_request::Update::Snapshot(bytes)) if !bytes.is_empty())
-        );
-        self.events.lock().unwrap().push("snapshot");
-        Ok(Response::new(wire::SyncConfirmedCodeResponse {}))
-    }
-
-    async fn set_pending_code(
-        &self,
-        request: Request<wire::SetPendingCodeRequest>,
-    ) -> tonic::Result<Response<wire::SetPendingCodeResponse>> {
-        assert!(request.into_inner().pending.is_none());
-        self.events.lock().unwrap().push("pending");
-        Ok(Response::new(wire::SetPendingCodeResponse {}))
     }
 
     async fn status(
@@ -990,7 +951,7 @@ async fn check_key_rotation(
 
 #[expect(deprecated, reason = "Transport tests use the raw processor service.")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
+async fn replay_runs_once_per_submission_before_fan_out() {
     let mut store = crate::tests::TestStore::start().await;
     let first = Server::new(vec![], None).await;
     let second = Server::new(vec![], None).await;
@@ -1041,17 +1002,8 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
     assert_eq!(first.calls().len(), 3);
     assert_eq!(first.calls(), second.calls());
     probe.events.lock().unwrap().clear();
-    probe.miss(Word::empty());
-    super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(1), &cache)
-        .await
-        .unwrap();
-    assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "pending", "process"]);
-    assert_eq!(first.calls().len(), 4);
-    assert_eq!(first.calls(), second.calls());
     assert_ne!(first.calls()[0], first.calls()[1]);
-    assert_ne!(first.calls()[2], first.calls()[3]);
-    check_code_misses(&probe, &clients.processor, &store.state, &submission).await;
-    let replica = clients.processor.clone().confirmed_only();
+    let replica = &clients.processor;
     let mut fresh = submission.transaction(0);
     fresh
         .transaction
@@ -1061,79 +1013,19 @@ async fn replay_precedes_fan_out_and_only_a_code_miss_repeats_it() {
         .as_mut()
         .unwrap()
         .block_num += 1;
-    let (a, b) = tokio::join!(
-        replica.process(&store.state, fresh.clone()),
-        replica.process(&store.state, fresh),
-    );
+    let (a, b) = tokio::join!(replica.process(fresh.clone()), replica.process(fresh),);
     assert_ne!(a.unwrap(), b.unwrap());
     probe.events.lock().unwrap().clear();
     probe.fail.store(true, Ordering::SeqCst);
-    let failure = replica.process(&store.state, submission.transaction(0)).await.unwrap_err();
+    let failure = replica.process(submission.transaction(0)).await.unwrap_err();
     assert_eq!(failure.code(), Code::Unavailable);
     assert_eq!(*probe.events.lock().unwrap(), ["process"]);
     probe.fail.store(false, Ordering::SeqCst);
     check_expired_replays(&mut store, &clients, &probe).await;
-    assert_eq!(first.calls().len(), 4);
-    assert_eq!(second.calls().len(), 4);
+    assert_eq!(first.calls().len(), 3);
+    assert_eq!(second.calls().len(), 3);
     stop.cancel();
     server.await.unwrap().unwrap();
     first.stop().await;
     second.stop().await;
-}
-
-async fn check_code_misses(
-    probe: &ReplayProbe,
-    processor: &miden_node_block_producer::Processor,
-    state: &miden_node_store::State,
-    submission: &Submission,
-) {
-    let replica = processor.clone().confirmed_only();
-    probe.events.lock().unwrap().clear();
-    probe.miss(Word::empty());
-    probe.miss(Word::empty());
-    let (first, second) = tokio::join!(
-        replica.process(state, submission.transaction(0)),
-        replica.process(state, submission.transaction(1))
-    );
-    first.unwrap();
-    second.unwrap();
-    let mut events = probe.events.lock().unwrap().clone();
-    events.sort_unstable();
-    assert_eq!(events, ["process", "process", "process", "process", "snapshot"]);
-    probe.events.lock().unwrap().clear();
-    let root = state.code_snapshot().1.as_word();
-    probe.miss(root);
-    processor.process(state, submission.transaction(0)).await.unwrap();
-    assert_eq!(*probe.events.lock().unwrap(), ["process", "pending", "process"]);
-    probe.events.lock().unwrap().clear();
-    probe.miss(root);
-    replica.process(state, submission.transaction(0)).await.unwrap();
-    assert_eq!(*probe.events.lock().unwrap(), ["process", "process"]);
-    probe.events.lock().unwrap().clear();
-    // A second miss is returned to the caller, even when the roots still match.
-    probe.miss(root);
-    probe.miss(root);
-    let error = processor.process(state, submission.transaction(0)).await.unwrap_err();
-    assert_eq!(error.code(), Code::Unavailable);
-    assert_eq!(error.message(), "CodeSyncRequired");
-    assert_eq!(*probe.events.lock().unwrap(), ["process", "pending", "process"]);
-    probe.events.lock().unwrap().clear();
-    // An absent, truncated or noncanonical root cannot authorize a retry.
-    let mut noncanonical = vec![0; 32];
-    noncanonical[..8].copy_from_slice(&u64::MAX.to_le_bytes());
-    for encoded in [None, Some(vec![0; 31]), Some(noncanonical)] {
-        let details = wire::CodeSyncRequired {
-            confirmed_code_tree_root: encoded
-                .map(|encoded| miden_node_proto::generated::primitives::Word { encoded }),
-            pending_block_commitment: None,
-        };
-        let expected = details.encode_to_vec();
-        probe.misses.lock().unwrap().push_back(details);
-        let error = processor.process(state, submission.transaction(0)).await.unwrap_err();
-        assert_eq!(error.code(), Code::Unavailable);
-        assert_eq!(error.message(), "CodeSyncRequired");
-        assert_eq!(error.details(), expected);
-        assert_eq!(*probe.events.lock().unwrap(), ["process"]);
-        probe.events.lock().unwrap().clear();
-    }
 }

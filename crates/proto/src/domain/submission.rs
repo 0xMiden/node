@@ -22,8 +22,8 @@ impl BuildUnchecked for proto::submission::DecodedProvenTransactionSubmission {
 
     /// Build the submission without verifying the proof, chain state, or sealed inputs. Receiving
     /// services must verify the proof and reference block, check spent nullifiers and expiration,
-    /// and resolve input-note and account dependencies. Validators must decrypt and re-execute the
-    /// sealed inputs.
+    /// and resolve input-note and account dependencies. The private processor decrypts the inputs
+    /// and replays the transaction with the supplied code.
     fn build_unchecked(self) -> Result<Self::Output, Self::Error> {
         // SAFETY: This conversion checks structure only. The output remains unverified. Receiving
         // services are responsible for the proof, chain-state, and sealed-input checks.

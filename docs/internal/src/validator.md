@@ -10,17 +10,12 @@ The processor signs public key metadata bound to the network genesis. A validato
 against its configured processor keys before endorsing the same metadata with its own signing key.
 Clients still verify a validator attestation against their trusted chain configuration.
 
-## Replay and published code
+## Stateless replay
 
-The processor resolves procedures in memory. The node sends a confirmed snapshot on startup and pushes
-code patches on commit. When the snapshot exceeds the transfer limit, the node resumes from the
-processor's confirmed root and sends one block patch at a time.
-
-A proposed block has a separate overlay that applies only to transactions that reference its
-commitment. On a code miss the node restores confirmed code if the processor reports a different
-root. Concurrent misses share that transfer. The sequencer refreshes the pending overlay even
-when the confirmed roots match. The node retries once. The processor never asks for individual
-procedures.
+The client seals executable code for the native account and any foreign accounts with the transaction
+inputs. The processor resolves procedures from those inputs, the proven transaction's code patch and
+the executor's built-in libraries. Only the built-in libraries persist across requests. Missing code
+makes the submission invalid, even if an earlier transaction supplied the same procedure.
 
 ## Admission and block signing
 

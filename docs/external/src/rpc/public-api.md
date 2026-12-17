@@ -84,6 +84,11 @@ Fetching the encryption key is a **required first step** before submitting. Both
 transaction inputs sealed against that key, and a submission with missing or unsealable inputs is rejected. For a batch,
 each transaction's inputs are sealed independently against that transaction's own id.
 
+Include the executable code for the native account, foreign accounts and input notes in each transaction's sealed
+inputs. Procedure roots alone suffice only when the built-in libraries or the transaction's code patch supply the
+bodies. Use the executable code from `GetAccount` for public accounts. The Rust `TransactionInputsSealer` replaces
+built-in procedures with references when that saves space. The processor rejects submissions with missing code.
+
 The private processor holds the submission encryption key. A validator verifies the processor's signature and attests to
 the public key returned by `GetTransactionEncryptionKey`. Clients verify that attestation against a validator signing
 key they already trust from the chain and reconstruct the encryption key with miden-crypto. The exact attestation

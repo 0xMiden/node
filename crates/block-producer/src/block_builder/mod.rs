@@ -56,7 +56,6 @@ pub struct BlockBuilder {
 
     /// The validator gRPC clients used to request block signatures.
     pub validators: Vec<ValidatorClient>,
-    processor: crate::Processor,
 
     pub(crate) validator_config: ValidatorConfigState,
 }
@@ -69,7 +68,6 @@ impl BlockBuilder {
     pub fn new(
         state: Arc<State>,
         block_writer: BlockWriter,
-        processor: crate::Processor,
         validators: Vec<ValidatorClient>,
         block_interval: Duration,
         signature_collection_window: Duration,
@@ -83,7 +81,6 @@ impl BlockBuilder {
             state,
             block_writer,
             validators,
-            processor,
             validator_config,
         }
     }
@@ -146,7 +143,6 @@ impl BlockBuilder {
         async {
             let block = Self::prepare_block(
                 &self.state,
-                &self.processor,
                 &self.validators,
                 selected,
                 pending,
@@ -168,7 +164,6 @@ impl BlockBuilder {
     #[instrument(name = "prepare_block", err)]
     pub(crate) async fn prepare_block(
         state: &State,
-        processor: &crate::Processor,
         validators: &[ValidatorClient],
         selected: SelectedBlock,
         pending_quorum: Option<PendingValidatorQuorum>,
@@ -206,7 +201,6 @@ impl BlockBuilder {
             .and_then(|proposed_block| {
                 Self::build_and_validate_block(
                     state,
-                    processor,
                     validators,
                     proposed_block,
                     signature_collection_window,
@@ -349,7 +343,6 @@ impl BlockBuilder {
     #[instrument(name = "validate_block", err)]
     async fn build_and_validate_block(
         state: &State,
-        processor: &crate::Processor,
         validators: &[ValidatorClient],
         proposal: ProposedBlockAndInputs,
         signature_collection_window: Duration,
@@ -381,11 +374,6 @@ impl BlockBuilder {
             block_inputs: block_inputs.clone(),
             protocol_config: Some(protocol_config),
         };
-        processor.propose(
-            header.block_num(),
-            header.commitment(),
-            Arc::clone(body.code_patch().mast()),
-        );
         let parent_header = block_inputs.prev_block_header();
         let config = parent_header.validator_config();
         let mut responded = vec![false; validators.len()];

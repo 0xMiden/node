@@ -77,42 +77,6 @@ pub struct State {
 }
 
 impl State {
-    /// Model the interval between publishing a snapshot and notifying tip subscribers. Only this
-    /// test reader loses notifications. The block writer keeps its original channel.
-    #[cfg(feature = "testing")]
-    pub fn freeze_tip_notifications(&mut self) {
-        self.committed_tip_tx = Arc::new(watch::Sender::new(self.committed_tip()));
-    }
-
-    /// Returns a consistent height, commitment and executable code for processor hydration.
-    pub fn code_snapshot(&self) -> (BlockNumber, CodeTreeRoot, Arc<MastForest>) {
-        let snapshot = self.snapshots.latest();
-        (
-            snapshot.latest_block_num(),
-            snapshot.code_registry.root(),
-            snapshot.code_registry.forest(),
-        )
-    }
-
-    /// Find where to resume a processor's interrupted registry transfer.
-    pub async fn code_patch_height(
-        &self,
-        root: CodeTreeRoot,
-    ) -> Result<Option<BlockNumber>, crate::DatabaseError> {
-        use miden_node_code_registry::CodePatchReader;
-        self.db.find_code_patch_height(root).await
-    }
-
-    /// Reads the next page of published code. Callers bound it by their observed committed tip.
-    pub async fn code_patches(
-        &self,
-        next: u64,
-        limit: std::num::NonZeroU32,
-    ) -> Result<Vec<miden_node_code_registry::CommittedCodePatch>, crate::DatabaseError> {
-        use miden_node_code_registry::CodePatchReader;
-        self.db.next_patch_chunk(next, limit.get()).await
-    }
-
     /// Returns presence or absence proofs at a root retained by the latest published snapshot.
     pub fn code_witnesses(
         &self,

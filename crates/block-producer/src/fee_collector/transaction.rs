@@ -193,8 +193,8 @@ impl<'a> FeeCollectorDataStore<'a> {
 
 /// Builds the native faucet's partial account and inclusion proof at the reference block.
 ///
-/// Include executable procedures in the captured inputs so the validator can replay the
-/// transaction without access to the code registry.
+/// Include the executable procedures so the private processor can replay the transaction
+/// without access to the code registry.
 fn read_faucet_inputs(
     view: &ReadView<'_>,
     id: AccountId,

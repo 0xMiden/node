@@ -65,14 +65,12 @@ pub async fn deploy_fee_collector(
     miden_span_record!(transaction.id = deployment.transaction.id());
     let processor =
         crate::Processor::new(processor_url, validator_timeouts.total, max_decoding_message_size)?;
-    processor.hydrate(state, None).await?;
     deployment
         .validate(state, &processor, &validators, validator_timeouts.transaction_request)
         .await?;
     let batch = deployment.prove_batch().await?;
     let block_number = commit_deployment(
         state,
-        &processor,
         &validators,
         batch,
         block_writer,
@@ -170,7 +168,6 @@ impl DeploymentTransaction {
 /// Builds, signs, and proves the deployment block, then persists the block and its proof.
 async fn commit_deployment(
     state: &State,
-    processor: &crate::Processor,
     validators: &[ValidatorClient],
     batch: ProvenBatch,
     block_writer: &mut BlockWriter,
@@ -180,7 +177,6 @@ async fn commit_deployment(
     let block_number = batch.reference_block_num().child();
     let block = BlockBuilder::prepare_block(
         state,
-        processor,
         validators,
         SelectedBlock {
             block_number,
