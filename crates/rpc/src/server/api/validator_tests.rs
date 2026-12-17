@@ -889,13 +889,22 @@ async fn check_expired_replays(
     clients: &ValidatorClients,
     probe: &ReplayProbe,
 ) {
-    for field in ["transaction", "expiration_block_num"] {
+    for (field, message) in [
+        ("transaction", "missing transaction"),
+        ("expiration_block_num", "missing transaction expiration"),
+    ] {
         let mut missing = Submission::new().record(0);
         if field == "transaction" {
             missing.transaction = None;
         } else {
             missing.transaction.as_mut().unwrap().expiration_block_num = None;
         }
+        let v1 = super::store_records(&store.state, clients, std::slice::from_ref(&missing))
+            .await
+            .unwrap_err()
+            .into_v1_status();
+        assert_eq!(v1.code(), Code::InvalidArgument);
+        assert_eq!(v1.message(), message);
         let status = super::store_records(&store.state, clients, &[missing])
             .await
             .unwrap_err()
