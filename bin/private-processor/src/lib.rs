@@ -75,7 +75,7 @@ impl PrivateProcessor {
             code: ProcessorCodeCache::default(),
             permits: Arc::new(Semaphore::new(concurrency)),
             message_size: GrpcMessageSizeOptions::default(),
-            code_limit: 256 * 1024 * 1024,
+            code_limit: miden_node_proto::PROCESSOR_CODE_LIMIT,
         })
     }
 

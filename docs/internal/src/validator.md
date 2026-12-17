@@ -13,10 +13,14 @@ Clients still verify a validator attestation against their trusted chain configu
 ## Replay and published code
 
 The processor resolves procedures in memory. The node sends a confirmed snapshot on startup and pushes
-code patches on commit. A proposed block has a separate overlay that applies only to transactions that
-reference its commitment. On a code miss, the node sends a full snapshot only if the processor reports
-a different confirmed root. The sequencer refreshes the pending overlay even when the confirmed roots
-match. The node retries once. The processor never asks the node for individual procedures.
+code patches on commit. When the snapshot exceeds the transfer limit, the node resumes from the
+processor's confirmed root and sends one block patch at a time.
+
+A proposed block has a separate overlay that applies only to transactions that reference its
+commitment. On a code miss the node restores confirmed code if the processor reports a different
+root. Concurrent misses share that transfer. The sequencer refreshes the pending overlay even
+when the confirmed roots match. The node retries once. The processor never asks for individual
+procedures.
 
 ## Admission and block signing
 

@@ -5,6 +5,9 @@ miden_node_tracing::declare_targets! {
     "miden_node_proto::clients::tests::tracing_targets" => "miden::test::caller",
 }
 
+/// Maximum encoded size of a confirmed or pending processor code update.
+pub const PROCESSOR_CODE_LIMIT: usize = 256 * 1024 * 1024;
+
 pub mod clients;
 mod decode_execution;
 

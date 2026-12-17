@@ -18,10 +18,10 @@ message ProvenTransactionSubmission {
 // Transaction inputs sealed against the processor's public encryption key.
 // Obtain and verify that key with GetTransactionEncryptionKey before submitting.
 //
-// Validators replay each transaction without consulting a local code registry.
-// Include the executable code required by the native account, foreign accounts,
-// and input note scripts. Procedure roots alone are sufficient only when the executor's
-// built-in libraries or the transaction's code patch supply the corresponding bodies.
+// The processor resolves published procedures from its confirmed registry and, for a matching
+// proposal, its pending code. Include executable bodies for procedures unavailable there, in
+// built-in libraries or in the transaction's code patch. On a code miss the node synchronizes
+// published code and retries replay once. Missing procedures then fail the submission.
 message SealedTransactionInputs {
   // Opaque identifier copied from TransactionEncryptionKey.key_id.
   bytes key_id = 1;

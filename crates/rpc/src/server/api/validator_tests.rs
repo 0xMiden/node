@@ -1084,8 +1084,23 @@ async fn check_code_misses(
     let replica = processor.clone().confirmed_only();
     probe.events.lock().unwrap().clear();
     probe.miss(Word::empty());
-    replica.process(state, submission.transaction(0)).await.unwrap();
-    assert_eq!(*probe.events.lock().unwrap(), ["process", "snapshot", "process"]);
+    probe.miss(Word::empty());
+    let (first, second) = tokio::join!(
+        replica.process(state, submission.transaction(0)),
+        replica.process(state, submission.transaction(1))
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        probe
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == "snapshot")
+            .count(),
+        1
+    );
     probe.events.lock().unwrap().clear();
     let root = state.code_snapshot().1.as_word();
     probe.miss(root);

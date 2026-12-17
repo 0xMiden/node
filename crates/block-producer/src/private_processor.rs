@@ -1,6 +1,7 @@
 //! Node-side connection to a private processor. Only global code updates cross this boundary.
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -39,6 +40,10 @@ struct Pending {
 pub struct Processor {
     client: PrivateProcessorClient,
     synced: Arc<Mutex<Option<BlockNumber>>>,
+    // Replay can start concurrently. Only the first miss from a generation must restore the
+    // registry.
+    generation: Arc<AtomicU64>,
+    snapshot_limit: usize,
     pending: watch::Sender<Option<Pending>>,
     publish_pending: bool,
 }
@@ -56,6 +61,8 @@ impl Processor {
         Ok(Self {
             client,
             synced: Arc::default(),
+            generation: Arc::default(),
+            snapshot_limit: miden_node_proto::PROCESSOR_CODE_LIMIT,
             pending: watch::channel(None).0,
             publish_pending: true,
         })
@@ -87,12 +94,13 @@ impl Processor {
         let transaction = submission.transaction.clone();
         let request = wire::ProcessPrivateTransactionRequest { submission: Some(submission) };
         let mut client = self.client.clone();
+        let generation = self.generation.load(Ordering::Acquire);
         let response = match client.process_private_transaction(request.clone()).await {
             Err(error) => {
                 let Some(root) = code_sync_root(&error) else {
                     return Err(error);
                 };
-                self.hydrate(state, Some(root)).await.map_err(|error| {
+                self.hydrate(state, Some((root, generation))).await.map_err(|error| {
                     warn!(error, "Could not hydrate private processor");
                     Status::unavailable("Private processor code sync unavailable")
                 })?;
@@ -149,7 +157,28 @@ impl Processor {
         let Some(start) = *synced else {
             return self.snapshot(state, &mut synced).await;
         };
-        let mut next = u64::from(start.as_u32()) + 1;
+        if let Err(error) = self.push_patches(state, start.as_u64() + 1, through, page_size).await {
+            *synced = None;
+            if error
+                .downcast_ref::<Status>()
+                .is_some_and(|status| status.code() == tonic::Code::FailedPrecondition)
+            {
+                return self.snapshot(state, &mut synced).await;
+            }
+            return Err(error);
+        }
+        *synced = Some(start.max(through));
+        self.push_pending(state).await
+    }
+
+    async fn push_patches(
+        &self,
+        state: &State,
+        mut next: u64,
+        through: BlockNumber,
+        page_size: NonZeroU32,
+    ) -> anyhow::Result<Option<Word>> {
+        let mut last = None;
         'pages: while next <= u64::from(through.as_u32()) {
             let patches = state.code_patches(next, page_size).await?;
             if patches.is_empty() {
@@ -159,38 +188,34 @@ impl Processor {
                 if patch.block_num > through {
                     break 'pages;
                 }
-                let response = self
-                    .client
+                self.client
                     .clone()
                     .sync_confirmed_code(wire::SyncConfirmedCodeRequest {
                         block_num: patch.block_num.as_u32(),
                         code_tree_root: Some(patch.root.as_word().into()),
                         update: Some(Update::Patch(patch.patch.mast().to_bytes())),
                     })
-                    .await;
-                if let Err(error) = response {
-                    *synced = None;
-                    if error.code() == tonic::Code::FailedPrecondition {
-                        return self.snapshot(state, &mut synced).await;
-                    }
-                    return Err(error.into());
-                }
-                next = u64::from(patch.block_num.as_u32()) + 1;
+                    .await?;
+                next = patch.block_num.as_u64() + 1;
+                last = Some(patch.root.as_word());
             }
         }
-        *synced = Some(start.max(through));
-        self.push_pending(state).await
+        Ok(last)
     }
 
     pub(crate) async fn hydrate(
         &self,
         state: &State,
-        reported_root: Option<Word>,
+        miss: Option<(Word, u64)>,
     ) -> anyhow::Result<()> {
         let mut synced = self.synced.lock().await;
         // A matching root proves no snapshot is needed for this retry. It says nothing about the
         // last applied height, so leave the incremental sync cursor alone.
-        if reported_root.is_some_and(|root| root == state.code_snapshot().1.as_word()) {
+        if let Some((root, observed)) = miss
+            && (root == state.code_snapshot().1.as_word()
+                || (observed != self.generation.load(Ordering::Acquire)
+                    && synced.is_some_and(|height| height >= state.committed_tip())))
+        {
             return self.push_pending(state).await;
         }
         self.snapshot(state, &mut synced).await
@@ -202,17 +227,63 @@ impl Processor {
         synced: &mut Option<BlockNumber>,
     ) -> anyhow::Result<()> {
         let (height, root, forest) = state.code_snapshot();
-        let bytes = spawn_blocking_in_current_span(move || forest.to_bytes()).await?;
-        self.client
-            .clone()
-            .sync_confirmed_code(wire::SyncConfirmedCodeRequest {
+        let limit = self.snapshot_limit;
+        let expected = root.as_word();
+        let request = spawn_blocking_in_current_span(move || {
+            if forest.get_size_hint() > limit {
+                return None;
+            }
+            let request = wire::SyncConfirmedCodeRequest {
                 block_num: height.as_u32(),
-                code_tree_root: Some(root.as_word().into()),
-                update: Some(Update::Snapshot(bytes)),
-            })
-            .await?;
+                code_tree_root: Some(expected.into()),
+                update: Some(Update::Snapshot(forest.to_bytes())),
+            };
+            (request.encoded_len() <= limit).then_some(request)
+        })
+        .await?;
+        if let Some(request) = request {
+            self.client.clone().sync_confirmed_code(request).await?;
+        } else {
+            self.restore_from_patches(state, height, expected).await?;
+        }
+        self.generation.fetch_add(1, Ordering::Release);
         *synced = Some(height);
         self.push_pending(state).await
+    }
+
+    /// Resume from the processor's confirmed root after a restart or interrupted transfer. Each
+    /// message contains at most one published block patch.
+    async fn restore_from_patches(
+        &self,
+        state: &State,
+        height: BlockNumber,
+        expected: Word,
+    ) -> anyhow::Result<()> {
+        use miden_protocol::block::code_tree::{CodeTree, CodeTreeRoot};
+        let mut client = self.client.clone();
+        let current: Word = client
+            .status(wire::StatusRequest {})
+            .await?
+            .into_inner()
+            .confirmed_code_tree_root
+            .ok_or_else(|| Status::internal("missing processor code root"))?
+            .decode_fields()?;
+        let empty: CodeTree = CodeTree::default();
+        let next = if current == empty.root().as_word() {
+            0
+        } else {
+            let cursor = state.code_patch_height(CodeTreeRoot::from_raw(current)).await?;
+            cursor
+                .ok_or_else(|| anyhow::anyhow!("unknown processor code root {current}"))?
+                .as_u64()
+                + 1
+        };
+        let restored = self.push_patches(state, next, height, NonZeroU32::MIN).await?;
+        anyhow::ensure!(
+            restored.unwrap_or(current) == expected,
+            "processor code root does not match published history"
+        );
+        Ok(())
     }
 
     async fn push_pending(&self, state: &State) -> anyhow::Result<()> {
