@@ -75,6 +75,7 @@ impl ValidatedTransaction {
             PrivateRecordContext::new(genesis, sealer.key_epoch(), tx.id()),
             &payload,
         )?;
+        drop(payload);
         let record = miden_node_persistence::encode(&record);
         let signature = signer.sign(commitment(genesis, tx, &record));
         Ok(SignedPrivateRecord { record, signature, processor_public_key })
