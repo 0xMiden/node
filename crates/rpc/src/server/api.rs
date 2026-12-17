@@ -114,6 +114,10 @@ async fn store_records(
         RecordSubmissionError::Expired { expired_at, limit } => {
             MempoolSubmissionError::Expired { expired_at, limit }.into()
         },
+        RecordSubmissionError::MissingTransaction => SubmissionError::Invalid {
+            field: "transaction",
+            message: "missing transaction".into(),
+        },
         RecordSubmissionError::MissingExpiration => SubmissionError::Invalid {
             field: "expiration_block_num",
             message: "missing transaction expiration".into(),
