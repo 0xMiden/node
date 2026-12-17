@@ -49,6 +49,7 @@ url                       = { workspace = true }
 axum                      = { workspace = true }
 fs-err                    = { workspace = true }
 h2                        = { workspace = true }
+miden-node-block-producer = { features = ["testing"], workspace = true }
 miden-node-private-record = { features = ["testing"], workspace = true }
 miden-node-tracing        = { features = ["tracing-forest"], workspace = true }
 miden-node-utils          = { features = ["testing-prover"], workspace = true }

@@ -32,10 +32,11 @@ mod rpc_sync;
 pub mod store;
 mod transaction_validation;
 pub use private_processor::Processor;
+#[cfg(feature = "testing")]
+pub use transaction_validation::store_records;
 pub use transaction_validation::{
     RecordSubmissionError,
     check_validator_endpoints,
-    store_records,
     store_replayed_records,
 };
 pub mod validator_config;

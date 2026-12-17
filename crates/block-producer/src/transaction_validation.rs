@@ -8,7 +8,7 @@ use miden_node_proto::domain::encryption::{
 };
 use miden_node_proto::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest;
 use miden_node_tracing::{debug, warn};
-use miden_protocol::block::ValidatorConfig;
+use miden_protocol::block::{BlockNumber, ValidatorConfig};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::transaction::{ProvenTransaction, TransactionInputs};
 use tonic::Status;
@@ -51,8 +51,13 @@ pub(crate) async fn validate_transaction(
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordSubmissionError {
-    #[error(transparent)]
-    Expired(#[from] crate::MempoolSubmissionError),
+    #[error("transaction expired at block {expired_at}, current tip {limit}")]
+    Expired {
+        expired_at: BlockNumber,
+        limit: BlockNumber,
+    },
+    #[error("missing transaction expiration")]
+    MissingExpiration,
     #[error(transparent)]
     Validator(#[from] Status),
 }
@@ -65,20 +70,18 @@ pub async fn store_replayed_records(
     records: &[StoreValidatedPrivateRecordRequest],
     request_timeout: Duration,
 ) -> Result<(), RecordSubmissionError> {
-    use miden_protocol::block::BlockNumber;
-
     let mut expired_at = BlockNumber::from(u32::MAX);
     for record in records {
         let height = record
             .transaction
             .as_ref()
             .and_then(|tx| tx.expiration_block_num.as_ref())
-            .ok_or_else(|| Status::invalid_argument("missing transaction expiration"))?;
+            .ok_or(RecordSubmissionError::MissingExpiration)?;
         expired_at = expired_at.min(BlockNumber::from(height.block_num));
     }
     let limit = state.committed_tip();
     if expired_at <= limit {
-        return Err(crate::MempoolSubmissionError::Expired { expired_at, limit }.into());
+        return Err(RecordSubmissionError::Expired { expired_at, limit });
     }
     store_records(validators, records, request_timeout, || state.validator_config()).await?;
     Ok(())
