@@ -268,8 +268,10 @@ impl ValidatorDbReader {
         &self,
         transaction_id: TransactionId,
         hash: Option<Word>,
-        processor: Option<[u8; 33]>,
+        processor: Option<&miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey>,
     ) -> Result<PrivateRecordSelection, DatabaseError> {
+        let processor =
+            processor.map(|key| *crate::PrivateRecordId::new(transaction_id, key).validator_id());
         self.reader.read("select_private_record", move |tx| {
             let hash = if let Some(hash) = hash {
                 hash
@@ -1200,30 +1202,54 @@ mod tests {
             db.insert_validated_transaction(record.clone(), meta).await.unwrap(),
             InsertValidatedTransactionResult::Stored { inserted_count: 1 }
         );
-        let key = *record.record_id().validator_id();
+        let key = SigningKey::read_from_bytes(&[7; 32]).unwrap().public_key();
         assert!(matches!(
-            db.select_private_record(id, None, Some(key)).await.unwrap(),
+            db.select_private_record(id, None, Some(&key)).await.unwrap(),
             PrivateRecordSelection::Found { .. }
         ));
         assert!(matches!(
-            db.select_private_record(id, None, Some([0; 33])).await.unwrap(),
+            db.select_private_record(id, None, Some(&SigningKey::new().public_key()))
+                .await
+                .unwrap(),
             PrivateRecordSelection::Missing
         ));
         db.insert_validated_private_transaction(private_record(id, 10)).await.unwrap();
         assert!(
-            matches!(db.select_private_record(id, None, Some(key)).await.unwrap(), PrivateRecordSelection::Ambiguous(hashes) if hashes.len() == 2)
+            matches!(db.select_private_record(id, None, Some(&key)).await.unwrap(), PrivateRecordSelection::Ambiguous(hashes) if hashes.len() == 2)
         );
         let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record));
+        db.insert_legacy_signed_block(
+            block_with_header(BlockHeader::mock(1, None, None, &[])),
+            ProtocolConfig::mock(),
+            vec![id],
+        )
+        .await
+        .unwrap();
         db.execute_raw_sql("UPDATE validated_transactions SET cipher_nonce = zeroblob(24)")
             .await
             .unwrap();
         for error in [
             db.insert_validated_transaction(record, meta).await.unwrap_err(),
             db.select_private_record(id, Some(hash), None).await.unwrap_err(),
+            db.list_validated_transactions(ListTransactionsParams {
+                start: None,
+                block_to: None,
+                limit: 1,
+                include_records: true,
+            })
+            .await
+            .unwrap_err(),
             db.load_private_records_by_key_epoch(KEY_EPOCH).await.unwrap_err(),
             db.load_private_records_by_setup_context(SETUP_CONTEXT_ID).await.unwrap_err(),
         ] {
-            assert!(format!("{error:?}").contains("record hash mismatch"), "{error:?}");
+            let DatabaseError::ConversionSqlToRust {
+                to: "StoredPrivateRecord",
+                inner: Some(cause),
+            } = error
+            else {
+                panic!("unexpected failure: {error:?}");
+            };
+            assert_eq!(cause.to_string(), format!("record hash mismatch for transaction {id}"));
         }
         assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
     }

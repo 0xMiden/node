@@ -45,7 +45,42 @@ pub(crate) async fn validate_transaction(
             },
         )
         .await?;
-    store_records(validators, &[request], request_timeout, || state.validator_config()).await?;
+    store_replayed_records(state, validators, &[request], request_timeout).await?;
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RecordSubmissionError {
+    #[error(transparent)]
+    Expired(#[from] crate::MempoolSubmissionError),
+    #[error(transparent)]
+    Validator(#[from] Status),
+}
+
+/// Recheck expiration after all replays and before any validator writes. The fee collector and both
+/// RPC submission paths must observe the same committed tip for the entire batch.
+pub async fn store_replayed_records(
+    state: &miden_node_store::state::State,
+    validators: &[ValidatorClient],
+    records: &[StoreValidatedPrivateRecordRequest],
+    request_timeout: Duration,
+) -> Result<(), RecordSubmissionError> {
+    use miden_protocol::block::BlockNumber;
+
+    let mut expired_at = BlockNumber::from(u32::MAX);
+    for record in records {
+        let height = record
+            .transaction
+            .as_ref()
+            .and_then(|tx| tx.expiration_block_num.as_ref())
+            .ok_or_else(|| Status::invalid_argument("missing transaction expiration"))?;
+        expired_at = expired_at.min(BlockNumber::from(height.block_num));
+    }
+    let limit = state.committed_tip();
+    if expired_at <= limit {
+        return Err(crate::MempoolSubmissionError::Expired { expired_at, limit }.into());
+    }
+    store_records(validators, records, request_timeout, || state.validator_config()).await?;
     Ok(())
 }
 

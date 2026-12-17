@@ -135,7 +135,7 @@ impl EncryptionKeyCache {
                                 if attempt == 0 {
                                     miden_node_tracing::warn!("Exceeded {MAX_REJECTED} rejected key IDs, retrying processor lookup");
                                 } else {
-                                    miden_node_tracing::warn!("Exceeded {MAX_REJECTED} rejected key IDs again, processor lookup exhausted");
+                                    miden_node_tracing::warn!("Exceeded {MAX_REJECTED} rejected key IDs, processor lookup exhausted");
                                 }
                             }
                             if state.overflow || state.rejected.contains(&key.key_id) {
@@ -260,16 +260,22 @@ mod tests {
         assert_eq!(cache.get_or_refresh(std::future::pending).await.unwrap(), key());
     }
 
+    #[rstest::rstest]
+    #[case::both_overflow(false)]
+    #[case::rejected_then_overflow(true)]
     #[tokio::test]
-    async fn repeated_overflow_exhausts_one_retry_and_allows_a_fresh_lookup() {
+    async fn overflow_exhausts_one_retry_and_allows_a_fresh_lookup(#[case] rejected: bool) {
         let cache = EncryptionKeyCache::default();
         let calls = AtomicUsize::new(0);
         let result = cache
             .get_endorsed(
                 || async {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    for id in 0..=MAX_REJECTED {
-                        cache.invalidate(&id.to_le_bytes());
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 && rejected {
+                        cache.invalidate(&key().key_id);
+                    } else {
+                        for id in 0..=MAX_REJECTED {
+                            cache.invalidate(&id.to_le_bytes());
+                        }
                     }
                     Ok(key())
                 },
