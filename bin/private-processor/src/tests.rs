@@ -1,6 +1,6 @@
 use miden_node_private_record::EncodedGoldenOperatorKey;
 use miden_node_proto::VerifyWith;
-use miden_node_proto::clients::{Builder, PrivateProcessorClient};
+use miden_node_proto::clients::PrivateProcessorClient;
 use miden_node_proto::domain::encryption::{
     TransactionInputsSealer,
     TrustedTransactionEncryptionState,
@@ -14,6 +14,7 @@ use miden_testing::{Auth, MockChainBuilder};
 use tonic::Code;
 use wire::sync_confirmed_code_request::Update;
 
+use super::transport_test_utils::{assert_transport_limit, serve, sized_request};
 use super::*;
 
 async fn transaction() -> (ProvenTransaction, TransactionInputs, Word, Vec<u8>, Vec<u8>) {
@@ -239,19 +240,7 @@ async fn start(
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
-    let (stop, shutdown) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(processor.serve(listener, async {
-        let _ = shutdown.await;
-    }));
-    let client = Builder::new(url)
-        .without_tls()
-        .without_metadata_version()
-        .without_metadata_genesis()
-        .without_otel_context_injection()
-        .connect_lazy::<PrivateProcessorClient>();
-
-    (client, stop, task)
+    serve(processor, listener)
 }
 
 fn without_signatures(inputs: &TransactionInputs) -> TransactionInputs {
@@ -315,25 +304,6 @@ fn operator_key() -> miden_node_private_record::GoldenOperatorKey {
     .unwrap()
 }
 
-fn assert_transport_limit(error: &Status, limit: usize) {
-    assert_eq!(error.code(), Code::OutOfRange);
-    assert_eq!(
-        error.message(),
-        format!(
-            "Error, decoded message length too large: found {} bytes, the limit is: {limit} bytes",
-            limit + 1
-        )
-    );
-}
-
-// All payload lengths here use the same protobuf varint width, including the nested fields.
-fn sized_request<M: Message>(size: usize, build: impl Fn(usize) -> M) -> M {
-    let overhead = build(size).encoded_len() - size;
-    let message = build(size - overhead);
-    assert_eq!(message.encoded_len(), size);
-    message
-}
-
 async fn test_processor() -> PrivateProcessor {
     PrivateProcessor::new(
         Word::empty(),
@@ -347,13 +317,21 @@ async fn test_processor() -> PrivateProcessor {
 
 #[tokio::test]
 async fn both_forest_routes_enforce_the_code_transfer_limit() {
+    for replay_limit in [None, Some(5 * 1024 * 1024), Some(7 * 1024 * 1024)] {
+        check_forest_limit(replay_limit).await;
+    }
+}
+
+async fn check_forest_limit(replay_limit: Option<usize>) {
     let mut processor = test_processor().await;
     // Exercise the transport boundary without allocating a full 256 MiB snapshot.
     let limit = 6 * 1024 * 1024;
     processor.code_limit = limit;
-    let processor = processor.with_message_size(GrpcMessageSizeOptions {
-        max_decoding_message_size: (5_usize * 1024 * 1024).try_into().unwrap(),
-    });
+    if let Some(size) = replay_limit {
+        processor = processor.with_message_size(GrpcMessageSizeOptions {
+            max_decoding_message_size: size.try_into().unwrap(),
+        });
+    }
     let (mut client, stop, task) = start(processor).await;
     for size in [limit, limit + 1] {
         let confirmed = sized_request(size, |len| wire::SyncConfirmedCodeRequest {
