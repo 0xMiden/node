@@ -23,7 +23,7 @@ message ProvenTransactionSubmission {
 // and input note scripts. Procedure roots alone are sufficient only when the executor's
 // built-in libraries or the transaction's code patch supply the corresponding bodies.
 message SealedTransactionInputs {
-  // Opaque identifier copied from TransactionEncryptionKey.key_id.
+  // Opaque identifier of 1 to 64 bytes copied from TransactionEncryptionKey.key_id.
   bytes key_id = 1;
 
   // miden_protocol::crypto::ies::SealedMessage serialized with its Serializable implementation.

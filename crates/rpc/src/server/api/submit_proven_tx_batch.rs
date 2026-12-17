@@ -61,6 +61,7 @@ impl RpcService {
             field: "submission",
             message: "missing submission".into(),
         })?;
+        super::validate_key_ids(&submission.sealed_transaction_inputs)?;
         if matches!(api, SubmissionApi::V2)
             && submission
                 .sealed_transaction_inputs

@@ -6,6 +6,7 @@ use miden_node_block_producer::{BlockProducerApi, MempoolSubmissionError};
 use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::clients::NtxBuilderClient;
 use miden_node_proto::domain::block::{InvalidBlockRange, InvalidSyncRange, SyncRange};
+use miden_node_proto::domain::encryption::{TransactionEncryptionKeyError, validate_key_id};
 use miden_node_proto::errors::{ConversionError, IntoV1Status, IntoV2Status};
 use miden_node_proto::generated::miden::node::v1::MempoolStats as ProtoMempoolStats;
 use miden_node_proto::generated::{self as proto};
@@ -422,6 +423,17 @@ enum SubmissionApi {
     V2,
 }
 
+/// Bound each key ID before a processor rejection can add it to the refresh cache.
+fn validate_key_ids(
+    inputs: &[proto::submission::SealedTransactionInputs],
+) -> Result<(), SubmissionError> {
+    for (index, input) in inputs.iter().enumerate() {
+        validate_key_id(&input.key_id, "key ID")
+            .map_err(|source| SubmissionError::InvalidKeyId { index, source })?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum HeaderReadError {
     #[error(transparent)]
@@ -462,6 +474,11 @@ pub enum SubmissionError {
     },
     #[error("missing or empty sealed inputs")]
     InvalidSealedInputs,
+    #[error("sealed input {index} {source}")]
+    InvalidKeyId {
+        index: usize,
+        source: TransactionEncryptionKeyError,
+    },
     #[error("{0}")]
     InvalidProof(String),
     #[error(transparent)]

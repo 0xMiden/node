@@ -575,6 +575,21 @@ async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn both_batch_decoders_accept_the_maximum_key_id_length() {
+    use miden_node_proto::domain::encryption::MAX_KEY_ID_LEN;
+    use miden_node_proto::generated::server::miden_node_v2_node_service;
+
+    let mut batch = build_valid_batch_fixture(false).await.request;
+    for input in &mut batch.sealed_transaction_inputs {
+        input.key_id = vec![1; MAX_KEY_ID_LEN];
+    }
+    let request = v2::SubmitProvenTxBatchRequest { submission: Some(batch) };
+    <RpcService as miden_node_v1_node_service::SubmitProvenTxBatch>::decode(request.clone().into())
+        .unwrap();
+    <RpcService as miden_node_v2_node_service::SubmitProvenTxBatch>::decode(request).unwrap();
+}
+
 fn assert_beyond_tip(status: &tonic::Status, endpoint: &str) {
     assert_eq!(
         status.code(),

@@ -349,6 +349,13 @@ impl IntoV2Status for SubmissionError {
             Self::VerificationTask { source, .. } => log_internal(&source),
             Self::Invalid { field, .. } | Self::Decode { field, .. } => invalid_request(field),
             Self::InvalidSealedInputs => invalid_sealed_inputs(),
+            Self::InvalidKeyId { index, .. } => status(
+                Code::InvalidArgument,
+                ErrorReason::InvalidSealedInputs,
+                self.to_string(),
+                [("inputIndex", index.to_string())],
+                None,
+            ),
             Self::InvalidProof(_) | Self::ProofDecode(_) => {
                 submission_reason(Code::InvalidArgument, ErrorReason::InvalidProof)
             },

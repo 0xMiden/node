@@ -362,7 +362,7 @@ impl proto::submission::TransactionEncryptionKey {
 }
 
 /// Validates a key identifier before it is used in a transcript or allocation.
-fn validate_key_id(
+pub fn validate_key_id(
     key_id: &[u8],
     field: &'static str,
 ) -> Result<(), TransactionEncryptionKeyError> {

@@ -34,6 +34,7 @@ use miden_protocol::transaction::{
 use miden_protocol::utils::serde::Deserializable;
 use tonic::{Code, Request, Response, Status};
 
+use super::SubmissionApi;
 use crate::server::ValidatorClients;
 
 /// Deadline for one transaction-validation request unless a test overrides it.
@@ -385,6 +386,118 @@ async fn duplicate_ack_cannot_mask_a_permanent_conflict() {
     assert_eq!(error.code(), Code::AlreadyExists);
     first.stop().await;
     other.stop().await;
+}
+
+#[rstest::rstest]
+#[case::v1(SubmissionApi::V1)]
+#[case::v2(SubmissionApi::V2)]
+fn submission_decoders_bound_each_key_id(#[case] api: SubmissionApi) {
+    use miden_node_proto::domain::encryption::MAX_KEY_ID_LEN;
+    use miden_node_proto::generated::miden::node::v1::{
+        SubmitProvenTxBatchRequest,
+        SubmitProvenTxRequest,
+    };
+    use miden_node_proto::generated::submission::TransactionBatch;
+
+    use super::RpcService;
+
+    let mut submission = Submission::new();
+    submission.sealed[0].key_id = vec![1; MAX_KEY_ID_LEN];
+    let single = |input: &Submission, index| SubmitProvenTxRequest {
+        submission: Some(input.transaction(index)),
+    };
+    RpcService::decode_submit_proven_tx(single(&submission, 0), api).unwrap();
+    let empty = "key ID is empty";
+    let oversized = "key ID is 65 bytes, which exceeds the maximum of 64";
+    let limit = MAX_KEY_ID_LEN;
+    for (lengths, first_invalid, reason) in [
+        ([limit, 0], 1, empty),
+        ([limit, limit + 1], 1, oversized),
+        ([0, limit], 0, empty),
+        ([limit + 1, 0], 0, oversized),
+    ] {
+        for (input, len) in submission.sealed.iter_mut().zip(lengths) {
+            input.key_id.resize(len, 1);
+        }
+        let batch = SubmitProvenTxBatchRequest {
+            submission: Some(TransactionBatch {
+                sealed_transaction_inputs: submission.sealed.clone(),
+                ..Default::default()
+            }),
+        };
+        let single_error =
+            RpcService::decode_submit_proven_tx(single(&submission, first_invalid), api)
+                .unwrap_err();
+        let batch_error = RpcService::decode_submit_proven_tx_batch(batch, api).unwrap_err();
+        for (index, error) in [(0, single_error), (first_invalid, batch_error)] {
+            let status = match api {
+                SubmissionApi::V1 => error.into_v1_status(),
+                SubmissionApi::V2 => error.into_v2_status(),
+            };
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), format!("sealed input {index} {reason}"));
+            if matches!(api, SubmissionApi::V2) {
+                let info = crate::tests::error_info(&status, "INVALID_SEALED_INPUTS");
+                assert_eq!(info.metadata.len(), 1);
+                assert_eq!(info.metadata["inputIndex"], index.to_string());
+            } else {
+                assert_eq!(status.details(), b"");
+            }
+        }
+    }
+}
+
+#[test]
+fn v2_only_reports_an_input_index_for_invalid_key_ids() {
+    use miden_node_proto::generated::miden::node::v1::{
+        SubmitProvenTxBatchRequest,
+        SubmitProvenTxRequest,
+    };
+    use miden_node_proto::generated::submission::TransactionBatch;
+
+    use super::{RpcService, SubmissionError};
+
+    let check = |error: SubmissionError, index: Option<usize>| {
+        let status = error.into_v2_status();
+        assert_eq!(status.code(), Code::InvalidArgument);
+        let info = crate::tests::error_info(&status, "INVALID_SEALED_INPUTS");
+        if let Some(index) = index {
+            assert_eq!(status.message(), format!("sealed input {index} key ID is empty"));
+            assert_eq!(info.metadata.len(), 1);
+            assert_eq!(info.metadata["inputIndex"], index.to_string());
+        } else {
+            assert_eq!(
+                status.message(),
+                "Include nonempty sealed transaction inputs with the submission."
+            );
+            assert_eq!(info.metadata.len(), 0);
+        }
+    };
+    let fixture = Submission::new();
+    let single = |inputs| {
+        let mut submission = fixture.transaction(0);
+        submission.sealed_transaction_inputs = inputs;
+        let request = SubmitProvenTxRequest { submission: Some(submission) };
+        RpcService::decode_submit_proven_tx(request, SubmissionApi::V2).unwrap_err()
+    };
+    let batch = |sealed_transaction_inputs| {
+        let request = SubmitProvenTxBatchRequest {
+            submission: Some(TransactionBatch {
+                sealed_transaction_inputs,
+                ..Default::default()
+            }),
+        };
+        RpcService::decode_submit_proven_tx_batch(request, SubmissionApi::V2).unwrap_err()
+    };
+    let empty_ciphertext = SealedTransactionInputs { key_id: vec![1], ciphertext: vec![] };
+    check(single(None), None);
+    check(single(Some(empty_ciphertext.clone())), None);
+    let empty_id = SealedTransactionInputs::default();
+    check(single(Some(empty_id.clone())), Some(0));
+    check(batch(vec![empty_ciphertext.clone(), fixture.sealed[1].clone()]), None);
+    check(batch(vec![fixture.sealed[0].clone(), empty_ciphertext.clone()]), None);
+    check(batch(vec![empty_id.clone(), empty_ciphertext.clone()]), Some(0));
+    check(batch(vec![empty_ciphertext, empty_id]), Some(1));
 }
 
 /// Two consecutive private transactions with distinct sealed inputs.
