@@ -25,7 +25,7 @@ fn patch(body: &str) -> BlockCodePatch {
     BlockCodePatch::new(package.mast_forest().clone()).unwrap()
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_code_registry_merges_dependent_patches_across_sparse_blocks() {
     let (mut client, _, mut store, _guard) = start_rpc_v2().await;
     let genesis = store.block_header(None).await;
