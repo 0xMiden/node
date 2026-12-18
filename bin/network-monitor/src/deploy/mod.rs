@@ -89,6 +89,7 @@ use crate::funding::{
     counter_funding_amount,
 };
 use crate::registration::{MonitorAccountPair, RegistrationPool};
+use crate::status::{ServiceDetails, ServiceStatus};
 
 mod code_witnesses;
 pub(crate) use code_witnesses::CodeWitnessCache;
@@ -109,6 +110,36 @@ pub struct DeployedMonitorAccounts {
     /// Funding note for the wallet's fees, consumed by its first increment transaction once it
     /// commits. `None` on zero-fee chains.
     pub wallet_funding_note: Option<PendingFunding>,
+}
+
+/// Message of the transaction cards while the counter account's deployment has not committed.
+const COUNTER_DEPLOYMENT_WAIT: &str = "waiting for the counter account deployment to be committed";
+
+/// A wait which holds back the deployment of the monitor accounts, reported as the status of the
+/// transaction checks.
+#[derive(Clone, Debug)]
+pub enum DeploymentWait {
+    /// The counter's funding note has not committed yet.
+    Funding(FundingWait),
+    /// The transaction which creates the counter account has not committed yet.
+    CounterDeployment,
+}
+
+impl DeploymentWait {
+    /// Builds the status of a service which waits for the deployment.
+    ///
+    /// The wait for the counter's deployment stays unknown: it is bounded, and exceeding the bound
+    /// fails the deployment, which is reported as unhealthy.
+    pub fn status(&self, name: &str, details: ServiceDetails) -> ServiceStatus {
+        match self {
+            Self::Funding(wait) => wait.status(name, details),
+            Self::CounterDeployment => {
+                let mut status = ServiceStatus::unknown(name, details);
+                status.error = Some(COUNTER_DEPLOYMENT_WAIT.to_string());
+                status
+            },
+        }
+    }
 }
 
 /// RPC client and verified transaction-input sealer shared by monitor submission workflows.
@@ -379,14 +410,15 @@ pub async fn create_genesis_aware_rpc_client(
 /// restart. When a registration pool is provided, unresolved registrations reuse their existing
 /// accounts and codes. On a fee-charging chain the wallet receives `wallet_funding_amount` base
 /// units of the fee asset, and the counter is deployed only once its own funding note has
-/// committed; `on_wait` receives each unsuccessful check until then.
+/// committed. `on_wait` receives each unsuccessful check of that note, and then the wait for the
+/// counter's deployment to commit.
 pub async fn create_and_deploy_accounts(
     submission_client: &TransactionSubmissionClient,
     prover: &LocalTransactionProver,
     funding: Option<&FundingClient>,
     wallet_funding_amount: NonZeroU64,
     registration: Option<&mut RegistrationPool>,
-    on_wait: &(impl Fn(&FundingWait) + Sync),
+    on_wait: &(impl Fn(DeploymentWait) + Sync),
 ) -> Result<DeployedMonitorAccounts> {
     info!("Preparing monitor accounts");
 
@@ -430,7 +462,11 @@ pub async fn create_and_deploy_accounts(
         None => (None, None),
     };
     let counter_funding_note = match counter_funding_note {
-        Some(pending) => Some(pending.wait_until_committed(&mut rpc_client, on_wait).await),
+        Some(pending) => {
+            let on_funding_wait =
+                |wait: &FundingWait| on_wait(DeploymentWait::Funding(wait.clone()));
+            Some(pending.wait_until_committed(&mut rpc_client, &on_funding_wait).await)
+        },
         None => None,
     };
 
@@ -461,6 +497,7 @@ pub async fn create_and_deploy_accounts(
         prover,
     ))
     .await?;
+    on_wait(DeploymentWait::CounterDeployment);
     let counter_anchor = resolve_counter_anchor(
         &mut rpc_client,
         &committed_counter,
@@ -1371,7 +1408,9 @@ mod tests {
     use miden_testing::MockChain;
 
     use super::{
+        COUNTER_DEPLOYMENT_WAIT,
         DataStore,
+        DeploymentWait,
         FundingClient,
         MonitorDataStore,
         active_fee_funding,
@@ -1379,6 +1418,20 @@ mod tests {
         ensure_protocol_config_is_present_and_matches_header,
     };
     use crate::deploy::wallet::create_wallet_account;
+    use crate::status::{IncrementDetails, ServiceDetails, Status};
+
+    /// The wait for the counter's deployment is bounded, so the transaction checks report it
+    /// without turning unhealthy.
+    #[test]
+    fn counter_deployment_wait_is_reported_as_unknown() {
+        let status = DeploymentWait::CounterDeployment.status(
+            "Local Transactions",
+            ServiceDetails::NtxIncrement(IncrementDetails::default()),
+        );
+
+        assert_eq!(status.status, Status::Unknown);
+        assert_eq!(status.error.as_deref(), Some(COUNTER_DEPLOYMENT_WAIT));
+    }
 
     /// A fee-charging chain without the funding service must fail at startup; a zero-fee chain must
     /// not fund even when the service is configured.
