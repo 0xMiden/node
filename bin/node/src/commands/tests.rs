@@ -189,6 +189,50 @@ fn sequencer_batch_prover_is_optional_and_independent_of_the_block_prover() {
 }
 
 #[test]
+fn sequencer_fee_prover_is_optional_and_has_a_configurable_timeout() {
+    use std::time::Duration;
+
+    let base = [
+        "miden-node",
+        "sequencer",
+        "--data-directory",
+        "node-data",
+        "--rpc.listen",
+        "127.0.0.1:57291",
+        "--validator.url",
+        "http://localhost:50051",
+        "--ntx-builder.url",
+        "http://localhost:50052",
+        "--batch.builder.wallet-account-id",
+        "0xcc0000000000dd010000ee000000ff",
+    ];
+    let parse = |extra: &[&str]| {
+        let cli = Cli::try_parse_from(base.into_iter().chain(extra.iter().copied())).unwrap();
+        let Command::Sequencer(command) = cli.command else {
+            panic!("expected sequencer")
+        };
+        command.block_producer
+    };
+
+    let local = parse(&[]);
+    assert_eq!(local.fee_prover.url, None);
+    assert_eq!(
+        Duration::from(local.fee_prover.timeout),
+        miden_node_block_producer::DEFAULT_FEE_PROVER_TIMEOUT
+    );
+
+    let remote =
+        parse(&["--fee-prover.url", "http://fee-prover:50051", "--fee-prover.timeout", "250ms"]);
+    assert_eq!(
+        remote.fee_prover.url.as_ref().map(url::Url::as_str),
+        Some("http://fee-prover:50051/")
+    );
+    assert_eq!(Duration::from(remote.fee_prover.timeout), Duration::from_millis(250));
+    assert_eq!(remote.batch_prover.url, None);
+    assert_eq!(remote.block_prover.url, None);
+}
+
+#[test]
 fn validator_request_timeouts_are_configured_per_operation_within_the_total_timeout() {
     use std::time::Duration;
 

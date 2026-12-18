@@ -28,6 +28,7 @@ use miden_protocol::transaction::{
     ProvableTransaction,
     ProvenTransaction,
     TransactionArgs,
+    TransactionWitness,
 };
 use miden_protocol::vm::{AdviceMap, FutureMaybeSend};
 use miden_protocol::{MastForest, Word};
@@ -133,7 +134,9 @@ impl FeeCollectorTransactionBuilder {
             .await?)
     }
 
-    pub(crate) fn prove(transaction: ProvableTransaction) -> anyhow::Result<ProvenTransaction> {
+    pub(crate) fn prove(
+        transaction: impl Into<TransactionWitness>,
+    ) -> anyhow::Result<ProvenTransaction> {
         Ok(LocalTransactionProver::default().prove(transaction)?)
     }
 }

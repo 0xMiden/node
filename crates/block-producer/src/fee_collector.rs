@@ -9,6 +9,9 @@ mod tests;
 mod deployment;
 pub use deployment::deploy_fee_collector;
 
+mod prover;
+pub(crate) use prover::FeeCollectionProver;
+
 mod transaction;
 pub(crate) use transaction::FeeCollectorTransactionBuilder;
 

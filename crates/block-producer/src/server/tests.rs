@@ -89,6 +89,8 @@ async fn block_producer_starts_with_store_state() {
         validator_timeouts: crate::ValidatorTimeouts::default(),
         block_prover_url: None,
         batch_prover_url: None,
+        fee_prover_url: None,
+        fee_prover_timeout: crate::DEFAULT_FEE_PROVER_TIMEOUT,
         batch_interval: Duration::from_hours(1),
         block_interval: Duration::from_hours(1),
         signature_collection_window: crate::DEFAULT_SIGNATURE_COLLECTION_WINDOW,

@@ -25,6 +25,7 @@ use crate::block_prover::BlockProver;
 use crate::domain::batch::BatchParameters;
 use crate::domain::transaction::validate_transaction_code;
 use crate::errors::{MempoolSubmissionError, StateConflict};
+use crate::fee_collector::FeeCollectionProver;
 use crate::mempool::{BatchBudget, BlockBudget, Mempool, MempoolConfig, SharedMempool};
 use crate::store::get_tx_inputs;
 use crate::{CACHED_MEMPOOL_STATS_UPDATE_INTERVAL, proof_scheduler};
@@ -113,6 +114,11 @@ pub struct Sequencer {
     pub block_prover_url: Option<Url>,
     /// The address of the batch prover component. Batches are proved locally when absent.
     pub batch_prover_url: Option<Url>,
+    /// The address of the fee prover component. Fee collection transactions are proved locally when
+    /// absent.
+    pub fee_prover_url: Option<Url>,
+    /// Deadline for one remote fee collection proof, after which it is proved locally.
+    pub fee_prover_timeout: Duration,
     /// Maximum delay before pending transactions are selected for a partial batch.
     pub batch_interval: Duration,
     /// The interval at which to produce blocks.
@@ -174,11 +180,20 @@ impl Sequencer {
             Some(url) => BatchProver::remote(url, self.max_decoding_message_size)?,
             None => BatchProver::new(),
         };
+        let fee_prover = match self.fee_prover_url {
+            Some(url) => FeeCollectionProver::remote(
+                url,
+                self.fee_prover_timeout,
+                self.max_decoding_message_size,
+            )?,
+            None => FeeCollectionProver::Local,
+        };
         let batch_builder = BatchBuilder::new(
             Arc::clone(&state),
             self.batch_workers,
             self.batch_interval,
             batch_prover,
+            fee_prover,
             self.builder_account_id,
             fee_collector_account,
             validators,
