@@ -17,6 +17,7 @@ use crate::agglayer_tokens::AgglayerTokensService;
 use crate::config::MonitorConfig;
 use crate::counter::{CounterTrackingService, IncrementService, LatencyState};
 use crate::deploy::{
+    DeploymentWait,
     TransactionSubmissionClient,
     UnsupportedChainError,
     create_and_deploy_accounts,
@@ -24,7 +25,7 @@ use crate::deploy::{
 use crate::explorer::ExplorerService;
 use crate::faucet::FaucetService;
 use crate::frontend::{ServerState, serve};
-use crate::funding::{FundingWait, funding_client_from_config};
+use crate::funding::funding_client_from_config;
 use crate::funding_service::FundingService;
 use crate::note_transport::NoteTransportService;
 use crate::registration::RegistrationPool;
@@ -286,11 +287,12 @@ fn ntx_seed_status(name: &str, details: ServiceDetails) -> ServiceStatus {
 ///
 /// Deployment is retried forever with exponential backoff, publishing an unhealthy status on both
 /// channels after each failed attempt, so a network that is down at startup degrades the cards
-/// instead of aborting the monitor. While the counter's funding note has not committed, both
-/// channels report the wait. The exception is an [`UnsupportedChainError`], which cannot resolve
-/// by retrying and ends this supervised task; [`Tasks::handle_failure`] treats that as fatal. An
-/// unreadable or invalid registration file leaves both channels unhealthy without ending this
-/// task. Once bootstrapped, both services run on separate tasks with the same semantics.
+/// instead of aborting the monitor. While the counter's funding note or its deployment has not
+/// committed, both channels report the wait. The exception is an [`UnsupportedChainError`], which
+/// cannot resolve by retrying and ends this supervised task; [`Tasks::handle_failure`] treats that
+/// as fatal. An unreadable or invalid registration file leaves both channels unhealthy without
+/// ending this task. Once bootstrapped, both services run on separate tasks with the same
+/// semantics.
 async fn run_ntx(
     config: MonitorConfig,
     increment_tx: watch::Sender<ServiceStatus>,
@@ -331,7 +333,7 @@ async fn run_ntx(
         },
     };
 
-    let publish_waiting = |wait: &FundingWait| {
+    let publish_waiting = |wait: DeploymentWait| {
         increment_tx.send_replace(wait.status(
             IncrementService::NAME,
             ServiceDetails::NtxIncrement(IncrementDetails::default()),
@@ -381,7 +383,7 @@ async fn run_ntx(
 async fn bootstrap_ntx(
     config: &MonitorConfig,
     registration: &mut Option<RegistrationPool>,
-    on_wait: &(impl Fn(&FundingWait) + Sync),
+    on_wait: &(impl Fn(DeploymentWait) + Sync),
 ) -> Result<(IncrementService, CounterTrackingService)> {
     let prover = LocalTransactionProver::default();
     let trusted_validator_signing_keys = config.trusted_validator_signing_keys()?;
