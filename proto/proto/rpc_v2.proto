@@ -185,9 +185,11 @@ service NodeService {
     // reconnect from the first height whose proof is still missing locally.
     rpc ProofSubscription(ProofSubscriptionRequest) returns (stream ProofSubscriptionResponse) {}
 
-    // Returns one merged patch for the requested range. Verify the resulting code tree root
+    // Streams stored patches in ascending block order through the requested target. Includes
+    // genesis when requested and skips blocks with no updates. An empty range returns no items.
+    // Apply patches in order and save the result after successful completion and verification
     // against the target header authenticated by SyncChainMmr.
-    rpc SyncCodeRegistry(SyncCodeRegistryRequest) returns (SyncCodeRegistryResponse) {}
+    rpc SyncCodeRegistry(SyncCodeRegistryRequest) returns (stream SyncCodeRegistryResponse) {}
 
     // Synchronizes a public account with a bounded number of slots, map entries, and vault assets.
     // Returns a complete snapshot or a delta over the requested range. The account_entries limit
@@ -270,8 +272,12 @@ message SyncCodeRegistryRequest {
 }
 
 message SyncCodeRegistryResponse {
-    // Always present, including an empty patch when the range contains no updates.
+    // The stored patch for this block.
     blockchain.BlockCodePatch code_patch = 1;
+    // The block height that committed this patch.
+    fixed32 block_num = 2;
+    // The resulting code tree root. The authenticated target header commits to the final root.
+    primitives.Word code_tree_root = 3;
 }
 
 // SYNC ACCOUNT
