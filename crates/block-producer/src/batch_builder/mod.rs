@@ -8,7 +8,6 @@ use futures::TryFutureExt;
 use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::State;
-use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Span, error, instrument, miden_span_record};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_objects::account_file::AccountFile;
@@ -23,7 +22,7 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::domain::batch::{SelectedBatch, SelectedBatchId};
 use crate::errors::BuildBatchError;
-use crate::fee_collector::FeeCollectorTransactionBuilder;
+use crate::fee_collector::{FeeCollectionProver, FeeCollectorTransactionBuilder};
 use crate::mempool::{MempoolTransaction, SharedMempool};
 use crate::store::{ChainInputs, read_chain_inputs, read_fee_collection_inputs};
 
@@ -48,6 +47,7 @@ pub struct BatchBuilder {
     batch_interval: Duration,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
+    fee_prover: FeeCollectionProver,
     validators: Vec<ValidatorClient>,
     /// Deadline for one transaction-validation request to a validator.
     validator_request_timeout: Duration,
@@ -65,6 +65,7 @@ impl BatchBuilder {
         num_workers: NonZeroUsize,
         batch_interval: Duration,
         batch_prover: BatchProver,
+        fee_prover: FeeCollectionProver,
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
         validators: Vec<ValidatorClient>,
@@ -81,6 +82,7 @@ impl BatchBuilder {
             batch_interval,
             batch_prover,
             fee_collector,
+            fee_prover,
             validators,
             validator_request_timeout,
             state,
@@ -139,6 +141,7 @@ impl BatchBuilder {
             mempool,
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
+            fee_prover: self.fee_prover.clone(),
             validators: self.validators.clone(),
             validator_request_timeout: self.validator_request_timeout,
         };
@@ -198,6 +201,7 @@ struct BatchJob {
     state: Arc<State>,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
+    fee_prover: FeeCollectionProver,
     validators: Vec<ValidatorClient>,
     validator_request_timeout: Duration,
     mempool: SharedMempool,
@@ -296,7 +300,8 @@ impl BatchJob {
 
         if let Some((executed, genesis)) = executed_fee_collection {
             let fee_collection_tx =
-                self.prove_fee_collection(executed, genesis, &reference_block_header).await?;
+                Box::pin(self.prove_fee_collection(executed, genesis, &reference_block_header))
+                    .await?;
             transactions.push(Arc::new(fee_collection_tx));
         }
 
@@ -337,11 +342,11 @@ impl BatchJob {
         header: &BlockHeader,
     ) -> Result<ProvenTransaction, BuildBatchError> {
         let inputs = executed.executed_transaction().tx_inputs().clone();
-        let fee_collection_tx =
-            spawn_blocking_in_current_span(move || FeeCollectorTransactionBuilder::prove(executed))
-                .await
-                .map_err(BuildBatchError::JoinError)?
-                .map_err(BuildBatchError::BuildBatchFeeTransaction)?;
+        let fee_collection_tx = self
+            .fee_prover
+            .prove(executed)
+            .await
+            .map_err(BuildBatchError::BuildBatchFeeTransaction)?;
         let trusted =
             TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
         crate::transaction_validation::validate_transaction(
@@ -491,6 +496,7 @@ mod tests {
             state,
             batch_prover: BatchProver::new(),
             fee_collector,
+            fee_prover: FeeCollectionProver::Local,
             validators: Vec::new(),
             validator_request_timeout: crate::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
             mempool,

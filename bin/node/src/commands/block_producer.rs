@@ -5,6 +5,7 @@ use miden_node_block_producer::{
     DEFAULT_BATCH_INTERVAL,
     DEFAULT_BATCH_WORKERS,
     DEFAULT_BLOCK_INTERVAL,
+    DEFAULT_FEE_PROVER_TIMEOUT,
     DEFAULT_MAX_BATCHES_PER_BLOCK,
     DEFAULT_MAX_CONCURRENT_PROOFS,
     DEFAULT_MAX_TXS_PER_BATCH,
@@ -35,6 +36,9 @@ pub struct BlockProducerOptions {
     pub batch_prover: BatchProverOptions,
 
     #[command(flatten)]
+    pub fee_prover: FeeProverOptions,
+
+    #[command(flatten)]
     pub mempool: MempoolOptions,
 }
 
@@ -42,6 +46,10 @@ impl BlockProducerOptions {
     pub fn validate(&self) -> anyhow::Result<()> {
         if Duration::from(self.block.interval).is_zero() {
             anyhow::bail!("block.interval must be greater than zero");
+        }
+
+        if Duration::from(self.fee_prover.timeout).is_zero() {
+            anyhow::bail!("fee-prover.timeout must be greater than zero");
         }
 
         if self.block.max_batches.get() > miden_protocol::MAX_BATCHES_PER_BLOCK {
@@ -78,6 +86,7 @@ mod tests {
         BlockProducerOptions,
         BlockProverOptions,
         BuilderOptions,
+        FeeProverOptions,
         MempoolOptions,
     };
     use crate::commands::block_producer::{
@@ -108,6 +117,10 @@ mod tests {
             },
             block_prover: BlockProverOptions { url: None },
             batch_prover: BatchProverOptions { url: None },
+            fee_prover: FeeProverOptions {
+                url: None,
+                timeout: miden_node_block_producer::DEFAULT_FEE_PROVER_TIMEOUT.into(),
+            },
             mempool: MempoolOptions {
                 tx_capacity: miden_node_block_producer::DEFAULT_MEMPOOL_TX_CAPACITY,
             },
@@ -125,6 +138,17 @@ mod tests {
             .expect_err("a zero block interval would panic in tokio::time::interval");
 
         assert!(err.to_string().contains("block.interval"));
+    }
+
+    #[test]
+    fn rejects_zero_fee_prover_timeout() {
+        let mut options =
+            options(miden_protocol::MAX_BATCHES_PER_BLOCK, DEFAULT_MAX_TXS_PER_BATCH.get());
+        options.fee_prover.timeout = Duration::ZERO.into();
+
+        let err = options.validate().expect_err("a zero deadline can never be met");
+
+        assert!(err.to_string().contains("fee-prover.timeout"));
     }
 
     #[test]
@@ -280,6 +304,33 @@ pub struct BatchProverOptions {
         help_heading = super::section::BLOCK_PRODUCTION_HELP_HEADING
     )]
     pub url: Option<Url>,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub struct FeeProverOptions {
+    /// The remote transaction prover gRPC URL for fee collection transactions. If not provided,
+    /// they are proved locally.
+    #[arg(
+        id = "fee-prover.url",
+        long = "fee-prover.url",
+        env = "MIDEN_NODE_FEE_PROVER_URL",
+        value_name = "URL",
+        help_heading = super::section::BLOCK_PRODUCTION_HELP_HEADING
+    )]
+    pub url: Option<Url>,
+
+    /// Timeout for one remote fee collection proof.
+    ///
+    /// The transaction is proved locally when the remote prover fails or exceeds this timeout.
+    #[arg(
+        id = "fee-prover.timeout",
+        long = "fee-prover.timeout",
+        env = "MIDEN_NODE_FEE_PROVER_TIMEOUT",
+        default_value_t = DEFAULT_FEE_PROVER_TIMEOUT.into(),
+        value_name = "DURATION",
+        help_heading = super::section::BLOCK_PRODUCTION_HELP_HEADING
+    )]
+    pub timeout: HumanDuration,
 }
 
 #[derive(clap::Args, Clone, Debug)]
