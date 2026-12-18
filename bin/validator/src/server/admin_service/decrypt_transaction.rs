@@ -8,6 +8,7 @@ use super::{ValidatorAdminService, decode_hex};
 use crate::{PrivateRecordCombiner, PrivateRecordError, PrivateRecordShareRequest};
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct DecryptTransactionRequest {
     pub(super) record_hash: Option<String>,
     pub(super) decryption_shares: Vec<String>,

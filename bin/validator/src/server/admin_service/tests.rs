@@ -863,24 +863,35 @@ async fn http_private_record_recovery() {
         let response: IssueDecryptionShareResponse = serde_json::from_slice(&body).unwrap();
         shares.push(response.decryption_share);
     }
-    let response = router(owner, reader.clone())
+    let app = router(owner, reader.clone());
+    let id = hex::encode(tx.as_word().to_bytes());
+    // A misspelled selector must not fall back to the only stored record. Put the unknown field
+    // first so its reported column is independent of the share lengths.
+    let body = format!(
+        r#"{{"recordHash":"{}","decryption_shares":{}}}"#,
+        "00".repeat(32),
+        serde_json::to_string(&shares).unwrap(),
+    );
+    let response = app
+        .clone()
         .oneshot(
-            Request::post(format!(
-                "/admin/v1/transactions/{}/decrypt",
-                hex::encode(tx.as_word().to_bytes())
-            ))
-            .header("content-type", "application/json")
-            .body(Body::from(format!(
-                r#"{{"decryption_shares":["{}","{}"]}}"#,
-                shares[0], shares[1],
-            )))
-            .unwrap(),
+            Request::post(format!("/admin/v1/transactions/{id}/decrypt"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        "Failed to deserialize the JSON body into the target type: recordHash: unknown field \
+         `recordHash`, expected `record_hash` or `decryption_shares` at line 1 column 13"
+    );
+
+    let (status, response) = decrypt_http(app, &id, &shares).await;
+    assert_eq!(status, StatusCode::OK);
     let plaintext = hex::decode(response["plaintext"].as_str().unwrap()).unwrap();
     assert_eq!(plaintext, miden_node_persistence::encode(&inputs));
     assert_eq!(reader.load_private_record(tx).await.unwrap().unwrap(), record);
