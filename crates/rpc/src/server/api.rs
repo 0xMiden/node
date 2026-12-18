@@ -369,8 +369,8 @@ pub enum SyncError {
     Note(#[from] NoteSyncError),
     #[error(transparent)]
     Asset(#[from] AssetError),
-    #[error(transparent)]
-    CodePatch(#[from] miden_protocol::errors::CodePatchError),
+    #[error("stored code patch exceeds the stream message limit")]
+    CodePatchTooLarge,
     #[error(transparent)]
     CodeRegistry(#[from] CodeRegistryError),
     #[error(transparent)]
