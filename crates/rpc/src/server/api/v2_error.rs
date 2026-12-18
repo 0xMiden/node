@@ -337,6 +337,11 @@ impl IntoV2Status for SubmissionError {
             Self::Header(err) => return err.into_v2_status(),
             Self::Forwarded(err) => return err,
             Self::Validator(err) if err.code() == Code::FailedPrecondition => stale_key(),
+            Self::Validator(err) if err.code() == Code::DataLoss => simple(
+                Code::DataLoss,
+                ErrorReason::InternalError,
+                "The node could not verify stored transaction data.",
+            ),
             Self::Validator(err) => upstream(&err),
             Self::Mempool(err) => mempool(&err),
             Self::Database(err) => database(&err),
@@ -344,6 +349,13 @@ impl IntoV2Status for SubmissionError {
             Self::VerificationTask { source, .. } => log_internal(&source),
             Self::Invalid { field, .. } | Self::Decode { field, .. } => invalid_request(field),
             Self::InvalidSealedInputs => invalid_sealed_inputs(),
+            Self::InvalidKeyId { index, .. } => status(
+                Code::InvalidArgument,
+                ErrorReason::InvalidSealedInputs,
+                self.to_string(),
+                [("inputIndex", index.to_string())],
+                None,
+            ),
             Self::InvalidProof(_) | Self::ProofDecode(_) => {
                 submission_reason(Code::InvalidArgument, ErrorReason::InvalidProof)
             },

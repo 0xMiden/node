@@ -3,7 +3,7 @@ use std::time::Duration;
 use miden_node_tracing::{info, instrument};
 use miden_node_utils::formatting::format_endpoint;
 use miden_node_utils::retry::{self, Retryable};
-use miden_protocol::transaction::ProvenTransaction;
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use thiserror::Error;
 use url::Url;
 
@@ -80,71 +80,44 @@ impl ValidatorClient {
         response.decode_and_build_unchecked().map_err(ValidatorClientError::Conversion)
     }
 
-    /// Fetches the shared encryption key and authenticates its validator attestation.
-    #[instrument(
-        name = "get_transaction_encryption_key",
-        fields(dependency.name = "validator", dependency.endpoint = self.endpoint()),
-        err,
-    )]
-    pub async fn transaction_encryption_key(
+    /// Ask the validator to authenticate the processor key and check the resulting endorsement.
+    pub async fn endorse_key(
         &self,
+        key: proto::submission::TransactionEncryptionKey,
         trusted: TrustedTransactionEncryptionState<'_>,
     ) -> anyhow::Result<VerifiedTransactionEncryptionKey> {
-        let key = self
+        let attestation = self
             .clone()
-            .get_transaction_encryption_key(
-                proto::miden::validator::v1::GetTransactionEncryptionKeyRequest {},
+            .endorse_transaction_encryption_key(
+                proto::miden::validator::v1::EndorseTransactionEncryptionKeyRequest {
+                    key: Some(key.clone()),
+                },
             )
             .await?
             .into_inner()
-            .key
-            .ok_or_else(|| tonic::Status::internal("missing transaction encryption key"))?;
-        Ok(key.verify_with(trusted)?)
+            .attestation
+            .ok_or_else(|| tonic::Status::internal("missing validator attestation"))?;
+        let endorsed =
+            proto::submission::TransactionEncryptionKey { attestations: vec![attestation], ..key };
+        Ok(endorsed.verify_with(trusted)?)
     }
 
-    /// Submits a transaction and its sealed inputs, retrying transient failures within the timeout.
-    ///
-    /// Each attempt is bounded by `request_timeout`; see [`Self::retry_request`].
-    #[instrument(
-        name = "submit_proven_transaction",
-        fields(dependency.name = "validator", dependency.endpoint = self.endpoint()),
-        err,
-    )]
-    pub async fn submit_transaction(
+    /// Retry the exact signed bytes even if a previous attempt committed before timing out.
+    pub async fn store_private_record(
         &self,
-        transaction: &ProvenTransaction,
-        sealed_inputs: &proto::submission::SealedTransactionInputs,
+        request: &proto::miden::validator::v1::StoreValidatedPrivateRecordRequest,
         request_timeout: Duration,
-    ) -> Result<(), tonic::Status> {
-        let submission = proto::submission::ProvenTransactionSubmission {
-            transaction: Some(transaction.into()),
-            sealed_transaction_inputs: Some(sealed_inputs.clone()),
-        };
-        self.submit_transaction_submission(&submission, request_timeout).await
-    }
-
-    /// Submits an encoded transaction, retrying transient failures within the configured timeout.
-    ///
-    /// Each attempt is bounded by `request_timeout`; see [`Self::retry_request`].
-    pub async fn submit_transaction_submission(
-        &self,
-        submission: &proto::submission::ProvenTransactionSubmission,
-        request_timeout: Duration,
-    ) -> Result<(), tonic::Status> {
+    ) -> Result<PublicKey, tonic::Status> {
         self.retry_request(request_timeout, |mut client| {
-            let submission = submission.clone();
-            async move {
-                client
-                    .submit_proven_transaction(
-                        proto::miden::validator::v1::SubmitProvenTransactionRequest {
-                            submission: Some(submission),
-                        },
-                    )
-                    .await
-            }
+            let request = request.clone();
+            async move { client.store_validated_private_record(request).await }
         })
-        .await?;
-        Ok(())
+        .await?
+        .into_inner()
+        .validator_public_key
+        .ok_or_else(|| tonic::Status::internal("missing validator identity"))?
+        .decode_and_verify()
+        .map_err(|error| tonic::Status::internal(format!("invalid validator identity: {error}")))
     }
 
     /// Bounds each attempt by `request_timeout` and the complete retry loop, including backoff, by

@@ -1,5 +1,4 @@
 use futures::stream::{FuturesUnordered, StreamExt};
-use miden_node_proto::clients::ValidatorClient;
 use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_proto::errors::{IntoV1Status, IntoV2Status};
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
@@ -8,7 +7,8 @@ use miden_node_tracing::{debug, instrument};
 use tonic::Status;
 use tonic::metadata::AsciiMetadataValue;
 
-use super::{HeaderReadError, Request, RpcBackend, RpcService, v2_error};
+use super::{Request, RpcBackend, RpcService, v2_error};
+use crate::server::ValidatorClients;
 
 pub(super) mod cache;
 
@@ -16,7 +16,6 @@ pub(super) mod cache;
 pub enum KeyLookupError {
     Upstream(Status),
     MissingGenesis,
-    Header(HeaderReadError),
     NoTrustedKey,
     TimedOut,
 }
@@ -25,7 +24,6 @@ impl IntoV1Status for KeyLookupError {
     fn into_v1_status(self) -> Status {
         match self {
             Self::MissingGenesis => Status::internal("missing genesis commitment"),
-            Self::Header(err) => err.into_v1_status(),
             Self::NoTrustedKey => {
                 Status::unavailable("no validator returned a trusted transaction encryption key")
             },
@@ -38,8 +36,7 @@ impl IntoV1Status for KeyLookupError {
 impl IntoV2Status for KeyLookupError {
     fn into_v2_status(self) -> Status {
         match self {
-            Self::Header(HeaderReadError::Database(err)) => v2_error::database(&err),
-            Self::MissingGenesis | Self::Header(HeaderReadError::Unknown(_)) => {
+            Self::MissingGenesis => {
                 v2_error::internal("The node could not verify an encryption key against the chain.")
             },
             Self::NoTrustedKey | Self::TimedOut => v2_error::simple(
@@ -104,43 +101,51 @@ impl proto::server::miden_node_v1_node_service::GetTransactionEncryptionKey for 
                 },
             };
         self.encryption_key_cache
-            .get_or_refresh(
-                |_| true,
-                |_| self.fetch_encryption_key(validators.as_slice(), original_accept_header),
+            .get_endorsed(
+                || async {
+                    validators.processor.encryption_key().await.map_err(KeyLookupError::Upstream)
+                },
+                |key| self.endorse_encryption_key(validators, original_accept_header, key),
             )
             .await
     }
 }
 
 impl RpcService {
-    async fn fetch_encryption_key(
+    async fn endorse_encryption_key(
         &self,
-        validators: &[ValidatorClient],
+        validators: &ValidatorClients,
         accept: Option<AsciiMetadataValue>,
+        processor_key: proto::submission::TransactionEncryptionKey,
     ) -> Result<proto::submission::TransactionEncryptionKey, KeyLookupError> {
         let genesis = self.genesis_commitment.ok_or(KeyLookupError::MissingGenesis)?;
         let mut requests: FuturesUnordered<_> = validators
+            .as_slice()
             .iter()
             .cloned()
             .map(|mut validator| {
                 let request = with_accept(
-                    proto::miden::validator::v1::GetTransactionEncryptionKeyRequest {},
+                    proto::miden::validator::v1::EndorseTransactionEncryptionKeyRequest {
+                        key: Some(processor_key.clone()),
+                    },
                     accept.clone(),
                 );
-                async move { validator.get_transaction_encryption_key(request).await }
+                async move { validator.endorse_transaction_encryption_key(request).await }
             })
             .collect();
 
         while let Some(response) = requests.next().await {
-            let Some(key) = response.ok().and_then(|response| response.into_inner().key) else {
+            let Some(attestation) =
+                response.ok().and_then(|response| response.into_inner().attestation)
+            else {
                 continue;
             };
-            let header = self
-                .get_block_header(self.state.committed_tip())
-                .await
-                .map_err(KeyLookupError::Header)?;
-            let trusted =
-                TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
+            let key = proto::submission::TransactionEncryptionKey {
+                attestations: vec![attestation],
+                ..processor_key.clone()
+            };
+            let config = self.state.validator_config();
+            let trusted = TrustedTransactionEncryptionState::new(genesis, config.keys());
             if key.clone().verify_with(trusted).is_ok() {
                 return Ok(key);
             }

@@ -103,6 +103,10 @@ pub(super) fn router(operator_key: GoldenOperatorKey, reader: ValidatorDbReader)
             get(list_transactions::list_validated_private_transactions),
         )
         .route(GET_TRANSACTION_PATH, get(get_transaction::get_validated_private_transaction))
+        .route(
+            "/admin/v1/transactions/{transaction_id}/share",
+            post(issue_decryption_share::issue_stored_share),
+        )
         .route(ISSUE_SHARE_PATH, post(issue_decryption_share::issue_decryption_share))
         .route(DECRYPT_TRANSACTION_PATH, post(decrypt_transaction::decrypt_transaction))
         .with_state(ValidatorAdminService::new(operator_key, reader))

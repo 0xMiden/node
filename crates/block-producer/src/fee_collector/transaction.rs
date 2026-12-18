@@ -193,8 +193,8 @@ impl<'a> FeeCollectorDataStore<'a> {
 
 /// Builds the native faucet's partial account and inclusion proof at the reference block.
 ///
-/// Include executable procedures in the captured inputs so the validator can replay the
-/// transaction without access to the code registry.
+/// Include the executable procedures so the private processor can replay the transaction
+/// without access to the code registry.
 fn read_faucet_inputs(
     view: &ReadView<'_>,
     id: AccountId,
@@ -358,7 +358,7 @@ mod tests {
         ACCOUNT_ID_REGULAR_PRIVATE_ACCOUNT_UPDATABLE_CODE,
         ACCOUNT_ID_SENDER,
     };
-    use miden_protocol::transaction::{OutputNote, TransactionVerifier};
+    use miden_protocol::transaction::OutputNote;
     use miden_standards::account::access::{Authority, Pausable};
     use miden_standards::account::faucets::{FungibleFaucet, TokenName};
     use miden_standards::account::policies::{
@@ -407,9 +407,7 @@ mod tests {
         assert!(builder.account.is_new());
         assert!(builder.account.vault().is_empty());
         let executed = execute_at_latest_block(&builder, Vec::new(), &chain, &state).await?;
-        let deployment = FeeCollectorTransactionBuilder::prove(executed)?;
-        let _outcome = TransactionVerifier::new(miden_protocol::MIN_PROOF_SECURITY_LEVEL)
-            .verify(&deployment)?;
+        let deployment = prove_and_replay(executed, &chain).await?;
         assert_eq!(deployment.account_update().initial_state_commitment(), Word::empty());
         assert_eq!(deployment.input_notes().num_notes(), 0);
         assert_eq!(deployment.output_notes().num_notes(), 0);
@@ -442,10 +440,7 @@ mod tests {
                 InputNotes::from_unauthenticated_notes(notes.clone())?.commitment(),
             );
             let executed = execute_at_latest_block(&builder, notes, &chain, &state).await?;
-            let transaction = FeeCollectorTransactionBuilder::prove(executed)?;
-            let _outcome = TransactionVerifier::new(miden_protocol::MIN_PROOF_SECURITY_LEVEL)
-                .verify(&transaction)?;
-
+            let transaction = prove_and_replay(executed, &chain).await?;
             assert_eq!(transaction.account_id(), builder.account.id());
             assert_eq!(
                 transaction.account_update().initial_state_commitment(),
@@ -527,8 +522,9 @@ mod tests {
                     let error = result.unwrap_err().downcast::<TransactionExecutorError>()?;
                     assert_transaction_executor_error!(Err::<(), _>(error), ERR_ACCOUNT_IS_BLOCKED);
                 } else {
-                    let executed = result?;
-                    let executed = executed.executed_transaction();
+                    let provable = result?;
+                    let executed = provable.executed_transaction();
+                    assert!(executed.tx_inputs().foreign_accounts().contains_key(&faucet.id()));
                     assert_eq!(
                         executed.final_account().to_commitment(),
                         builder.account.to_commitment()
@@ -539,10 +535,44 @@ mod tests {
                         note.assets().iter().copied().collect::<Vec<_>>(),
                         vec![asset.into()]
                     );
+                    prove_and_replay(provable, reference).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    async fn prove_and_replay(
+        executed: ProvableTransaction,
+        chain: &MockChain,
+    ) -> anyhow::Result<ProvenTransaction> {
+        use miden_node_proto::generated::miden::processor::v1::ProcessPrivateTransactionRequest;
+        use miden_node_proto::generated::submission::ProvenTransactionSubmission;
+        use miden_node_proto::prost::Message;
+        use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
+
+        let inputs = executed.executed_transaction().tx_inputs().clone();
+        let transaction = FeeCollectorTransactionBuilder::prove(executed)?;
+        let (sealed, inputs) = miden_node_private_record::test_round_trip_inputs(
+            transaction.id(),
+            &inputs,
+            chain.genesis_block_header().commitment(),
+        )
+        .await?;
+        let request = ProcessPrivateTransactionRequest {
+            submission: Some(ProvenTransactionSubmission {
+                transaction: Some((&transaction).into()),
+                sealed_transaction_inputs: Some(sealed),
+            }),
+        };
+        let size = request.encoded_len();
+        assert!(
+            size <= DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+            "fee transaction {} needs {size} bytes, processor limit is {DEFAULT_MAX_DECODING_MESSAGE_SIZE}",
+            transaction.id()
+        );
+        miden_node_private_record::validate_transaction(transaction.clone(), inputs).await?;
+        Ok(transaction)
     }
 
     async fn execute_at_latest_block(

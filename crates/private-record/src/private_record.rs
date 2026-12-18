@@ -99,7 +99,7 @@ impl PrivateRecordId {
         self.transaction_id
     }
 
-    /// Returns the canonical validator signing public key bytes.
+    /// Returns the processor signing public key stored in the validator ID field.
     pub const fn validator_id(&self) -> &[u8; VALIDATOR_ID_BYTES] {
         &self.validator_id
     }
@@ -253,6 +253,7 @@ impl PrivateRecordShareRequest {
 /// Public Golden key used to seal private records for one epoch.
 #[derive(Clone, Debug)]
 pub struct PrivateRecordSealer {
+    output_commitment: crate::DkgOutputCommitment,
     key_epoch: StorageKeyEpoch,
     setup_context_id: [u8; 32],
     sealing_key: SealingKey<StorageGroup>,
@@ -267,6 +268,7 @@ impl PrivateRecordSealer {
     /// Creates a sealer using only the public setup for the storage epoch.
     pub fn from_sealing_key(bundle: &GoldenSealingBundle) -> Self {
         Self {
+            output_commitment: bundle.output_commitment(),
             key_epoch: bundle.key_epoch(),
             setup_context_id: bundle.setup_context_id(),
             sealing_key: bundle.sealing_key().clone(),
@@ -276,6 +278,16 @@ impl PrivateRecordSealer {
     /// Returns the storage-key epoch used to seal records.
     pub fn key_epoch(&self) -> StorageKeyEpoch {
         self.key_epoch
+    }
+
+    /// Returns the commitment to the validated public DKG output.
+    pub fn output_commitment(&self) -> crate::DkgOutputCommitment {
+        self.output_commitment
+    }
+
+    /// Returns the setup context bound to sealed records.
+    pub fn setup_context_id(&self) -> [u8; 32] {
+        self.setup_context_id
     }
 
     /// Encrypts a record and wraps only its fresh content key with Golden.
@@ -392,8 +404,8 @@ impl PrivateRecordCombiner {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_private_record_sealer(
+#[cfg(any(test, feature = "testing"))]
+pub fn test_private_record_sealer(
     key_epoch: StorageKeyEpoch,
     setup_context_id: [u8; 32],
 ) -> PrivateRecordSealer {
@@ -402,6 +414,7 @@ pub(crate) fn test_private_record_sealer(
 
     let scalar = Secp256k1Scalar::from_u64(11).expect("test scalar is valid");
     PrivateRecordSealer {
+        output_commitment: crate::DkgOutputCommitment::from_bytes(setup_context_id),
         key_epoch,
         setup_context_id,
         sealing_key: SealingKey::new(StorageGroup::mul_generator(&scalar))

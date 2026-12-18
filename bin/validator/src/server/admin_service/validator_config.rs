@@ -144,6 +144,7 @@ async fn cancel(
 
 fn missing_chain_tip() -> ApiError {
     ApiError {
+        record_hashes: Vec::new(),
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: "validator database has no chain tip".into(),
     }

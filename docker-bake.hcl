@@ -2,6 +2,7 @@ group "validate" {
   targets = [
     "node",
     "validator",
+    "private-processor",
     "note-transport",
     "ntx-builder",
     "remote-prover",
@@ -32,6 +33,15 @@ target "validator" {
   args = {
     BIN  = "miden-validator"
     PORT = "50101"
+  }
+}
+
+target "private-processor" {
+  inherits = ["common"]
+  target   = "runtime"
+  args = {
+    BIN  = "miden-private-processor"
+    PORT = "50055"
   }
 }
 

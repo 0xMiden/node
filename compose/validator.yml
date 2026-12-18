@@ -13,13 +13,37 @@ x-validator: &validator
     - start
     - --listen=0.0.0.0:50101
     - --recovery.url=http://sequencer:57291
+    - --private-processor-public-key=${MIDEN_PROCESSOR_PUBLIC_KEY:-0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798}
     - --admin.listen=0.0.0.0:50102
 
 services:
+  private-processor:
+    image: ${MIDEN_PRIVATE_PROCESSOR_IMAGE:-miden-private-processor}
+    pull_policy: missing
+    depends_on:
+      bootstrap-validator:
+        condition: service_completed_successfully
+    volumes:
+      - type: volume
+        source: node-data
+        target: /public
+        read_only: true
+        volume:
+          subpath: processor
+    environment:
+      # Insecure local keys. Change the pinned public key above when changing the signing key.
+      MIDEN_PROCESSOR_SIGNING_KEY: ${MIDEN_PROCESSOR_SIGNING_KEY:-0000000000000000000000000000000000000000000000000000000000000001}
+      MIDEN_PROCESSOR_ENCRYPTION_KEY: ${MIDEN_PROCESSOR_ENCRYPTION_KEY:-0202020202020202020202020202020202020202020202020202020202020202}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        exec miden-private-processor --address 0.0.0.0:50055 \
+          --genesis /public/genesis.dat --sealing-key-path /public/sealing.bundle \
+          --sealing-key-commitment "$$(cat /public/commitment)"
+
   validator-1:
     <<: *validator
     environment:
-      MIDEN_VALIDATOR_ENCRYPTION_KEY: ${MIDEN_VALIDATOR_ENCRYPTION_KEY:-0202020202020202020202020202020202020202020202020202020202020202}
       MIDEN_VALIDATOR_DATA_DIRECTORY: /data/validators/1
       MIDEN_VALIDATOR_STORAGE_KEY_FILE: /data/validators/1/storage-key.bundle
       MIDEN_VALIDATOR_SIGNING_KEY: ${MIDEN_VALIDATOR_1_SIGNING_KEY:-0101010101010101010101010101010101010101010101010101010101010101}
@@ -29,7 +53,6 @@ services:
   validator-2:
     <<: *validator
     environment:
-      MIDEN_VALIDATOR_ENCRYPTION_KEY: ${MIDEN_VALIDATOR_ENCRYPTION_KEY:-0202020202020202020202020202020202020202020202020202020202020202}
       MIDEN_VALIDATOR_DATA_DIRECTORY: /data/validators/2
       MIDEN_VALIDATOR_STORAGE_KEY_FILE: /data/validators/2/storage-key.bundle
       MIDEN_VALIDATOR_SIGNING_KEY: ${MIDEN_VALIDATOR_2_SIGNING_KEY:-0303030303030303030303030303030303030303030303030303030303030303}
@@ -39,7 +62,6 @@ services:
   validator-3:
     <<: *validator
     environment:
-      MIDEN_VALIDATOR_ENCRYPTION_KEY: ${MIDEN_VALIDATOR_ENCRYPTION_KEY:-0202020202020202020202020202020202020202020202020202020202020202}
       MIDEN_VALIDATOR_DATA_DIRECTORY: /data/validators/3
       MIDEN_VALIDATOR_STORAGE_KEY_FILE: /data/validators/3/storage-key.bundle
       MIDEN_VALIDATOR_SIGNING_KEY: ${MIDEN_VALIDATOR_3_SIGNING_KEY:-0404040404040404040404040404040404040404040404040404040404040404}

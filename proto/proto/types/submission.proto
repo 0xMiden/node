@@ -5,7 +5,7 @@ import "primitives.proto";
 import "transaction.proto";
 import "batch.proto";
 
-// A proven transaction together with the sealed private inputs validators require for
+// A proven transaction together with the sealed private inputs the processor requires for
 // re-execution. Relays can inspect the canonical transaction but cannot read its private inputs.
 message ProvenTransactionSubmission {
   // Canonical proven-transaction representation from miden-objects.
@@ -15,15 +15,15 @@ message ProvenTransactionSubmission {
   SealedTransactionInputs sealed_transaction_inputs = 2;
 }
 
-// Transaction inputs sealed against the validator set's shared encryption key.
+// Transaction inputs sealed against the processor's public encryption key.
 // Obtain and verify that key with GetTransactionEncryptionKey before submitting.
 //
-// Validators replay each transaction without consulting a local code registry.
+// The private processor replays each transaction without consulting a code registry.
 // Include the executable code required by the native account, foreign accounts,
 // and input note scripts. Procedure roots alone are sufficient only when the executor's
 // built-in libraries or the transaction's code patch supply the corresponding bodies.
 message SealedTransactionInputs {
-  // Opaque identifier copied from TransactionEncryptionKey.key_id.
+  // Opaque identifier of 1 to 64 bytes copied from TransactionEncryptionKey.key_id.
   bytes key_id = 1;
 
   // miden_protocol::crypto::ies::SealedMessage serialized with its Serializable implementation.
@@ -33,7 +33,7 @@ message SealedTransactionInputs {
 }
 
 // A proven transaction batch, the proposal it proves, and each transaction's sealed private
-// inputs. Validators require all three while transaction re-execution remains part of validation.
+// inputs. The node sends each transaction and its inputs to the private processor.
 message TransactionBatch {
   // Canonical proven-batch representation from miden-objects.
   transaction.ProvenBatch batch = 1;
@@ -53,7 +53,7 @@ enum IesScheme {
   IES_SCHEME_X25519_XCHACHA20_POLY1305 = 1;
 }
 
-// A validator's attestation of the shared transaction encryption key.
+// A signature on the transaction encryption key. Clients receive validator endorsements.
 message ValidatorKeyAttestation {
   // Canonical signing public key; it must be committed by a trusted chain header.
   primitives.PublicKey validator_public_key = 1;
@@ -77,7 +77,7 @@ message NextTransactionEncryptionKey {
   fixed32 rotation_block_num = 4;
 }
 
-// The validator-set encryption key used to seal transaction inputs.
+// The processor encryption key used to seal transaction inputs.
 //
 // Each attestation signs the EIDOS byte-mode hash of
 // `domain_tag || scheme || len(key_id) || key_id || genesis_commitment || len(public_key) ||

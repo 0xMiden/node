@@ -110,6 +110,7 @@ impl IntoV1Status for SubmissionError {
             Self::Validator(err) | Self::Forwarded(err) => err,
             Self::Invalid { .. }
             | Self::InvalidProof(_)
+            | Self::InvalidKeyId { .. }
             | Self::InvalidSealedInputs
             | Self::NetworkAccount
             | Self::ReferenceMismatch { .. } => Status::invalid_argument(self.to_string()),

@@ -81,6 +81,7 @@ use miden_protocol::block::{
     ValidatorConfig,
     ValidatorSignature,
 };
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::merkle::mmr::Mmr;
 use miden_protocol::note::NoteType;
 use miden_protocol::protocol_config::ProtocolConfig;
@@ -119,7 +120,7 @@ use tonic::{Code, Request};
 use url::Url;
 
 use crate::server::RpcBackend;
-use crate::server::api::{RpcService, SequencerInternalService};
+use crate::server::api::{EncryptionKeyCache, RpcService, SequencerInternalService};
 use crate::{AccountAdmission, PreAuthSubmission, Rpc, RpcMode, ValidatorClients};
 
 mod allowlist;
@@ -149,8 +150,8 @@ pub(crate) fn new_tempdir() -> std::path::PathBuf {
 }
 
 /// A wrapper around the loaded store state and its backing data directory.
-struct TestStore {
-    state: Arc<State>,
+pub(crate) struct TestStore {
+    pub(crate) state: Arc<State>,
     writer: miden_node_store::state::BlockWriter,
     proof_writer: miden_node_store::state::ProofWriter,
     genesis_commitment: Word,
@@ -174,7 +175,7 @@ impl TestStore {
         Arc::new(AccountAllowlist::load(path).unwrap())
     }
 
-    fn genesis_commitment(&self) -> Word {
+    pub(crate) fn genesis_commitment(&self) -> Word {
         self.genesis_commitment
     }
 
@@ -207,7 +208,14 @@ impl TestStore {
         &self.data_directory
     }
 
-    async fn start() -> Self {
+    pub(crate) async fn commit_empty_block(&mut self) {
+        let parent = self.block_header(None).await;
+        let config = self.protocol_config(parent.protocol_config_commitment()).await.unwrap();
+        let block = next_block_with_protocol_config(self, &config).await;
+        self.writer.apply_block(block, None).await.unwrap();
+    }
+
+    pub(crate) async fn start() -> Self {
         Self::start_with_base_fee(0).await
     }
 
@@ -244,10 +252,7 @@ impl TestStore {
 
     async fn bootstrap_with_base_fee(path: &std::path::Path, verification_base_fee: u32) -> Word {
         let config = GenesisConfig::default();
-        let validator_key =
-            miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(&[7; 32])
-                .expect("test signing key should decode")
-                .public_key();
+        let validator_key = genesis_validator().public_key();
         let validator_config = ValidatorConfig::new(vec![validator_key], 1).unwrap();
         let mut builder = MockChainBuilder::new();
         let funding_account = builder.add_existing_wallet(Auth::basic_ecdsa()).unwrap();
@@ -294,6 +299,14 @@ impl TestStore {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn genesis_validator() -> SigningKey {
+    SigningKey::read_from_bytes(&[7; 32]).unwrap()
+}
+
+fn replacement_validator() -> SigningKey {
+    SigningKey::read_from_bytes(&[8; 32]).unwrap()
+}
 
 /// Creates an existing wallet and an update that increments its nonce.
 fn build_test_account(seed: [u8; 32]) -> (Account, AccountPatch) {
@@ -483,6 +496,7 @@ struct ValidBatchFixture {
 
 async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
     let mut mock_chain_builder = MockChainBuilder::new()
+        .validator_signing_keys(vec![genesis_validator()])
         .fee_faucet_id(ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap())
         .verification_base_fee(1);
     let auth = if include_fee {
@@ -559,6 +573,21 @@ async fn build_valid_batch_fixture(include_fee: bool) -> ValidBatchFixture {
         proposed_batch,
         chain: mock_chain,
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_batch_decoders_accept_the_maximum_key_id_length() {
+    use miden_node_proto::domain::encryption::MAX_KEY_ID_LEN;
+    use miden_node_proto::generated::server::miden_node_v2_node_service;
+
+    let mut batch = build_valid_batch_fixture(false).await.request;
+    for input in &mut batch.sealed_transaction_inputs {
+        input.key_id = vec![1; MAX_KEY_ID_LEN];
+    }
+    let request = v2::SubmitProvenTxBatchRequest { submission: Some(batch) };
+    <RpcService as miden_node_v1_node_service::SubmitProvenTxBatch>::decode(request.clone().into())
+        .unwrap();
+    <RpcService as miden_node_v2_node_service::SubmitProvenTxBatch>::decode(request).unwrap();
 }
 
 fn assert_beyond_tip(status: &tonic::Status, endpoint: &str) {
@@ -1347,6 +1376,12 @@ async fn start_ntx_builder(
 /// Creates a validator set that allows the default time for each transaction request.
 fn validator_clients(validators: Vec<ValidatorClient>) -> ValidatorClients {
     ValidatorClients::new(
+        miden_node_block_producer::Processor::new(
+            validators.last().unwrap().endpoint().parse().unwrap(),
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
         validators,
         miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
     )
@@ -1360,6 +1395,12 @@ fn pre_auth_submission(
     sequencer: SequencerClient,
 ) -> PreAuthSubmission {
     PreAuthSubmission::new(
+        miden_node_block_producer::Processor::new(
+            validators.last().unwrap().endpoint().parse().unwrap(),
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
         validators,
         miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
         sequencer,
@@ -1467,27 +1508,31 @@ async fn start_source_rpc_with_store(
 /// submission recorder is set, records each submission and rejects it. Rejects all other RPCs.
 #[derive(Clone)]
 struct FixedValidator {
+    identity: proto::primitives::PublicKey,
     encryption_key: proto::submission::TransactionEncryptionKey,
+    endorsement_barrier: Option<Arc<tokio::sync::Barrier>>,
     call_count: Arc<AtomicUsize>,
     last_accept: Arc<std::sync::Mutex<Option<String>>>,
     submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
 }
 
 #[tonic::async_trait]
-impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for FixedValidator {
+impl miden_validator_v1_validator_service::EndorseTransactionEncryptionKey for FixedValidator {
     type Input = ();
     type Output = proto::submission::TransactionEncryptionKey;
 
     fn decode(
-        _request: proto::miden::validator::v1::GetTransactionEncryptionKeyRequest,
+        _request: proto::miden::validator::v1::EndorseTransactionEncryptionKeyRequest,
     ) -> tonic::Result<Self::Input> {
         Ok(())
     }
 
     fn encode(
         output: Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::GetTransactionEncryptionKeyResponse> {
-        Ok(proto::miden::validator::v1::GetTransactionEncryptionKeyResponse { key: Some(output) })
+    ) -> tonic::Result<proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse> {
+        Ok(proto::miden::validator::v1::EndorseTransactionEncryptionKeyResponse {
+            attestation: output.attestations.into_iter().next(),
+        })
     }
 
     async fn handle(
@@ -1503,6 +1548,10 @@ impl miden_validator_v1_validator_service::GetTransactionEncryptionKey for Fixed
             .map(str::to_string);
         *self.last_accept.lock().expect("last_accept mutex should not be poisoned") = accept;
 
+        if let Some(barrier) = &self.endorsement_barrier {
+            barrier.wait().await;
+            barrier.wait().await;
+        }
         Ok(self.encryption_key.clone())
     }
 }
@@ -1531,22 +1580,20 @@ impl miden_validator_v1_validator_service::Status for FixedValidator {
 }
 
 #[tonic::async_trait]
-impl miden_validator_v1_validator_service::SubmitProvenTransaction for FixedValidator {
-    type Input = proto::submission::ProvenTransactionSubmission;
-    type Output = ();
+impl miden_validator_v1_validator_service::StoreValidatedPrivateRecord for FixedValidator {
+    type Input = proto::miden::validator::v1::StoreValidatedPrivateRecordRequest;
+    type Output = proto::primitives::PublicKey;
 
-    fn decode(
-        request: proto::miden::validator::v1::SubmitProvenTransactionRequest,
-    ) -> tonic::Result<Self::Input> {
-        request
-            .submission
-            .ok_or_else(|| tonic::Status::invalid_argument("missing submission"))
+    fn decode(request: Self::Input) -> tonic::Result<Self::Input> {
+        Ok(request)
     }
 
     fn encode(
-        (): Self::Output,
-    ) -> tonic::Result<proto::miden::validator::v1::SubmitProvenTransactionResponse> {
-        Ok(proto::miden::validator::v1::SubmitProvenTransactionResponse {})
+        key: Self::Output,
+    ) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordResponse> {
+        Ok(proto::miden::validator::v1::StoreValidatedPrivateRecordResponse {
+            validator_public_key: Some(key),
+        })
     }
 
     async fn handle(
@@ -1555,11 +1602,11 @@ impl miden_validator_v1_validator_service::SubmitProvenTransaction for FixedVali
         _metadata: &MetadataMap,
         _extensions: &Extensions,
     ) -> tonic::Result<Self::Output> {
-        if let Some(submissions) = &self.submissions {
-            submissions.lock().unwrap().push(input);
+        assert!(input.result.is_some());
+        if self.submissions.is_some() {
             return Err(tonic::Status::unimplemented("not supported by the stub validator"));
         }
-        Ok(())
+        Ok(self.identity.clone())
     }
 }
 
@@ -1629,12 +1676,28 @@ async fn start_validator(
     Arc<std::sync::Mutex<Option<String>>>,
     TestServerGuard,
 ) {
+    start_validator_with_barrier(encryption_key, submissions, None).await
+}
+
+#[expect(deprecated, reason = "Transport tests use the raw processor service.")]
+async fn start_validator_with_barrier(
+    encryption_key: proto::submission::TransactionEncryptionKey,
+    submissions: Option<Arc<std::sync::Mutex<Vec<proto::submission::ProvenTransactionSubmission>>>>,
+    endorsement_barrier: Option<Arc<tokio::sync::Barrier>>,
+) -> (
+    ValidatorClient,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Option<String>>>,
+    TestServerGuard,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("Failed to bind validator");
     let addr = listener.local_addr().expect("Failed to get validator address");
     let call_count = Arc::new(AtomicUsize::new(0));
     let last_accept = Arc::new(std::sync::Mutex::new(None));
     let service = FixedValidator {
+        identity: genesis_validator().public_key().into(),
         encryption_key,
+        endorsement_barrier,
         submissions,
         call_count: Arc::clone(&call_count),
         last_accept: Arc::clone(&last_accept),
@@ -1645,6 +1708,11 @@ async fn start_validator(
         let shutdown = shutdown.clone();
         async move {
             tonic::transport::Server::builder()
+                .add_service(
+                    wire::private_processor_service_server::PrivateProcessorServiceServer::new(
+                        service.clone(),
+                    ),
+                )
                 .add_service(miden_validator_v1_validator_service::service(service))
                 .serve_with_incoming_shutdown(
                     TcpListenerStream::new(listener),
@@ -1670,14 +1738,19 @@ fn test_encryption_key() -> proto::submission::TransactionEncryptionKey {
 }
 
 fn signed_encryption_key(genesis: Word) -> proto::submission::TransactionEncryptionKey {
+    encryption_key_signed_by(genesis, &genesis_validator())
+}
+
+fn encryption_key_signed_by(
+    genesis: Word,
+    signer: &SigningKey,
+) -> proto::submission::TransactionEncryptionKey {
     use miden_node_proto::domain::encryption::{
         TransactionEncryptionKeyInfo,
         TransactionEncryptionScheme,
     };
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
     use miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey;
     use miden_protocol::utils::serde::Serializable;
-    let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
     let info = TransactionEncryptionKeyInfo {
         scheme: TransactionEncryptionScheme::X25519XChaCha20Poly1305,
         key_id: vec![1],
@@ -1708,6 +1781,48 @@ async fn encryption_key_rejects_invalid_attestation() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unavailable);
+}
+
+#[rstest::rstest]
+#[case::retired(false)]
+#[case::replacement(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn encryption_key_uses_membership_at_endorsement_reply(#[case] use_replacement: bool) {
+    let store = TestStore::start().await;
+    let genesis = store.block_header(None).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    let retired = genesis_validator();
+    let replacement = replacement_validator();
+    assert!(genesis.validator_config().keys().contains(&retired.public_key()));
+    assert!(!genesis.validator_config().keys().contains(&replacement.public_key()));
+    let validators = ValidatorConfig::new(vec![replacement.public_key()], 1).unwrap();
+    let rotation = next_sync_test_block(&store, &config, Some(validators), vec![]).await;
+    let signer = if use_replacement { &replacement } else { &retired };
+    let key = encryption_key_signed_by(store.genesis_commitment(), signer);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let (validator, _, _, _server) =
+        start_validator_with_barrier(key.clone(), None, Some(Arc::clone(&barrier))).await;
+    let (mut rpc, mut store, _source) =
+        start_source_rpc_with_store(dummy_client(), vec![validator], store, None).await;
+
+    let request = rpc.get_transaction_encryption_key(
+        proto::miden::node::v1::GetTransactionEncryptionKeyRequest {},
+    );
+    let rotate = async {
+        barrier.wait().await;
+        store.writer.apply_block(rotation, None).await.unwrap();
+        barrier.wait().await;
+    };
+    let (reply, ()) = timeout(REQUEST_TIMEOUT, async { tokio::join!(request, rotate) })
+        .await
+        .expect("endorsement should finish after rotation");
+    if use_replacement {
+        assert_eq!(reply.unwrap().into_inner().key, Some(key));
+    } else {
+        let status = reply.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "no validator returned a trusted transaction encryption key");
+    }
 }
 
 #[tokio::test]
@@ -1948,19 +2063,26 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
     let fixture = build_valid_batch_fixture(include_fee).await;
     let (validator, _validator_call_count, _last_accept, validator_server) =
         start_validator(test_encryption_key(), None).await;
-    let mut validators = vec![validator];
-    let mut validator_servers = vec![validator_server];
-    for _ in 1..fixture.chain.latest_block_header().validator_config().quorum() {
-        let (validator, _, _, server) = start_validator(test_encryption_key(), None).await;
-        validators.push(validator);
-        validator_servers.push(server);
-    }
-    let (source_rpc, _source_store, _source_server) = start_source_rpc_with_genesis(
+    let validators = vec![validator];
+    let _validator_guard = validator_server;
+    let previous = validator_clients(validators.clone());
+    let (source_rpc, source_store, _source_server) = start_source_rpc_with_genesis(
         dummy_client::<NtxBuilderClient>(),
         validators,
         Some(&fixture.chain),
     )
     .await;
+    // A second submission can reach the same validators with freshly sealed effects.
+    crate::server::api::submit_batch_to_validators(
+        &source_store.state,
+        &previous,
+        &fixture.proposed_batch,
+        &fixture.request.sealed_transaction_inputs,
+        &EncryptionKeyCache::default(),
+    )
+    .await
+    .unwrap();
+    drop(previous);
     let local_store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let full_node = RpcService::new(
         Arc::clone(&local_store.state),
@@ -2104,7 +2226,7 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
     );
 
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
-    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let validators = vec![validator];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let rpc = Rpc {
@@ -2146,19 +2268,21 @@ async fn v2_submit_proven_tx_reports_pending_account_commitment_mismatch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_batch() {
+async fn v2_single_and_batch_preserve_submission_failures() {
     use v2::node_service_server::NodeService as V2Api;
 
     let mut fixture = build_valid_batch_fixture(true).await;
     let mut store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let transaction = fixture.proposed_batch.transactions()[0].as_ref();
-    fixture.chain.add_pending_proven_transaction(transaction.clone());
-    let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
-    let block = SignedBlock::new(header, body, signatures).unwrap();
-    store.writer.apply_block(block, None).await.unwrap();
-
+    {
+        fixture.chain.add_pending_proven_transaction(transaction.clone());
+        let (header, body, signatures, _) = fixture.chain.prove_next_block().unwrap().into_parts();
+        let block = SignedBlock::new(header, body, signatures).unwrap();
+        store.writer.apply_block(block, None).await.unwrap();
+    }
     let (validator, _, _, _validator_guard) = start_validator(test_encryption_key(), None).await;
-    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let validators = vec![validator];
+    let clients = validator_clients(validators);
     let guard = TestServerGuard(CancellationToken::new());
     let producer = BlockProducerApi::new(
         Arc::clone(&store.state),
@@ -2170,7 +2294,7 @@ async fn v2_committed_transaction_retry_reports_a_state_conflict_for_single_and_
         Arc::clone(&store.state),
         RpcBackend::sequencer(
             producer,
-            validator_clients(validators),
+            clients,
             AccountAdmission::enabled(store.bootstrap_allowlist()),
         ),
         None,
@@ -3117,10 +3241,8 @@ async fn next_sync_test_block(
 
 /// Adds a second validator at height two and raises the quorum to two at height three.
 async fn commit_sync_checkpoints(store: &mut TestStore, config: &ProtocolConfig) {
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-
-    let a = SigningKey::read_from_bytes(&[7; 32]).unwrap();
-    let b = SigningKey::read_from_bytes(&[8; 32]).unwrap();
+    let a = genesis_validator();
+    let b = replacement_validator();
     let single = ValidatorConfig::new(vec![a.public_key()], 1).unwrap();
     let validators = vec![a.public_key(), b.public_key()];
     let one_of_two = ValidatorConfig::new(validators.clone(), 1).unwrap();
@@ -5245,9 +5367,7 @@ async fn commit_signed_chain(
     store: &mut TestStore,
     configs: [&ProtocolConfig; 3],
 ) -> Vec<proto::blockchain::ValidatorSignature> {
-    let signer =
-        miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey::read_from_bytes(&[7; 32])
-            .unwrap();
+    let signer = genesis_validator();
     let mut signatures = Vec::new();
     for config in configs {
         let (header, body, _) = next_block_with_protocol_config(store, config).await.into_parts();
@@ -5571,7 +5691,7 @@ async fn v2_sequencer_classifies_validator_batch_rejections() {
     let fixture = build_valid_batch_fixture(false).await;
     let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
     let (address, validator) = start_rejecting_grpc_stub(
-        "/miden.validator.v1.ValidatorService/SubmitProvenTransaction",
+        "/miden.validator.v1.ValidatorService/StoreValidatedPrivateRecord",
         vec![
             tonic::Status::failed_precondition("private key diagnostic"),
             tonic::Status::invalid_argument("sealed input failed to authenticate"),
@@ -5579,6 +5699,18 @@ async fn v2_sequencer_classifies_validator_batch_rejections() {
         ],
     )
     .await;
+    let (processor, _, _, _guard) = start_validator(test_encryption_key(), None).await;
+    let validators = ValidatorClients::new(
+        miden_node_block_producer::Processor::new(
+            processor.endpoint().parse().unwrap(),
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        )
+        .unwrap(),
+        vec![connect_rpc(address).await],
+        miden_node_block_producer::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
+    )
+    .unwrap();
     let sequencer = RpcService::new(
         Arc::clone(&store.state),
         RpcBackend::sequencer(
@@ -5588,7 +5720,7 @@ async fn v2_sequencer_classifies_validator_batch_rejections() {
                 BlockProducerApiConfig::default(),
                 CancellationToken::new(),
             ),
-            validator_clients(vec![connect_rpc(address).await]),
+            validators,
             AccountAdmission::disabled(store.bootstrap_allowlist()),
         ),
         None,
@@ -5646,7 +5778,7 @@ async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_ver
     };
     expected.metadata_mut().insert("test-context", "sequencer".parse().unwrap());
     let (address, upstream) = start_rejecting_grpc_stub(route, vec![expected.clone()]).await;
-    let validators = vec![validator; usize::from(store.state.validator_quorum())];
+    let validators = vec![validator];
     let full_node = RpcService::new(
         Arc::clone(&store.state),
         RpcBackend::full_node(
@@ -5679,4 +5811,46 @@ async fn full_node_forwards_authenticated_batches_and_errors_on_the_same_api_ver
     assert_eq!(failure.details(), expected.details());
     assert_eq!(failure.metadata().get("test-context"), expected.metadata().get("test-context"));
     upstream.abort();
+}
+
+use proto::miden::processor::v1 as wire;
+
+#[tonic::async_trait]
+impl wire::private_processor_service_server::PrivateProcessorService for FixedValidator {
+    async fn get_transaction_encryption_key(
+        &self,
+        _: tonic::Request<wire::GetTransactionEncryptionKeyRequest>,
+    ) -> tonic::Result<tonic::Response<wire::GetTransactionEncryptionKeyResponse>> {
+        Ok(tonic::Response::new(wire::GetTransactionEncryptionKeyResponse {
+            key: Some(self.encryption_key.clone()),
+        }))
+    }
+    async fn process_private_transaction(
+        &self,
+        request: tonic::Request<wire::ProcessPrivateTransactionRequest>,
+    ) -> tonic::Result<tonic::Response<wire::ProcessPrivateTransactionResponse>> {
+        let submission = request.into_inner().submission.unwrap();
+        let tx = submission
+            .transaction
+            .clone()
+            .unwrap()
+            .decode_fields()
+            .unwrap()
+            .build_unchecked()
+            .unwrap();
+        if let Some(submissions) = &self.submissions {
+            submissions.lock().unwrap().push(submission);
+        }
+        // These mock chains only submit transactions referencing genesis.
+        let genesis = tx.ref_block_commitment();
+        Ok(tonic::Response::new(wire::ProcessPrivateTransactionResponse {
+            result: Some(miden_node_private_record::test_signed_record(&tx, genesis, 1, 1)),
+        }))
+    }
+    async fn status(
+        &self,
+        _: tonic::Request<wire::StatusRequest>,
+    ) -> tonic::Result<tonic::Response<wire::StatusResponse>> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
 }

@@ -9,8 +9,7 @@ use miden_node_utils::tasks::Tasks;
 use miden_validator::{
     DataDirectory,
     GoldenOperatorKey,
-    PrivateRecordSealer,
-    TransactionInputDecrypter,
+    PrivateRecordPolicy,
     ValidatorAdminServer,
     ValidatorServer,
     ValidatorSigner,
@@ -18,8 +17,7 @@ use miden_validator::{
 
 pub(crate) struct ValidatorKeys {
     pub(crate) signer: ValidatorSigner,
-    pub(crate) decrypter: Arc<dyn TransactionInputDecrypter>,
-    pub(crate) sealer: PrivateRecordSealer,
+    pub(crate) private_records: PrivateRecordPolicy,
     pub(crate) admin: Option<(SocketAddr, GoldenOperatorKey)>,
 }
 
@@ -51,8 +49,7 @@ pub async fn start(
         recovery_url: Some(recovery_url),
         grpc_options,
         signer: keys.signer,
-        decrypter: keys.decrypter,
-        private_record_sealer: keys.sealer,
+        private_records: keys.private_records,
         db,
         signing_lock: Arc::default(),
     };

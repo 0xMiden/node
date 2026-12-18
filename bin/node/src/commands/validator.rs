@@ -29,8 +29,8 @@ pub struct ValidatorSubmissionTimeoutOptions {
 
     /// Timeout for one transaction submission to a validator.
     ///
-    /// The validator verifies the proof and re-executes the transaction before responding, so this
-    /// must cover the largest transactions the network accepts. Cannot exceed `validator.timeout`.
+    /// Allow time for the validator to verify and store the signed processor result.
+    /// Cannot exceed `validator.timeout`.
     #[arg(
         id = "validator.transaction-request-timeout",
         long = "validator.transaction-request-timeout",

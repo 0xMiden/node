@@ -532,6 +532,11 @@ impl GoldenSealingBundle {
         self.key_epoch
     }
 
+    /// Identifies the complete public DKG output, including its joint key and public shares.
+    pub fn output_commitment(&self) -> DkgOutputCommitment {
+        self.encode().output_commitment()
+    }
+
     /// Returns the setup context identifier.
     pub fn setup_context_id(&self) -> [u8; 32] {
         self.setup_context.root()
@@ -698,7 +703,7 @@ impl GoldenOperatorKey {
     }
 
     /// Issues a canonical decryption share for one encrypted content key and exact context.
-    pub(crate) fn issue_decryption_share<R>(
+    pub fn issue_decryption_share<R>(
         &self,
         rng: &mut R,
         ciphertext_bytes: &[u8],
@@ -707,6 +712,11 @@ impl GoldenOperatorKey {
     where
         R: RngCore + CryptoRng,
     {
+        // Records sealed before a rotation retain their original associated data.
+        let epoch = crate::PrivateRecordContext::try_from_bytes(context)?.key_epoch();
+        if self.public.record_setup(epoch).is_none() {
+            return Err(PrivateRecordError::KeyEpochMismatch);
+        }
         let ciphertext: Ciphertext<StorageGroup> =
             from_wire_bytes(ciphertext_bytes).map_err(PrivateRecordError::InvalidGoldenEncoding)?;
         if ciphertext.encrypted_payload.len() != CONTENT_KEY_BYTES {
@@ -811,23 +821,32 @@ pub enum GoldenOperatorKeyError {
     InvalidSealingKey(#[source] golden_ehtdh1::Error),
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod fixtures {
     use std::collections::BTreeMap;
 
     use golden_core::{GoldenScalar, SessionId};
     use golden_ehtdh1::{PublicShare, derive_context_session_id};
     use golden_halo2curves::golden_group::Secp256k1Scalar;
 
-    use super::*;
+    use super::{
+        GoldenGroup,
+        GoldenOperatorKey,
+        ParticipantIndex,
+        PublicKeySet,
+        SecretShare,
+        SetupContext,
+        StorageGroup,
+        StorageKeyEpoch,
+    };
 
-    const EPOCH: StorageKeyEpoch = StorageKeyEpoch::new([9; 32]);
+    pub(super) const EPOCH: StorageKeyEpoch = StorageKeyEpoch::new([9; 32]);
 
-    fn participant(value: u32) -> ParticipantIndex {
+    pub(super) fn participant(value: u32) -> ParticipantIndex {
         ParticipantIndex::new(value).unwrap()
     }
 
-    fn scalar(value: u64) -> Secp256k1Scalar {
+    pub(super) fn scalar(value: u64) -> Secp256k1Scalar {
         Secp256k1Scalar::from_u64(value).unwrap()
     }
 
@@ -839,20 +858,21 @@ pub(crate) mod tests {
         secret.add(&coefficient.mul(&participant.to_scalar().unwrap()))
     }
 
-    fn values_for(
-        local_participant: ParticipantIndex,
-    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
-        ceremony_values(local_participant, 11, SessionId([2; 32]))
+    /// Alternate valid public shares for the insecure storage key fixture.
+    pub fn other_shares() -> GoldenOperatorKey {
+        let (context, public, secret) = with_shares(participant(1), 11, SessionId([2; 32]), 17);
+        GoldenOperatorKey::new(EPOCH, context, public, secret).unwrap()
     }
 
-    fn ceremony_values(
+    pub(super) fn with_shares(
         local_participant: ParticipantIndex,
         secret: u64,
         decryption_session_id: SessionId,
+        coefficient: u64,
     ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
         let participants = [participant(1), participant(2), participant(3)];
         let decryption_secret = scalar(secret);
-        let decryption_coefficient = scalar(7);
+        let decryption_coefficient = scalar(coefficient);
         let context_coefficient = scalar(13);
         let mut public_shares = BTreeMap::new();
         let mut local_secret_share = None;
@@ -888,6 +908,28 @@ pub(crate) mod tests {
                 .unwrap();
 
         (setup_context, public_key_set, local_secret_share.unwrap())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use golden_core::{GoldenScalar, SessionId};
+
+    use super::fixtures::{EPOCH, other_shares, participant, scalar, with_shares};
+    use super::*;
+
+    fn values_for(
+        local_participant: ParticipantIndex,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        ceremony_values(local_participant, 11, SessionId([2; 32]))
+    }
+
+    fn ceremony_values(
+        local_participant: ParticipantIndex,
+        secret: u64,
+        decryption_session_id: SessionId,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        with_shares(local_participant, secret, decryption_session_id, 7)
     }
 
     fn values() -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
@@ -935,6 +977,34 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn output_commitment_distinguishes_different_shares_of_the_same_joint_key() {
+        let first = operator_key();
+        let other = other_shares();
+        assert_eq!(first.setup_context_id(), other.setup_context_id());
+        assert_eq!(
+            first.public_key_set().joint_public_key,
+            other.public_key_set().joint_public_key
+        );
+        assert_ne!(first.public_key_set().public_shares, other.public_key_set().public_shares);
+        assert_ne!(
+            first.sealing_bundle().output_commitment(),
+            other.sealing_bundle().output_commitment()
+        );
+    }
+
+    #[test]
+    fn output_commitment_distinguishes_joint_keys_for_the_same_setup() {
+        let first = operator_key();
+        let (context, public, secret) = ceremony_values(participant(1), 29, SessionId([2; 32]));
+        let other = GoldenOperatorKey::new(EPOCH, context, public, secret).unwrap();
+        assert_eq!(first.setup_context_id(), other.setup_context_id());
+        assert_ne!(
+            first.sealing_bundle().output_commitment(),
+            other.sealing_bundle().output_commitment()
+        );
     }
 
     #[test]

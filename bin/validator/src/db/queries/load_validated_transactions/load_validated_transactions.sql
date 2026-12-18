@@ -1,4 +1,4 @@
-SELECT
+SELECT DISTINCT
     transaction_id,
     account_id,
     ref_block_num,

@@ -84,18 +84,24 @@ Fetching the encryption key is a **required first step** before submitting. Both
 transaction inputs sealed against that key, and a submission with missing or unsealable inputs is rejected. For a batch,
 each transaction's inputs are sealed independently against that transaction's own id.
 
-Include the executable code needed to replay each transaction in its sealed inputs. For native and foreign accounts,
-procedure roots alone are insufficient unless the built-in libraries or the transaction's code patch supply the bodies.
-Use the executable account code returned by `GetAccount` when preparing public account inputs. The Rust
-`TransactionInputsSealer` replaces built-in procedure bodies with references before encryption. Validators reject
-transactions they cannot replay.
+Include the executable code for the native account, foreign accounts and input notes in each transaction's sealed
+inputs. Procedure roots alone suffice only when the built-in libraries or the transaction's code patch supply the
+bodies. The Rust `TransactionInputsSealer` replaces built-in procedures with references when that saves space. The
+processor rejects submissions with missing code.
 
-The public key returned by `GetTransactionEncryptionKey` is shared across the whole validator set, while each
-attestation is specific to one validator (currently the response carries a single attestation). Clients verify an
-attestation against a validator signing key they already trust from the chain and reconstruct the encryption key with
-miden-crypto. The exact attestation payload, and the associated data that binds a sealed submission to one key, one
-network and one transaction, are documented on the `TransactionEncryptionKey` and `SealedTransactionInputs` proto
-messages.
+For a public account, use v1 `GetAccount` and set `details.code_commitment` to a value different from the current
+commitment, such as `Some(Word::default().into())` in Rust. Omitting the field or sending the current commitment skips
+the code.
+
+For changed accounts, v2 `GetAccountInfos` returns procedure roots alongside account and storage headers. Use
+`SyncCodeRegistry` to fetch the executable code through the same block. Reconstruct `AccountCode` in the order of the
+returned roots and verify its commitment against the account header before sealing the inputs.
+
+The private processor holds the submission encryption key. A validator verifies the processor's signature and attests to
+the public key returned by `GetTransactionEncryptionKey`. Clients verify that attestation against a validator signing
+key they already trust from the chain and reconstruct the encryption key with miden-crypto. The exact attestation
+payload, and the associated data that binds a sealed submission to one key, one network and one transaction, are
+documented on the `TransactionEncryptionKey` and `SealedTransactionInputs` proto messages.
 
 Write requests must identify the target network with the `genesis` parameter in the `Accept` header:
 
@@ -163,7 +169,7 @@ against the account header's code commitment. If your cache lacks the roots, omi
 empty list from an older node cannot be used to reconstruct the code.
 
 `GetAccountWitnesses` returns a single partial SMT for the requested public or private IDs, including absent IDs. For
-selective reads, verify the proof from `GetAccountVaultWitnesses` against the account header’s vault root.
+selective reads, verify the proof from `GetAccountVaultWitnesses` against the account header's vault root.
 `GetAccountStorageWitnesses` returns a proof for each named map in request order. Verify each against the matching
 storage slot root. Both methods prove absence as well as inclusion.
 
