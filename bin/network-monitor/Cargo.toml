@@ -51,4 +51,3 @@ miden-protocol   = { features = ["std", "testing"], workspace = true }
 miden-testing    = { workspace = true }
 rstest           = { workspace = true }
 tokio            = { features = ["test-util"], workspace = true }
-tonic-prost      = { workspace = true }

@@ -40,7 +40,6 @@ use miden_protocol::note::{
 };
 use miden_protocol::transaction::{InputNote, InputNotes, TransactionArgs, TransactionScript};
 use miden_protocol::{Felt, Word};
-use miden_standards::account::auth::{FeeConversionInfo, commit_fee_conversion_info};
 use miden_standards::code_builder::CodeBuilder;
 use miden_standards::note::{NetworkAccountTarget, NoteExecutionHint};
 use miden_tx::auth::BasicAuthenticator;
@@ -51,7 +50,7 @@ use tokio::sync::Mutex;
 use crate::config::MonitorConfig;
 use crate::current_unix_timestamp_secs;
 use crate::deploy::counter::COUNTER_SLOT_NAME;
-use crate::deploy::wallet::WALLET_COUNTER_SLOT_NAME;
+use crate::deploy::wallet::{WALLET_COUNTER_SLOT_NAME, fee_conversion_auth_args};
 use crate::deploy::{
     CodeWitnessCache,
     CounterAnchor,
@@ -86,9 +85,6 @@ const RESYNC_FAILURE_THRESHOLD: usize = 3;
 /// [`MonitorConfig::counter_pending_unhealthy_threshold`] before flipping the Network Transactions
 /// card to unhealthy. Buffers against a single in-flight batch of notes flapping the card.
 const PENDING_UNHEALTHY_CONFIRMATION_POLLS: u32 = 3;
-
-/// Message of the Network Transactions card while the wallet account is not on chain.
-const WALLET_DEPLOYMENT_WAIT: &str = "waiting for the wallet account deployment to be committed";
 
 // SHARED STATE
 // ================================================================================================
@@ -165,7 +161,7 @@ pub struct IncrementService {
     submission_client: TransactionSubmissionClient,
     /// The funding service client; `None` when none is configured (zero-fee chains only).
     funding: Option<FundingClient>,
-    /// Funding note for the wallet, consumed by the first increment after it commits.
+    /// Top-up note requested for the wallet, consumed by the first increment after it commits.
     pending_funding_note: Option<PendingFunding>,
 }
 
@@ -183,7 +179,6 @@ impl IncrementService {
         funding: Option<FundingClient>,
     ) -> Result<Self> {
         let rpc_client = submission_client.rpc_client();
-        let pending_funding_note = accounts.wallet_funding_note;
         let (tx, details) = setup_increment_task(
             accounts.wallet,
             accounts.secret_key,
@@ -200,7 +195,7 @@ impl IncrementService {
             latency_state,
             submission_client,
             funding,
-            pending_funding_note,
+            pending_funding_note: None,
         })
     }
 
@@ -217,8 +212,6 @@ impl IncrementService {
         tx_id: String,
         consumed_funding: bool,
     ) -> u64 {
-        // The wallet is created in-memory and never separately deployed, so its first increment
-        // doubles as the account-creation transaction. `apply_patch` handles that patch as well.
         self.tx
             .wallet_account
             .apply_patch(account_patch)
@@ -819,10 +812,7 @@ fn build_increment_status(details: &IncrementDetails, last_error: Option<String>
 ///    least [`PENDING_UNHEALTHY_CONFIRMATION_POLLS`] polls in a row) flips the card to
 ///    unhealthy. A single in-flight batch of notes won't hit this; a network silently dropping
 ///    notes will.
-/// 3. Unknown until a counter value is observed, and while the wallet account is not on chain. The
-///    wallet's first increment creates it, so there is no expected value until that transaction
-///    is committed, and the status reports the wait.
-/// 4. Otherwise healthy.
+/// 3. Otherwise healthy if we have observed a counter value, unknown if we haven't yet.
 fn build_tracking_status(
     details: &CounterTrackingDetails,
     last_error: Option<String>,
@@ -844,17 +834,11 @@ fn build_tracking_status(
         return ServiceStatus::unhealthy(CounterTrackingService::NAME, err, service_details);
     }
 
-    if details.current_value.is_none() {
-        return ServiceStatus::unknown(CounterTrackingService::NAME, service_details);
+    if details.current_value.is_some() {
+        ServiceStatus::healthy(CounterTrackingService::NAME, service_details)
+    } else {
+        ServiceStatus::unknown(CounterTrackingService::NAME, service_details)
     }
-
-    if details.expected_value.is_none() {
-        let mut status = ServiceStatus::unknown(CounterTrackingService::NAME, service_details);
-        status.error = Some(WALLET_DEPLOYMENT_WAIT.to_string());
-        return status;
-    }
-
-    ServiceStatus::healthy(CounterTrackingService::NAME, service_details)
 }
 
 /// Update expected and pending counters from the latest on-chain expected (wallet slot) and
@@ -881,32 +865,15 @@ fn update_expected_and_pending(
 // RPC HELPERS
 // ================================================================================================
 
-/// Code the RPC puts in the status details when `GetAccount` is asked for the details of an
-/// account that is not on chain.
-///
-/// The codes are part of the RPC's client API, so the value is stable.
-const ACCOUNT_NOT_FOUND_CODE: u8 = 2;
-
-/// Reports whether the RPC rejected a `GetAccount` request because the account is not on chain.
-fn is_account_not_found(status: &tonic::Status) -> bool {
-    status.code() == tonic::Code::InvalidArgument && status.details() == [ACCOUNT_NOT_FOUND_CODE]
-}
-
 /// Fetch the storage header of the given account from RPC.
 ///
-/// Returns `None` if the account is not on chain or has no details available. The RPC rejects a
-/// details request for an account it does not know, and an account is in that state until the
-/// transaction which creates it is committed, so that rejection is not an error.
+/// Returns `None` if the account does not exist or has no details available.
 async fn fetch_account_storage_header(
     rpc_client: &mut RpcClient,
     account_id: AccountId,
 ) -> Result<Option<AccountStorageHeader>> {
     let request = build_account_request(account_id, false);
-    let resp = match rpc_client.get_account(request).await {
-        Ok(resp) => resp.into_inner(),
-        Err(status) if is_account_not_found(&status) => return Ok(None),
-        Err(status) => return Err(status.into()),
-    };
+    let resp = rpc_client.get_account(request).await?.into_inner();
 
     let Some(details) = resp.details else {
         return Ok(None);
@@ -1084,18 +1051,6 @@ fn create_increment_tx_script(network_note: &Note) -> Result<TransactionScript> 
     Ok(tx_script)
 }
 
-/// Build the auth args committing to paying the transaction fee in the chain's native fee asset at
-/// rate 1/1, together with the advice-map preimage `miden::standards::fee::load_conversion_info`
-/// verifies against them in-VM.
-fn fee_conversion_auth_args(
-    fee_faucet_id: AccountId,
-    rng: &mut EidosRandomCoin,
-) -> (Word, Vec<Felt>) {
-    // The salt keeps the auth args usable as a per-transaction unique value for replay protection.
-    let salt = rng.random();
-    commit_fee_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id), salt)
-}
-
 /// Create a network note that targets the counter account.
 fn create_network_note(
     wallet_account: &Account,
@@ -1142,14 +1097,8 @@ async fn fetch_chain_tip(rpc_client: &mut RpcClient) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-    use std::future::{Ready, ready};
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-
     use clap::Parser;
-    use miden_node_proto::clients::{ForeignAccount, RpcClient, UsdcxFaucet};
-    use miden_node_proto::generated::miden::node::v1::{GetAccountRequest, GetAccountResponse};
+    use miden_node_proto::clients::{ForeignAccount, UsdcxFaucet};
     use miden_node_utils::usdcx_p2id::UsdcxP2Id;
     use miden_protocol::Word;
     use miden_protocol::account::auth::AuthSecretKey;
@@ -1177,51 +1126,31 @@ mod tests {
     use miden_tx::TransactionExecutor;
     use miden_tx::auth::BasicAuthenticator;
     use rstest::rstest;
-    use tonic::body::Body;
-    use tonic::codegen::{Service, http};
-    use tonic::server::{Grpc, NamedService, UnaryService};
-    use tonic_prost::ProstCodec;
 
     use crate::config::MonitorConfig;
     use crate::counter::{
         FailureTracker,
         PENDING_UNHEALTHY_CONFIRMATION_POLLS,
         RESYNC_FAILURE_THRESHOLD,
-        WALLET_DEPLOYMENT_WAIT,
         build_tracking_status,
         create_increment_script,
         create_increment_tx_script,
         create_network_note,
         fee_conversion_auth_args,
-        fetch_slot_value,
     };
     use crate::deploy::counter::create_counter_account;
     use crate::deploy::wallet::{WALLET_COUNTER_SLOT_NAME, create_wallet_account};
-    use crate::deploy::{MonitorDataStore, execute_counter_genesis_tx};
+    use crate::deploy::{MonitorDataStore, execute_counter_genesis_tx, execute_wallet_creation_tx};
     use crate::funding::{counter_funding_amount, max_fee_per_transaction};
     use crate::status::{CounterTrackingDetails, Status};
 
     /// Serves openings at the mock chain's current code tree root.
-    async fn rpc_client(chain: &MockChain) -> RpcClient {
-        serve(miden_node_proto::clients::CodeWitnessFixture(std::sync::Arc::new(
-            chain.code_tree().clone(),
-        )))
-        .await
-    }
-
-    /// Serves `service` on a local port and returns a client connected to it.
-    async fn serve<S>(service: S) -> RpcClient
-    where
-        S: Service<http::Request<Body>, Response = http::Response<Body>, Error = Infallible>
-            + NamedService
-            + Clone
-            + Send
-            + Sync
-            + 'static,
-        S::Future: Send + 'static,
-    {
+    async fn rpc_client(chain: &MockChain) -> miden_node_proto::clients::RpcClient {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let service = miden_node_proto::clients::CodeWitnessFixture(std::sync::Arc::new(
+            chain.code_tree().clone(),
+        ));
         tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(service)
@@ -1236,41 +1165,6 @@ mod tests {
             .without_auth_header()
             .without_otel_context_injection()
             .connect_lazy()
-    }
-
-    /// Rejects every `GetAccount` request with a fixed status.
-    #[derive(Clone)]
-    struct GetAccountRejection(tonic::Status);
-
-    impl NamedService for GetAccountRejection {
-        const NAME: &'static str = "miden.node.v1.NodeService";
-    }
-
-    impl Service<http::Request<Body>> for GetAccountRejection {
-        type Response = http::Response<Body>;
-        type Error = Infallible;
-        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-            assert_eq!(request.uri().path(), "/miden.node.v1.NodeService/GetAccount");
-            let service = self.clone();
-            Box::pin(
-                async move { Ok(Grpc::new(ProstCodec::default()).unary(service, request).await) },
-            )
-        }
-    }
-
-    impl UnaryService<GetAccountRequest> for GetAccountRejection {
-        type Response = GetAccountResponse;
-        type Future = Ready<tonic::Result<tonic::Response<Self::Response>>>;
-
-        fn call(&mut self, _: tonic::Request<GetAccountRequest>) -> Self::Future {
-            ready(Err(self.0.clone()))
-        }
     }
 
     const THRESHOLD: u64 = 5;
@@ -1485,6 +1379,82 @@ mod tests {
             balance > 0 && balance < counter_funding_amount(BASE_FEE),
             "the creation fee must have been paid from the funding note, got {balance}"
         );
+        Ok(())
+    }
+
+    /// The wallet reaches the chain through its own creation transaction. On a fee-charging chain
+    /// the transaction pays its fee from the funding note, and on a zero-fee chain it needs no
+    /// note.
+    #[rstest]
+    #[case::zero_fee_chain(0)]
+    #[case::fee_charging_chain(500)]
+    #[tokio::test]
+    async fn wallet_creation_transaction_deploys_the_wallet(
+        #[case] base_fee: u32,
+    ) -> anyhow::Result<()> {
+        let (wallet, secret_key) = create_wallet_account()?;
+        let faucet = genesis_style_network_faucet(wallet.id())?;
+        let fee_faucet_id = faucet.id();
+
+        let mut builder = MockChain::builder()
+            .fee_faucet_id(fee_faucet_id)
+            .verification_base_fee(base_fee);
+        builder.add_account(faucet)?;
+        let chain = builder.build()?;
+
+        // As in deployment, only a fee-charging chain funds the wallet and provisions the faucet
+        // which issues the callback-enabled fee asset.
+        let funded = MonitorConfig::parse_from(["monitor"]).wallet_funding_amount.get();
+        let (funding, fee_faucet) = if base_fee == 0 {
+            (None, None)
+        } else {
+            let committed_faucet = chain
+                .committed_account(fee_faucet_id)
+                .expect("the faucet is part of the chain")
+                .clone();
+            let witness = chain
+                .account_witnesses([fee_faucet_id])
+                .remove(&fee_faucet_id)
+                .expect("a witness was requested for the faucet");
+            (
+                Some(funding_note(fee_faucet_id, wallet.id(), funded)),
+                Some(UsdcxFaucet::new(ForeignAccount::from_account(committed_faucet, witness))),
+            )
+        };
+
+        let creation_tx = execute_wallet_creation_tx(
+            &wallet,
+            &secret_key,
+            chain.latest_block_header(),
+            chain.protocol_config().clone(),
+            chain.latest_partial_blockchain(),
+            funding,
+            fee_faucet,
+            rpc_client(&chain).await,
+        )
+        .await?;
+
+        let mut deployed_wallet = wallet.clone();
+        deployed_wallet.apply_patch(creation_tx.executed_transaction().account_patch())?;
+        assert_eq!(
+            deployed_wallet.nonce(),
+            miden_protocol::Felt::ONE,
+            "the creation transaction must leave the wallet deployed"
+        );
+
+        let balance = deployed_wallet
+            .vault()
+            .get_balance(AssetId::new_fungible(fee_faucet_id))?
+            .as_u64();
+        if base_fee == 0 {
+            assert_eq!(balance, 0, "a zero-fee chain does not fund the wallet");
+        } else {
+            assert!(
+                balance > 0 && balance < funded,
+                "the creation fee must have been paid from the funding note, got {balance}"
+            );
+        }
+
         Ok(())
     }
 
@@ -1726,62 +1696,5 @@ mod tests {
         };
         let status = build_tracking_status(&blank, None, 0, THRESHOLD);
         assert_eq!(status.status, Status::Unknown);
-    }
-
-    /// The wallet's first increment creates the account, so there is no expected value until that
-    /// transaction commits. The card reports the wait instead of a failure.
-    #[test]
-    fn waits_while_the_wallet_is_not_on_chain() {
-        let details = CounterTrackingDetails {
-            current_value: Some(0),
-            expected_value: None,
-            last_updated: Some(1),
-            pending_increments: None,
-        };
-        let status = build_tracking_status(&details, None, 0, THRESHOLD);
-        assert_eq!(status.status, Status::Unknown);
-        assert_eq!(status.error.as_deref(), Some(WALLET_DEPLOYMENT_WAIT));
-    }
-
-    /// The RPC rejects a details request for an account which is not on chain with the
-    /// `AccountNotFound` code, which is `2`. The lookup reports no value instead of failing.
-    #[tokio::test]
-    async fn an_account_which_is_not_on_chain_has_no_slot_value() -> anyhow::Result<()> {
-        let (wallet, _secret_key) = create_wallet_account()?;
-        let rejection = tonic::Status::with_details(
-            tonic::Code::InvalidArgument,
-            "account not found",
-            vec![2].into(),
-        );
-        let mut rpc_client = serve(GetAccountRejection(rejection)).await;
-
-        let value =
-            fetch_slot_value(&mut rpc_client, wallet.id(), WALLET_COUNTER_SLOT_NAME.as_str())
-                .await?;
-
-        assert_eq!(value, None);
-        Ok(())
-    }
-
-    /// Any other rejection still fails the lookup.
-    #[rstest]
-    #[case::pruned_block(tonic::Status::with_details(
-        tonic::Code::InvalidArgument,
-        "block pruned",
-        vec![5].into(),
-    ))]
-    #[case::internal_error(tonic::Status::internal("database error"))]
-    #[tokio::test]
-    async fn other_rejections_fail_the_slot_value_lookup(
-        #[case] rejection: tonic::Status,
-    ) -> anyhow::Result<()> {
-        let (wallet, _secret_key) = create_wallet_account()?;
-        let mut rpc_client = serve(GetAccountRejection(rejection)).await;
-
-        let value =
-            fetch_slot_value(&mut rpc_client, wallet.id(), WALLET_COUNTER_SLOT_NAME.as_str()).await;
-
-        assert!(value.is_err(), "the rejection should fail the lookup, got {value:?}");
-        Ok(())
     }
 }

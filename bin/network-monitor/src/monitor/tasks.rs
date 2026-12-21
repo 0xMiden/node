@@ -287,7 +287,7 @@ fn ntx_seed_status(name: &str, details: ServiceDetails) -> ServiceStatus {
 ///
 /// Deployment is retried forever with exponential backoff, publishing an unhealthy status on both
 /// channels after each failed attempt, so a network that is down at startup degrades the cards
-/// instead of aborting the monitor. While the counter's funding note or its deployment has not
+/// instead of aborting the monitor. While the accounts' funding notes or their deployments have not
 /// committed, both channels report the wait. The exception is an [`UnsupportedChainError`], which
 /// cannot resolve by retrying and ends this supervised task; [`Tasks::handle_failure`] treats that
 /// as fatal. An unreadable or invalid registration file leaves both channels unhealthy without
@@ -377,9 +377,9 @@ async fn run_ntx(
 
 /// One bootstrap attempt: prepare and deploy accounts, then build both services.
 ///
-/// Prepares an in-memory wallet/counter pair and deploys the counter to the network. The increment
-/// service drives the pair and the tracking service observes it; both keep it for the monitor's
-/// lifetime.
+/// Prepares an in-memory wallet/counter pair and deploys both accounts to the network. The
+/// increment service drives the pair and the tracking service observes it; both keep it for the
+/// monitor's lifetime.
 async fn bootstrap_ntx(
     config: &MonitorConfig,
     registration: &mut Option<RegistrationPool>,
