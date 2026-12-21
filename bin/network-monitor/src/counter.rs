@@ -750,11 +750,16 @@ fn setup_increment_task(
 /// The patch that creates a public account carries minimal code: the procedure roots without
 /// their bodies. The next increment needs the bodies, both to execute locally and in the inputs
 /// the validator replays. The wallet never upgrades its code, so the code it already holds stays
-/// valid.
+/// valid. Minimal code keeps the commitment of the full code, so a patch with a different code
+/// commitment is a real code change and is rejected rather than discarded.
 fn apply_wallet_patch(wallet: &Account, patch: &AccountPatch) -> Result<Account> {
     let mut patched = wallet.clone();
     patched.apply_patch(patch)?;
-    let (id, vault, storage, _patch_code, nonce, seed) = patched.into_parts();
+    let (id, vault, storage, patch_code, nonce, seed) = patched.into_parts();
+    anyhow::ensure!(
+        patch_code.commitment() == wallet.code().commitment(),
+        "wallet patch changes the account code"
+    );
 
     Ok(Account::new(id, vault, storage, wallet.code().clone(), nonce, seed)?)
 }
