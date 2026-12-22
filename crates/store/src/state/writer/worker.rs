@@ -1322,13 +1322,13 @@ mod tests {
             TransactionCodePatch::default().commitment(),
         )
         .unwrap();
-        let public = TransactionLogsCollection::new(vec![logs]).unwrap();
+        let transaction_logs = TransactionLogsCollection::new(vec![logs]).unwrap();
         let body = BlockBody::new(
             vec![update],
             vec![],
             vec![],
             vec![OrderedTransactionHeaders::new_unchecked(vec![header])],
-            public,
+            transaction_logs,
             BlockCodePatch::default(),
         )
         .unwrap();

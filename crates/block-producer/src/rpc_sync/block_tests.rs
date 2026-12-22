@@ -281,7 +281,7 @@ async fn synced_blocks_follow_validator_rotation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
+async fn synced_logs_survive_restart_and_reject_missing_payloads() {
     use miden_protocol::Word;
     use miden_protocol::block::BlockBody;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
@@ -316,13 +316,13 @@ async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
         TransactionCodePatch::default().commitment(),
     )
     .unwrap();
-    let public = TransactionLogsCollection::new(vec![logs]).unwrap();
+    let transaction_logs = TransactionLogsCollection::new(vec![logs]).unwrap();
     let body = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();

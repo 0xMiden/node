@@ -3551,13 +3551,15 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
             .unwrap()
         })
         .collect();
-    let public = TransactionLogsCollection::new(vec![logs.clone(); headers.len()]).unwrap();
+    let transaction_logs =
+        TransactionLogsCollection::new(vec![logs.clone(); headers.len()]).unwrap();
     let groups = headers
         .chunks(1024)
         .map(|chunk| OrderedTransactionHeaders::new_unchecked(chunk.to_vec()))
         .collect();
     let body =
-        BlockBody::new(vec![], vec![], vec![], groups, public, BlockCodePatch::default()).unwrap();
+        BlockBody::new(vec![], vec![], vec![], groups, transaction_logs, BlockCodePatch::default())
+            .unwrap();
     let t = template.header();
     let header = BlockHeader::new(
         t.prev_block_commitment(),

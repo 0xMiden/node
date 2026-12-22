@@ -95,14 +95,14 @@ fn block_transport_preserves_complete_logs() {
             .unwrap()
         })
         .collect();
-    let public =
+    let transaction_logs =
         TransactionLogsCollection::new(vec![TransactionLogs::default(), logs.clone()]).unwrap();
     let body = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(headers)],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();

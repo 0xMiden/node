@@ -1,4 +1,4 @@
-//! Prepares public log columns and inserts them with their committed block.
+//! Prepares log columns and inserts them with their committed block.
 
 use std::collections::BTreeMap;
 
@@ -12,10 +12,10 @@ use crate::errors::DatabaseError;
 
 const SQL: &str = include_str!("insert_transaction_log.sql");
 
-/// Serialized public logs and collection counts prepared before the block's database transaction.
+/// Serialized logs and collection counts prepared before the block's database transaction.
 #[derive(Debug, Default)]
 pub(crate) struct PreparedTransactionLogs {
-    pub(crate) public_log_counts: BTreeMap<TransactionId, u32>,
+    pub(crate) log_counts: BTreeMap<TransactionId, u32>,
     rows: Vec<PreparedLog>,
 }
 
@@ -52,7 +52,7 @@ impl PreparedTransactionLogs {
             let transaction_index =
                 u32::try_from(index).expect("block transaction positions fit u32");
             prepared
-                .public_log_counts
+                .log_counts
                 .insert(header.id(), u32::try_from(logs.num_logs()).expect("log count fits u32"));
             for (log_index, log) in logs.iter().enumerate() {
                 let topic = log.topic();
@@ -74,7 +74,7 @@ impl PreparedTransactionLogs {
     }
 }
 
-/// Inserts prepared public logs after their transaction headers in the same write transaction.
+/// Inserts prepared logs after their transaction headers in the same write transaction.
 pub(crate) fn insert_transaction_logs(
     tx: &WriteTx<'_>,
     block_num: BlockNumber,

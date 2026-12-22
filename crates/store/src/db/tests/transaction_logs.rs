@@ -47,7 +47,7 @@ fn log_block() -> SignedBlock {
             .unwrap()
         })
         .collect();
-    let public = TransactionLogsCollection::new(vec![
+    let transaction_logs = TransactionLogsCollection::new(vec![
         TransactionLogs::default(),
         logs,
         TransactionLogs::default(),
@@ -61,7 +61,7 @@ fn log_block() -> SignedBlock {
             OrderedTransactionHeaders::new_unchecked(headers[..2].to_vec()),
             OrderedTransactionHeaders::new_unchecked(headers[2..].to_vec()),
         ],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();

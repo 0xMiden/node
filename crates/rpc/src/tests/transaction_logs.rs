@@ -120,7 +120,7 @@ fn block_with_mixed_logs(template: &SignedBlock) -> SignedBlock {
             .unwrap()
         })
         .collect();
-    let public =
+    let transaction_logs =
         TransactionLogsCollection::new(vec![logs.clone(), TransactionLogs::default(), logs])
             .unwrap();
     let body = BlockBody::new(
@@ -128,7 +128,7 @@ fn block_with_mixed_logs(template: &SignedBlock) -> SignedBlock {
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(headers)],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();
