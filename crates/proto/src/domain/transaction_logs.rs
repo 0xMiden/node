@@ -33,8 +33,6 @@ impl Verify for DecodedGetTransactionLogsRequest {
 }
 
 /// Committed transaction position and logs, with the persisted collection commitment.
-///
-/// `None` denotes logs that the node did not store. An empty collection is `Some(Vec::new())`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetTransactionLogsResponse {
     pub transaction_id: TransactionId,
@@ -42,7 +40,7 @@ pub struct GetTransactionLogsResponse {
     pub block_num: BlockNumber,
     pub transaction_index: u32,
     pub logs_commitment: Word,
-    pub logs: Option<Vec<TransactionLog>>,
+    pub logs: Vec<TransactionLog>,
 }
 
 impl From<GetTransactionLogsResponse> for ProtoResponse {
@@ -53,8 +51,8 @@ impl From<GetTransactionLogsResponse> for ProtoResponse {
             block_num: value.block_num.as_u32(),
             transaction_index: value.transaction_index,
             logs_commitment: Some(value.logs_commitment.into()),
-            logs: value.logs.map(|logs| TransactionLogs {
-                logs: logs.iter().map(Into::into).collect(),
+            logs: Some(TransactionLogs {
+                logs: value.logs.iter().map(Into::into).collect(),
             }),
         }
     }

@@ -42,10 +42,10 @@ fn transaction_log_request_requires_valid_account_and_transaction_id() {
 }
 
 #[test]
-fn transaction_log_response_distinguishes_missing_and_empty_logs() {
+fn transaction_log_response_always_carries_the_logs() {
     let log =
         TransactionLog::new(account(), LogTopic::new(1_u32.into(), 2_u32.into()), vec![]).unwrap();
-    for logs in [None, Some(vec![]), Some(vec![log.clone(), log.clone()])] {
+    for logs in [vec![], vec![log.clone(), log.clone()]] {
         let stored = Word::from([42_u32; 4]);
         let wire = ProtoResponse::from(GetTransactionLogsResponse {
             native_account_id: account(),
@@ -59,9 +59,6 @@ fn transaction_log_response_distinguishes_missing_and_empty_logs() {
         assert_eq!(wire.native_account_id, Some(account().into()));
         assert_eq!(wire.block_num, 1);
         assert_eq!(wire.transaction_index, 7);
-        assert_eq!(
-            wire.logs.map(|logs| logs.logs),
-            logs.map(|logs| logs.iter().map(Into::into).collect::<Vec<_>>())
-        );
+        assert_eq!(wire.logs.unwrap().logs, logs.iter().map(Into::into).collect::<Vec<_>>());
     }
 }

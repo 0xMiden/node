@@ -203,7 +203,7 @@ fn lookup_preserves_positions_and_native_ownership() {
         assert_eq!(result.logs_commitment, header.logs_commitment());
         match index {
             1 => {
-                let logs = result.logs.unwrap();
+                let logs = result.logs;
                 assert_eq!(
                     logs,
                     block.body().transaction_logs().as_slice()[1]
@@ -213,7 +213,7 @@ fn lookup_preserves_positions_and_native_ownership() {
                 );
                 assert_ne!(logs[0].emitter(), header.account_id());
             },
-            0 | 2 => assert_eq!(result.logs, Some(vec![])),
+            0 | 2 => assert_eq!(result.logs, vec![]),
             _ => unreachable!(),
         }
     }
@@ -267,26 +267,6 @@ fn lookup_rejects_corrupt_log_collections() {
     }
 }
 
-/// A database can hold private account transactions that were stored without their logs.
-#[test]
-fn lookup_reports_logs_that_were_not_stored_for_a_private_account() {
-    let db = TestDb::new();
-    let block = log_block();
-    apply(&db, block.clone()).unwrap();
-    db.write::<_, DatabaseError, _>(|tx| {
-        tx.execute(
-            "UPDATE transactions SET public_log_count = NULL WHERE transaction_index = 0",
-            &[],
-        )?;
-        Ok(())
-    })
-    .unwrap();
-    let header = &block.body().transactions()[0].as_slice()[0];
-    let response = lookup(&db, header.account_id(), header.id()).unwrap().unwrap();
-    assert_eq!(response.logs, None);
-    assert_eq!(response.logs_commitment, header.logs_commitment());
-}
-
 #[test]
 fn lookup_accepts_the_protocol_log_and_content_limits() {
     let db = TestDb::new();
@@ -301,7 +281,7 @@ fn lookup_accepts_the_protocol_log_and_content_limits() {
     }).unwrap();
     let header = &block.body().transactions()[0].as_slice()[1];
     let response = lookup(&db, header.account_id(), header.id()).unwrap().unwrap();
-    let logs = response.logs.unwrap();
+    let logs = response.logs;
     assert_eq!(logs.len(), TransactionLogs::MAX_COUNT);
     assert_eq!(
         logs.iter().map(|log| log.content().len()).sum::<usize>(),

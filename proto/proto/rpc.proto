@@ -1067,9 +1067,6 @@ message GetTransactionLogsRequest {
 }
 
 // Committed position, persisted commitment, and complete logs.
-//
-// `logs` is absent only if the node stored the transaction without its logs. This is the case for
-// transactions of private accounts that were committed before their logs became public.
 message GetTransactionLogsResponse {
     transaction.TransactionId transaction_id = 1;
     account.AccountId native_account_id = 2;
