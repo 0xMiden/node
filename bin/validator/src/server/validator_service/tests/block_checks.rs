@@ -39,7 +39,10 @@ fn body_with_tx(header: TransactionHeader) -> BlockBody {
         vec![OutputNoteBatch::new()],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![header])],
-        TransactionLogsCollection::default(),
+        TransactionLogsCollection::new(vec![
+            miden_protocol::transaction::TransactionLogs::default(),
+        ])
+        .unwrap(),
         BlockCodePatch::default(),
     )
 }

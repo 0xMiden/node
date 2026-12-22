@@ -210,7 +210,10 @@ fn nonempty_block_request() -> BlockProofRequest {
                 Vec::new(),
                 BlockNumber::from(10),
                 OrderedTransactionHeaders::new_unchecked(vec![transaction]),
-                TransactionLogsCollection::default(),
+                TransactionLogsCollection::new(vec![
+                    miden_protocol::transaction::TransactionLogs::default(),
+                ])
+                .unwrap(),
                 BatchCodePatch::merge([&patch]).unwrap(),
                 miden_protocol::testing::dummy_execution_proof(),
             )

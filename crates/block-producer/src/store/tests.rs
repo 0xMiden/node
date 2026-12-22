@@ -86,7 +86,10 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 )]],
                 nullifiers.entries().map(|(nullifier, _)| nullifier).collect(),
                 vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
-                TransactionLogsCollection::default(),
+                TransactionLogsCollection::new(vec![
+                    miden_protocol::transaction::TransactionLogs::default(),
+                ])
+                .unwrap(),
                 BlockCodePatch::default(),
             )
             .unwrap();

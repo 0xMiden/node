@@ -403,7 +403,10 @@ mod tests {
                     vec![group]
                 }
             },
-            TransactionLogsCollection::default(),
+            TransactionLogsCollection::new(vec![
+                miden_protocol::transaction::TransactionLogs::default(),
+            ])
+            .unwrap(),
             BlockCodePatch::default(),
         );
 

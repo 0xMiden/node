@@ -87,7 +87,10 @@ fn transaction_batch_for(
         vec![],
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![header]),
-        TransactionLogsCollection::default(),
+        TransactionLogsCollection::new(vec![
+            miden_protocol::transaction::TransactionLogs::default(),
+        ])
+        .unwrap(),
         BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )

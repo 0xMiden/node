@@ -191,7 +191,7 @@ async fn sync_blocks_with_log_mutation(
             .transaction_logs()
             .as_slice()
             .iter()
-            .flat_map(|logs| logs.iter())
+            .flat_map(miden_protocol::transaction::TransactionLogs::iter)
             .map(|log| {
                 (
                     log.emitter().to_bytes(),

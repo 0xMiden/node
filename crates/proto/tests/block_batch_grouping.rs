@@ -36,7 +36,11 @@ fn block_transport_preserves_batch_boundaries_and_order() {
         vec![],
         vec![],
         groups.clone(),
-        TransactionLogsCollection::default(),
+        TransactionLogsCollection::new(vec![
+            miden_protocol::transaction::TransactionLogs::default();
+            groups.len()
+        ])
+        .unwrap(),
         BlockCodePatch::default(),
     )
     .unwrap();
