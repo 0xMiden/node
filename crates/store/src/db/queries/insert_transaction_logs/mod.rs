@@ -46,6 +46,9 @@ impl PreparedTransactionLogs {
             .enumerate()
         {
             let logs = collections.next().ok_or(TransactionLogError::TransactionCountMismatch)?;
+            if prepared.log_counts.contains_key(&header.id()) {
+                return Err(DatabaseError::DataCorrupted("repeated transaction in block".into()));
+            }
             if logs.commitment() != header.logs_commitment() {
                 return Err(TransactionLogError::CommitmentMismatch.into());
             }
