@@ -11,8 +11,7 @@ use crate::generated::miden::node::v1::{
     DecodedGetTransactionLogsRequest,
     GetTransactionLogsResponse as ProtoResponse,
 };
-use crate::generated::transaction::transaction_log_details::Visibility;
-use crate::generated::transaction::{TransactionLogDetails, TransactionLogs};
+use crate::generated::transaction::TransactionLogs;
 
 /// Identifies a transaction under the account it executed against.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +34,7 @@ impl Verify for DecodedGetTransactionLogsRequest {
 
 /// Committed transaction position and logs, with the persisted collection commitment.
 ///
-/// `None` denotes private logs. An empty public collection is `Some(Vec::new())`.
+/// `None` denotes logs that the node did not store. An empty collection is `Some(Vec::new())`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetTransactionLogsResponse {
     pub transaction_id: TransactionId,
@@ -48,19 +47,15 @@ pub struct GetTransactionLogsResponse {
 
 impl From<GetTransactionLogsResponse> for ProtoResponse {
     fn from(value: GetTransactionLogsResponse) -> Self {
-        let visibility = match value.logs {
-            Some(logs) => Visibility::Public(TransactionLogs {
-                logs: logs.iter().map(Into::into).collect(),
-            }),
-            None => Visibility::Private(value.logs_commitment.into()),
-        };
         Self {
             transaction_id: Some(value.transaction_id.into()),
             native_account_id: Some(value.native_account_id.into()),
             block_num: value.block_num.as_u32(),
             transaction_index: value.transaction_index,
             logs_commitment: Some(value.logs_commitment.into()),
-            log_details: Some(TransactionLogDetails { visibility: Some(visibility) }),
+            logs: value.logs.map(|logs| TransactionLogs {
+                logs: logs.iter().map(Into::into).collect(),
+            }),
         }
     }
 }

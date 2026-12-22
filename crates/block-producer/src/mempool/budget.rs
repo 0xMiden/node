@@ -1,5 +1,5 @@
 use miden_protocol::batch::ProvenBatch;
-use miden_protocol::transaction::{ProvenTransaction, TransactionLogDetails, TransactionLogs};
+use miden_protocol::transaction::{ProvenTransaction, TransactionLogs};
 use miden_protocol::{
     MAX_ACCOUNTS_PER_BATCH,
     MAX_INPUT_NOTES_PER_BATCH,
@@ -97,10 +97,7 @@ impl BatchBudget {
 
         let output_notes = tx.output_notes().num_notes();
         let input_notes = tx.input_notes().num_notes() as usize;
-        let public_log_content_words = match tx.log_details() {
-            TransactionLogDetails::Public(logs) => logs.num_content_words(),
-            TransactionLogDetails::Private(_) => 0,
-        };
+        let public_log_content_words = tx.logs().num_content_words();
 
         if self.transactions == 0
             || self.accounts < ACCOUNT_UPDATES_PER_TX
@@ -129,10 +126,10 @@ impl BlockBudget {
     #[must_use]
     pub(crate) fn check_then_subtract(&mut self, batch: &ProvenBatch) -> BudgetStatus {
         let words = batch
-            .public_logs()
-            .entries()
+            .transaction_logs()
+            .as_slice()
             .iter()
-            .map(|(_, logs)| logs.num_content_words())
+            .map(TransactionLogs::num_content_words)
             .sum::<usize>();
         if self.batches == 0 || self.public_log_content_words < words {
             BudgetStatus::Exceeded
@@ -204,7 +201,6 @@ mod tests {
         use miden_protocol::transaction::{
             LogTopic,
             TransactionLog,
-            TransactionLogDetails,
             TransactionLogs,
             TxAccountUpdate,
         };
@@ -242,7 +238,7 @@ mod tests {
             Word::empty(),
             BlockNumber::MAX,
             dummy_execution_proof(),
-            TransactionLogDetails::Public(logs),
+            logs,
             TransactionCodePatch::default(),
         )
         .unwrap()

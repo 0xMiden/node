@@ -15,9 +15,9 @@ use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PartialBlockchain,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
+    TransactionLogsCollection,
 };
 
 use super::*;
@@ -87,7 +87,7 @@ fn transaction_batch_for(
         vec![],
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![header]),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )

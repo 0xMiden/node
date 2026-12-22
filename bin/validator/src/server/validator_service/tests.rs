@@ -54,11 +54,11 @@ use miden_protocol::transaction::{
     OutputNote,
     PartialBlockchain,
     ProvenTransaction,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionEffects,
     TransactionId,
     TransactionInputs,
+    TransactionLogsCollection,
     TxAccountUpdate,
 };
 use miden_protocol::vm::ExecutionProof;
@@ -424,8 +424,6 @@ fn dummy_proven_tx_at(seed: u8, reference_block: Word) -> ProvenTransaction {
     .unwrap();
 
     let logs = miden_protocol::transaction::TransactionLogs::default();
-    let log_details =
-        miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment());
 
     // The account state changes, which is what keeps this from being rejected as an empty
     // transaction; no input or output notes are needed.
@@ -437,7 +435,7 @@ fn dummy_proven_tx_at(seed: u8, reference_block: Word) -> ProvenTransaction {
         reference_block,
         BlockNumber::from(u32::from(seed) + 1),
         miden_protocol::testing::dummy_execution_proof(),
-        log_details,
+        logs,
         TransactionCodePatch::default(),
     )
     .unwrap()
@@ -457,7 +455,7 @@ fn replace_transaction_proof(
             transaction.ref_block_commitment(),
             transaction.expiration_block_num(),
             proof,
-            transaction.log_details().clone(),
+            transaction.logs().clone(),
             transaction.code_patch().clone(),
         )
     }
@@ -977,7 +975,7 @@ fn batch_with_tx(
         vec![],
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![header]),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )

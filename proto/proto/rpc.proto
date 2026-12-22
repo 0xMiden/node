@@ -68,8 +68,8 @@ service NodeService {
     rpc GetNoteScriptByRoot(GetNoteScriptByRootRequest) returns (GetNoteScriptByRootResponse) {}
 
     // Returns a committed transaction's logs under its native account.
-    // Private transactions return only the stored commitment. Unknown transactions and native
-    // account mismatches return NOT_FOUND. Public logs preserve emission order and duplicates.
+    // Logs are public for all account types, and preserve emission order and duplicates. Unknown
+    // transactions and native account mismatches return NOT_FOUND.
     rpc GetTransactionLogs(GetTransactionLogsRequest) returns (GetTransactionLogsResponse) {}
 
     // TRANSACTION SUBMISSION ENDPOINTS
@@ -1066,12 +1066,15 @@ message GetTransactionLogsRequest {
     transaction.TransactionId transaction_id = 2;
 }
 
-// Committed position, persisted commitment, and public logs or private commitment.
+// Committed position, persisted commitment, and complete logs.
+//
+// `logs` is absent only if the node stored the transaction without its logs. This is the case for
+// transactions of private accounts that were committed before their logs became public.
 message GetTransactionLogsResponse {
     transaction.TransactionId transaction_id = 1;
     account.AccountId native_account_id = 2;
     fixed32 block_num = 3;
     uint32 transaction_index = 4;
     primitives.Word logs_commitment = 5;
-    transaction.TransactionLogDetails log_details = 6;
+    transaction.TransactionLogs logs = 6;
 }

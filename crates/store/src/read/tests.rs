@@ -39,10 +39,10 @@ use miden_protocol::transaction::{
     OrderedTransactionHeaders,
     OutputNote,
     PrivateOutputNote,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
+    TransactionLogsCollection,
 };
 use miden_protocol::{Felt, Word};
 
@@ -254,7 +254,7 @@ pub(crate) async fn next_block(state: &State) -> miden_protocol::block::SignedBl
                 vec![],
                 vec![],
                 vec![],
-                PublicTransactionLogs::default(),
+                TransactionLogsCollection::default(),
                 BlockCodePatch::default(),
             )
             .unwrap();
@@ -308,7 +308,7 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 )]],
                 nullifiers.entries().map(|(nullifier, _)| nullifier).collect(),
                 vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
-                PublicTransactionLogs::default(),
+                TransactionLogsCollection::default(),
                 BlockCodePatch::default(),
             )
             .unwrap();

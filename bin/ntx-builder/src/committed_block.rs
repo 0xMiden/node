@@ -120,7 +120,6 @@ impl CommittedBlockEffects {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::once;
 
     use anyhow::Context;
     use miden_protocol::Word;
@@ -136,10 +135,10 @@ mod tests {
         InputNotes,
         OrderedTransactionHeaders,
         PublicOutputNote,
-        PublicTransactionLogs,
         TransactionCodePatch,
         TransactionHeader,
         TransactionLogs,
+        TransactionLogsCollection,
     };
 
     use super::*;
@@ -169,10 +168,7 @@ mod tests {
             miden_protocol::transaction::TransactionLogs::default().commitment(),
             TransactionCodePatch::default().commitment(),
         )?;
-        let public_logs = PublicTransactionLogs::new(
-            vec![(transaction.id(), TransactionLogs::default())],
-            once(&transaction),
-        )?;
+        let transaction_logs = TransactionLogsCollection::new(vec![TransactionLogs::default()])?;
         let body = BlockBody::new_unchecked(
             vec![update],
             Vec::new(),
@@ -185,7 +181,7 @@ mod tests {
                     vec![group]
                 }
             },
-            public_logs,
+            transaction_logs,
             BlockCodePatch::default(),
         );
         let block = SignedBlock::new_unchecked(
@@ -249,20 +245,15 @@ mod tests {
             OrderedTransactionHeaders::new_unchecked(transactions[..2].to_vec()),
             OrderedTransactionHeaders::new_unchecked(transactions[2..].to_vec()),
         ];
-        let public_logs = PublicTransactionLogs::new(
-            transactions
-                .iter()
-                .map(|header| (header.id(), TransactionLogs::default()))
-                .collect(),
-            transactions.iter(),
-        )
-        .unwrap();
+        let transaction_logs =
+            TransactionLogsCollection::new(vec![TransactionLogs::default(); transactions.len()])
+                .unwrap();
         let body = BlockBody::new(
             vec![update],
             vec![],
             vec![],
             groups,
-            public_logs,
+            transaction_logs,
             BlockCodePatch::default(),
         )
         .unwrap();
@@ -299,7 +290,7 @@ mod tests {
             vec![batch],
             Vec::new(),
             Vec::new(),
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BlockCodePatch::default(),
         );
         let block = SignedBlock::new_unchecked(

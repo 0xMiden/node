@@ -82,11 +82,11 @@ use miden_protocol::transaction::{
     InputNoteCommitment,
     InputNotes,
     OrderedTransactionHeaders,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionCodePatchCommitment,
     TransactionHeader,
     TransactionId,
+    TransactionLogsCollection,
 };
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use miden_protocol::{EMPTY_WORD, Felt, Word};
@@ -4377,7 +4377,7 @@ fn multi_batch_erasure_fixture()
         ],
         vec![external.nullifier()],
         groups,
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     )
     .unwrap();

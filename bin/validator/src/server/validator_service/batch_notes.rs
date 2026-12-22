@@ -158,10 +158,10 @@ mod tests {
         InputNoteCommitment,
         InputNotes,
         OrderedTransactionHeaders,
-        PublicTransactionLogs,
         RawOutputNote,
         TransactionCodePatch,
         TransactionHeader,
+        TransactionLogsCollection,
     };
 
     use super::*;
@@ -215,7 +215,7 @@ mod tests {
             batch_outputs,
             BlockNumber::from(ref_block_num + 10),
             OrderedTransactionHeaders::new_unchecked(transactions),
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BatchCodePatch::default(),
             dummy_execution_proof(),
         )

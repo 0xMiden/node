@@ -5,12 +5,7 @@ use std::collections::BTreeMap;
 use miden_node_db::sqlite::WriteTx;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::{BlockBody, BlockNumber};
-use miden_protocol::transaction::{
-    OrderedTransactionHeaders,
-    PublicTransactionLogs,
-    TransactionId,
-    TransactionLogError,
-};
+use miden_protocol::transaction::{OrderedTransactionHeaders, TransactionId, TransactionLogError};
 use miden_protocol::utils::serde::Serializable;
 
 use crate::errors::DatabaseError;
@@ -36,58 +31,44 @@ struct PreparedLog {
 }
 
 impl PreparedTransactionLogs {
-    /// Associates public collections with all block headers and prepares their column values.
+    /// Associates each log collection with its block header and prepares the column values.
     ///
-    /// Rechecks log associations, commitments, and content limits before persistence because block
+    /// Rechecks log associations and commitments before persistence because block
     /// bodies can be constructed without validation. These checks run before the database write
     /// transaction begins.
     pub(crate) fn from_block(body: &BlockBody) -> Result<Self, DatabaseError> {
         let mut prepared = Self::default();
-        let mut entries = body.public_logs().entries().iter();
-        let mut content_words = 0usize;
+        let mut collections = body.transaction_logs().as_slice().iter();
         for (index, header) in body
             .transactions()
             .iter()
             .flat_map(OrderedTransactionHeaders::as_slice)
             .enumerate()
         {
-            if !header.account_id().is_public() {
-                continue;
-            }
-            let (id, logs) =
-                entries.next().ok_or(TransactionLogError::PublicLogsAssociationMismatch)?;
-            if *id != header.id() || prepared.public_log_counts.contains_key(id) {
-                return Err(TransactionLogError::PublicLogsAssociationMismatch.into());
-            }
+            let logs = collections.next().ok_or(TransactionLogError::TransactionCountMismatch)?;
             if logs.commitment() != header.logs_commitment() {
-                return Err(TransactionLogError::PublicLogsCommitmentMismatch.into());
-            }
-            content_words = content_words
-                .checked_add(logs.num_content_words())
-                .ok_or(TransactionLogError::PublicLogsLimitExceeded)?;
-            if content_words > PublicTransactionLogs::MAX_NUM_WORDS {
-                return Err(TransactionLogError::PublicLogsLimitExceeded.into());
+                return Err(TransactionLogError::CommitmentMismatch.into());
             }
             let transaction_index =
                 u32::try_from(index).expect("block transaction positions fit u32");
             prepared
                 .public_log_counts
-                .insert(*id, u32::try_from(logs.num_logs()).expect("log count fits u32"));
+                .insert(header.id(), u32::try_from(logs.num_logs()).expect("log count fits u32"));
             for (log_index, log) in logs.iter().enumerate() {
                 let topic = log.topic();
                 prepared.rows.push(PreparedLog {
                     native_account_id: header.account_id(),
                     transaction_index,
                     log_index: u32::try_from(log_index).expect("log positions fit u32"),
-                    transaction_id: *id,
+                    transaction_id: header.id(),
                     emitter: log.emitter(),
                     topic: [topic.suffix().to_bytes(), topic.prefix().to_bytes()].concat(),
                     content: log.content().iter().flat_map(Serializable::to_bytes).collect(),
                 });
             }
         }
-        if entries.next().is_some() {
-            return Err(TransactionLogError::PublicLogsAssociationMismatch.into());
+        if collections.next().is_some() {
+            return Err(TransactionLogError::TransactionCountMismatch.into());
         }
         Ok(prepared)
     }

@@ -238,7 +238,7 @@ async fn apply(
         vec![],
         vec![],
         vec![],
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     )
     .unwrap();
@@ -1423,14 +1423,13 @@ async fn commit_pass_through(
         TransactionCodePatch::default().commitment(),
     )
     .unwrap();
-    let public_logs =
-        PublicTransactionLogs::new([(tx.id(), logs)].into(), [&tx].into_iter()).unwrap();
+    let transaction_logs = TransactionLogsCollection::new(vec![logs]).unwrap();
     let body = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![tx.clone()])],
-        public_logs,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();

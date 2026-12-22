@@ -296,7 +296,7 @@ async fn replay_validates_captured_foreign_state_with_a_real_proof() {
     let proven = miden_tx::LocalTransactionProver::default().prove(executed).unwrap();
     let effects = validate_transaction(proven.clone(), inputs).await.unwrap();
     assert_eq!(effects.transaction_id(), proven.id());
-    assert_eq!(effects.logs_commitment(), proven.log_details().commitment());
+    assert_eq!(effects.logs_commitment(), proven.logs().commitment());
     assert_eq!(effects.code_patch(), proven.code_patch());
 }
 
@@ -368,7 +368,7 @@ fn with_reference(
         commitment,
         tx.expiration_block_num(),
         tx.proof().clone(),
-        tx.log_details().clone(),
+        tx.logs().clone(),
         tx.code_patch().clone(),
     )
     .unwrap()

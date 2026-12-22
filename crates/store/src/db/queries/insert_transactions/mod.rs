@@ -33,10 +33,10 @@ pub(crate) fn insert_transactions(
 ) -> Result<usize, DatabaseError> {
     let mut count = 0;
     for (offset, header) in transactions.as_slice().iter().enumerate() {
-        let public_log_count = public_log_counts.get(&header.id()).copied();
-        if header.account_id().is_public() != public_log_count.is_some() {
-            return Err(TransactionLogError::PublicLogsAssociationMismatch.into());
-        }
+        let public_log_count = public_log_counts
+            .get(&header.id())
+            .copied()
+            .ok_or(TransactionLogError::TransactionCountMismatch)?;
         let index =
             first_index + u32::try_from(offset).expect("batch transaction positions fit u32");
         count += insert_transaction(tx, block_num, header, index, public_log_count)?;
@@ -50,7 +50,7 @@ fn insert_transaction(
     block_num: BlockNumber,
     header: &TransactionHeader,
     transaction_index: u32,
-    public_log_count: Option<u32>,
+    public_log_count: u32,
 ) -> Result<usize, DatabaseError> {
     // Serialize input notes as full InputNoteCommitments (nullifier + optional NoteHeader).
     let input_notes: Vec<InputNoteCommitment> = header.input_notes().iter().cloned().collect();

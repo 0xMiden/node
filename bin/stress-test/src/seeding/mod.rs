@@ -65,10 +65,9 @@ use miden_protocol::transaction::{
     PartialBlockchain,
     ProvenTransaction,
     PublicOutputNote,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
-    TransactionLogDetails,
+    TransactionLogsCollection,
     TxAccountUpdate,
 };
 use miden_protocol::{ACCOUNT_UPDATE_MAX_SIZE, Felt, ONE, Word};
@@ -927,14 +926,8 @@ fn create_batch(txs: &[ProvenTransaction], block_ref: &BlockHeader) -> ProvenBat
     let output_notes = txs.iter().flat_map(|tx| tx.output_notes().iter().cloned()).collect();
     let headers =
         OrderedTransactionHeaders::new_unchecked(txs.iter().map(TransactionHeader::from).collect());
-    let entries = txs
-        .iter()
-        .filter_map(|tx| match tx.log_details() {
-            TransactionLogDetails::Public(logs) => Some((tx.id(), logs.clone())),
-            TransactionLogDetails::Private(_) => None,
-        })
-        .collect();
-    let public_logs = PublicTransactionLogs::new(entries, headers.as_slice().iter()).unwrap();
+    let transaction_logs =
+        TransactionLogsCollection::new(txs.iter().map(|tx| tx.logs().clone()).collect()).unwrap();
     ProvenBatch::new_unchecked(
         BatchId::from_transactions(txs.iter()),
         block_ref.commitment(),
@@ -944,7 +937,7 @@ fn create_batch(txs: &[ProvenTransaction], block_ref: &BlockHeader) -> ProvenBat
         output_notes,
         BlockNumber::MAX,
         headers,
-        public_logs,
+        transaction_logs,
         BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )
@@ -1023,11 +1016,6 @@ fn create_consume_note_tx(
     )
     .unwrap();
     let logs = miden_protocol::transaction::TransactionLogs::default();
-    let log_details = if account_update.account_id().is_public() {
-        miden_protocol::transaction::TransactionLogDetails::Public(logs)
-    } else {
-        miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment())
-    };
 
     let transaction = ProvenTransaction::new(
         account_update,
@@ -1037,7 +1025,7 @@ fn create_consume_note_tx(
         block_ref.commitment(),
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
-        log_details,
+        logs,
         TransactionCodePatch::default(),
     )
     .unwrap();
@@ -1123,8 +1111,6 @@ fn create_emit_note_tx(
     .unwrap();
     {
         let logs = miden_protocol::transaction::TransactionLogs::default();
-        let log_details =
-            miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment());
         ProvenTransaction::new(
             account_update,
             Vec::<InputNoteCommitment>::new(),
@@ -1136,7 +1122,7 @@ fn create_emit_note_tx(
             block_ref.commitment(),
             u32::MAX.into(),
             miden_protocol::testing::dummy_execution_proof(),
-            log_details,
+            logs,
             TransactionCodePatch::default(),
         )
     }

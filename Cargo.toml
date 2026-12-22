@@ -64,16 +64,16 @@ miden-node-tracing-macro    = { path = "crates/tracing-macro", version = "1.0.0-
 miden-node-utils            = { path = "crates/utils", version = "1.0.0-alpha.3" }
 
 # miden-protocol dependencies. These should be updated in sync.
-miden-agglayer     = { version = "=1.0.0-rc.1" }
-miden-block-prover = { version = "=1.0.0-rc.1" }
-miden-objects      = { version = "=1.0.0-rc.1" }
-miden-protobuf     = { version = "=1.0.0-rc.1" }
-miden-protocol     = { default-features = false, version = "=1.0.0-rc.1" }
-miden-standards    = { version = "=1.0.0-rc.1" }
-miden-testing      = { version = "=1.0.0-rc.1" }
-miden-tx           = { default-features = false, version = "=1.0.0-rc.1" }
-miden-tx-batch     = { version = "=1.0.0-rc.1" }
-miden-usdcx        = { version = "=1.0.0-rc.1" }
+miden-agglayer     = { version = "=1.0.0-rc.2" }
+miden-block-prover = { version = "=1.0.0-rc.2" }
+miden-objects      = { version = "=1.0.0-rc.2" }
+miden-protobuf     = { version = "=1.0.0-rc.2" }
+miden-protocol     = { default-features = false, version = "=1.0.0-rc.2" }
+miden-standards    = { version = "=1.0.0-rc.2" }
+miden-testing      = { version = "=1.0.0-rc.2" }
+miden-tx           = { default-features = false, version = "=1.0.0-rc.2" }
+miden-tx-batch     = { version = "=1.0.0-rc.2" }
+miden-usdcx        = { version = "=1.0.0-rc.2" }
 
 # Other miden dependencies. These should align with those expected by miden-protocol.
 miden-core     = { version = "=1.0.0-rc.2" }

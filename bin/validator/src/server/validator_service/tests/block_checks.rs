@@ -39,7 +39,7 @@ fn body_with_tx(header: TransactionHeader) -> BlockBody {
         vec![OutputNoteBatch::new()],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![header])],
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     )
 }
@@ -269,7 +269,7 @@ async fn validate_block_verifies_promoted_input_notes_against_block_notes() {
         vec![vec![(0_usize, output_note)]],
         vec![],
         vec![],
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     );
     let signed_1 =
@@ -678,7 +678,7 @@ async fn pending_and_confirmed_transaction_forensic_record_is_not_overwritten_by
             vec![],
             vec![],
             vec![],
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BlockCodePatch::default(),
         ),
         BlockSignatures::new(vec![]).unwrap(),
