@@ -228,6 +228,32 @@ pub fn mock_network_account(
     )
 }
 
+/// Returns the storage map entries and vault assets of `account`, as `SyncAccount` returns them.
+pub fn mock_account_contents(
+    account: &Account,
+) -> miden_node_proto::domain::account::AccountSyncState {
+    use miden_protocol::account::StorageSlotContent;
+
+    let maps = account
+        .storage()
+        .slots()
+        .iter()
+        .filter_map(|slot| match slot.content() {
+            StorageSlotContent::Map(map) => Some((
+                slot.name().clone(),
+                map.entries().map(|(key, value)| (*key, *value)).collect(),
+            )),
+            StorageSlotContent::Value(_) => None,
+        })
+        .collect();
+    let vault = account
+        .vault()
+        .assets()
+        .map(|asset| (asset.id(), asset.to_value_word()))
+        .collect();
+    miden_node_proto::domain::account::AccountSyncState { maps, vault }
+}
+
 /// Creates a mock `BlockHeader` for the given block number.
 pub fn mock_block_header(block_num: BlockNumber) -> miden_protocol::block::BlockHeader {
     miden_protocol::block::BlockHeader::mock(block_num, None, None, &[])

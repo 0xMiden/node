@@ -7,7 +7,12 @@ use backon::ExponentialBuilder;
 use futures::StreamExt;
 use futures::stream::{BoxStream, TryStreamExt};
 use miden_node_proto::clients::{Builder, RpcV2Client};
-use miden_node_proto::domain::account::{AccountHeaders, AccountInfoResult};
+use miden_node_proto::domain::account::{
+    AccountHeaders,
+    AccountInfoResult,
+    AccountSyncState,
+    AccountSyncUpdate,
+};
 use miden_node_proto::domain::encryption::{
     TransactionInputsSealer,
     TrustedTransactionEncryptionState,
@@ -28,6 +33,8 @@ use miden_node_proto::generated::miden::node::v2::{
     GetNoteScriptByRootRequest,
     GetTransactionEncryptionKeyRequest,
     SubmitProvenTxRequest,
+    SyncAccountRequest,
+    SyncRange,
 };
 use miden_node_proto::generated::{self as proto};
 use miden_node_proto::{DecodeMessageExt, VerifyWith};
@@ -474,6 +481,45 @@ impl RpcClient {
         ensure_block(response.block_num, block_num)?;
 
         open_account_witness(&response.account_tree, account_id)
+    }
+
+    /// Fetches the storage map entries and vault assets of a public account at `block_num`.
+    ///
+    /// Returns `None` if the account has more entries than the RPC service returns in one
+    /// response. The caller must authenticate the contents against the account commitment of the
+    /// block.
+    pub async fn get_account_contents(
+        &self,
+        account_id: AccountId,
+        block_num: BlockNumber,
+    ) -> Result<Option<AccountSyncState>, RpcError> {
+        // Omitting the lower bound requests a snapshot.
+        let request = SyncAccountRequest {
+            account_id: Some(account_id.into()),
+            range: Some(SyncRange {
+                from_block_exclusive: None,
+                to_block_inclusive: block_num.as_u32(),
+            }),
+        };
+
+        let response = match self.inner.clone().sync_account(request).await {
+            Ok(response) => response,
+            Err(status)
+                if ErrorReason::from_status(&status) == Some(ErrorReason::AccountTooLarge) =>
+            {
+                return Ok(None);
+            },
+            Err(status) => return Err(RpcError::GrpcClientError(status)),
+        };
+        let response = response.into_inner().decode_and_verify().map_err(RpcError::Conversion)?;
+        ensure_block(response.block_num, block_num)?;
+
+        match response.update {
+            AccountSyncUpdate::Snapshot(contents) => Ok(Some(contents)),
+            AccountSyncUpdate::Delta(_) => {
+                Err(RpcError::InvalidResponse("response is a delta for a snapshot request".into()))
+            },
+        }
     }
 
     /// Fetches asset vault witnesses for the given keys at the reference block.
