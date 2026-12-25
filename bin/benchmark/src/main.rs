@@ -2,7 +2,7 @@
 //!
 //! Each subcommand's implementation lives in its own module.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -83,9 +83,9 @@ pub enum Command {
         /// RPC endpoint of the target miden node.
         #[arg(long, default_value = "http://127.0.0.1:57291")]
         rpc_url: Url,
-        /// Number of concurrent submission tasks.
-        #[arg(long, default_value_t = 32)]
-        concurrency: usize,
+        /// Maximum number of concurrent consume submissions. Must be at least 1.
+        #[arg(long, default_value = "32")]
+        concurrency: NonZeroUsize,
         /// Number of independent gRPC connections to spread concurrent submissions across.
         ///
         /// A single tonic channel multiplexes every request over one HTTP/2 socket and pins them to
@@ -155,7 +155,7 @@ impl Cli {
             } => {
                 submit::run(
                     rpc_url,
-                    concurrency,
+                    concurrency.get(),
                     connections,
                     wait_blocks,
                     validator_signing_public_key,
@@ -287,5 +287,41 @@ pub(crate) fn get_genesis_header_request() -> GetBlockHeaderByNumberRequest {
         block_num: Some(BlockNumber::GENESIS.as_u32()),
         include_mmr_proof: None,
         include_protocol_config: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use clap::error::ErrorKind;
+
+    use super::{Cli, Command};
+
+    fn parse_concurrency(args: &[&str]) -> Result<usize, clap::Error> {
+        let cli = Cli::try_parse_from(
+            ["miden-benchmark", "run-benchmark", "--validator-signing-public-key", "0x00"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )?;
+        let Command::RunBenchmark { concurrency, .. } = cli.command else {
+            panic!("expected run-benchmark command");
+        };
+        Ok(concurrency.get())
+    }
+
+    #[test]
+    fn run_benchmark_rejects_zero_concurrency() {
+        let err = parse_concurrency(&["--concurrency", "0"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn run_benchmark_accepts_concurrency_of_one() {
+        assert_eq!(parse_concurrency(&["--concurrency", "1"]).unwrap(), 1);
+    }
+
+    #[test]
+    fn run_benchmark_defaults_to_32_concurrent_submissions() {
+        assert_eq!(parse_concurrency(&[]).unwrap(), 32);
     }
 }
