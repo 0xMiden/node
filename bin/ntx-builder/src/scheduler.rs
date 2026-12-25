@@ -158,12 +158,15 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Resolves the in-flight set against a committed block.
+    /// Resolves the in-flight set against a committed block, and applies the block's network
+    /// account updates to the account cache.
     ///
     /// An entry is dropped when the block commits its transaction (the account is free to work
     /// again on the state that transaction produced) or when the transaction has expired, in which
-    /// case it can no longer land on-chain.
+    /// case it can no longer land on-chain. The cache is updated first, so builds dispatched after
+    /// this block start from the state it committed.
     pub fn handle_committed_block(&mut self, effects: &CommittedBlockEffects) {
+        self.ctx.account_cache.apply_updates(&effects.network_account_updates);
         let tip = effects.header.block_num();
         let committed = effects.latest_tx_per_account();
 

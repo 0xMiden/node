@@ -887,3 +887,69 @@ fn account_info_rejects_headers_of_another_account() {
     let error = info.decode_fields().and_then(Verify::verify).unwrap_err();
     assert!(error.to_string().contains("belongs to another account"), "{error}");
 }
+
+// ACCOUNT SYNCHRONIZATION
+// ================================================================================================
+
+/// Returns a `SyncAccount` response with one storage map entry and one asset per vault entry.
+///
+/// An empty vault value is a deleted asset, which only a delta carries.
+fn sync_account_response(
+    update: fn(AccountSyncState) -> AccountSyncUpdate,
+    vault: &[(AssetId, Word)],
+) -> SyncAccountResponse {
+    let entries =
+        BTreeMap::from([(StorageMapKey::new(word_from_u32([1, 0, 0, 0])), Word::from([2u32; 4]))]);
+    let state = AccountSyncState {
+        maps: BTreeMap::from([(test_slot_name(), entries)]),
+        vault: vault.iter().copied().collect(),
+    };
+    SyncAccountResponse {
+        block_num: 5.into(),
+        update: update(state),
+    }
+}
+
+#[rstest::rstest]
+#[case::snapshot(AccountSyncUpdate::Snapshot, false)]
+#[case::delta_with_deleted_asset(AccountSyncUpdate::Delta, true)]
+fn sync_account_response_decodes_what_the_server_encodes(
+    #[case] update: fn(AccountSyncState) -> AccountSyncUpdate,
+    #[case] delete_asset: bool,
+) {
+    let (vault, ids) = vault_fixture();
+    let mut entries = vec![(ids[0], vault.get(ids[0]).unwrap().to_value_word())];
+    if delete_asset {
+        entries.push((ids[1], Word::empty()));
+    }
+    let encoded = proto::miden::node::v2::SyncAccountResponse::try_from(sync_account_response(
+        update, &entries,
+    ))
+    .unwrap();
+
+    let decoded = encoded.decode_fields().and_then(Verify::verify).unwrap();
+
+    assert_eq!(decoded, sync_account_response(update, &entries));
+}
+
+#[test]
+fn sync_account_response_rejects_an_asset_under_another_id() {
+    use proto::miden::node::v2::account_contents::VaultEntry;
+    use proto::miden::node::v2::sync_account_response::Update;
+
+    let (vault, ids) = vault_fixture();
+    let asset = vault.get(ids[0]).unwrap();
+    let response = proto::miden::node::v2::SyncAccountResponse {
+        block_num: 5,
+        update: Some(Update::Snapshot(proto::miden::node::v2::AccountContents {
+            maps: Vec::new(),
+            vault: vec![VaultEntry {
+                asset_id: Some(ids[1].into()),
+                asset: Some(asset.into()),
+            }],
+        })),
+    };
+
+    let error = response.decode_fields().and_then(Verify::verify).unwrap_err();
+    assert!(error.to_string().contains("does not match its asset ID"), "{error}");
+}

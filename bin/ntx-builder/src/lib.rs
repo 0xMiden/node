@@ -29,6 +29,7 @@ use sync::BlockStream;
 use tonic::metadata::AsciiMetadataValue;
 use url::Url;
 
+use crate::account_cache::AccountCache;
 use crate::db::NtxDbReader;
 use crate::network_transaction::{
     GrpcClients,
@@ -39,6 +40,7 @@ use crate::scheduler::{Scheduler, SchedulerConfig};
 
 pub(crate) type NoteError = Arc<dyn ErrorReport + Send + Sync>;
 
+mod account_cache;
 mod allowlist;
 mod builder;
 mod candidate;
@@ -150,6 +152,12 @@ pub const DEFAULT_NOTE_RETENTION: u32 = 28_800;
 /// Default script cache size.
 const DEFAULT_SCRIPT_CACHE_SIZE: NonZeroUsize =
     NonZeroUsize::new(1_000).expect("literal is non-zero");
+
+/// Number of network accounts kept in memory between transactions.
+///
+/// An account is cached only if the RPC service returns it in one response, which bounds the
+/// size of each entry.
+const ACCOUNT_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(100).expect("literal is non-zero");
 
 /// Default per-request timeout for node RPC requests.
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -559,6 +567,7 @@ impl NtxBuilderConfig {
             },
             db,
             script_cache: LruCache::new(self.script_cache_size),
+            account_cache: AccountCache::new(ACCOUNT_CACHE_SIZE),
             expiration_script: ExpirationTransactionScript::new(self.tx_expiration_delta),
             config: NetworkTransactionConfig {
                 max_notes_per_tx: self.max_notes_per_tx,
