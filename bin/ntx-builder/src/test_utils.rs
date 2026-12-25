@@ -14,7 +14,7 @@ use miden_protocol::testing::account_id::{
     ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_IMMUTABLE_CODE,
     AccountIdBuilder,
 };
-use miden_protocol::transaction::{PublicTransactionLogs, TransactionId};
+use miden_protocol::transaction::{TransactionId, TransactionLogsCollection};
 use miden_standards::note::{AccountTargetNetworkNote, NetworkAccountTarget, NoteExecutionHint};
 use miden_standards::testing::note::NoteBuilder;
 use rand_chacha::ChaCha20Rng;
@@ -299,7 +299,7 @@ pub fn mock_genesis_block_with_network_account() -> (miden_protocol::block::Sign
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     );
     let signatures = BlockSignatures::new(Vec::new()).unwrap();

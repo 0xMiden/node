@@ -82,11 +82,11 @@ use miden_protocol::transaction::{
     InputNoteCommitment,
     InputNotes,
     OrderedTransactionHeaders,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionCodePatchCommitment,
     TransactionHeader,
     TransactionId,
+    TransactionLogsCollection,
 };
 use miden_protocol::utils::serde::{Deserializable, Serializable};
 use miden_protocol::{EMPTY_WORD, Felt, Word};
@@ -169,12 +169,7 @@ fn insert_transactions(
             &[&block_num],
             |row| row.get::<u32>(0),
         )?[0];
-        let counts = transactions
-            .as_slice()
-            .iter()
-            .filter(|header| header.account_id().is_public())
-            .map(|header| (header.id(), 0))
-            .collect();
+        let counts = transactions.as_slice().iter().map(|header| (header.id(), 0)).collect();
         insert_transaction_records(tx, block_num, &transactions, first_index, &counts)
     })
 }
@@ -4377,7 +4372,11 @@ fn multi_batch_erasure_fixture()
         ],
         vec![external.nullifier()],
         groups,
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::new(vec![
+            miden_protocol::transaction::TransactionLogs::default();
+            transactions.len()
+        ])
+        .unwrap(),
         BlockCodePatch::default(),
     )
     .unwrap();

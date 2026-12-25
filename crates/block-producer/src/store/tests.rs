@@ -26,10 +26,10 @@ use miden_protocol::transaction::{
     OrderedTransactionHeaders,
     OutputNote,
     PrivateOutputNote,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
+    TransactionLogsCollection,
 };
 
 use super::{get_tx_inputs, read_chain_inputs};
@@ -86,7 +86,10 @@ async fn first_block(state: &State, id: AccountId, commitment: Word, note: Note)
                 )]],
                 nullifiers.entries().map(|(nullifier, _)| nullifier).collect(),
                 vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
-                PublicTransactionLogs::default(),
+                TransactionLogsCollection::new(vec![
+                    miden_protocol::transaction::TransactionLogs::default(),
+                ])
+                .unwrap(),
                 BlockCodePatch::default(),
             )
             .unwrap();

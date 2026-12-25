@@ -8,9 +8,8 @@ use miden_protocol::transaction::{
     OrderedTransactionHeaders,
     OutputNote,
     ProvenTransaction,
-    PublicTransactionLogs,
     TransactionHeader,
-    TransactionLogDetails,
+    TransactionLogsCollection,
 };
 use miden_standards::note::TxFeeNote;
 
@@ -82,14 +81,8 @@ impl TransactionBatchConstructor for ProvenBatch {
         let headers = OrderedTransactionHeaders::new_unchecked(
             txs.iter().map(|tx| TransactionHeader::from(*tx)).collect(),
         );
-        let entries = txs
-            .iter()
-            .filter_map(|tx| match tx.log_details() {
-                TransactionLogDetails::Public(logs) => Some((tx.id(), logs.clone())),
-                TransactionLogDetails::Private(_) => None,
-            })
-            .collect();
-        let logs = PublicTransactionLogs::new(entries, headers.as_slice().iter()).unwrap();
+        let logs = TransactionLogsCollection::new(txs.iter().map(|tx| tx.logs().clone()).collect())
+            .unwrap();
         ProvenBatch::new_unchecked(
             BatchId::from_transactions(txs.iter().copied()),
             Word::empty(),

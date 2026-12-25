@@ -6,13 +6,12 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_logs_are_queryable_over_grpc_by_native_account() {
     use miden_node_proto::generated::miden::node::v1::GetTransactionLogsRequest;
-    use miden_node_proto::generated::transaction::transaction_log_details::Visibility;
     let (mut client, _, mut store, _server) = start_rpc().await;
     let parent = store.block_header(None).await;
     let config = store.protocol_config(parent.protocol_config_commitment()).await.unwrap();
     let template = next_block_with_protocol_config(&store, &config).await;
     let block = block_with_mixed_logs(&template);
-    let expected = &block.body().public_logs().entries()[0].1;
+    let expected = block.body().transaction_logs().as_slice();
     let transaction = &block.body().transactions()[0].as_slice()[0];
     let request = GetTransactionLogsRequest {
         native_account_id: Some(transaction.account_id().into()),
@@ -26,17 +25,18 @@ async fn transaction_logs_are_queryable_over_grpc_by_native_account() {
     assert_eq!(response.logs_commitment, Some(transaction.logs_commitment().into()));
     assert_eq!(response.block_num, block.header().block_num().as_u32());
     assert_eq!(response.transaction_index, 0);
-    let Visibility::Public(actual) = response.log_details.unwrap().visibility.unwrap() else {
-        panic!("expected public logs")
-    };
-    assert_eq!(actual.logs, expected.iter().map(Into::into).collect::<Vec<_>>());
+    assert_eq!(
+        response.logs.unwrap().logs,
+        expected[0].iter().map(Into::into).collect::<Vec<_>>()
+    );
     let wrong: AccountId = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET.try_into().unwrap();
     let mut mismatch = request.clone();
     mismatch.native_account_id = Some(wrong.into());
     let status = client.get_transaction_logs(mismatch).await.unwrap_err();
     assert_eq!(status.code(), Code::NotFound);
     assert_eq!(status.details(), &[2]);
-    for header in &block.body().transactions()[0].as_slice()[1..] {
+    let headers = block.body().transactions()[0].as_slice();
+    for (header, expected) in headers.iter().zip(expected).skip(1) {
         let result = client
             .get_transaction_logs(GetTransactionLogsRequest {
                 native_account_id: Some(header.account_id().into()),
@@ -46,16 +46,7 @@ async fn transaction_logs_are_queryable_over_grpc_by_native_account() {
             .unwrap()
             .into_inner();
         assert_eq!(result.logs_commitment, Some(header.logs_commitment().into()));
-        match result.log_details.unwrap().visibility.unwrap() {
-            Visibility::Private(commitment) => {
-                assert!(!header.account_id().is_public());
-                assert_eq!(commitment, header.logs_commitment().into());
-            },
-            Visibility::Public(logs) => {
-                assert!(header.account_id().is_public());
-                assert_eq!(logs.logs, []);
-            },
-        }
+        assert_eq!(result.logs.unwrap().logs, expected.iter().map(Into::into).collect::<Vec<_>>());
     }
     let db_path = DataDirectory::load(store.data_directory.clone()).unwrap().database_path();
     Connection::open(&db_path)
@@ -85,6 +76,8 @@ async fn transaction_logs_are_queryable_over_grpc_by_native_account() {
     }
 }
 
+/// Returns a block with a public account transaction that emits logs, one that emits none, and a
+/// private account transaction that emits logs.
 fn block_with_mixed_logs(template: &SignedBlock) -> SignedBlock {
     use miden_node_proto::DecodeMessageExt;
     use miden_node_proto::generated::blockchain::SignedBlock as ProtoSignedBlock;
@@ -121,23 +114,21 @@ fn block_with_mixed_logs(template: &SignedBlock) -> SignedBlock {
                 Word::from([index as u32 + 2; 4]),
                 InputNotes::default(),
                 vec![],
-                if index == 0 { logs.commitment() } else { Word::empty() },
+                if index == 1 { Word::empty() } else { logs.commitment() },
                 TransactionCodePatch::default().commitment(),
             )
             .unwrap()
         })
         .collect();
-    let public = PublicTransactionLogs::new(
-        vec![(headers[0].id(), logs), (headers[1].id(), TransactionLogs::default())],
-        headers.iter(),
-    )
-    .unwrap();
+    let transaction_logs =
+        TransactionLogsCollection::new(vec![logs.clone(), TransactionLogs::default(), logs])
+            .unwrap();
     let body = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(headers)],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();

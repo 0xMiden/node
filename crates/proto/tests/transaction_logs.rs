@@ -7,7 +7,6 @@ use miden_node_proto::generated::miden::node::v1::{
     GetTransactionLogsRequest as ProtoRequest,
     GetTransactionLogsResponse as ProtoResponse,
 };
-use miden_node_proto::generated::transaction::transaction_log_details::Visibility;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
@@ -43,10 +42,10 @@ fn transaction_log_request_requires_valid_account_and_transaction_id() {
 }
 
 #[test]
-fn transaction_log_response_preserves_public_private_and_empty_presence() {
+fn transaction_log_response_always_carries_the_logs() {
     let log =
         TransactionLog::new(account(), LogTopic::new(1_u32.into(), 2_u32.into()), vec![]).unwrap();
-    for logs in [None, Some(vec![]), Some(vec![log.clone(), log.clone()])] {
+    for logs in [vec![], vec![log.clone(), log.clone()]] {
         let stored = Word::from([42_u32; 4]);
         let wire = ProtoResponse::from(GetTransactionLogsResponse {
             native_account_id: account(),
@@ -60,12 +59,6 @@ fn transaction_log_response_preserves_public_private_and_empty_presence() {
         assert_eq!(wire.native_account_id, Some(account().into()));
         assert_eq!(wire.block_num, 1);
         assert_eq!(wire.transaction_index, 7);
-        match (logs, wire.log_details.unwrap().visibility.unwrap()) {
-            (None, Visibility::Private(commitment)) => assert_eq!(commitment, stored.into()),
-            (Some(expected), Visibility::Public(actual)) => {
-                assert_eq!(actual.logs, expected.iter().map(Into::into).collect::<Vec<_>>());
-            },
-            _ => panic!("visibility changed"),
-        }
+        assert_eq!(wire.logs.unwrap().logs, logs.iter().map(Into::into).collect::<Vec<_>>());
     }
 }

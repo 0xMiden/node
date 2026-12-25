@@ -95,10 +95,10 @@ use miden_protocol::transaction::{
     OutputNote,
     ProvenTransaction,
     PublicOutputNote,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
+    TransactionLogsCollection,
     TxAccountUpdate,
 };
 use miden_protocol::utils::serde::Deserializable;
@@ -356,7 +356,6 @@ fn build_test_proven_tx_with_fee(
     let output_notes = fee.map(|asset| fee_output_note(account_id, asset));
 
     let logs = miden_protocol::transaction::TransactionLogs::default();
-    let log_details = miden_protocol::transaction::TransactionLogDetails::Public(logs);
 
     ProvenTransaction::new(
         account_update,
@@ -366,7 +365,7 @@ fn build_test_proven_tx_with_fee(
         genesis,
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
-        log_details,
+        logs,
         TransactionCodePatch::default(),
     )
     .unwrap()
@@ -438,7 +437,6 @@ fn build_test_proven_tx_with_id(
     )
     .unwrap();
     let logs = miden_protocol::transaction::TransactionLogs::default();
-    let log_details = miden_protocol::transaction::TransactionLogDetails::Public(logs);
 
     ProvenTransaction::new(
         account_update,
@@ -451,7 +449,7 @@ fn build_test_proven_tx_with_id(
         genesis,
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
-        log_details,
+        logs,
         TransactionCodePatch::default(),
     )
     .unwrap()
@@ -469,7 +467,7 @@ fn replace_transaction_proof(
         transaction.ref_block_commitment(),
         transaction.expiration_block_num(),
         proof,
-        transaction.log_details().clone(),
+        transaction.logs().clone(),
         TransactionCodePatch::default(),
     )
     .unwrap()
@@ -896,11 +894,7 @@ async fn start_test_sequencer(store: &TestStore) -> (SequencerClient, TestServer
 async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
     use miden_node_proto::generated::miden::sequencer::{v1, v2};
     use miden_protocol::note::Nullifier;
-    use miden_protocol::transaction::{
-        InputNoteCommitment,
-        TransactionLogDetails,
-        TransactionLogs,
-    };
+    use miden_protocol::transaction::{InputNoteCommitment, TransactionLogs};
 
     let store = TestStore::start_with_base_fee(0).await;
     let (mut client, _guard) = start_test_sequencer(&store).await;
@@ -928,7 +922,7 @@ async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
         store.genesis_commitment(),
         u32::MAX.into(),
         miden_protocol::testing::dummy_execution_proof(),
-        TransactionLogDetails::Private(TransactionLogs::default().commitment()),
+        TransactionLogs::default(),
         TransactionCodePatch::default(),
     )
     .unwrap();
@@ -1111,7 +1105,7 @@ async fn rpc_server_forwards_valid_deferred_proofs_and_rejects_missing_witnesses
             .unwrap();
         assert_eq!(forwarded.id(), fixture.transaction.id());
         assert_eq!(forwarded.proof(), fixture.transaction.proof());
-        assert_eq!(forwarded.log_details(), fixture.transaction.log_details());
+        assert_eq!(forwarded.logs(), fixture.transaction.logs());
         assert_eq!(forwarded.code_patch(), fixture.transaction.code_patch());
         assert_eq!(
             submissions[0].sealed_transaction_inputs,
@@ -3092,7 +3086,7 @@ async fn next_sync_test_block(
         batches,
         vec![],
         Vec::new(),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     )
     .unwrap();
@@ -3533,10 +3527,10 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
         InputNotes,
         LogTopic,
         OrderedTransactionHeaders,
-        PublicTransactionLogs,
         TransactionHeader,
         TransactionLog,
         TransactionLogs,
+        TransactionLogsCollection,
     };
     let native = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1.try_into().unwrap();
     let emitter = ACCOUNT_ID_PRIVATE_SENDER.try_into().unwrap();
@@ -3557,14 +3551,15 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
             .unwrap()
         })
         .collect();
-    let entries = headers.iter().map(|header| (header.id(), logs.clone())).collect();
-    let public = PublicTransactionLogs::new(entries, headers.iter()).unwrap();
+    let transaction_logs =
+        TransactionLogsCollection::new(vec![logs.clone(); headers.len()]).unwrap();
     let groups = headers
         .chunks(1024)
         .map(|chunk| OrderedTransactionHeaders::new_unchecked(chunk.to_vec()))
         .collect();
     let body =
-        BlockBody::new(vec![], vec![], vec![], groups, public, BlockCodePatch::default()).unwrap();
+        BlockBody::new(vec![], vec![], vec![], groups, transaction_logs, BlockCodePatch::default())
+            .unwrap();
     let t = template.header();
     let header = BlockHeader::new(
         t.prev_block_commitment(),
@@ -3589,13 +3584,13 @@ fn block_with_many_empty_logs(template: &SignedBlock) -> (SignedBlock, Transacti
 
 async fn append_empty_blocks(store: &mut TestStore, previous: &BlockHeader, mut mmr: Mmr) {
     use miden_protocol::block::{BlockBody, BlockHeader};
-    use miden_protocol::transaction::PublicTransactionLogs;
+    use miden_protocol::transaction::TransactionLogsCollection;
     let empty = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![],
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     )
     .unwrap();
@@ -3628,7 +3623,7 @@ async fn append_empty_blocks(store: &mut TestStore, previous: &BlockHeader, mut 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn block_subscription_preserves_public_logs_and_enforces_message_size() {
+async fn block_subscription_preserves_logs_and_enforces_message_size() {
     use miden_node_proto::prost::Message;
     let (client, _, mut store, _server) = start_rpc().await;
     let parent = store.block_header(None).await;
@@ -3652,7 +3647,7 @@ async fn block_subscription_preserves_public_logs_and_enforces_message_size() {
     let actual: SignedBlock =
         wire.block.unwrap().decode_fields().unwrap().build_unchecked().unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(actual.body().public_logs().entries()[0].1, logs);
+    assert_eq!(actual.body().transaction_logs().as_slice()[0], logs);
 
     drop(live);
     let mut mmr = Mmr::new();

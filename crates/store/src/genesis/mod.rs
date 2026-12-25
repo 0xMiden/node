@@ -20,7 +20,7 @@ use miden_protocol::crypto::merkle::mmr::{Forest, MmrPeaks};
 use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::note::Nullifier;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::{PublicTransactionLogs, TransactionKernel};
+use miden_protocol::transaction::{TransactionKernel, TransactionLogsCollection};
 use miden_protocol::{CoreLibrary, ProtocolLib, Word};
 use miden_standards::StandardsLib;
 use miden_standards::account::components::StandardAccountComponent;
@@ -120,7 +120,7 @@ impl GenesisState {
             empty_output_notes,
             empty_nullifiers,
             Vec::new(),
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             code_patch,
         );
 

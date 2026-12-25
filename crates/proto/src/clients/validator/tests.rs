@@ -190,7 +190,7 @@ fn transaction() -> ProvenTransaction {
         Word::empty(),
         10.into(),
         miden_protocol::testing::dummy_execution_proof(),
-        miden_protocol::transaction::TransactionLogDetails::Private(Word::empty()),
+        miden_protocol::transaction::TransactionLogs::default(),
         miden_protocol::transaction::TransactionCodePatch::default(),
     )
     .unwrap()

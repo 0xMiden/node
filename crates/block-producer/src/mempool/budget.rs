@@ -1,5 +1,5 @@
 use miden_protocol::batch::ProvenBatch;
-use miden_protocol::transaction::{ProvenTransaction, TransactionLogDetails, TransactionLogs};
+use miden_protocol::transaction::{ProvenTransaction, TransactionLogs};
 use miden_protocol::{
     MAX_ACCOUNTS_PER_BATCH,
     MAX_INPUT_NOTES_PER_BATCH,
@@ -8,11 +8,11 @@ use miden_protocol::{
 
 use crate::{DEFAULT_MAX_BATCHES_PER_BLOCK, DEFAULT_MAX_TXS_PER_BATCH};
 
-/// Maximum public log content words in a batch, including fee collection.
-const MAX_PUBLIC_LOG_CONTENT_WORDS_PER_BATCH: usize = 64 * TransactionLogs::MAX_NUM_WORDS;
+/// Maximum log content words in a batch, including fee collection.
+const MAX_LOG_CONTENT_WORDS_PER_BATCH: usize = 64 * TransactionLogs::MAX_NUM_WORDS;
 
-/// Maximum public log content words across all batches in a block.
-const MAX_PUBLIC_LOG_CONTENT_WORDS_PER_BLOCK: usize = 256 * TransactionLogs::MAX_NUM_WORDS;
+/// Maximum log content words across all batches in a block.
+const MAX_LOG_CONTENT_WORDS_PER_BLOCK: usize = 256 * TransactionLogs::MAX_NUM_WORDS;
 
 /// Constraints placed on the batches proposed by the [`Mempool`](super::Mempool).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,8 +25,8 @@ pub struct BatchBudget {
     pub output_notes: usize,
     /// Maximum number of updated accounts.
     pub accounts: usize,
-    /// Remaining public log content words.
-    pub public_log_content_words: usize,
+    /// Remaining log content words.
+    pub log_content_words: usize,
 }
 
 /// Constraints placed on the blocks proposed by the [`Mempool`](super::Mempool).
@@ -34,8 +34,8 @@ pub struct BatchBudget {
 pub struct BlockBudget {
     /// Maximum number of batches allowed in a block.
     pub batches: usize,
-    /// Remaining public log content words across all selected batches.
-    pub public_log_content_words: usize,
+    /// Remaining log content words across all selected batches.
+    pub log_content_words: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl Default for BlockBudget {
     fn default() -> Self {
         Self {
             batches: DEFAULT_MAX_BATCHES_PER_BLOCK.get(),
-            public_log_content_words: MAX_PUBLIC_LOG_CONTENT_WORDS_PER_BLOCK,
+            log_content_words: MAX_LOG_CONTENT_WORDS_PER_BLOCK,
         }
     }
 }
@@ -70,8 +70,7 @@ impl BatchBudget {
             output_notes: MAX_OUTPUT_NOTES_PER_BATCH.saturating_sub(1),
             accounts: MAX_ACCOUNTS_PER_BATCH.saturating_sub(1),
             // Reserve one transaction's logs for fee collection within the batch limit.
-            public_log_content_words: MAX_PUBLIC_LOG_CONTENT_WORDS_PER_BATCH
-                - TransactionLogs::MAX_NUM_WORDS,
+            log_content_words: MAX_LOG_CONTENT_WORDS_PER_BATCH - TransactionLogs::MAX_NUM_WORDS,
         }
     }
 
@@ -81,7 +80,7 @@ impl BatchBudget {
             || self.input_notes == 0
             || self.output_notes == 0
             || self.accounts == 0
-            || self.public_log_content_words == 0
+            || self.log_content_words == 0
     }
 
     /// Attempts to consume the transaction's resources from the budget.
@@ -97,16 +96,13 @@ impl BatchBudget {
 
         let output_notes = tx.output_notes().num_notes();
         let input_notes = tx.input_notes().num_notes() as usize;
-        let public_log_content_words = match tx.log_details() {
-            TransactionLogDetails::Public(logs) => logs.num_content_words(),
-            TransactionLogDetails::Private(_) => 0,
-        };
+        let log_content_words = tx.logs().num_content_words();
 
         if self.transactions == 0
             || self.accounts < ACCOUNT_UPDATES_PER_TX
             || self.input_notes < input_notes
             || self.output_notes < output_notes
-            || self.public_log_content_words < public_log_content_words
+            || self.log_content_words < log_content_words
         {
             return BudgetStatus::Exceeded;
         }
@@ -115,7 +111,7 @@ impl BatchBudget {
         self.accounts -= ACCOUNT_UPDATES_PER_TX;
         self.input_notes -= input_notes;
         self.output_notes -= output_notes;
-        self.public_log_content_words -= public_log_content_words;
+        self.log_content_words -= log_content_words;
 
         BudgetStatus::WithinScope
     }
@@ -129,16 +125,16 @@ impl BlockBudget {
     #[must_use]
     pub(crate) fn check_then_subtract(&mut self, batch: &ProvenBatch) -> BudgetStatus {
         let words = batch
-            .public_logs()
-            .entries()
+            .transaction_logs()
+            .as_slice()
             .iter()
-            .map(|(_, logs)| logs.num_content_words())
+            .map(TransactionLogs::num_content_words)
             .sum::<usize>();
-        if self.batches == 0 || self.public_log_content_words < words {
+        if self.batches == 0 || self.log_content_words < words {
             BudgetStatus::Exceeded
         } else {
             self.batches -= 1;
-            self.public_log_content_words -= words;
+            self.log_content_words -= words;
             BudgetStatus::WithinScope
         }
     }
@@ -204,7 +200,6 @@ mod tests {
         use miden_protocol::transaction::{
             LogTopic,
             TransactionLog,
-            TransactionLogDetails,
             TransactionLogs,
             TxAccountUpdate,
         };
@@ -242,14 +237,14 @@ mod tests {
             Word::empty(),
             BlockNumber::MAX,
             dummy_execution_proof(),
-            TransactionLogDetails::Public(logs),
+            logs,
             TransactionCodePatch::default(),
         )
         .unwrap()
     }
 
     #[test]
-    fn public_log_batch_budget_reserves_fee_headroom_and_rejection_is_atomic() {
+    fn log_batch_budget_reserves_fee_headroom_and_rejection_is_atomic() {
         let tx = MockTransactionCandidateBuilder::new(public_transaction(64)).build();
         let mut budget = BatchBudget::new(1024);
         for _ in 0..63 {
@@ -277,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn public_log_block_budget_charges_proven_batches_without_fee_reservation() {
+    fn log_block_budget_charges_proven_batches_without_fee_reservation() {
         use crate::test_utils::batch::TransactionBatchConstructor;
         let transaction = public_transaction(64);
         let batch = ProvenBatch::mocked_from_transactions([&transaction]);
@@ -291,14 +286,14 @@ mod tests {
     }
 
     #[test]
-    fn public_log_budget_defers_a_batch_until_the_next_block() {
+    fn log_budget_defers_a_batch_until_the_next_block() {
         use std::sync::Arc;
 
         use crate::mempool::{Mempool, MempoolConfig};
         use crate::test_utils::batch::TransactionBatchConstructor;
         let config = MempoolConfig {
             block_budget: BlockBudget {
-                public_log_content_words: 64,
+                log_content_words: 64,
                 ..BlockBudget::default()
             },
             ..MempoolConfig::default()
@@ -324,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn full_batch_selection_recognizes_exhausted_public_log_budget() {
+    fn full_batch_selection_recognizes_exhausted_log_budget() {
         use std::sync::Arc;
 
         use crate::mempool::{Mempool, MempoolConfig};

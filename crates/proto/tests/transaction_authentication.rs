@@ -50,8 +50,6 @@ fn transaction_and_inputs() -> (Arc<ProvenTransaction>, TransactionInputs) {
         Nullifier::from_raw(Word::from([2u32, 0, 0, 0])),
     ];
     let logs = miden_protocol::transaction::TransactionLogs::default();
-    let log_details =
-        miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment());
     let tx = ProvenTransaction::new(
         account_update,
         nullifiers,
@@ -60,7 +58,7 @@ fn transaction_and_inputs() -> (Arc<ProvenTransaction>, TransactionInputs) {
         Word::empty(),
         BlockNumber::from(100),
         miden_protocol::testing::dummy_execution_proof(),
-        log_details,
+        logs,
         TransactionCodePatch::default(),
     )
     .unwrap();
@@ -156,7 +154,7 @@ fn note_authentication_preserves_ids_across_serialization() {
         tx.ref_block_commitment(),
         tx.expiration_block_num(),
         miden_protocol::testing::dummy_execution_proof(),
-        tx.log_details().clone(),
+        tx.logs().clone(),
         TransactionCodePatch::default(),
     )
     .unwrap();

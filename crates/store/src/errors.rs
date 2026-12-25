@@ -54,7 +54,7 @@ pub enum AccountStateForestUpdateError {
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
-    #[error("invalid public transaction logs")]
+    #[error("invalid transaction logs")]
     TransactionLogs(#[from] TransactionLogError),
     #[error("invalid persisted protobuf value")]
     Persistence(#[from] miden_node_persistence::PersistenceError),

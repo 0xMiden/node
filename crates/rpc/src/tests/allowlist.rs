@@ -310,11 +310,6 @@ impl TestStore {
         )
         .unwrap();
         let logs = miden_protocol::transaction::TransactionLogs::default();
-        let log_details = if update.account_id().is_public() {
-            miden_protocol::transaction::TransactionLogDetails::Public(logs)
-        } else {
-            miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment())
-        };
 
         ProvenTransaction::new(
             update,
@@ -324,7 +319,7 @@ impl TestStore {
             self.genesis_commitment(),
             u32::MAX.into(),
             miden_protocol::testing::dummy_execution_proof(),
-            log_details,
+            logs,
             TransactionCodePatch::default(),
         )
         .unwrap()
