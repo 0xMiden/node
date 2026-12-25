@@ -40,7 +40,6 @@ use miden_protocol::note::{
 };
 use miden_protocol::transaction::{InputNote, InputNotes, TransactionArgs, TransactionScript};
 use miden_protocol::{Felt, Word};
-use miden_standards::account::auth::{FeeConversionInfo, commit_fee_conversion_info};
 use miden_standards::code_builder::CodeBuilder;
 use miden_standards::note::{NetworkAccountTarget, NoteExecutionHint};
 use miden_tx::auth::BasicAuthenticator;
@@ -51,7 +50,7 @@ use tokio::sync::Mutex;
 use crate::config::MonitorConfig;
 use crate::current_unix_timestamp_secs;
 use crate::deploy::counter::COUNTER_SLOT_NAME;
-use crate::deploy::wallet::WALLET_COUNTER_SLOT_NAME;
+use crate::deploy::wallet::{WALLET_COUNTER_SLOT_NAME, fee_conversion_auth_args};
 use crate::deploy::{
     CodeWitnessCache,
     CounterAnchor,
@@ -162,7 +161,7 @@ pub struct IncrementService {
     submission_client: TransactionSubmissionClient,
     /// The funding service client; `None` when none is configured (zero-fee chains only).
     funding: Option<FundingClient>,
-    /// Funding note for the wallet, consumed by the first increment after it commits.
+    /// Top-up note requested for the wallet, consumed by the first increment after it commits.
     pending_funding_note: Option<PendingFunding>,
 }
 
@@ -180,7 +179,6 @@ impl IncrementService {
         funding: Option<FundingClient>,
     ) -> Result<Self> {
         let rpc_client = submission_client.rpc_client();
-        let pending_funding_note = accounts.wallet_funding_note;
         let (tx, details) = setup_increment_task(
             accounts.wallet,
             accounts.secret_key,
@@ -197,7 +195,7 @@ impl IncrementService {
             latency_state,
             submission_client,
             funding,
-            pending_funding_note,
+            pending_funding_note: None,
         })
     }
 
@@ -214,8 +212,6 @@ impl IncrementService {
         tx_id: String,
         consumed_funding: bool,
     ) -> u64 {
-        // The wallet is created in-memory and never separately deployed, so its first increment
-        // doubles as the account-creation transaction. `apply_patch` handles that patch as well.
         self.tx
             .wallet_account
             .apply_patch(account_patch)
@@ -1055,18 +1051,6 @@ fn create_increment_tx_script(network_note: &Note) -> Result<TransactionScript> 
     Ok(tx_script)
 }
 
-/// Build the auth args committing to paying the transaction fee in the chain's native fee asset at
-/// rate 1/1, together with the advice-map preimage `miden::standards::fee::load_conversion_info`
-/// verifies against them in-VM.
-fn fee_conversion_auth_args(
-    fee_faucet_id: AccountId,
-    rng: &mut EidosRandomCoin,
-) -> (Word, Vec<Felt>) {
-    // The salt keeps the auth args usable as a per-transaction unique value for replay protection.
-    let salt = rng.random();
-    commit_fee_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id), salt)
-}
-
 /// Create a network note that targets the counter account.
 fn create_network_note(
     wallet_account: &Account,
@@ -1141,6 +1125,7 @@ mod tests {
     use miden_testing::MockChain;
     use miden_tx::TransactionExecutor;
     use miden_tx::auth::BasicAuthenticator;
+    use rstest::rstest;
 
     use crate::config::MonitorConfig;
     use crate::counter::{
@@ -1155,7 +1140,7 @@ mod tests {
     };
     use crate::deploy::counter::create_counter_account;
     use crate::deploy::wallet::{WALLET_COUNTER_SLOT_NAME, create_wallet_account};
-    use crate::deploy::{MonitorDataStore, execute_counter_genesis_tx};
+    use crate::deploy::{MonitorDataStore, execute_counter_genesis_tx, execute_wallet_creation_tx};
     use crate::funding::{counter_funding_amount, max_fee_per_transaction};
     use crate::status::{CounterTrackingDetails, Status};
 
@@ -1394,6 +1379,82 @@ mod tests {
             balance > 0 && balance < counter_funding_amount(BASE_FEE),
             "the creation fee must have been paid from the funding note, got {balance}"
         );
+        Ok(())
+    }
+
+    /// The wallet reaches the chain through its own creation transaction. On a fee-charging chain
+    /// the transaction pays its fee from the funding note, and on a zero-fee chain it needs no
+    /// note.
+    #[rstest]
+    #[case::zero_fee_chain(0)]
+    #[case::fee_charging_chain(500)]
+    #[tokio::test]
+    async fn wallet_creation_transaction_deploys_the_wallet(
+        #[case] base_fee: u32,
+    ) -> anyhow::Result<()> {
+        let (wallet, secret_key) = create_wallet_account()?;
+        let faucet = genesis_style_network_faucet(wallet.id())?;
+        let fee_faucet_id = faucet.id();
+
+        let mut builder = MockChain::builder()
+            .fee_faucet_id(fee_faucet_id)
+            .verification_base_fee(base_fee);
+        builder.add_account(faucet)?;
+        let chain = builder.build()?;
+
+        // As in deployment, only a fee-charging chain funds the wallet and provisions the faucet
+        // which issues the callback-enabled fee asset.
+        let funded = MonitorConfig::parse_from(["monitor"]).wallet_funding_amount.get();
+        let (funding, fee_faucet) = if base_fee == 0 {
+            (None, None)
+        } else {
+            let committed_faucet = chain
+                .committed_account(fee_faucet_id)
+                .expect("the faucet is part of the chain")
+                .clone();
+            let witness = chain
+                .account_witnesses([fee_faucet_id])
+                .remove(&fee_faucet_id)
+                .expect("a witness was requested for the faucet");
+            (
+                Some(funding_note(fee_faucet_id, wallet.id(), funded)),
+                Some(UsdcxFaucet::new(ForeignAccount::from_account(committed_faucet, witness))),
+            )
+        };
+
+        let creation_tx = execute_wallet_creation_tx(
+            &wallet,
+            &secret_key,
+            chain.latest_block_header(),
+            chain.protocol_config().clone(),
+            chain.latest_partial_blockchain(),
+            funding,
+            fee_faucet,
+            rpc_client(&chain).await,
+        )
+        .await?;
+
+        let mut deployed_wallet = wallet.clone();
+        deployed_wallet.apply_patch(creation_tx.executed_transaction().account_patch())?;
+        assert_eq!(
+            deployed_wallet.nonce(),
+            miden_protocol::Felt::ONE,
+            "the creation transaction must leave the wallet deployed"
+        );
+
+        let balance = deployed_wallet
+            .vault()
+            .get_balance(AssetId::new_fungible(fee_faucet_id))?
+            .as_u64();
+        if base_fee == 0 {
+            assert_eq!(balance, 0, "a zero-fee chain does not fund the wallet");
+        } else {
+            assert!(
+                balance > 0 && balance < funded,
+                "the creation fee must have been paid from the funding note, got {balance}"
+            );
+        }
+
         Ok(())
     }
 
