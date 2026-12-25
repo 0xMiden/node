@@ -26,6 +26,10 @@ pub mod batch;
 
 pub mod note;
 
+mod remote_prover;
+
+pub use remote_prover::MockRemoteProver;
+
 /// Generates random values for tests.
 ///
 /// It prints its seed on construction which allows us to reproduce
