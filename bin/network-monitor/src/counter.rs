@@ -215,10 +215,8 @@ impl IncrementService {
         consumed_funding: bool,
     ) -> u64 {
         // The wallet is created in-memory and never separately deployed, so its first increment
-        // doubles as the account-creation transaction. `apply_patch` handles that patch as well.
-        self.tx
-            .wallet_account
-            .apply_patch(account_patch)
+        // doubles as the account-creation transaction.
+        self.tx.wallet_account = apply_wallet_patch(&self.tx.wallet_account, account_patch)
             .expect("successful tx should apply patch correctly");
         if consumed_funding {
             // The transaction consumed the pending funding note; do not offer it again.
@@ -747,6 +745,25 @@ fn setup_increment_task(
     Ok((tx, IncrementDetails::default()))
 }
 
+/// Returns the wallet with an increment transaction's patch applied and its executable code kept.
+///
+/// The patch that creates a public account carries minimal code: the procedure roots without
+/// their bodies. The next increment needs the bodies, both to execute locally and in the inputs
+/// the validator replays. The wallet never upgrades its code, so the code it already holds stays
+/// valid. Minimal code keeps the commitment of the full code, so a patch with a different code
+/// commitment is a real code change and is rejected rather than discarded.
+fn apply_wallet_patch(wallet: &Account, patch: &AccountPatch) -> Result<Account> {
+    let mut patched = wallet.clone();
+    patched.apply_patch(patch)?;
+    let (id, vault, storage, patch_code, nonce, seed) = patched.into_parts();
+    anyhow::ensure!(
+        patch_code.commitment() == wallet.code().commitment(),
+        "wallet patch changes the account code"
+    );
+
+    Ok(Account::new(id, vault, storage, wallet.code().clone(), nonce, seed)?)
+}
+
 /// Initialize tracking state by fetching the current observed (counter) and expected (wallet slot)
 /// values from the node.
 async fn initialize_tracking_state(
@@ -1120,9 +1137,15 @@ mod tests {
     use miden_protocol::account::auth::AuthSecretKey;
     use miden_protocol::account::{Account, AccountId};
     use miden_protocol::asset::{AssetAmount, AssetId, FungibleAsset, TokenSymbol};
+    use miden_protocol::crypto::dsa::falcon512_eidos::SecretKey;
     use miden_protocol::crypto::rand::EidosRandomCoin;
     use miden_protocol::note::NoteType;
-    use miden_protocol::transaction::{InputNote, InputNotes, TransactionArgs};
+    use miden_protocol::transaction::{
+        ExecutedTransaction,
+        InputNote,
+        InputNotes,
+        TransactionArgs,
+    };
     use miden_standards::account::access::AccessControl;
     use miden_standards::account::faucets::{
         FungibleFaucet as FungibleFaucetComponent,
@@ -1147,6 +1170,7 @@ mod tests {
         FailureTracker,
         PENDING_UNHEALTHY_CONFIRMATION_POLLS,
         RESYNC_FAILURE_THRESHOLD,
+        apply_wallet_patch,
         build_tracking_status,
         create_increment_script,
         create_increment_tx_script,
@@ -1198,8 +1222,71 @@ mod tests {
         UsdcxP2Id::from_note(note, AssetId::new_fungible(fee_faucet_id)).unwrap()
     }
 
-    /// Executes one increment transaction end to end against a chain that holds the deployed
-    /// counter account.
+    /// Executes one increment transaction for `wallet` at the chain's tip.
+    async fn execute_increment(
+        chain: &MockChain,
+        wallet: &Account,
+        counter: &Account,
+        secret_key: &SecretKey,
+        rng: &mut EidosRandomCoin,
+    ) -> anyhow::Result<ExecutedTransaction> {
+        let block_header = chain.latest_block_header();
+        let witness = chain
+            .account_witnesses([counter.id()])
+            .remove(&counter.id())
+            .expect("a witness was requested for the counter");
+        assert_eq!(
+            witness.state_commitment(),
+            counter.to_commitment(),
+            "the chain must hold the counter in the state fed to the executor"
+        );
+
+        let (network_note, note_recipient) =
+            create_network_note(wallet, counter.id(), create_increment_script()?, rng)?;
+        let script = create_increment_tx_script(&network_note)?;
+
+        let mut tx_args = TransactionArgs::default().with_tx_script(script);
+        let (auth_args, preimage) =
+            fee_conversion_auth_args(chain.protocol_config().fee_asset_id().faucet_id(), rng);
+        tx_args = tx_args.with_auth_args(auth_args);
+        tx_args.extend_advice_map([(auth_args, preimage)]);
+        tx_args.add_output_note_recipient(note_recipient);
+
+        let mut data_store = MonitorDataStore::new(
+            block_header.clone(),
+            chain.protocol_config().clone(),
+            chain.latest_partial_blockchain(),
+            rpc_client(chain).await,
+            super::CodeWitnessCache::default(),
+        );
+        data_store.add_account(wallet.clone());
+        data_store.add_foreign_account(ForeignAccount::from_account(counter.clone(), witness));
+
+        let authenticator =
+            BasicAuthenticator::new(&[AuthSecretKey::Falcon512Eidos(secret_key.clone())]);
+        let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
+
+        let executed_tx = executor
+            .execute_transaction(
+                wallet.id(),
+                block_header.block_num(),
+                InputNotes::default(),
+                tx_args,
+            )
+            .await?;
+
+        Ok(executed_tx)
+    }
+
+    /// Reads the wallet's count of committed increments.
+    fn wallet_counter(wallet: &Account) -> anyhow::Result<u64> {
+        let counter_slot = wallet.storage().get_item(&WALLET_COUNTER_SLOT_NAME)?;
+        Ok(counter_slot.as_elements()[0].as_canonical_u64())
+    }
+
+    /// Executes two consecutive increment transactions end to end against a chain that holds the
+    /// deployed counter account. The first one creates the wallet, and the second one runs with the
+    /// wallet as it is kept after the first one's patch.
     #[tokio::test]
     async fn increment_transaction_executes_against_the_committed_counter() -> anyhow::Result<()> {
         let fee_faucet_id = FungibleAsset::mock_issuer();
@@ -1225,53 +1312,11 @@ mod tests {
 
         let mut builder = MockChain::builder().fee_faucet_id(fee_faucet_id);
         builder.add_account(committed_counter.clone())?;
-        let chain = builder.build()?;
+        let mut chain = builder.build()?;
 
-        let block_header = chain.latest_block_header();
-        let witness = chain
-            .account_witnesses([committed_counter.id()])
-            .remove(&committed_counter.id())
-            .expect("a witness was requested for the counter");
-        assert_eq!(
-            witness.state_commitment(),
-            committed_counter.to_commitment(),
-            "the chain must hold the counter in the state fed to the executor"
-        );
-
-        let increment_script = create_increment_script()?;
         let mut rng = EidosRandomCoin::new(Word::from([11u32; 4]));
-        let (network_note, note_recipient) =
-            create_network_note(&wallet, committed_counter.id(), increment_script, &mut rng)?;
-        let script = create_increment_tx_script(&network_note)?;
-
-        let mut tx_args = TransactionArgs::default().with_tx_script(script);
-        let (auth_args, preimage) =
-            fee_conversion_auth_args(chain.protocol_config().fee_asset_id().faucet_id(), &mut rng);
-        tx_args = tx_args.with_auth_args(auth_args);
-        tx_args.extend_advice_map([(auth_args, preimage)]);
-        tx_args.add_output_note_recipient(note_recipient);
-
-        let mut data_store = MonitorDataStore::new(
-            block_header.clone(),
-            chain.protocol_config().clone(),
-            chain.latest_partial_blockchain(),
-            rpc_client(&chain).await,
-            super::CodeWitnessCache::default(),
-        );
-        data_store.add_account(wallet.clone());
-        data_store.add_foreign_account(ForeignAccount::from_account(committed_counter, witness));
-
-        let authenticator = BasicAuthenticator::new(&[AuthSecretKey::Falcon512Eidos(secret_key)]);
-        let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
-
-        let executed_tx = executor
-            .execute_transaction(
-                wallet.id(),
-                block_header.block_num(),
-                InputNotes::default(),
-                tx_args,
-            )
-            .await?;
+        let executed_tx =
+            execute_increment(&chain, &wallet, &committed_counter, &secret_key, &mut rng).await?;
 
         // The wallet's own procedure emits the increment note and bumps its counter slot
         // atomically, so a successful execution must show both.
@@ -1280,13 +1325,30 @@ mod tests {
             1,
             "the increment transaction must emit exactly the network note"
         );
-        let mut updated_wallet = wallet.clone();
-        updated_wallet.apply_patch(executed_tx.account_patch())?;
-        let counter_slot = updated_wallet.storage().get_item(&WALLET_COUNTER_SLOT_NAME)?;
+        let wallet = apply_wallet_patch(&wallet, executed_tx.account_patch())?;
         assert_eq!(
-            counter_slot.as_elements()[0].as_canonical_u64(),
+            wallet_counter(&wallet)?,
             1,
             "the wallet's expected-value slot must be bumped by the same transaction"
+        );
+
+        // The next increment runs once the first one is committed, with the wallet state kept from
+        // its patch.
+        chain.add_pending_executed_transaction(&executed_tx)?;
+        chain.prove_next_block()?;
+
+        let executed_tx =
+            execute_increment(&chain, &wallet, &committed_counter, &secret_key, &mut rng).await?;
+        assert_eq!(
+            executed_tx.output_notes().num_notes(),
+            1,
+            "the second increment must emit exactly the network note"
+        );
+        let wallet = apply_wallet_patch(&wallet, executed_tx.account_patch())?;
+        assert_eq!(
+            wallet_counter(&wallet)?,
+            2,
+            "the second increment must bump the wallet's expected-value slot again"
         );
 
         Ok(())
