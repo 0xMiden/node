@@ -157,12 +157,13 @@ if [[ "$SKIP_BUILD" != "1" ]]; then
         -p miden-large-account-benchmark \
         -p miden-node \
         -p miden-validator \
+        -p miden-private-processor \
         -p miden-ntx-builder \
         -p miden-remote-prover \
         -p miden-genesis
 fi
 
-for bin in "$BENCH_BIN" "$VALIDATOR_BIN" "$BIN_DIR/miden-node" \
+for bin in "$BENCH_BIN" "$VALIDATOR_BIN" "$BIN_DIR/miden-private-processor" "$BIN_DIR/miden-node" \
     "$BIN_DIR/miden-ntx-builder" "$BIN_DIR/miden-remote-prover" "$BIN_DIR/miden-genesis"; do
     [[ -x "$bin" ]] || { echo "error: missing binary $bin (run without SKIP_BUILD=1)" >&2; exit 1; }
 done
@@ -200,6 +201,7 @@ MIDEN_GENESIS_FUNDING_ACCOUNT="$SEEDED_DIR/wallet.mac" \
 MIDEN_GENESIS_VERIFICATION_BASE_FEE=0 \
 ENABLE_FULL_NODES=false \
 MIDEN_NODE_BIN="$BIN_DIR/miden-node" \
+MIDEN_PRIVATE_PROCESSOR_BIN="$BIN_DIR/miden-private-processor" \
 MIDEN_VALIDATOR_BIN="$VALIDATOR_BIN" \
 MIDEN_NTX_BUILDER_BIN="$BIN_DIR/miden-ntx-builder" \
 MIDEN_REMOTE_PROVER_BIN="$BIN_DIR/miden-remote-prover" \

@@ -4,6 +4,9 @@ mod recovery;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+// TEST HELPERS
+// ================================================================================================
+use miden_node_private_record::LocalX25519TransactionInputDecrypter;
 use miden_node_proto::domain::encryption::{
     TransactionEncryptionScheme,
     TrustedTransactionEncryptionState,
@@ -11,7 +14,10 @@ use miden_node_proto::domain::encryption::{
 };
 use miden_node_proto::generated::{self as proto};
 use miden_node_proto::prost::Message;
-use miden_node_proto::server::miden_validator_v1_validator_service;
+use miden_node_proto::server::{
+    miden_processor_v1_private_processor_service as api,
+    miden_validator_v1_validator_service,
+};
 use miden_node_proto::{
     BuildUnchecked,
     DecodeMessage,
@@ -23,6 +29,7 @@ use miden_node_proto::{
 use miden_node_store::GenesisState;
 use miden_node_utils::fee::{test_fee_params, test_protocol_config};
 use miden_node_utils::testing::{DeferredTransactionFixture, proof_with_missing_deferred_witness};
+use miden_private_processor::PrivateProcessor;
 use miden_protocol::Word;
 use miden_protocol::account::AccountUpdateDetails;
 use miden_protocol::account::auth::AuthScheme;
@@ -65,6 +72,8 @@ use miden_protocol::vm::ExecutionProof;
 use miden_testing::{Auth, MockChainBuilder};
 use miden_tx::LocalTransactionProver;
 use miden_tx::utils::serde::{Deserializable, Serializable};
+use proto::miden::processor::v1 as wire;
+use proto::miden::validator::v1 as validator;
 use rand_chacha_03::ChaCha20Rng;
 use rand_chacha_03::rand_core::SeedableRng;
 use tokio::sync::OnceCell;
@@ -72,26 +81,29 @@ use tokio::sync::OnceCell;
 use super::{ValidatorError, ValidatorService};
 use crate::db::{ValidatorDbWriter, setup};
 use crate::metrics::InitialMetrics;
-use crate::storage_key::tests::operator_keys;
 use crate::{
-    LocalX25519TransactionInputDecrypter,
     PrivateRecordCombiner,
     PrivateRecordFormatVersion,
     PrivateRecordSealer,
     PrivateRecordShareRequest,
     StoredPrivateRecord,
-    TransactionInputDecrypter,
     ValidatorSigner,
+    operator_keys,
 };
 
-// TEST HELPERS
-// ================================================================================================
-
-/// The shared transaction encryption secret provisioned to every test validator.
 const TEST_ENCRYPTION_SECRET: [u8; 32] = [3u8; 32];
 
-/// Creates a [`LocalX25519TransactionInputDecrypter`] from the shared test secret, modelling the
-/// identically provisioned encryption key of a validator in the set.
+fn processor_key() -> SigningKey {
+    SigningKey::read_from_bytes(&[77; 32]).unwrap()
+}
+
+fn test_policy() -> crate::PrivateRecordPolicy {
+    crate::PrivateRecordPolicy::new(
+        vec![processor_key().public_key()],
+        operator_keys()[0].sealing_bundle(),
+    )
+}
+
 fn test_decrypter() -> LocalX25519TransactionInputDecrypter {
     let key = KeyExchangeKey::read_from_bytes(&TEST_ENCRYPTION_SECRET)
         .expect("test secret should be a valid key exchange key");
@@ -101,6 +113,8 @@ fn test_decrypter() -> LocalX25519TransactionInputDecrypter {
 /// Test harness that wraps a [`Validator`] and tracks the chain MMR state needed to construct valid
 /// [`ProposedBlock`]s.
 struct TestValidator {
+    processor: PrivateProcessor,
+    encryption_key_info: miden_node_proto::domain::encryption::TransactionEncryptionKeyInfo,
     server: ValidatorService,
     chain: PartialBlockchain,
     chain_tip: BlockHeader,
@@ -125,11 +139,18 @@ impl TestValidator {
             setup_db_with_validators(validators).await;
 
         Self {
+            processor: PrivateProcessor::new(
+                genesis_header.commitment(),
+                processor_key(),
+                KeyExchangeKey::read_from_bytes(&TEST_ENCRYPTION_SECRET).unwrap(),
+                operator_keys()[0].sealing_bundle(),
+            )
+            .unwrap(),
+            encryption_key_info: test_decrypter().encryption_key(),
             server: ValidatorService::new(
                 signer,
                 db,
-                std::sync::Arc::new(test_decrypter()),
-                PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+                test_policy(),
                 Arc::default(),
                 InitialMetrics::default(),
             )
@@ -167,34 +188,57 @@ impl TestValidator {
             .unwrap();
     }
 
-    /// Calls `submit_proven_transaction` on the validator server.
-    async fn call_submit_proven_transaction(
+    async fn process(
         &self,
         tx: &ProvenTransaction,
         sealed: proto::submission::SealedTransactionInputs,
-    ) -> Result<(), tonic::Status> {
-        let request = tonic::Request::new(proto::submission::ProvenTransactionSubmission {
+    ) -> tonic::Result<validator::StoreValidatedPrivateRecordRequest> {
+        let submission = proto::submission::ProvenTransactionSubmission {
             transaction: Some(tx.into()),
             sealed_transaction_inputs: Some(sealed),
-        });
-        miden_validator_v1_validator_service::SubmitProvenTransaction::full(
-            &self.server,
-            request.map(|submission| proto::miden::validator::v1::SubmitProvenTransactionRequest {
+        };
+        let response = api::ProcessPrivateTransaction::full(
+            &self.processor,
+            tonic::Request::new(wire::ProcessPrivateTransactionRequest {
                 submission: Some(submission),
             }),
         )
-        .await
-        .map(|_| ())
+        .await?;
+        Ok(validator::StoreValidatedPrivateRecordRequest {
+            transaction: Some(tx.into()),
+            result: response.result,
+        })
     }
 
-    /// Seals `plaintext` exactly as a well-behaved client would: against the key this validator
+    async fn store(
+        &self,
+        request: validator::StoreValidatedPrivateRecordRequest,
+    ) -> tonic::Result<()> {
+        let ack = miden_validator_v1_validator_service::StoreValidatedPrivateRecord::full(
+            &self.server,
+            tonic::Request::new(request),
+        )
+        .await?;
+        assert_eq!(ack.validator_public_key, Some(self.server.signer.public_key().into()));
+        Ok(())
+    }
+
+    async fn submit(
+        &self,
+        tx: &ProvenTransaction,
+        sealed: proto::submission::SealedTransactionInputs,
+    ) -> tonic::Result<()> {
+        self.store(self.process(tx, sealed).await?).await
+    }
+
+    /// Seals `plaintext` exactly as a well-behaved client would: against the key the processor
     /// serves, bound to `tx_id` and this network's genesis commitment.
     fn seal(
         &self,
         tx_id: TransactionId,
         plaintext: &[u8],
     ) -> proto::submission::SealedTransactionInputs {
-        let key = &self.server.encryption_key_info;
+        let key = &self.encryption_key_info;
         let associated_data = transaction_inputs_associated_data(
             key.scheme.as_u32(),
             &key.key_id,
@@ -306,14 +350,26 @@ impl TestValidator {
     async fn call_get_transaction_encryption_key(
         &self,
     ) -> proto::submission::TransactionEncryptionKey {
-        miden_validator_v1_validator_service::GetTransactionEncryptionKey::full(
-            &self.server,
-            tonic::Request::new(proto::miden::validator::v1::GetTransactionEncryptionKeyRequest {}),
+        let key = api::GetTransactionEncryptionKey::full(
+            &self.processor,
+            tonic::Request::new(wire::GetTransactionEncryptionKeyRequest {}),
         )
         .await
-        .expect("encryption key should always be available")
+        .unwrap()
         .key
-        .expect("transaction encryption key")
+        .unwrap();
+        let attestation =
+            miden_validator_v1_validator_service::EndorseTransactionEncryptionKey::full(
+                &self.server,
+                tonic::Request::new(validator::EndorseTransactionEncryptionKeyRequest {
+                    key: Some(key.clone()),
+                }),
+            )
+            .await
+            .expect("encryption key should always be available")
+            .attestation
+            .expect("validator attestation");
+        proto::submission::TransactionEncryptionKey { attestations: vec![attestation], ..key }
     }
 
     /// Asserts that opening a backup subscription is rejected with `resource_exhausted`. The
@@ -663,8 +719,7 @@ async fn signing_key_mismatch_rejected() {
     let result = ValidatorService::new(
         rogue_signer,
         db,
-        std::sync::Arc::new(test_decrypter()),
-        PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+        test_policy(),
         Arc::default(),
         InitialMetrics::default(),
     )
@@ -1044,6 +1099,7 @@ async fn unknown_transactions_rejected() {
 /// can filter validated transactions by block range.
 #[tokio::test]
 async fn sign_block_links_transactions_to_the_signed_block() {
+    use miden_node_private_record::test_private_record_sealer;
     use miden_protocol::batch::ProposedBatch;
     use miden_protocol::block::account_tree::AccountTree;
     use miden_tx_batch::{BatchExecutor, LocalBatchProver};
@@ -1051,7 +1107,6 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     use tokio_stream::StreamExt;
 
     use crate::db::{ListTransactionsParams, ValidatedTransactionMetadata};
-    use crate::private_record::test_private_record_sealer;
     use crate::{PrivateRecordChainId, PrivateRecordContext, PrivateRecordId, StorageKeyEpoch};
 
     let tv = TestValidator::new().await;
@@ -1477,7 +1532,7 @@ async fn transaction_encryption_key_is_attested() {
     let genesis = tv.chain_tip.commitment();
     let response = tv.call_get_transaction_encryption_key().await;
 
-    let info = test_decrypter().encryption_key().await.expect("key info should be available");
+    let info = test_decrypter().encryption_key();
     let scheme = TransactionEncryptionScheme::try_from(response.scheme).unwrap();
     assert_eq!(scheme, info.scheme);
     assert_eq!(response.key_id, info.key_id);
@@ -1498,8 +1553,7 @@ async fn transaction_encryption_key_is_attested() {
     assert_eq!(verified.info(), &info);
 }
 
-/// Two validators provisioned with the same shared encryption secret but distinct signing keys
-/// return identical public key material with different signatures.
+/// Validators endorsing the same processor key return different signatures.
 #[tokio::test]
 async fn shared_key_is_attested_per_validator() {
     let tv_a = TestValidator::new().await;
@@ -1558,11 +1612,67 @@ async fn tampered_attestation_fails_verification() {
     );
 }
 
-/// A client can reconstruct the sealing key from the response fields and seal a payload that any
-/// validator holding the shared secret can unseal. Unsealing must reject mismatched associated
-/// data.
 #[tokio::test]
-async fn response_key_seals_for_the_validator_set() {
+async fn sealed_inputs_omit_builtin_dependencies_and_replay_foreign_calls() -> anyhow::Result<()> {
+    use miden_node_proto::domain::encryption::TransactionInputsSealer;
+    use miden_protocol::MastForest;
+    use miden_protocol::account::AccountCode;
+    use miden_protocol::assembly::mast::SparseMastForest;
+    use proto::transaction::transaction_inputs::Version;
+
+    let (execution, ..) = miden_node_utils::testing::captured_foreign_execution().await;
+    let inputs = execution.executed_transaction().tx_inputs();
+
+    // Model GetAccount responses with the library dependencies linked into each account.
+    let chain = MockChainBuilder::new().build()?;
+    let linked = |code: &AccountCode| -> anyhow::Result<proto::account::AccountCode> {
+        let (source, _) =
+            MastForest::merge([chain.code_registry().mast().as_ref(), code.mast().as_ref()])?;
+        let roots = code
+            .procedure_roots()
+            .map(|root| source.find_procedure_root(root).unwrap())
+            .collect::<Vec<_>>();
+        let selected =
+            SparseMastForest::from_procedure_roots_with_externals(&source, &roots, |_| false)?;
+        let (mast, _) = selected.to_mast_forest_with_externals()?;
+        Ok(AccountCode::from_parts(Arc::new(mast), code.procedures().to_vec())?.into())
+    };
+    let mut wire = proto::transaction::TransactionInputs::from(inputs);
+    let Version::V1(v1) = wire.version.as_mut().unwrap();
+    v1.account.as_mut().unwrap().code = Some(linked(inputs.account().code())?);
+    let foreign = inputs.foreign_accounts().values().next().unwrap();
+    v1.foreign_accounts[0].account.as_mut().unwrap().code = Some(linked(foreign.code())?);
+    let minimal = foreign.code().to_minimal();
+    let expanded = wire.decode_and_build_unchecked()?;
+    let tx = LocalTransactionProver::default().prove(execution)?;
+
+    let tv = TestValidator::new().await;
+    let trusted_keys = [tv.server.signer.public_key()];
+    let trusted = TrustedTransactionEncryptionState::new(tv.chain_tip.commitment(), &trusted_keys);
+    let key = tv.call_get_transaction_encryption_key().await.verify_with(trusted)?;
+    let sealer = TransactionInputsSealer::new(key);
+    let compact = sealer.seal(tx.id(), &expanded)?;
+    let full = tv.seal(tx.id(), &miden_node_persistence::encode(&expanded));
+    assert!(compact.encoded_len() < full.encoded_len());
+    tv.seed_reference_header(&expanded).await;
+    tv.submit(&tx, compact).await?;
+    assert!(tv.transaction_exists(tx.id()).await);
+
+    // The previous request supplied this faucet's procedures. A second request still needs them.
+    let mut wire = proto::transaction::TransactionInputs::from(&expanded);
+    let Version::V1(v1) = wire.version.as_mut().unwrap();
+    v1.foreign_accounts[0].account.as_mut().unwrap().code = Some(minimal.into());
+    let incomplete = wire.decode_and_build_unchecked()?;
+    let error = tv.process(&tx, sealer.seal(tx.id(), &incomplete)?).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "Invalid transaction: transaction could not be re-executed");
+    assert_eq!(error.details(), b"");
+    Ok(())
+}
+
+/// The processor can unseal a client payload only with matching associated data.
+#[tokio::test]
+async fn response_key_seals_for_the_private_processor() {
     use miden_protocol::crypto::dsa::eddsa_25519_sha512::PublicKey as EncryptionPublicKey;
     use miden_protocol::crypto::ies::SealingKey;
 
@@ -1616,89 +1726,42 @@ async fn encryption_key_available_during_backup() {
 // ================================================================================================
 
 #[tokio::test]
-async fn sealed_inputs_omit_builtin_dependencies_and_replay_foreign_calls() -> anyhow::Result<()> {
-    use miden_node_proto::domain::encryption::TransactionInputsSealer;
-    use miden_protocol::MastForest;
-    use miden_protocol::account::AccountCode;
-    use miden_protocol::assembly::mast::SparseMastForest;
-    use proto::transaction::transaction_inputs::Version;
-
-    let execution = crate::tx_validation::tests::captured_foreign_execution().await;
-    let inputs = execution.executed_transaction().tx_inputs();
-
-    // Model GetAccount responses with the library dependencies linked into each account.
-    let chain = MockChainBuilder::new().build()?;
-    let linked = |code: &AccountCode| -> anyhow::Result<proto::account::AccountCode> {
-        let (source, _) =
-            MastForest::merge([chain.code_registry().mast().as_ref(), code.mast().as_ref()])?;
-        let roots = code
-            .procedure_roots()
-            .map(|root| source.find_procedure_root(root).unwrap())
-            .collect::<Vec<_>>();
-        let selected =
-            SparseMastForest::from_procedure_roots_with_externals(&source, &roots, |_| false)?;
-        let (mast, _) = selected.to_mast_forest_with_externals()?;
-        Ok(AccountCode::from_parts(Arc::new(mast), code.procedures().to_vec())?.into())
-    };
-    let mut wire = proto::transaction::TransactionInputs::from(inputs);
-    let Version::V1(v1) = wire.version.as_mut().unwrap();
-    v1.account.as_mut().unwrap().code = Some(linked(inputs.account().code())?);
-    let foreign = inputs.foreign_accounts().values().next().unwrap();
-    v1.foreign_accounts[0].account.as_mut().unwrap().code = Some(linked(foreign.code())?);
-    let expanded = wire.decode_and_build_unchecked()?;
-    let tx = LocalTransactionProver::default().prove(execution)?;
-
+async fn store_requires_signed_result() {
     let tv = TestValidator::new().await;
-    let trusted_keys = [tv.server.signer.public_key()];
-    let trusted = TrustedTransactionEncryptionState::new(tv.chain_tip.commitment(), &trusted_keys);
-    let key = tv.call_get_transaction_encryption_key().await.verify_with(trusted)?;
-    let sealed = TransactionInputsSealer::new(key).seal(tx.id(), &expanded)?;
-    let full = tv.seal(tx.id(), &miden_node_persistence::encode(&expanded));
-    assert!(sealed.encoded_len() < full.encoded_len());
-    tv.seed_reference_header(&expanded).await;
-    tv.call_submit_proven_transaction(&tx, sealed).await?;
-    assert!(tv.transaction_exists(tx.id()).await);
-    Ok(())
-}
-
-#[tokio::test]
-async fn submit_rejects_missing_submission() {
-    let tv = TestValidator::new().await;
-    let request =
-        tonic::Request::new(proto::miden::validator::v1::SubmitProvenTransactionRequest {
-            submission: None,
-        });
-    let status =
-        miden_validator_v1_validator_service::SubmitProvenTransaction::full(&tv.server, request)
-            .await
-            .unwrap_err();
+    let status = tv
+        .store(validator::StoreValidatedPrivateRecordRequest {
+            transaction: Some((&dummy_proven_tx(2)).into()),
+            result: None,
+        })
+        .await
+        .unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(tv.validated_transaction_count().await, 0);
 }
 
-/// A submission with no encrypted inputs is rejected before validation.
 #[tokio::test]
-async fn submit_rejects_missing_encrypted_inputs() {
+async fn endorsement_requires_trusted_processor() {
     let tv = TestValidator::new().await;
-    let tx = dummy_proven_tx(2);
-    let request = tonic::Request::new(proto::submission::ProvenTransactionSubmission {
-        transaction: Some((&tx).into()),
-        sealed_transaction_inputs: None,
-    });
-
-    let status = miden_validator_v1_validator_service::SubmitProvenTransaction::full(
-        &tv.server,
-        request.map(|submission| proto::miden::validator::v1::SubmitProvenTransactionRequest {
-            submission: Some(submission),
-        }),
+    let mut key = api::GetTransactionEncryptionKey::full(
+        &tv.processor,
+        tonic::Request::new(wire::GetTransactionEncryptionKeyRequest {}),
     )
     .await
-    .unwrap_err();
-
-    assert_eq!(status.code(), tonic::Code::InvalidArgument);
-    assert!(status.message().contains("sealed_transaction_inputs:"), "{}", status.message());
-    assert!(status.message().contains("missing"));
-    tv.assert_transaction_absent(tx.id(), 0).await;
+    .unwrap()
+    .key
+    .unwrap();
+    key.key_id[0] ^= 1;
+    for key in [key, tv.call_get_transaction_encryption_key().await] {
+        let status = miden_validator_v1_validator_service::EndorseTransactionEncryptionKey::full(
+            &tv.server,
+            tonic::Request::new(validator::EndorseTransactionEncryptionKeyRequest {
+                key: Some(key),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
 }
 
 /// Plaintext transaction inputs must be impossible to submit. This is the central guarantee of the
@@ -1708,19 +1771,19 @@ async fn submit_rejects_plaintext_inputs() {
     let tv = TestValidator::new().await;
     let tx = dummy_proven_tx_at(3, tv.chain_tip.commitment());
     let sealed = proto::submission::SealedTransactionInputs {
-        key_id: tv.server.encryption_key_info.key_id.clone(),
+        key_id: tv.encryption_key_info.key_id.clone(),
         ciphertext: b"not a sealed message, just bytes".to_vec(),
     };
 
-    let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
+    let status = tv.submit(&tx, sealed).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(status.message().contains("unseal"), "got: {}", status.message());
     tv.assert_transaction_absent(tx.id(), 0).await;
 }
 
-/// A key id that does not match the validator's earns a distinct, actionable status so a client
-/// knows to re-fetch rather than retry the same blob, without disclosing the validator's own key
+/// A key id that does not match the processor's earns a distinct, actionable status so a client
+/// knows to re-fetch rather than retry the same blob, without disclosing the processor's own key
 /// id.
 #[tokio::test]
 async fn submit_rejects_unknown_key_id() {
@@ -1729,7 +1792,7 @@ async fn submit_rejects_unknown_key_id() {
     let mut sealed = tv.seal(tx.id(), b"transaction inputs");
     sealed.key_id = vec![0xAA, 0xBB, 0xCC, 0xDD];
 
-    let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
+    let status = tv.submit(&tx, sealed).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::FailedPrecondition);
     assert!(
@@ -1738,15 +1801,15 @@ async fn submit_rejects_unknown_key_id() {
         status.message(),
     );
     // This status reaches the client verbatim through the RPC.
-    let own_key_id = hex::encode(&tv.server.encryption_key_info.key_id);
+    let own_key_id = hex::encode(&tv.encryption_key_info.key_id);
     assert!(
         !status.message().contains(&own_key_id),
-        "the rejection must not echo the validator's key id",
+        "the rejection must not echo the processor's key id",
     );
     tv.assert_transaction_absent(tx.id(), 0).await;
 }
 
-/// The validator enforces the associated data, so a ciphertext captured from one transaction cannot
+/// The processor enforces the associated data, so a ciphertext captured from one transaction cannot
 /// be replayed onto another. Which fields the transcript covers is pinned separately by the golden
 /// vector in `miden_node_proto::domain::encryption`.
 #[tokio::test]
@@ -1758,7 +1821,7 @@ async fn submit_rejects_inputs_sealed_for_a_different_transaction() {
 
     let sealed_for_a = tv.seal(tx_a.id(), b"transaction inputs");
 
-    let status = tv.call_submit_proven_transaction(&tx_b, sealed_for_a).await.unwrap_err();
+    let status = tv.submit(&tx_b, sealed_for_a).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(status.message().contains("unseal"), "got: {}", status.message());
@@ -1773,7 +1836,7 @@ async fn correctly_sealed_inputs_reach_the_deserialization_stage() {
     let tx = dummy_proven_tx_at(10, tv.chain_tip.commitment());
     let sealed = tv.seal(tx.id(), b"not really transaction inputs");
 
-    let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
+    let status = tv.submit(&tx, sealed).await.unwrap_err();
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(status.message(), "Invalid transaction inputs");
@@ -1787,7 +1850,7 @@ async fn legacy_native_transaction_inputs_are_rejected_without_persistence() {
     let tx = dummy_proven_tx_at(10, tv.chain_tip.commitment());
     let bytes = include_bytes!("tests/transaction-inputs-v0.18.bin");
     let envelope = tv.seal(tx.id(), bytes);
-    let status = tv.call_submit_proven_transaction(&tx, envelope).await.unwrap_err();
+    let status = tv.submit(&tx, envelope).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert!(status.message().contains("Invalid transaction inputs"));
     tv.assert_transaction_absent(tx.id(), 0).await;
@@ -1818,8 +1881,7 @@ async fn single_signature_backup_reopens_and_streams_with_multiple_validators() 
     let service = ValidatorService::new(
         ValidatorSigner::new_local(key.clone()),
         db,
-        std::sync::Arc::new(test_decrypter()),
-        PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+        test_policy(),
         Arc::default(),
         InitialMetrics::default(),
     )
@@ -1855,8 +1917,7 @@ async fn single_signature_backup_reopens_and_streams_with_multiple_validators() 
     let service = ValidatorService::new(
         ValidatorSigner::new_local(key),
         db,
-        std::sync::Arc::new(test_decrypter()),
-        PrivateRecordSealer::from_operator_key(&operator_keys().remove(0)),
+        test_policy(),
         Arc::default(),
         InitialMetrics::default(),
     )
@@ -2025,29 +2086,52 @@ async fn changing_validator_keys_is_rejected_even_with_a_registered_quorum() {
     assert!(error.message().contains("changing the validator key set is unsupported"));
 }
 
+async fn admit_dummy_transaction(tv: &TestValidator, tx: &ProvenTransaction) -> tonic::Result<()> {
+    let record = block_checks::private_record_for(tv, tx.id());
+    let outcome = tv.server.db.insert_validated_transaction(record, tx.into()).await.unwrap();
+    super::store_validated_private_record::admission_status(outcome)
+}
+
 #[tokio::test]
-async fn submit_rejects_unknown_reference_block_before_unsealing() {
+async fn submit_rejects_unknown_reference_block() {
     let tv = TestValidator::new().await;
     let mut tx: proto::transaction::ProvenTransaction = (&dummy_proven_tx(1)).into();
     tx.reference_block_num = Some(BlockNumber::from(1).into());
     let tx = tx.decode_and_build_unchecked().unwrap();
-    let error = tv
-        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
-        .await
-        .unwrap_err();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Unavailable);
     assert!(error.message().contains("Unknown reference block"));
     tv.assert_transaction_absent(tx.id(), 0).await;
 }
 
 #[tokio::test]
-async fn submit_rejects_reference_block_commitment_mismatch_before_unsealing() {
+async fn missing_historical_reference_is_permanent() {
+    let mut tv = TestValidator::new().await;
+    for _ in 0..3 {
+        tv.apply_empty_block().await;
+    }
+    assert_eq!(
+        tv.server
+            .db
+            .execute_raw_sql("DELETE FROM blocks WHERE block_num = 1")
+            .await
+            .unwrap(),
+        1
+    );
+    let mut tx: proto::transaction::ProvenTransaction = (&dummy_proven_tx(5)).into();
+    tx.reference_block_num = Some(BlockNumber::from(1).into());
+    let tx = tx.decode_and_build_unchecked().unwrap();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(error.message(), "Unknown reference block");
+    tv.assert_transaction_absent(tx.id(), 0).await;
+}
+
+#[tokio::test]
+async fn submit_rejects_reference_block_commitment_mismatch() {
     let tv = TestValidator::new().await;
     let tx = dummy_proven_tx(1);
-    let error = tv
-        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
-        .await
-        .unwrap_err();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(error.message().contains("Reference block commitment mismatch"));
     tv.assert_transaction_absent(tx.id(), 0).await;
@@ -2065,10 +2149,7 @@ async fn submit_rejects_expiration_at_or_before_confirmed_tip(#[case] tip: u32) 
     for _ in 0..=tip {
         tv.apply_empty_block().await;
     }
-    let error = tv
-        .call_submit_proven_transaction(&tx, tv.seal(tx.id(), b"invalid inputs"))
-        .await
-        .unwrap_err();
+    let error = admit_dummy_transaction(&tv, &tx).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(error.message().contains("expired"));
     tv.assert_transaction_absent(tx.id(), 0).await;
@@ -2089,7 +2170,7 @@ mod proven_fixture_tests {
         );
         let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
 
-        let status = tv.call_submit_proven_transaction(&tx, sealed).await.unwrap_err();
+        let status = tv.submit(&tx, sealed).await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("proof verification"), "got: {}", status.message());
@@ -2108,7 +2189,7 @@ mod proven_fixture_tests {
         );
         let sealed = tv.seal(transaction.id(), &miden_node_persistence::encode(&fixture.inputs));
 
-        let status = tv.call_submit_proven_transaction(&transaction, sealed).await.unwrap_err();
+        let status = tv.submit(&transaction, sealed).await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("proof verification"));
@@ -2125,7 +2206,7 @@ mod proven_fixture_tests {
         let sealed =
             tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.execution_failure_inputs));
 
-        let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
+        let status = tv.submit(tx, sealed).await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.message(), "Invalid transaction: transaction could not be re-executed");
@@ -2141,16 +2222,128 @@ mod proven_fixture_tests {
         let tx = &fixture.transaction;
         let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.mismatch_inputs));
 
-        let status = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
+        let status = tv.submit(tx, sealed).await.unwrap_err();
 
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert!(status.message().contains("did not match"), "got: {}", status.message());
         tv.assert_transaction_absent(tx.id(), 0).await;
     }
 
-    /// A valid submission stores one marker and one protected record.
     #[tokio::test]
-    async fn valid_submission_stores_one_protected_record() {
+    async fn signed_result_is_authenticated_before_deduplication() {
+        let mut tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        tv.seed_reference_header(&fixture.inputs).await;
+        let tx = &fixture.transaction;
+        let request = tv
+            .process(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
+        tv.store(request.clone()).await.unwrap();
+
+        let mut changed = request.clone();
+        changed.result.as_mut().unwrap().signature =
+            Some(processor_key().sign(Word::empty()).into());
+        assert_eq!(tv.store(changed).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        let mut changed = request.clone();
+        changed.transaction.as_mut().unwrap().reference_block_num =
+            Some(tx.ref_block_num().child().into());
+        assert_eq!(tv.store(changed).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        tv.server.private_records.processors = vec![SigningKey::new().public_key()];
+        assert_eq!(
+            tv.store(request.clone()).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        tv.server.private_records = test_policy();
+        let original = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
+        let alternate = miden_node_private_record::test_operator_with_other_shares();
+        let expected = alternate.sealing_bundle().output_commitment();
+        let received = tv.server.private_records.sealer.output_commitment();
+        tv.server.private_records = crate::PrivateRecordPolicy::new(
+            vec![processor_key().public_key()],
+            alternate.sealing_bundle(),
+        );
+        let error = tv.store(request.clone()).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            format!(
+                "Invalid private processor result: \ncaused by: expected DKG output commitment {expected}, received {received}"
+            )
+        );
+        assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), original);
+        tv.server.private_records = test_policy();
+        let mut malformed = request.clone();
+        malformed.result.as_mut().unwrap().dkg_output_commitment.clear();
+        assert_eq!(tv.store(malformed).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        let mut tampered = request.clone();
+        tampered.result.as_mut().unwrap().dkg_output_commitment[0] ^= 1;
+        assert_eq!(tv.store(tampered).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        tv.server.private_record_chain_id = crate::PrivateRecordChainId::new([0; 32]);
+        assert_eq!(tv.store(request).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(tv.validated_transaction_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn validators_recover_the_same_processor_record() {
+        let keys = [SigningKey::new(), SigningKey::new()];
+        let config =
+            ValidatorConfig::new(keys.iter().map(SigningKey::public_key).collect(), 2).unwrap();
+        let [a, b] = keys;
+        let first = TestValidator::with_validators(a, config.clone()).await;
+        let second = TestValidator::with_validators(b, config).await;
+        let fixture = proven_transaction_fixture().await;
+        first.seed_reference_header(&fixture.inputs).await;
+        second.seed_reference_header(&fixture.inputs).await;
+        let tx = &fixture.transaction;
+        let signed = first
+            .process(tx, first.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
+        // The two nodes initially reach disjoint validators. Both attempts must still be
+        // recoverable once connectivity returns, including a retry in the opposite order.
+        let retry = second
+            .process(tx, second.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
+        let a = &signed.result.as_ref().unwrap().record;
+        let b = &retry.result.as_ref().unwrap().record;
+        assert_ne!(a, b);
+        first.store(signed.clone()).await.unwrap();
+        second.store(retry.clone()).await.unwrap();
+        first.store(retry.clone()).await.unwrap();
+        second.store(signed.clone()).await.unwrap();
+        for validator in [&first, &second] {
+            use crate::db::PrivateRecordSelection;
+            let db = &validator.server.db;
+            let PrivateRecordSelection::Ambiguous(hashes) =
+                db.select_private_record(tx.id(), None, None).await.unwrap()
+            else {
+                panic!("expected both ciphertexts");
+            };
+            assert_eq!(hashes.len(), 2);
+            for bytes in [a, b] {
+                let digest = miden_protocol::Hasher::hash(bytes);
+                assert!(hashes.contains(&digest));
+                let PrivateRecordSelection::Found { hash, record } =
+                    db.select_private_record(tx.id(), Some(digest), None).await.unwrap()
+                else {
+                    panic!("missing variant");
+                };
+                assert_eq!(hash, digest);
+                assert_eq!(&miden_node_persistence::encode(record.as_ref()), bytes);
+                assert_eq!(open_transaction_effects(&record).transaction_id(), tx.id());
+            }
+            assert_eq!(
+                db.load_validated_transactions(vec![tx.id()]).await.unwrap()[&tx.id()].len(),
+                1
+            );
+            assert_eq!(validator.validated_transaction_count().await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn replays_preserve_the_first_ciphertext_and_count_one_transaction() {
         let tv = TestValidator::new().await;
         let fixture = proven_transaction_fixture().await;
         tv.seed_reference_header(&fixture.inputs).await;
@@ -2159,10 +2352,10 @@ mod proven_fixture_tests {
         let second = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
         assert_ne!(first.ciphertext, second.ciphertext);
 
-        tv.call_submit_proven_transaction(tx, first.clone()).await.unwrap();
+        tv.submit(tx, first.clone()).await.unwrap();
         let transaction_id = tx.id();
         let first_record = tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
-        tv.call_submit_proven_transaction(tx, second).await.unwrap();
+        tv.submit(tx, second).await.unwrap();
 
         assert!(tv.transaction_exists(tx.id()).await);
         let stored_record =
@@ -2172,8 +2365,6 @@ mod proven_fixture_tests {
         assert_eq!(tv.call_status().await.validated_transactions_count, 1);
     }
 
-    /// `ValidatorClient::submit_batch` forwards items through this handler one at a time. A failed
-    /// item must not create its own record when another item in that sequence succeeds.
     #[tokio::test]
     async fn failed_batch_item_does_not_store_inputs() {
         let tv = TestValidator::new().await;
@@ -2182,14 +2373,14 @@ mod proven_fixture_tests {
         let valid_tx = &fixture.transaction;
         let rejected_tx = dummy_proven_tx(12);
 
-        tv.call_submit_proven_transaction(
+        tv.submit(
             valid_tx,
             tv.seal(valid_tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
         )
         .await
         .unwrap();
         let status = tv
-            .call_submit_proven_transaction(
+            .submit(
                 &rejected_tx,
                 tv.seal(rejected_tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
             )
@@ -2219,7 +2410,8 @@ mod proven_fixture_tests {
             .await
             .unwrap();
         let sealed = tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs));
-        tv.call_submit_proven_transaction(tx, sealed.clone()).await.unwrap();
+        let signed = tv.process(tx, sealed).await.unwrap();
+        tv.store(signed.clone()).await.unwrap();
         let record = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
 
         // Further children advance the confirmed tip past expiration.
@@ -2247,7 +2439,7 @@ mod proven_fixture_tests {
             .unwrap()
             .unwrap();
         assert!(chain.tip.block_num() > expiration);
-        tv.call_submit_proven_transaction(tx, sealed).await.unwrap();
+        tv.store(signed).await.unwrap();
         assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), record);
         assert_eq!(tv.validated_transaction_count().await, 1);
         assert_eq!(tv.call_status().await.validated_transactions_count, 1);
@@ -2265,12 +2457,9 @@ mod deferred_fixture_tests {
         let stream = tv.call_block_subscription(0).await;
 
         let tx = &fixture.transaction;
-        tv.call_submit_proven_transaction(
-            tx,
-            tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
-        )
-        .await
-        .unwrap();
+        tv.submit(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
         assert!(tv.transaction_exists(tx.id()).await);
         assert_eq!(tv.call_status().await.status, "BACKUP");
         drop(stream);
@@ -2282,12 +2471,9 @@ mod deferred_fixture_tests {
         let fixture = deferred_transaction_fixture().await;
         tv.seed_reference_header(&fixture.inputs).await;
         let tx = &fixture.transaction;
-        tv.call_submit_proven_transaction(
-            tx,
-            tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
-        )
-        .await
-        .unwrap();
+        tv.submit(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
         assert!(tv.transaction_exists(tx.id()).await);
         assert!(tv.server.db.load_private_record(tx.id()).await.unwrap().is_some());
         assert_eq!(tv.validated_transaction_count().await, 1);
@@ -2301,12 +2487,9 @@ mod deferred_fixture_tests {
         let fixture = deferred_transaction_fixture().await;
         tv.seed_reference_header(&fixture.inputs).await;
         let tx = &fixture.transaction;
-        tv.call_submit_proven_transaction(
-            tx,
-            tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
-        )
-        .await
-        .unwrap();
+        tv.submit(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
 
         let record = tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap();
         assert_eq!(record.context().format_version(), PrivateRecordFormatVersion::V1);
@@ -2338,10 +2521,7 @@ mod deferred_fixture_tests {
             proof_with_missing_deferred_witness(&fixture.transaction),
         );
         let status = tv
-            .call_submit_proven_transaction(
-                &tx,
-                tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
-            )
+            .submit(&tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
             .await
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
@@ -2391,12 +2571,9 @@ mod deferred_fixture_tests {
         tv.assert_backup_rejected(0).await;
         tv.seed_reference_header(&fixture.inputs).await;
         let tx = &fixture.transaction;
-        tv.call_submit_proven_transaction(
-            tx,
-            tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)),
-        )
-        .await
-        .unwrap();
+        tv.submit(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
         assert!(tv.transaction_exists(tx.id()).await);
         stop.cancel();
         tasks.close();

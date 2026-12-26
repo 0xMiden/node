@@ -40,6 +40,7 @@ async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::
 
     let load = |completion: DkgCompletion| {
         let ValidatorCommand::Start {
+            processors,
             storage_key_path,
             sealing_key_path,
             sealing_key_commitment,
@@ -54,7 +55,13 @@ async fn exported_bundle_requires_the_original_ceremony_commitment() -> anyhow::
         else {
             panic!("expected the start command");
         };
-        load_storage_keys(storage_key_path, sealing_key_path, sealing_key_commitment, admin_address)
+        load_storage_keys(
+            processors,
+            storage_key_path,
+            sealing_key_path,
+            sealing_key_commitment,
+            admin_address,
+        )
     };
     let (_, admin) = load(original)?;
     assert!(admin.is_none());

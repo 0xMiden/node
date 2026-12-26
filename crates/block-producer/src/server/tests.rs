@@ -81,6 +81,12 @@ async fn block_producer_starts_with_store_state() {
     let shutdown = miden_node_utils::shutdown::CancellationToken::new();
 
     let block_producer = Sequencer {
+        processor: crate::Processor::new(
+            "http://127.0.0.1:1".parse().unwrap(),
+            crate::DEFAULT_VALIDATOR_TIMEOUT,
+            1024,
+        )
+        .unwrap(),
         max_decoding_message_size: miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE,
         state,
         block_writer,

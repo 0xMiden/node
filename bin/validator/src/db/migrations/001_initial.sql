@@ -1,9 +1,10 @@
 CREATE TABLE validated_transactions (
     -- Rowid-backed local insertion order used by the private administration API.
     insertion_sequence    INTEGER PRIMARY KEY AUTOINCREMENT,
-    -- Transaction ID, unique within this validator's database.
-    id                    BLOB NOT NULL UNIQUE,
-    -- Signing public key of the validator that produced this record.
+    -- Independent replays of a transaction can produce different encrypted records.
+    id                    BLOB NOT NULL,
+    record_hash           BLOB NOT NULL CHECK (length(record_hash) = 32),
+    -- Signing public key of the private processor that produced this record.
     validator_id          BLOB NOT NULL,
     -- Genesis commitment of the network that produced the transaction.
     chain_id              BLOB NOT NULL,
@@ -20,6 +21,7 @@ CREATE TABLE validated_transactions (
     encrypted_record      BLOB NOT NULL,
     -- Golden EHTDH1 encryption of the key for encrypted_record.
     encrypted_record_key  BLOB NOT NULL,
+    UNIQUE (id, record_hash),
     CHECK (length(id) = 32),
     CHECK (length(validator_id) = 33),
     CHECK (length(chain_id) = 32),
@@ -37,14 +39,17 @@ ON validated_transactions(key_epoch);
 CREATE INDEX idx_validated_transactions_setup_context_id
 ON validated_transactions(setup_context_id);
 
--- Renewals share an encrypted record but can reference different blocks or expire at different heights.
+-- Track which ciphertexts passed admission for each reference block and expiration.
 CREATE TABLE validated_transaction_metadata (
-    transaction_id       BLOB   NOT NULL REFERENCES validated_transactions(id) ON DELETE CASCADE,
+    transaction_id       BLOB   NOT NULL,
     ref_block_num        BIGINT NOT NULL CHECK (ref_block_num BETWEEN 0 AND 0xFFFFFFFF),
     ref_block_commitment BLOB   NOT NULL CHECK (length(ref_block_commitment) = 32),
     account_id           BLOB   NOT NULL CHECK (length(account_id) = 15),
     expiration_block_num BIGINT NOT NULL CHECK (expiration_block_num BETWEEN 0 AND 0xFFFFFFFF),
-    PRIMARY KEY (transaction_id, ref_block_num, ref_block_commitment, expiration_block_num)
+    -- Each renewal can carry fresh ciphertext. Keep its digest for exact retries.
+    record_hash          BLOB   NOT NULL CHECK (length(record_hash) = 32),
+    PRIMARY KEY (transaction_id, ref_block_num, ref_block_commitment, expiration_block_num, record_hash),
+    FOREIGN KEY (transaction_id, record_hash) REFERENCES validated_transactions(id, record_hash) ON DELETE CASCADE
 ) WITHOUT ROWID;
 
 CREATE TABLE blocks (

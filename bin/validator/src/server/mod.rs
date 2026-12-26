@@ -10,12 +10,32 @@ use miden_node_tracing::panic::catch_panic_layer_fn;
 use miden_node_utils::clap::GrpcOptions;
 use miden_node_utils::grpc;
 use miden_node_utils::shutdown::CancellationToken;
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tower_http::catch_panic::CatchPanicLayer;
 
 use crate::db::ValidatorDbWriter;
-use crate::{PrivateRecordSealer, TransactionInputDecrypter, ValidatorSigner};
+use crate::{GoldenSealingBundle, StorageKeyEpoch, ValidatorSigner};
+
+/// Processor identities and Golden setup accepted by a validator.
+#[derive(Clone, Debug)]
+pub struct PrivateRecordPolicy {
+    processors: Vec<PublicKey>,
+    sealer: crate::PrivateRecordSealer,
+}
+
+impl PrivateRecordPolicy {
+    pub fn key_epoch(&self) -> StorageKeyEpoch {
+        self.sealer.key_epoch()
+    }
+    pub fn new(processors: Vec<PublicKey>, bundle: &GoldenSealingBundle) -> Self {
+        Self {
+            processors,
+            sealer: crate::PrivateRecordSealer::from_sealing_key(bundle),
+        }
+    }
+}
 
 mod admin_service;
 pub use admin_service::ValidatorAdminServer;
@@ -42,12 +62,8 @@ pub struct ValidatorServer {
     /// The signer used to sign blocks.
     pub signer: ValidatorSigner,
 
-    /// The decrypter for the shared transaction encryption key, used to unseal encrypted
-    /// transaction inputs.
-    pub decrypter: Arc<dyn TransactionInputDecrypter>,
-
-    /// The public Golden key used to seal private records.
-    pub private_record_sealer: PrivateRecordSealer,
+    /// Trusted processors and expected Golden setup.
+    pub private_records: PrivateRecordPolicy,
 
     /// Database handle for persisting signed blocks and validated transactions.
     pub db: ValidatorDbWriter,
@@ -89,8 +105,7 @@ impl ValidatorServer {
         let mut service = ValidatorService::new(
             self.signer,
             db,
-            self.decrypter,
-            self.private_record_sealer,
+            self.private_records,
             self.signing_lock,
             metrics,
         )

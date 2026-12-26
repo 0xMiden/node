@@ -4,6 +4,8 @@ package miden.validator.v1;
 
 import "block.proto";
 import "batch.proto";
+import "internal/private_processor.proto";
+import "transaction.proto";
 import "primitives.proto";
 import "protocol_config.proto";
 import "types/block_proving.proto";
@@ -17,8 +19,8 @@ service ValidatorService {
    // Returns the status info of the validator.
    rpc Status(StatusRequest) returns (StatusResponse) {}
 
-   // Submits a transaction to the validator.
-   rpc SubmitProvenTransaction(SubmitProvenTransactionRequest) returns (SubmitProvenTransactionResponse) {}
+   // Authenticates a processor result and records it against local chain state.
+   rpc StoreValidatedPrivateRecord(StoreValidatedPrivateRecordRequest) returns (StoreValidatedPrivateRecordResponse) {}
 
    // Validates and signs a proposed block.
    rpc SignBlock(SignBlockRequest) returns (SignBlockResponse) {}
@@ -30,13 +32,8 @@ service ValidatorService {
    // obtain proofs separately using the proving requests.
    rpc BlockSubscription(BlockSubscriptionRequest) returns (stream BlockSubscriptionResponse) {}
 
-   // Returns the public key that clients use to encrypt the private inputs of the transactions
-   // they submit, attested by this validator's own signing key.
-   //
-   // The encryption key is shared across the whole validator set, so the returned public key is
-   // identical regardless of which validator serves the request. The attestation carried in the
-   // response is specific to this validator.
-   rpc GetTransactionEncryptionKey(GetTransactionEncryptionKeyRequest) returns (GetTransactionEncryptionKeyResponse) {}
+   // Endorses the public encryption key attested by a trusted processor.
+   rpc EndorseTransactionEncryptionKey(EndorseTransactionEncryptionKeyRequest) returns (EndorseTransactionEncryptionKeyResponse) {}
 }
 
 // SIGN BLOCK REQUEST AND RESPONSE
@@ -113,14 +110,21 @@ message StatusResponse {
     fixed64 signed_blocks_count = 5;
 }
 
-message SubmitProvenTransactionRequest {
-    submission.ProvenTransactionSubmission submission = 1;
+message StoreValidatedPrivateRecordRequest {
+    transaction.ProvenTransaction transaction = 1;
+    miden.processor.v1.SignedPrivateRecord result = 2;
 }
 
-message SubmitProvenTransactionResponse {}
+message StoreValidatedPrivateRecordResponse {
+    // The trusted validator stored this exact ciphertext and its admission metadata.
+    primitives.PublicKey validator_public_key = 1;
+}
 
-message GetTransactionEncryptionKeyRequest {}
-
-message GetTransactionEncryptionKeyResponse {
+message EndorseTransactionEncryptionKeyRequest {
     submission.TransactionEncryptionKey key = 1;
+}
+
+message EndorseTransactionEncryptionKeyResponse {
+    // Covers the request's key metadata and any scheduled rotation.
+    submission.ValidatorKeyAttestation attestation = 1;
 }

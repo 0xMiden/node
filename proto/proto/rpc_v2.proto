@@ -75,6 +75,9 @@ enum ErrorReason {
     MISSING_FEE = 28;
     INVALID_FEE_ASSET = 29;
     INFLIGHT_FEE_NOTE = 30;
+
+    // The node checks key IDs before ciphertext. Only invalid key IDs set inputIndex to the
+    // zero-based position of the first invalid ID (0 for a single transaction).
     INVALID_SEALED_INPUTS = 31;
     INVALID_PROOF = 32;
 

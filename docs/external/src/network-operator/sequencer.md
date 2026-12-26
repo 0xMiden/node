@@ -18,7 +18,9 @@ collect fees while avoiding race conditions on the receiving wallet account.
 
 The fee collector account must be created and deployed before the sequencer can start. Use
 `miden-node fee-collector create` to create the account and `miden-node fee-collector deploy` to deploy it. Deployment
-creates a dedicated block and therefore the validators must be running to sign this block.
+requires a running [private processor](./validator.md#run-the-private-processor) and enough validators to sign the
+block. Set `--private-processor-url` for deployment and the sequencer. Full nodes need this option only when configured
+for pre-authenticated submission. You can also set `MIDEN_NODE_PRIVATE_PROCESSOR_URL`.
 
 The collector account is fairly low-risk. It only needs to exist and is immutable once deployed. Keep the generated
 signing key to authorize transactions. A new collector can be trivially created and redeployed so backup isn't a strong
@@ -30,6 +32,7 @@ requirement.
 miden-node sequencer \
   --rpc.listen 0.0.0.0:57291 \
   --data-directory node-data \
+  --private-processor-url http://private-processor:50055 \
   --validator.url http://validator-1:50101 \
   --validator.url http://validator-2:50101 \
   --validator.url http://validator-3:50101 \
@@ -38,8 +41,8 @@ miden-node sequencer \
   --rpc.network-tx-auth-header-value <network-tx-auth-secret>
 ```
 
-Only the public RPC listener should be externally reachable. The validator, NTX builder, and prover URLs are trusted
-internal services.
+Only the public RPC listener should be externally reachable. The processor, validator, NTX builder, and prover URLs are
+trusted internal services.
 
 The wallet account receives batch-building fees. The sequencer needs only its ID, not its signing key. The sequencer
 loads its deployed collection account from the account file. The wallet's P2ID notes remain unspent until a separate
@@ -276,6 +279,7 @@ available when planning failover: losing it requires completing proofs before de
 | ------------------------------------ | ------------------------------------------------------------------------- |
 | `--rpc.listen`                       | Public RPC socket exposed by the sequencer.                               |
 | `--rpc.network-tx-auth-header-value` | Shared secret for authorized network transaction flow.                    |
+| `--private-processor-url`            | Internal private processor URL.                                           |
 | `--validator.url`                    | Internal validator service URLs (one per validator).                      |
 | `--ntx-builder.url`                  | Internal network transaction builder service URL.                         |
 | `--batch.interval`                   | Maximum delay before building a partial batch when a worker is available. |
@@ -296,13 +300,18 @@ are retried until `--validator.timeout` (5 s by default) expires.
 
 | Option                                    | Default | Purpose                                                                    |
 | ----------------------------------------- | ------- | -------------------------------------------------------------------------- |
-| `--validator.transaction-request-timeout` | 5 s     | Time one validator may take to verify and re-execute a transaction.        |
+| `--validator.transaction-request-timeout` | 5 s     | Time one validator may take to verify and store a signed record.           |
 | `--validator.block-request-timeout`       | 500 ms  | Time one validator may take to sign a block before the request is retried. |
 
-Validators re-execute every transaction before accepting it, so large transactions need more time than block signing. If
-clients see `Unavailable` errors saying that transaction validation did not reach quorum, and the RPC logs
+Each validator checks the signed result and persists the encrypted record before acknowledging it. If clients see
+`Unavailable` errors saying that transaction validation did not reach quorum, and the RPC logs
 `Validator did not accept submission` with a deadline error, raise `--validator.transaction-request-timeout`. Neither
 request timeout can exceed `--validator.timeout`, so raise both when needed; the node refuses to start otherwise.
+
+Clients can retry an unexpired transaction through any node. Each replay seals a fresh copy of the transaction effects.
+The node sends the same copy to all validators for that attempt. Validators retain each distinct copy. Rate-limit single
+and batch submissions at every public RPC ingress. A client can cause unbounded storage growth by replaying valid
+submissions, even when the mempool declines the duplicates.
 
 Keep the block request timeout short. A timed-out request makes the sequencer reconnect to that validator and retry,
 which recovers from a stuck connection without holding the block for the full validator timeout.

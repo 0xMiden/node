@@ -231,6 +231,13 @@ services:
           trap - EXIT INT TERM
         fi
 
+        mkdir -p /data/processor
+        cp /data/genesis/genesis.dat /data/processor/genesis.dat
+        miden-validator privacy export-sealing-key \
+          --storage-key-path /data/validators/1/storage-key.bundle \
+          --output /data/processor/sealing.bundle > /data/processor/export.log
+        sed -n 's/^DKG output commitment: //p' /data/processor/export.log > /data/processor/commitment
+        test -s /data/processor/commitment
         touch /data/validators/.bootstrapped
 
   bootstrap-node:
@@ -267,6 +274,8 @@ services:
     depends_on:
       bootstrap-node:
         condition: service_completed_successfully
+      private-processor:
+        condition: service_started
       validator-1:
         condition: service_started
       validator-2:
@@ -285,6 +294,7 @@ services:
         fi
         miden-node fee-collector deploy \
           --data-directory /data/node \
+          --private-processor-url http://private-processor:50055 \
           --validator.url http://validator-1:50101 \
           --validator.url http://validator-2:50101 \
           --validator.url http://validator-3:50101

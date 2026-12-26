@@ -18,10 +18,9 @@ signatures for recovery. At least one backup must also have retained the proving
 a backup, the validator continues accepting proven transactions. Block signing, catch-up, and changes to the pending
 validator quorum resume after the stream closes.
 
-The validator is also a temporary training-wheels layer while the proof and VM systems mature. It receives the private
-inputs needed to independently check proposed blocks, which gives the network another place to detect bugs before a
-block is committed. Those inputs arrive encrypted against the shared transaction encryption key, so the validator is the
-only component that can read them, and submissions that are not encrypted are rejected.
+A private processor verifies proofs and replays transactions with the client's private inputs. Validators receive the
+public transaction and a signed, encrypted record of its effects. They authenticate the processor and check the
+reference block and expiration against their own chain before storing the record.
 
 ## Storage and Snapshots
 
@@ -36,6 +35,9 @@ proving inputs are available; recovery requires usable inputs for each block tha
 For backups while the validator is running, take a consistent volume snapshot of the complete data directory, including
 the database and its write-ahead log (WAL). Keep the signing and storage keys available as well; restoring the data
 directory alone is not sufficient to restart the validator.
+
+This release changes the validator database schema and internal RPCs together. Bootstrap a fresh database for the new
+network. Preserve old databases separately if you need access to earlier records.
 
 For storage compatibility and migration procedures, see
 [Upgrades and Migrations](/network-operator/upgrades-and-migrations).
@@ -232,8 +234,8 @@ operator bundle from the ceremony with `--storage-key-path` (also called `--stor
 `MIDEN_VALIDATOR_STORAGE_KEY_FILE`. For a text-only secret store, base64-encode the bundle for upload and decode it back
 to the original bytes before loading it.
 
-A validator with the administration API disabled can seal records using a public bundle. On the machine that holds the
-private operator bundle, export the public setup to a new file after the ceremony succeeds.
+A validator with the administration API disabled can check the storage setup with a public bundle. On the machine that
+holds the private operator bundle, export the public setup to a new file after the ceremony succeeds.
 
 ```bash
 miden-validator privacy export-sealing-key \
@@ -243,7 +245,8 @@ miden-validator privacy export-sealing-key \
 
 The export command prints the bundle's commitment and refuses to replace an existing file. Compare the printed value
 with the commitment you saved from the successful ceremony. If they differ, stop and check which operator bundle you
-exported. Copy only `sealing-key.bundle` to the validator. Keep the private bundle safe for issuing decryption shares.
+exported. Give the processor and any public-only validator a copy of `sealing-key.bundle`. Keep the private bundle safe
+for issuing decryption shares.
 
 Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting with the public bundle. Supply the
 commitment saved from the ceremony through `--sealing-key-commitment` or `MIDEN_VALIDATOR_SEALING_KEY_COMMITMENT`.
@@ -258,30 +261,46 @@ miden-validator start \
   --sealing-key-path sealing-key.bundle \
   --sealing-key-commitment <trusted-commitment-hex> \
   --signing-key.kms-id <validator-kms-key-id> \
-  --encryption-key.kms-ciphertext <encryption-key-ciphertext-base64>
+  --private-processor-public-key <compressed-secp256k1-key-hex>
 ```
 
 A signing key is required — the validator has no default key. Pass either a hex-encoded secret (`--signing-key.hex`) or
 a KMS key ID (`--signing-key.kms-id`). For local development, `miden-validator keygen` generates a fresh key-pair;
 production deployments should use KMS-backed signing.
 
-In addition to its signing key, every validator holds the shared transaction encryption key, configured with
-`--encryption-key.hex` or `MIDEN_VALIDATOR_ENCRYPTION_KEY` (`keygen` generates one alongside the signing key-pair).
-Unlike the signing key, this value must be identical across every validator in the set.
+Pin the public signing key of each processor you trust with a separate `--private-processor-public-key` flag. The
+validator checks a processor signature before it endorses the public submission key for clients.
 
-Production deployments should not pass the secret in plaintext. Instead, wrap it with a symmetric AWS KMS key
-(`aws kms encrypt`) and pass the resulting base64 ciphertext blob unchanged via `--encryption-key.kms-ciphertext` or
-`MIDEN_VALIDATOR_ENCRYPTION_KEY_KMS_CIPHERTEXT`. The validator recovers the key material at startup with `kms:Decrypt`,
-so its AWS identity needs that permission on the wrapping key. Note that, unlike KMS-backed signing, the decrypted
-encryption key is held in validator memory: AWS KMS cannot perform X25519 key agreement itself, so envelope encryption
-is the supported provisioning path.
+### Run the private processor
 
-Each validator must run inside its trusted execution environment. If transaction proving uses a remote prover, that
-prover also receives the plaintext inputs and must run inside the same trusted boundary.
+Run `miden-private-processor` on a private interface. This release runs as a regular process. The host can read private
+inputs and keys. Restrict access to the processor RPC and to any remote prover that sees plaintext.
+
+Provision a dedicated secp256k1 signing secret in `MIDEN_PROCESSOR_SIGNING_KEY` and a separate X25519 secret in
+`MIDEN_PROCESSOR_ENCRYPTION_KEY`. Both values are 32 bytes encoded in hex. Give the processor only the public Golden
+bundle. Use the commitment saved from the ceremony.
+
+```bash
+miden-private-processor \
+  --address 0.0.0.0:50055 \
+  --genesis-commitment <trusted-genesis-header-commitment> \
+  --sealing-key-path sealing-key.bundle \
+  --sealing-key-commitment <trusted-commitment-hex>
+```
+
+Upgrade the node and private processor together. Clients must supply the code needed to replay each transaction in its
+sealed inputs. The processor has no registry synchronization endpoint.
+
+The processor accepts replay requests up to 4 MiB by default. If you set `--grpc.max-decoding-message-size` on the node,
+set the same byte limit on the processor. The processor can replay submissions as soon as it starts.
+
+For local development, `--genesis genesis.dat` reads the commitment from a trusted file.
 
 After validation, the validator stores the transaction ID, its public block-validation metadata (`account_id`, reference
 block number and commitment, and expiration block number), and the threshold-encrypted record. It does not store the
-client ciphertext.
+client ciphertext. Each fresh replay can add another encrypted copy before mempool admission. Monitor disk usage and
+rate-limit submissions on every RPC node that sends you records. Validators keep all accepted copies so retries through
+different nodes can still reach quorum.
 
 Use `miden-validator start --help` for the complete current option list.
 
@@ -323,6 +342,7 @@ access.
 | `DELETE` | `/admin/v1/validator-config/pending`              | Same JSON object used for registration                | `204` when the matching change is cancelled, `409` on a conflict.                                            |
 | `GET`    | `/admin/v1/transactions`                          | Query parameters                                      | One page of committed transactions and a `pagination` object.                                                |
 | `GET`    | `/admin/v1/transactions/{transaction_id}`         | None                                                  | The stored record of one validated transaction, or `404` if this validator did not validate it.              |
+| `POST`   | `/admin/v1/transactions/{transaction_id}/share`   | Optional `record_hash` query parameter                | `decryption_share` and `record_hash`                                                                         |
 | `POST`   | `/admin/v1/decryption-share`                      | `{"ciphertext":"<hex>","decryption_context":"<hex>"}` | `{"decryption_share":"<hex>"}`                                                                               |
 | `POST`   | `/admin/v1/transactions/{transaction_id}/decrypt` | `{"decryption_shares":["<hex>"]}`                     | `{"plaintext":"<hex>"}`                                                                                      |
 
@@ -388,15 +408,23 @@ transactions, set `block_to` below `chain_tip`, or read the tip block again from
 
 ### Get a Transaction
 
-The response has `transaction_id`, `final_ciphertext`, `cipher_nonce`, `encrypted_record_key`, and `decryption_context`
-for one validated transaction. The `transaction_id` in the path is 64 hexadecimal characters. This endpoint also serves
-a transaction that is not in a signed block.
+Use the 64-digit hexadecimal transaction ID to retrieve a record before or after block inclusion. The response includes
+`record_hash` alongside the ciphertext and its decryption context. The transaction list shows the first stored copy and
+its hash. Each replay can produce a different ciphertext.
+
+If several copies exist, the lookup, share and decryption endpoints return `409` with `record_hashes` unless you select
+one. Add `?record_hash=<hex>` to a lookup or share URL. For decryption, include `"record_hash": "<hex>"` alongside
+`decryption_shares` in the JSON body. An unknown hash returns `404`.
 
 ### Issue a Decryption Share
 
-Read the stored record from one validator. Send its `encrypted_record_key` as `ciphertext` and its original
-`decryption_context` to distinct validators in the current set. Use the same record for every request because each share
-is bound to its ciphertext. Validators that missed the transaction can contribute shares.
+Call `POST /admin/v1/transactions/{transaction_id}/share` on validators that stored the record. Check that every
+response has the same `record_hash` before combining shares.
+
+If a validator missed the transaction, use `/admin/v1/decryption-share`. Read the stored record from one validator. Send
+its `encrypted_record_key` as `ciphertext` and its original `decryption_context` to distinct validators in the current
+set. Use the same record for every request because each share is bound to its ciphertext. Validators that missed the
+transaction can contribute shares.
 
 After resharing, leave the original epoch in the context. Request fresh shares from validators using the new bundles,
 even for older records. The endpoint returns `400` for a malformed context, an epoch the bundle does not recognize, or a
@@ -447,14 +475,15 @@ For both `issue-share` and `decrypt`, use your own current private operator bund
 [resharing example](#reshare-the-storage-key)). Neither the public sealing bundle nor `previous.public` works with
 `--storage-key.file`.
 
-If you already have `record.bin`, use it unchanged. Otherwise, export it from the original validator's database. Set
-`TRANSACTION_ID` to the 64-digit hexadecimal transaction ID and `VALIDATOR_ID` to the original validator's `0x`-prefixed
-signing public key.
+If you already have `record.bin`, use it unchanged. Otherwise, export it from any validator that stored it. Set
+`TRANSACTION_ID` to the 64-digit hexadecimal transaction ID and `PROCESSOR_ID` to the original processor's `0x`-prefixed
+signing public key. If the command lists multiple hashes, pass `--record-hash <hex>` to select one. Choose a new output
+path for the export.
 
 ```bash
 miden-validator privacy record export \
   --data-directory /var/lib/miden/validator \
-  --transaction-id "$TRANSACTION_ID" --validator-id "$VALIDATOR_ID" \
+  --transaction-id "$TRANSACTION_ID" --processor-id "$PROCESSOR_ID" \
   --output record.bin
 ```
 

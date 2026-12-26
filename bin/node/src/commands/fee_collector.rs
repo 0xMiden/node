@@ -127,6 +127,10 @@ pub struct DeployCommand {
     #[command(flatten)]
     fee_collector: FeeCollectorAccountOptions,
 
+    /// Private transaction processor for the deployment.
+    #[arg(long, env = "MIDEN_NODE_PRIVATE_PROCESSOR_URL")]
+    private_processor_url: Url,
+
     /// URLs of all validators in the current validator set. Repeat this option for each validator.
     #[arg(
         long = "validator.url",
@@ -170,6 +174,7 @@ impl DeployCommand {
                     &mut block_writer,
                     &mut proof_writer,
                     account,
+                    self.private_processor_url,
                     self.validator_urls,
                     validator_timeouts,
                     self.grpc.max_decoding_message_size.get(),

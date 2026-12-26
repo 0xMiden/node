@@ -2,11 +2,11 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Context as AnyhowContext;
-use futures::FutureExt;
 use miden_node_block_producer::{BlockProducerApi, MempoolSubmissionError};
 use miden_node_code_registry::CodeRegistryError;
 use miden_node_proto::clients::NtxBuilderClient;
 use miden_node_proto::domain::block::{InvalidBlockRange, InvalidSyncRange, SyncRange};
+use miden_node_proto::domain::encryption::{TransactionEncryptionKeyError, validate_key_id};
 use miden_node_proto::errors::{ConversionError, IntoV1Status, IntoV2Status};
 use miden_node_proto::generated::miden::node::v1::MempoolStats as ProtoMempoolStats;
 use miden_node_proto::generated::{self as proto};
@@ -14,7 +14,7 @@ use miden_node_proto::{DecodeMessage, DecodeMessageExt, Verify};
 use miden_node_store::read::ReadTransaction;
 use miden_node_store::state::State;
 use miden_node_store::{DatabaseError, NoteSyncError};
-use miden_node_tracing::{debug, instrument, warn};
+use miden_node_tracing::instrument;
 use miden_node_utils::limiter::QueryParamLimiter;
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
@@ -31,93 +31,98 @@ use tonic::{Request, Status};
 use self::error_codes::SyncErrorCode;
 pub(crate) use self::error_codes::log_internal_error;
 use crate::SyncAccountConfig;
-use crate::server::api::get_transaction_encryption_key::cache::EncryptionKeyCache;
+pub(crate) use crate::server::api::get_transaction_encryption_key::cache::EncryptionKeyCache;
 use crate::server::{AccountAdmission, NetworkTxAuth, RpcBackend, ValidatorClients};
 
 // VALIDATOR FAN-OUT
 // ================================================================================================
 
-/// Submits a transaction to every validator and waits for every result. Admission requires
-/// successful validation by at least `quorum` validators.
-pub(crate) async fn submit_tx_to_validators(
+async fn process_submission(
     validators: &ValidatorClients,
-    request: &proto::submission::ProvenTransactionSubmission,
-    quorum: u16,
-) -> tonic::Result<()> {
-    let request_timeout = validators.transaction_request_timeout();
-    let responses =
-        futures::future::join_all(validators.as_slice().iter().map(async |validator| {
-            validator
-                .submit_transaction_submission(request, request_timeout)
-                .inspect(|response| log_validator_response(validator.endpoint(), response))
-                .await
-        }))
-        .await;
-    check_validator_responses(quorum, &responses)
+    cache: &EncryptionKeyCache,
+    request: proto::submission::ProvenTransactionSubmission,
+) -> tonic::Result<proto::miden::validator::v1::StoreValidatedPrivateRecordRequest> {
+    let key_id = request.sealed_transaction_inputs.as_ref().map(|inputs| inputs.key_id.clone());
+    validators.processor.process(request).await.inspect_err(|err| {
+        if err.code() == tonic::Code::FailedPrecondition
+            && let Some(key_id) = key_id
+        {
+            cache.invalidate(&key_id);
+        }
+    })
 }
 
-/// Submits a batch to every validator and waits for every result. At least `quorum` validators must
-/// each validate the entire batch.
+pub(crate) async fn submit_tx_to_validators(
+    state: &State,
+    validators: &ValidatorClients,
+    request: &proto::submission::ProvenTransactionSubmission,
+    cache: &EncryptionKeyCache,
+) -> Result<(), SubmissionError> {
+    let record = process_submission(validators, cache, request.clone())
+        .await
+        .map_err(SubmissionError::Validator)?;
+    store_records(state, validators, &[record]).await
+}
+
 pub(crate) async fn submit_batch_to_validators(
+    state: &State,
     validators: &ValidatorClients,
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
-    quorum: u16,
-) -> tonic::Result<()> {
-    let request_timeout = validators.transaction_request_timeout();
-    let responses =
-        futures::future::join_all(validators.as_slice().iter().map(async |validator| {
-            validator
-                .submit_batch(proposed_batch, sealed_transaction_inputs, request_timeout)
-                .inspect(|response| log_validator_response(validator.endpoint(), response))
-                .await
-        }))
-        .await;
-    check_validator_responses(quorum, &responses)
+    cache: &EncryptionKeyCache,
+) -> Result<(), SubmissionError> {
+    if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
+        return Err(SubmissionError::Validator(Status::invalid_argument(
+            "transaction inputs do not match the batch's transactions",
+        )));
+    }
+    let records =
+        futures::future::try_join_all(
+            proposed_batch.transactions().iter().zip(sealed_transaction_inputs).map(
+                |(tx, inputs)| {
+                    process_submission(
+                        validators,
+                        cache,
+                        proto::submission::ProvenTransactionSubmission {
+                            transaction: Some(tx.as_ref().into()),
+                            sealed_transaction_inputs: Some(inputs.clone()),
+                        },
+                    )
+                },
+            ),
+        )
+        .await
+        .map_err(SubmissionError::Validator)?;
+    store_records(state, validators, &records).await
 }
 
-/// Logs a validator's response when its request completes.
-fn log_validator_response(endpoint: &str, response: &tonic::Result<()>) {
-    match response {
-        Ok(()) => debug!(
-            "Validator accepted submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-        Err(error) => warn!(
-            error,
-            "Validator did not accept submission",
-            dependency.name = "validator",
-            dependency.endpoint = endpoint
-        ),
-    }
-}
-
-/// Checks whether a quorum accepted the submission.
-///
-/// Input and precondition errors are preserved when their rejections prevent quorum even if
-/// every other validator recovers. Otherwise, a missing quorum is reported as unavailable.
-fn check_validator_responses(quorum: u16, responses: &[tonic::Result<()>]) -> tonic::Result<()> {
-    let accepted = responses.iter().flatten().count();
-    if accepted >= usize::from(quorum) {
-        return Ok(());
-    }
-    warn!(
-        "Transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-    );
-    let rejections: Vec<_> = responses
-        .iter()
-        .filter_map(|response| response.as_ref().err())
-        .filter(|error| {
-            matches!(error.code(), tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition)
-        })
-        .collect();
-    if !rejections.is_empty() && responses.len() - rejections.len() < usize::from(quorum) {
-        return Err(rejections[0].clone());
-    }
-    Err(Status::unavailable(format!(
-        "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
-    )))
+async fn store_records(
+    state: &State,
+    validators: &ValidatorClients,
+    records: &[proto::miden::validator::v1::StoreValidatedPrivateRecordRequest],
+) -> Result<(), SubmissionError> {
+    use miden_node_block_producer::RecordSubmissionError;
+    miden_node_block_producer::store_replayed_records(
+        state,
+        validators.as_slice(),
+        records,
+        validators.transaction_request_timeout(),
+    )
+    .await
+    .map_err(|error| match error {
+        RecordSubmissionError::Expired { expired_at, limit } => {
+            MempoolSubmissionError::Expired { expired_at, limit }.into()
+        },
+        RecordSubmissionError::MissingTransaction => SubmissionError::Invalid {
+            field: "transaction",
+            message: error.to_string(),
+        },
+        RecordSubmissionError::MissingExpiration => SubmissionError::Invalid {
+            field: "expiration_block_num",
+            message: error.to_string(),
+        },
+        RecordSubmissionError::Validator(error) => SubmissionError::Validator(error),
+    })
 }
 
 // ================================================================================================
@@ -418,6 +423,17 @@ enum SubmissionApi {
     V2,
 }
 
+/// Bound each key ID before a processor rejection can add it to the refresh cache.
+fn validate_key_ids(
+    inputs: &[proto::submission::SealedTransactionInputs],
+) -> Result<(), SubmissionError> {
+    for (index, input) in inputs.iter().enumerate() {
+        validate_key_id(&input.key_id, "key ID")
+            .map_err(|source| SubmissionError::InvalidKeyId { index, source })?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum HeaderReadError {
     #[error(transparent)]
@@ -458,6 +474,11 @@ pub enum SubmissionError {
     },
     #[error("missing or empty sealed inputs")]
     InvalidSealedInputs,
+    #[error("sealed input {index} {source}")]
+    InvalidKeyId {
+        index: usize,
+        source: TransactionEncryptionKeyError,
+    },
     #[error("{0}")]
     InvalidProof(String),
     #[error(transparent)]

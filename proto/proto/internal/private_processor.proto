@@ -1,0 +1,40 @@
+// Internal API for private replay.
+syntax = "proto3";
+package miden.processor.v1;
+
+import "primitives.proto";
+import "types/submission.proto";
+
+service PrivateProcessorService {
+    rpc Status(StatusRequest) returns (StatusResponse) {}
+    rpc GetTransactionEncryptionKey(GetTransactionEncryptionKeyRequest) returns (GetTransactionEncryptionKeyResponse) {}
+    rpc ProcessPrivateTransaction(ProcessPrivateTransactionRequest) returns (ProcessPrivateTransactionResponse) {}
+}
+
+message StatusRequest {}
+message StatusResponse {
+    string version = 1;
+    primitives.PublicKey processor_public_key = 2;
+    reserved 3, 4;
+}
+
+message GetTransactionEncryptionKeyRequest {}
+message GetTransactionEncryptionKeyResponse {
+    // The processor attests this key. Validators endorse it for the public RPC.
+    submission.TransactionEncryptionKey key = 1;
+}
+
+message ProcessPrivateTransactionRequest {
+    submission.ProvenTransactionSubmission submission = 1;
+}
+message ProcessPrivateTransactionResponse {
+    SignedPrivateRecord result = 1;
+}
+
+message SignedPrivateRecord {
+    bytes record = 1;
+    primitives.Signature signature = 2;
+    primitives.PublicKey processor_public_key = 3;
+    // Commits to both the Golden setup context and the public key set.
+    bytes dkg_output_commitment = 4;
+}

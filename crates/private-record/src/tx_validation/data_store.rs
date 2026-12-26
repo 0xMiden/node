@@ -1,4 +1,4 @@
-//! Provides transaction inputs to validator transaction execution.
+//! Provides transaction inputs to private transaction replay.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use miden_tx::{DataStore, DataStoreError, LoadedMastForest};
 /// A [`DataStore`] implementation that wraps [`TransactionInputs`]
 pub struct TransactionInputsDataStore {
     tx_inputs: TransactionInputs,
-    procedures: BTreeMap<Word, LoadedMastForest>,
+    procedures: BTreeMap<ProcedureRoot, LoadedMastForest>,
     patch: TransactionCodePatch,
 }
 
@@ -39,7 +39,7 @@ impl TransactionInputsDataStore {
         let foreign = tx_inputs.foreign_accounts().values().map(|a| a.code().loaded_mast_forest());
         for forest in forests.into_iter().chain(foreign) {
             for root in forest.mast_forest().local_procedure_digests() {
-                procedures.insert(root, forest.clone());
+                procedures.insert(ProcedureRoot::from_raw(root), forest.clone());
             }
         }
         Self { tx_inputs, procedures, patch }
@@ -187,8 +187,11 @@ impl DataStore for TransactionInputsDataStore {
         procedure_root: ProcedureRoot,
     ) -> impl FutureMaybeSend<Result<Option<LoadedMastForest>, DataStoreError>> {
         async move {
-            let root = procedure_root.as_word();
-            Ok(self.procedures.get(&root).cloned().or_else(|| builtin_procedure(&root)))
+            Ok(self
+                .procedures
+                .get(&procedure_root)
+                .cloned()
+                .or_else(|| builtin_procedure(&procedure_root.as_word())))
         }
     }
 }

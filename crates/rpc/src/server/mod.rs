@@ -70,7 +70,7 @@ pub(crate) struct NetworkTxAuth(pub(crate) AsciiMetadataValue);
 /// which must not be duplicated. Per-request handlers never need those, so they read through
 /// [`RpcBackend`] instead — the `Clone`-able subset [`Self::backend`] derives from this.
 pub enum RpcMode {
-    /// Sequencer RPC validates submissions locally, re-executes them through every validator, then
+    /// Sequencer RPC validates submissions locally, sends processor results to validators, then
     /// forwards them to the block producer.
     ///
     /// Every validator must observe every transaction: a validator only signs blocks whose
@@ -87,7 +87,7 @@ pub enum RpcMode {
     /// configuring this client with any request metadata the source RPC requires).
     ///
     /// When the pre-authenticated submission clients are set, the full-node will, instead of
-    /// forwarding, re-execute submissions through every validator and authenticate them against its
+    /// forwarding, send processor results to validators and authenticate them against its
     /// store, then submit the authenticated result directly to the sequencer's internal API.
     FullNode {
         source_rpc: Box<SourceRpcClient>,
@@ -149,10 +149,11 @@ impl RpcBackend {
 
 /// A non-empty set of validator clients.
 ///
-/// Submissions are sent to every validator and require a quorum of acknowledgements. Shared
-/// state, such as the transaction encryption key, can be served by any member.
+/// Submissions are sent to every validator and require a quorum of acknowledgements. Any member
+/// may endorse the processor’s public encryption key.
 #[derive(Clone, Debug)]
 pub struct ValidatorClients {
+    pub(crate) processor: miden_node_block_producer::Processor,
     clients: Vec<ValidatorClient>,
     transaction_request_timeout: Duration,
 }
@@ -163,16 +164,23 @@ impl ValidatorClients {
     ///
     /// # Errors
     ///
-    /// Fails if `validators` is empty.
+    /// Fails if the validator list is empty or repeats an endpoint.
     pub fn new(
+        processor: miden_node_block_producer::Processor,
         validators: Vec<ValidatorClient>,
         transaction_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(!validators.is_empty(), "at least one validator is required");
+        miden_node_block_producer::check_validator_endpoints(&validators)?;
         Ok(Self {
+            processor,
             clients: validators,
             transaction_request_timeout,
         })
+    }
+
+    pub fn processor(&self) -> &miden_node_block_producer::Processor {
+        &self.processor
     }
 
     pub(crate) fn as_slice(&self) -> &[ValidatorClient] {
@@ -187,7 +195,7 @@ impl ValidatorClients {
 
 /// Validator and sequencer clients for the full-node pre-authenticated submission path.
 ///
-/// The two are only meaningful together: submissions are re-executed by a validator quorum and
+/// The two are only meaningful together: a validator quorum accepts the processor result and
 /// the authenticated result is submitted to the sequencer's internal API, so a full node is
 /// configured with both or neither.
 #[derive(Clone, Debug)]
@@ -202,13 +210,14 @@ impl PreAuthSubmission {
     ///
     /// # Errors
     ///
-    /// Fails if `validators` is empty; every submission must be re-executed by the validator set.
+    /// Fails if `validators` is empty; every submission requires a validator quorum.
     pub fn new(
+        processor: miden_node_block_producer::Processor,
         validators: Vec<ValidatorClient>,
         transaction_request_timeout: Duration,
         sequencer: SequencerClient,
     ) -> anyhow::Result<Self> {
-        let validators = ValidatorClients::new(validators, transaction_request_timeout)
+        let validators = ValidatorClients::new(processor, validators, transaction_request_timeout)
             .context("pre-authenticated submission requires at least one validator")?;
         Ok(Self {
             validators,

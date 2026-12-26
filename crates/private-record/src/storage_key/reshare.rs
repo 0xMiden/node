@@ -193,22 +193,78 @@ impl StorageKeyPublicState {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "testing"))]
+pub(crate) mod testing {
     use golden_core::ParticipantIndex;
     use golden_ehtdh1::derive_vess_context_transition_id;
+    use golden_vess::{
+        RecipientKey,
+        ReshareConfig,
+        ReshareOutput,
+        SharingKind,
+        VessParams,
+        VessSetup,
+        select_accepted_dealers,
+    };
+    use rand_core_06::OsRng;
+
+    use super::{GoldenOperatorKey, StorageGroup, StorageKeyEpoch};
+
+    pub(super) fn completed_runs(
+        old: &[GoldenOperatorKey],
+        epoch: StorageKeyEpoch,
+        recipients: u32,
+    ) -> anyhow::Result<[(ReshareConfig<StorageGroup>, ReshareOutput<StorageGroup>); 2]> {
+        let previous = old[0].public_state();
+        let index = ParticipantIndex::new(1)?;
+        let complete = |kind, run| -> anyhow::Result<_> {
+            let recipient = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+            let mut registry = vec![(index, recipient.public_key())];
+            for i in 2..=recipients {
+                let extra = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
+                registry.push((ParticipantIndex::new(i)?, extra.public_key()));
+            }
+            let setup = VessSetup::new(VessParams::Compact, 1, registry)?;
+            let config = previous.config(kind, run, epoch, setup)?;
+            let board = old
+                .iter()
+                .map(|key| key.reshare_dealing(&config))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let accepted = select_accepted_dealers(&config, &board)?;
+            let output = recipient.complete_reshare(&accepted, index)?;
+            Ok((config, output))
+        };
+        let key = complete(SharingKind::Key, *epoch.as_bytes())?;
+        let zero = complete(SharingKind::Zero, derive_vess_context_transition_id(&key.0))?;
+        Ok([key, zero])
+    }
+
+    pub fn reshare_to_one(
+        old: &[GoldenOperatorKey],
+        epoch: u8,
+    ) -> anyhow::Result<GoldenOperatorKey> {
+        let [(kc, key), (zc, zero)] = completed_runs(old, StorageKeyEpoch::new([epoch; 32]), 1)?;
+        old[0].public_state().complete(&kc, &key, &zc, &zero)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use golden_vess::RecipientKey;
     use golden_vess::params::MAX_RECIPIENTS;
-    use golden_vess::{RecipientKey, VessParams, select_accepted_dealers};
     use miden_protocol::utils::serde::{ByteWriter, DeserializationError};
 
+    use super::testing::{completed_runs, reshare_to_one};
     use super::*;
     use crate::storage_key::tests::operator_keys;
     use crate::{EncodedGoldenOperatorKey, GoldenOperatorKeyError, StorageKeyHistoryError};
 
     // Public test key only. ChaCha20 seed [17; 32] drove three Golden 0.5.0 rotations from
     // operator_keys() to committees of three, two and one, each with threshold one.
-    const BUNDLE: &[u8] = include_bytes!("../../tests/fixtures/rotation-v4.bundle");
-    const PUBLIC: &[u8] = include_bytes!("../../tests/fixtures/rotation-v3.public");
+    const BUNDLE: &[u8] =
+        include_bytes!("../../../../bin/validator/tests/fixtures/rotation-v4.bundle");
+    const PUBLIC: &[u8] =
+        include_bytes!("../../../../bin/validator/tests/fixtures/rotation-v3.public");
 
     #[test]
     fn accepted_rotation_files_retain_their_exact_encoding() -> anyhow::Result<()> {
@@ -299,43 +355,6 @@ pub(crate) mod tests {
         let public = StorageKeyPublicState::from_bytes(&key.public_state().to_bytes());
         assert_eq!(public.unwrap_err().to_string(), expected);
         Ok(())
-    }
-
-    fn completed_runs(
-        old: &[GoldenOperatorKey],
-        epoch: StorageKeyEpoch,
-        recipients: u32,
-    ) -> anyhow::Result<[(ReshareConfig<StorageGroup>, ReshareOutput<StorageGroup>); 2]> {
-        let previous = old[0].public_state();
-        let index = ParticipantIndex::new(1)?;
-        let complete = |kind, run| -> anyhow::Result<_> {
-            let recipient = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
-            let mut registry = vec![(index, recipient.public_key())];
-            for i in 2..=recipients {
-                let extra = RecipientKey::<StorageGroup>::generate(&mut OsRng)?;
-                registry.push((ParticipantIndex::new(i)?, extra.public_key()));
-            }
-            let setup = VessSetup::new(VessParams::Compact, 1, registry)?;
-            let config = previous.config(kind, run, epoch, setup)?;
-            let board = old
-                .iter()
-                .map(|key| key.reshare_dealing(&config))
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let accepted = select_accepted_dealers(&config, &board)?;
-            let output = recipient.complete_reshare(&accepted, index)?;
-            Ok((config, output))
-        };
-        let key = complete(SharingKind::Key, *epoch.as_bytes())?;
-        let zero = complete(SharingKind::Zero, derive_vess_context_transition_id(&key.0))?;
-        Ok([key, zero])
-    }
-
-    pub(crate) fn reshare_to_one(
-        old: &[GoldenOperatorKey],
-        epoch: u8,
-    ) -> anyhow::Result<GoldenOperatorKey> {
-        let [(kc, key), (zc, zero)] = completed_runs(old, StorageKeyEpoch::new([epoch; 32]), 1)?;
-        old[0].public_state().complete(&kc, &key, &zc, &zero)
     }
 
     #[rstest::rstest]

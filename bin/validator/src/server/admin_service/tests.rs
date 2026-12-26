@@ -24,7 +24,7 @@ use rand_chacha_03::rand_core::SeedableRng;
 use tower::ServiceExt;
 
 use super::error::ApiError;
-use super::get_transaction::get_validated_private_transaction;
+use super::get_transaction::{RecordQuery, get_validated_private_transaction};
 use super::issue_decryption_share::{
     IssueDecryptionShareRequest,
     IssueDecryptionShareResponse,
@@ -39,7 +39,6 @@ use super::list_transactions::{
 };
 use super::{ISSUE_SHARE_PATH, LIST_TRANSACTIONS_PATH, ValidatorAdminService, router};
 use crate::db::{ValidatorDbReader, ValidatorDbWriter, block_with_header};
-use crate::storage_key::tests::operator_keys;
 use crate::{
     GoldenOperatorKey,
     PrivateRecordChainId,
@@ -51,6 +50,7 @@ use crate::{
     PrivateRecordShareRequest,
     StorageKeyEpoch,
     StoredPrivateRecord,
+    operator_keys,
 };
 
 fn target_record(
@@ -234,6 +234,7 @@ async fn list_omits_uncommitted_transactions() {
     let Json(fetched) = get_validated_private_transaction(
         State(service),
         Path(hex::encode(transaction_id.as_word().to_bytes())),
+        Query(RecordQuery::default()),
     )
     .await
     .unwrap();
@@ -440,6 +441,7 @@ async fn get_transaction_returns_the_full_record() {
     let Json(fetched) = get_validated_private_transaction(
         State(service.clone()),
         Path(hex::encode(transaction_id.as_word().to_bytes())),
+        Query(RecordQuery::default()),
     )
     .await
     .unwrap();
@@ -453,21 +455,26 @@ async fn get_transaction_returns_the_full_record() {
     let error = get_validated_private_transaction(
         State(service.clone()),
         Path(hex::encode(unknown_id.as_word().to_bytes())),
+        Query(RecordQuery::default()),
     )
     .await
     .unwrap_err();
     assert_eq!(error.status, StatusCode::NOT_FOUND);
 
-    let error =
-        get_validated_private_transaction(State(service.clone()), Path("not hex".to_owned()))
-            .await
-            .unwrap_err();
+    let error = get_validated_private_transaction(
+        State(service.clone()),
+        Path("not hex".to_owned()),
+        Query(RecordQuery::default()),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(error.status, StatusCode::BAD_REQUEST);
 
     // An id with bytes after the 32-byte transaction id does not name the stored transaction.
     let error = get_validated_private_transaction(
         State(service),
         Path(format!("{}00", hex::encode(transaction_id.as_word().to_bytes()))),
+        Query(RecordQuery::default()),
     )
     .await
     .unwrap_err();
@@ -476,8 +483,9 @@ async fn get_transaction_returns_the_full_record() {
 
 #[tokio::test]
 async fn recovery_after_two_rotations_uses_the_latest_shares() -> anyhow::Result<()> {
+    use miden_node_private_record::reshare_to_one;
+
     use crate::EncodedGoldenOperatorKey;
-    use crate::storage_key::reshare::tests::reshare_to_one;
 
     let old = operator_keys();
     let middle = reshare_to_one(&old, 10)?;
@@ -733,6 +741,94 @@ async fn router_distinguishes_extractor_and_handler_errors() {
     }
 }
 
+#[tokio::test]
+async fn stored_shares_select_one_ciphertext_across_replays() {
+    let mut keys = operator_keys();
+    let (_dir, writer, reader) = test_database().await;
+    let tx = TransactionId::from_raw(Word::from([8u32, 7, 6, 5]));
+    let path = format!("/admin/v1/transactions/{}", hex::encode(tx.as_word().to_bytes()));
+    let app = router(keys.pop().unwrap(), reader.clone());
+    let mut hashes = Vec::new();
+    let mut ciphertexts = Vec::new();
+    for seed in [10, 11] {
+        let record = target_record(&keys[0], tx, seed, b"effects");
+        hashes.push(hex::encode(
+            miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record)).as_bytes(),
+        ));
+        ciphertexts.push(hex::encode(record.encrypted_record()));
+        writer.insert_validated_private_transaction(record).await.unwrap();
+    }
+    for (hash, ciphertext) in hashes.iter().zip(ciphertexts) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get(format!("{path}?record_hash={hash}")).body(Body::empty()).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["record_hash"], *hash);
+        assert_eq!(json["final_ciphertext"], ciphertext);
+    }
+    hashes.sort();
+    let (status, body) =
+        decrypt_http(app.clone(), &hex::encode(tx.as_word().to_bytes()), &[]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["record_hashes"], serde_json::json!(hashes));
+    for (query, status) in [
+        (String::new(), StatusCode::CONFLICT),
+        ("?record_hash=bad".into(), StatusCode::BAD_REQUEST),
+        (format!("?record_hash={}", "00".repeat(32)), StatusCode::NOT_FOUND),
+    ] {
+        for request in [
+            Request::get(format!("{path}{query}")),
+            Request::post(format!("{path}/share{query}")),
+        ] {
+            let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+    }
+    let hash = &hashes[1];
+    let mut shares = Vec::new();
+    for key in keys.into_iter().take(2) {
+        let response = router(key, reader.clone())
+            .oneshot(
+                Request::post(format!("{path}/share?record_hash={hash}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let share: IssueDecryptionShareResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(share.record_hash.as_ref(), Some(hash));
+        shares.push(share.decryption_share);
+    }
+    for (selected, expected) in [(hash, StatusCode::OK), (&hashes[0], StatusCode::BAD_REQUEST)] {
+        let body = serde_json::json!({"record_hash": selected, "decryption_shares": shares});
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(format!("{path}/decrypt"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["plaintext"], hex::encode(b"effects"));
+            assert_eq!(json["record_hash"], *hash);
+        }
+    }
+}
+
 /// Two validators that missed a transaction can supply the shares to decrypt its stored record.
 #[tokio::test]
 async fn http_private_record_recovery() {
@@ -767,24 +863,35 @@ async fn http_private_record_recovery() {
         let response: IssueDecryptionShareResponse = serde_json::from_slice(&body).unwrap();
         shares.push(response.decryption_share);
     }
-    let response = router(owner, reader.clone())
+    let app = router(owner, reader.clone());
+    let id = hex::encode(tx.as_word().to_bytes());
+    // A misspelled selector must not fall back to the only stored record. Put the unknown field
+    // first so its reported column is independent of the share lengths.
+    let body = format!(
+        r#"{{"recordHash":"{}","decryption_shares":{}}}"#,
+        "00".repeat(32),
+        serde_json::to_string(&shares).unwrap(),
+    );
+    let response = app
+        .clone()
         .oneshot(
-            Request::post(format!(
-                "/admin/v1/transactions/{}/decrypt",
-                hex::encode(tx.as_word().to_bytes())
-            ))
-            .header("content-type", "application/json")
-            .body(Body::from(format!(
-                r#"{{"decryption_shares":["{}","{}"]}}"#,
-                shares[0], shares[1],
-            )))
-            .unwrap(),
+            Request::post(format!("/admin/v1/transactions/{id}/decrypt"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        "Failed to deserialize the JSON body into the target type: recordHash: unknown field \
+         `recordHash`, expected `record_hash` or `decryption_shares` at line 1 column 13"
+    );
+
+    let (status, response) = decrypt_http(app, &id, &shares).await;
+    assert_eq!(status, StatusCode::OK);
     let plaintext = hex::decode(response["plaintext"].as_str().unwrap()).unwrap();
     assert_eq!(plaintext, miden_node_persistence::encode(&inputs));
     assert_eq!(reader.load_private_record(tx).await.unwrap().unwrap(), record);
@@ -911,7 +1018,7 @@ async fn decrypt_classifies_record_failures(#[case] defect: &str, #[case] expect
                 StorageKeyEpoch::new([99; 32]),
                 tx,
             );
-            let sealer = crate::private_record::test_private_record_sealer(
+            let sealer = miden_node_private_record::test_private_record_sealer(
                 context.key_epoch(),
                 keys[2].setup_context_id(),
             );
