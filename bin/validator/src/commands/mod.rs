@@ -1145,7 +1145,10 @@ mod tests {
             (Some("zz".into()), "record hash is not valid hex".into()),
             (Some("00".into()), "record hash must be 32 bytes".into()),
             (Some("ff".repeat(32)), "record hash is not canonical".into()),
-            (Some(hash(other)), format!("private record ({id}, {processor}) was not found")),
+            (
+                Some(hash(other)),
+                format!("private record ({id}, {processor}, {}) was not found", hash(other)),
+            ),
         ] {
             let error = export(selector, output.clone()).await.unwrap_err();
             assert_eq!(error.to_string(), expected);

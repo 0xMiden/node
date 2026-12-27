@@ -5,6 +5,7 @@ use std::io;
 
 use miden_node_db::DatabaseError;
 use miden_node_db::sqlite::WriteTx;
+use miden_protocol::Word;
 
 use crate::StoredPrivateRecord;
 use crate::db::{ReadTransaction, ValidatedTransactionMetadata};
@@ -31,40 +32,49 @@ pub enum InsertValidatedTransactionResult {
     Expired,
 }
 
-/// Stores a ciphertext once. Only a new transaction ID increments the admission counter.
-pub fn insert_validated_private_transaction(
-    tx: &WriteTx<'_>,
-    record: &StoredPrivateRecord,
-    hash: miden_protocol::Word,
-) -> Result<usize, DatabaseError> {
-    let context = record.context();
-    let transaction_id = context.transaction_id();
-    let validator_id = record.record_id().validator_id().to_vec();
-    let chain_id = context.chain_id().as_bytes().to_vec();
-    let key_epoch = context.key_epoch().as_bytes().to_vec();
-    let setup_context_id = record.setup_context_id().to_vec();
-    let format_version = i64::from(context.format_version().as_u32());
-    let nonce = record.nonce().to_vec();
-    let encrypted_record = record.encrypted_record().to_vec();
-    let encrypted_record_key = record.encrypted_record_key().to_vec();
+/// Keep the canonical digest with the ciphertext across the retry check and both writes.
+pub struct RecordInsert<'a> {
+    record: &'a StoredPrivateRecord,
+    hash: Word,
+}
 
-    let known = crate::db::queries::transaction_exists(tx, transaction_id)?;
-    tx.execute(
-        SQL_INSERT_RECORD,
-        &[
-            &transaction_id,
-            &validator_id,
-            &chain_id,
-            &key_epoch,
-            &setup_context_id,
-            &format_version,
-            &nonce,
-            &encrypted_record,
-            &encrypted_record_key,
-            &hash,
-        ],
-    )?;
-    Ok(usize::from(!known))
+impl<'a> RecordInsert<'a> {
+    pub fn new(record: &'a StoredPrivateRecord) -> Self {
+        Self { record, hash: record.record_hash() }
+    }
+
+    /// Only a new transaction ID increments the admission counter.
+    pub fn insert(self, tx: &WriteTx<'_>) -> Result<usize, DatabaseError> {
+        let Self { record, hash } = self;
+        let context = record.context();
+        let transaction_id = context.transaction_id();
+        let validator_id = record.record_id().validator_id().to_vec();
+        let chain_id = context.chain_id().as_bytes().to_vec();
+        let key_epoch = context.key_epoch().as_bytes().to_vec();
+        let setup_context_id = record.setup_context_id().to_vec();
+        let format_version = i64::from(context.format_version().as_u32());
+        let nonce = record.nonce().to_vec();
+        let encrypted_record = record.encrypted_record().to_vec();
+        let encrypted_record_key = record.encrypted_record_key().to_vec();
+
+        let known = crate::db::queries::transaction_exists(tx, transaction_id)?;
+        tx.execute(
+            SQL_INSERT_RECORD,
+            &[
+                &transaction_id,
+                &validator_id,
+                &chain_id,
+                &key_epoch,
+                &setup_context_id,
+                &format_version,
+                &nonce,
+                &encrypted_record,
+                &encrypted_record_key,
+                &hash,
+            ],
+        )?;
+        Ok(usize::from(!known))
+    }
 }
 
 /// Check chain state before accepting any new combination of metadata and encrypted record.
@@ -78,7 +88,8 @@ pub fn insert_validated_transaction(
     metadata: ValidatedTransactionMetadata,
 ) -> Result<InsertValidatedTransactionResult, DatabaseError> {
     let transaction_id = record.context().transaction_id();
-    let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(record));
+    let insert = RecordInsert::new(record);
+    let hash = insert.hash;
     let read = ReadTransaction::new(tx);
     // Acknowledging a retry also promises that the original ciphertext is still recoverable.
     let stored = crate::db::queries::load_private_record(tx, transaction_id, hash)?;
@@ -111,7 +122,7 @@ pub fn insert_validated_transaction(
         return Ok(InsertValidatedTransactionResult::Expired);
     }
 
-    let inserted_count = insert_validated_private_transaction(tx, record, hash)?;
+    let inserted_count = insert.insert(tx)?;
     let metadata_inserted = tx.execute(
         SQL_UPSERT_METADATA,
         &[

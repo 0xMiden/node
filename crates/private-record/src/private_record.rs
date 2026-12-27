@@ -433,6 +433,11 @@ pub struct StoredPrivateRecord {
 }
 
 impl StoredPrivateRecord {
+    /// Identifies the exact ciphertext and context in the canonical record file.
+    pub fn record_hash(&self) -> Word {
+        miden_protocol::Hasher::hash(&miden_node_persistence::encode(self))
+    }
+
     /// Rebuilds a record after validating its stored fields.
     pub fn from_storage_fields(
         fields: PrivateRecordStorageFields,

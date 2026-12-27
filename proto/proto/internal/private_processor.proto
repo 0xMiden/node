@@ -32,6 +32,16 @@ message ProcessPrivateTransactionResponse {
     SignedPrivateRecord result = 1;
 }
 
+// The processor signs H("MIDEN_PRIVATE_PROCESSOR_RESULT_V2" || genesis ||
+// dkg_output_commitment || transaction_id || H(transaction) || H(record)) using
+// ECDSA K256 Keccak. H is the Miden Eidos byte hash. Concatenate the ASCII tag
+// without a terminator and five 32-byte values without length prefixes. Encode
+// each Miden word as four canonical little-endian u64s in element order.
+//
+// Use the canonical miden-node-persistence encodings of the full ProvenTransaction
+// (including its proof) and persistence.PrivateRecordFile (V1). These are Prost
+// encodings of the domain values. Re-encode the transaction before hashing it.
+// Hash the exact record bytes and reject records that change on re-encoding.
 message SignedPrivateRecord {
     bytes record = 1;
     primitives.Signature signature = 2;

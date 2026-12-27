@@ -293,11 +293,13 @@ jobs:
             genesis.tags=miden-genesis:smoke
             validator.output=type=docker
             validator.tags=miden-validator:smoke
-            private-processor.output=type=docker
-            private-processor.tags=miden-private-processor:smoke
+            ${{ inputs.ref != 'release/v0.18' && 'private-processor.output=type=docker' || '' }}
+            ${{ inputs.ref != 'release/v0.18' && 'private-processor.tags=miden-private-processor:smoke' || '' }}
 
       - name: Deploy the fee collector with the private processor
         id: processor_smoke
+        # Nightly also validates release/v0.18, which predates the private processor.
+        if: inputs.ref != 'release/v0.18'
         timeout-minutes: 10
         env: &processor-smoke
           COMPOSE_PROJECT_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.architecture }}

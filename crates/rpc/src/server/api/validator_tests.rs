@@ -68,6 +68,7 @@ impl ValidatorService for Service {
         let code = self.responses.lock().unwrap().pop_front().unwrap_or(Code::Ok);
         if code != Code::Ok {
             let message = match code {
+                Code::DataLoss => "The validator could not read stored transaction data",
                 Code::InvalidArgument => "invalid transaction inputs",
                 Code::FailedPrecondition => "re-fetch the encryption key and seal the inputs again",
                 _ => "connection closed",
@@ -482,7 +483,9 @@ impl Submission {
         } else {
             vec![self.record(0)]
         };
-        store_records(clients, &records, request_timeout, || config(clients, quorum)).await
+        store_records(clients, &records, request_timeout, || config(clients, quorum))
+            .await
+            .map(drop)
     }
 }
 
@@ -698,6 +701,7 @@ async fn submission_rejections_preserve_the_validator_status_and_message() {
     for batch in [false, true] {
         for codes in [
             [Code::InvalidArgument, Code::InvalidArgument],
+            [Code::DataLoss, Code::DataLoss],
             [Code::FailedPrecondition, Code::FailedPrecondition],
             [Code::FailedPrecondition, Code::InvalidArgument],
         ] {
@@ -711,11 +715,17 @@ async fn submission_rejections_preserve_the_validator_status_and_message() {
             assert_eq!(
                 error.message(),
                 match codes[0] {
+                    Code::DataLoss => "The validator could not read stored transaction data",
                     Code::FailedPrecondition =>
                         "re-fetch the encryption key and seal the inputs again",
                     _ => "invalid transaction inputs",
                 }
             );
+            if codes[0] == Code::DataLoss {
+                let rich = super::SubmissionError::Validator(error).into_v2_status();
+                assert_eq!(rich.code(), Code::DataLoss);
+                assert_eq!(rich.message(), "The node could not verify stored transaction data.");
+            }
             assert_eq!(first.calls(), vec![submission.encoded(0)]);
             assert_eq!(second.calls(), vec![submission.encoded(0)]);
             first.stop().await;

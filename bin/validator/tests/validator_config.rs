@@ -9,13 +9,7 @@ use miden_node_utils::fee::{test_fee_params, test_protocol_config};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::ValidatorConfig;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-use miden_validator::{
-    EncodedGoldenOperatorKey,
-    ValidatorAdminServer,
-    ValidatorServer,
-    ValidatorSigner,
-    db,
-};
+use miden_validator::{ValidatorAdminServer, ValidatorServer, ValidatorSigner, db};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -31,10 +25,7 @@ async fn admin_server(
             .into_parts();
     db::bootstrap(path.into(), miden_node_db::default_connection_pool_size(), genesis, protocol)
         .await?;
-    let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
-        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
-    ))?
-    .decode()?;
+    let operator = miden_node_private_record::test_operator_keys().remove(0);
     let validator = ValidatorServer {
         recovery_url: None,
         address,

@@ -241,17 +241,18 @@ else
     KMS_START_ARGS_2+=(--signing-key.hex "$VALIDATOR_2_KEY_HEX")
 fi
 
-PROCESSOR_PUBLIC_KEY=$("$VALIDATOR_BINARY" pubkey --signing-key.hex "$PROCESSOR_KEY_HEX")
+PROCESSOR_PUBLIC_KEY=$(MIDEN_VALIDATOR_SIGNING_KEY="$PROCESSOR_KEY_HEX" "$VALIDATOR_BINARY" pubkey)
 if [[ "$SKIP_BOOTSTRAP" != "true" ]]; then
     "$VALIDATOR_BINARY" privacy export-sealing-key \
         --storage-key-path "$VALIDATOR_INSECURE_STORAGE_KEY_DIRECTORY/validator-1/storage-key.bundle" \
         --output "$GENESIS_DIR/sealing.bundle" > "$GENESIS_DIR/sealing.log"
 fi
+MIDEN_PROCESSOR_SIGNING_KEY="$PROCESSOR_KEY_HEX" \
+MIDEN_PROCESSOR_ENCRYPTION_KEY="$ENCRYPTION_KEY_HEX" \
 "$PROCESSOR_BINARY" --address "127.0.0.1:$PROCESSOR_PORT" \
     --genesis "$GENESIS_DIR/genesis.dat" \
     --sealing-key-path "$GENESIS_DIR/sealing.bundle" \
-    --sealing-key-commitment "$(sed -n 's/^DKG output commitment: //p' "$GENESIS_DIR/sealing.log")" \
-    --signing-key.hex "$PROCESSOR_KEY_HEX" --encryption-key.hex "$ENCRYPTION_KEY_HEX" &
+    --sealing-key-commitment "$(sed -n 's/^DKG output commitment: //p' "$GENESIS_DIR/sealing.log")" &
 PIDS+=($!)
 wait_for_port "$PROCESSOR_PORT"
 

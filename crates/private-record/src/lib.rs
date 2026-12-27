@@ -29,9 +29,12 @@ pub use private_record::{
 };
 pub use signed_record::{RecordVerificationError, SignedPrivateRecord};
 #[cfg(feature = "testing")]
-pub use storage_key::fixtures::other_shares as test_operator_with_other_shares;
+pub use storage_key::fixtures::{
+    operator_keys as test_operator_keys,
+    other_shares as test_operator_with_other_shares,
+};
 #[cfg(feature = "testing")]
-pub use storage_key::reshare::testing::reshare_to_one;
+pub use storage_key::reshare::testing::{ROTATION_BUNDLE, ROTATION_PUBLIC, reshare_to_one};
 pub use storage_key::{
     DkgOutputCommitment,
     EncodedGoldenOperatorKey,

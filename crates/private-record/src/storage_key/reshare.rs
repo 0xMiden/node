@@ -210,6 +210,11 @@ pub(crate) mod testing {
 
     use super::{GoldenOperatorKey, StorageGroup, StorageKeyEpoch};
 
+    // Public test key only. ChaCha20 seed [17; 32] drove three Golden 0.5.0 rotations from
+    // operator_keys() to committees of three, two and one, each with threshold one.
+    pub const ROTATION_BUNDLE: &[u8] = include_bytes!("../../tests/fixtures/rotation-v4.bundle");
+    pub const ROTATION_PUBLIC: &[u8] = include_bytes!("../../tests/fixtures/rotation-v3.public");
+
     pub(super) fn completed_runs(
         old: &[GoldenOperatorKey],
         epoch: StorageKeyEpoch,
@@ -257,15 +262,15 @@ pub(crate) mod tests {
     use golden_vess::params::MAX_RECIPIENTS;
     use miden_protocol::utils::serde::{ByteWriter, DeserializationError};
 
-    use super::testing::{completed_runs, reshare_to_one};
+    use super::testing::{
+        ROTATION_BUNDLE as BUNDLE,
+        ROTATION_PUBLIC as PUBLIC,
+        completed_runs,
+        reshare_to_one,
+    };
     use super::*;
     use crate::storage_key::tests::operator_keys;
     use crate::{EncodedGoldenOperatorKey, GoldenOperatorKeyError, StorageKeyHistoryError};
-
-    // Public test key only. ChaCha20 seed [17; 32] drove three Golden 0.5.0 rotations from
-    // operator_keys() to committees of three, two and one, each with threshold one.
-    const BUNDLE: &[u8] = include_bytes!("../../tests/fixtures/rotation-v4.bundle");
-    const PUBLIC: &[u8] = include_bytes!("../../tests/fixtures/rotation-v3.public");
 
     #[test]
     fn resharing_requires_an_operator() {

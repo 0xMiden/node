@@ -248,6 +248,11 @@ with the commitment you saved from the successful ceremony. If they differ, stop
 exported. Give the processor and any public-only validator a copy of `sealing-key.bundle`. Keep the private bundle safe
 for issuing decryption shares.
 
+Repeat this export after every successful reshare. Pause new submissions while you switch the validators to the new
+setup. Install the new public bundle on every private processor and restart each one with the commitment that the
+incoming validators confirmed independently. The processor reads the bundle only at startup. Before reopening admission,
+submit a test transaction and check that a validator quorum accepts the new record.
+
 Unset `MIDEN_VALIDATOR_STORAGE_KEY_FILE` and `MIDEN_ADMIN_LISTEN` before starting with the public bundle. Supply the
 commitment saved from the ceremony through `--sealing-key-commitment` or `MIDEN_VALIDATOR_SEALING_KEY_COMMITMENT`.
 Provision this value independently of the file. Startup rejects a missing or mismatched commitment. If that happens,
@@ -273,8 +278,9 @@ validator checks a processor signature before it endorses the public submission 
 
 ### Run the private processor
 
-Run `miden-private-processor` on a private interface. This release runs as a regular process. The host can read private
-inputs and keys. Restrict access to the processor RPC and to any remote prover that sees plaintext.
+Run `miden-private-processor` on loopback when the node shares its host. For remote nodes, bind to a private address. A
+wildcard bind requires network isolation on every interface. The processor runs as a regular process. The host can read
+private inputs and keys. Restrict access to the processor RPC and to any remote prover that sees plaintext.
 
 Provision a dedicated secp256k1 signing secret in `MIDEN_PROCESSOR_SIGNING_KEY` and a separate X25519 secret in
 `MIDEN_PROCESSOR_ENCRYPTION_KEY`. Both values are 32 bytes encoded in hex. Give the processor only the public Golden
@@ -282,7 +288,7 @@ bundle. Use the commitment saved from the ceremony.
 
 ```bash
 miden-private-processor \
-  --address 0.0.0.0:50055 \
+  --address 127.0.0.1:50055 \
   --genesis-commitment <trusted-genesis-header-commitment> \
   --sealing-key-path sealing-key.bundle \
   --sealing-key-commitment <trusted-commitment-hex>

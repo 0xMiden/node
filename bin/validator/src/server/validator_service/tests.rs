@@ -2256,7 +2256,7 @@ mod proven_fixture_tests {
         assert_eq!(
             error.message(),
             format!(
-                "Invalid private processor result: \ncaused by: expected DKG output commitment {expected}, received {received}"
+                "Invalid private processor result: expected DKG output commitment {expected}, received {received}"
             )
         );
         assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), original);
@@ -2341,29 +2341,22 @@ mod proven_fixture_tests {
         id: TransactionId,
         request: &validator::StoreValidatedPrivateRecordRequest,
     ) {
+        assert!(validator.transaction_exists(id).await);
         let hash = miden_protocol::Hasher::hash(&request.result.as_ref().unwrap().record);
         let conn =
             miden_node_db::Connection::open(validator.temp_dir.path().join("validator.sqlite3"))
                 .unwrap();
-        let context = "Failed to insert transaction: \ncaused by: conversion from SQL to rust type StoredPrivateRecord failed\ncaused by:";
-        // Simulate corruption on a separate connection so foreign key enforcement on the pool is
-        // unchanged.
+        // Disable foreign keys only on the connection injecting the dangling metadata.
         conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-        for (sql, reason) in [
-            (
-                "UPDATE validated_transactions SET cipher_nonce = zeroblob(24) WHERE record_hash = ?1",
-                format!("record hash mismatch for transaction {id}"),
-            ),
-            (
-                "DELETE FROM validated_transactions WHERE record_hash = ?1",
-                format!("missing record {hash} for transaction {id}"),
-            ),
+        for sql in [
+            "UPDATE validated_transactions SET cipher_nonce = zeroblob(24) WHERE record_hash = ?1",
+            "DELETE FROM validated_transactions WHERE record_hash = ?1",
         ] {
             assert_eq!(conn.execute(sql, [hash.as_bytes().to_vec()]).unwrap(), 1);
             let remaining = validator.validated_transaction_count().await;
             let error = validator.store(request.clone()).await.unwrap_err();
-            assert_eq!(error.code(), tonic::Code::Internal);
-            assert_eq!(error.message(), format!("{context} {reason}"));
+            assert_eq!(error.code(), tonic::Code::DataLoss);
+            assert_eq!(error.message(), "The validator could not read stored transaction data");
             assert_eq!(validator.validated_transaction_count().await, remaining);
             assert_eq!(validator.call_status().await.validated_transactions_count, 1);
         }
@@ -2371,7 +2364,8 @@ mod proven_fixture_tests {
 
     #[tokio::test]
     async fn signed_retry_reuses_one_intact_record() {
-        let tv = TestValidator::new().await;
+        let mut tv = TestValidator::new().await;
+        tv.server.tx_validation_semaphore = Arc::new(tokio::sync::Semaphore::new(2));
         let fixture = proven_transaction_fixture().await;
         tv.seed_reference_header(&fixture.inputs).await;
         let tx = &fixture.transaction;
@@ -2379,7 +2373,31 @@ mod proven_fixture_tests {
             .process(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
             .await
             .unwrap();
-        tv.store(request.clone()).await.unwrap();
+        let permits = &tv.server.tx_validation_semaphore;
+        let held = permits
+            .acquire_many(permits.available_permits().try_into().unwrap())
+            .await
+            .unwrap();
+        // Even malformed requests must wait for admission before domain decoding.
+        let busy = tv
+            .store(validator::StoreValidatedPrivateRecordRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(busy.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(busy.message(), "Private record admission at capacity");
+        drop(held);
+        let (first, second) = tokio::join!(tv.store(request.clone()), tv.store(request.clone()));
+        first.unwrap();
+        second.unwrap();
+        // Exhaust the SQLite AUTOINCREMENT sequence to return SQLITE_FULL on a fresh insert.
+        tv.server.db.execute_raw_sql("UPDATE sqlite_sequence SET seq = 9223372036854775807 WHERE name = 'validated_transactions'").await.unwrap();
+        let fresh = tv
+            .process(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
+        let full = tv.store(fresh).await.unwrap_err();
+        assert_eq!(full.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(full.message(), "Private record storage is full");
         tv.store(request.clone()).await.unwrap();
         let crate::db::PrivateRecordSelection::Found { hash, record } =
             tv.server.db.select_private_record(tx.id(), None, None).await.unwrap()
@@ -2493,6 +2511,13 @@ mod proven_fixture_tests {
             .unwrap();
         assert!(chain.tip.block_num() > expiration);
         tv.store(signed).await.unwrap();
+        let fresh = tv
+            .process(tx, tv.seal(tx.id(), &miden_node_persistence::encode(&fixture.inputs)))
+            .await
+            .unwrap();
+        let error = tv.store(fresh).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert_eq!(error.message(), "Transaction has expired");
         assert_eq!(tv.server.db.load_private_record(tx.id()).await.unwrap().unwrap(), record);
         assert_eq!(tv.validated_transaction_count().await, 1);
         assert_eq!(tv.call_status().await.validated_transactions_count, 1);

@@ -502,6 +502,10 @@ async fn submission_endpoints_reject_unregistered_creation_without_partial_batch
         auth_inputs,
     };
 
+    let batch_request = proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
+        validator_config_commitment: store.admission_commitment(),
+        batch: Some(authenticated_batch),
+    };
     for result in [
         public
             .submit_proven_tx(Request::new(proto::miden::node::v1::SubmitProvenTxRequest {
@@ -526,16 +530,15 @@ async fn submission_endpoints_reject_unregistered_creation_without_partial_batch
             .map(|_| ()),
         internal
             .submit_authenticated_tx(Request::new(
-                proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction: Some(tx) },
+                proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                    validator_config_commitment: store.admission_commitment(),
+                    transaction: Some(tx),
+                },
             ))
             .await
             .map(|_| ()),
         internal
-            .submit_authenticated_tx_batch(Request::new(
-                proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
-                    batch: Some(authenticated_batch.clone()),
-                },
-            ))
+            .submit_authenticated_tx_batch(Request::new(batch_request.clone()))
             .await
             .map(|_| ()),
     ] {
@@ -547,11 +550,7 @@ async fn submission_endpoints_reject_unregistered_creation_without_partial_batch
     // The retry must not conflict with a partially admitted transaction from the rejected batch.
     allowlist.add_account(transactions[1].account_id()).await.unwrap();
     internal
-        .submit_authenticated_tx_batch(Request::new(
-            proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
-                batch: Some(authenticated_batch),
-            },
-        ))
+        .submit_authenticated_tx_batch(Request::new(batch_request))
         .await
         .unwrap();
 }

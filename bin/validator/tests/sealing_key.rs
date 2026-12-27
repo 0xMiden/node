@@ -44,10 +44,7 @@ fn ceremony_prints_commitment_with_info_logs_disabled() -> anyhow::Result<()> {
 #[test]
 fn sealing_key_commitment_from_environment() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
-    let operator = EncodedGoldenOperatorKey::from_bytes(include_bytes!(
-        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
-    ))?
-    .decode()?;
+    let operator = miden_node_private_record::test_operator_keys().remove(0);
     let (bundle, commitment) = operator.export_sealing_bundle();
     fs_err::write(directory.path().join("sealing.bundle"), bundle.to_bytes())?;
 

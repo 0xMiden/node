@@ -18,7 +18,7 @@ macro_rules! impl_submit_authenticated_tx_batch {
             const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
             type Error = SubmissionError;
-            type Input = (ProvenBatch, ProposedBatch, Vec<TransactionInputs>);
+            type Input = ((ProvenBatch, ProposedBatch, Vec<TransactionInputs>), Vec<u8>);
             type Output = proto::blockchain::BlockNumber;
 
             fn decode(
@@ -30,6 +30,7 @@ macro_rules! impl_submit_authenticated_tx_batch {
                 request
                     .batch
                     .verify_submission(MIN_PROOF_SECURITY_LEVEL)
+                    .map(|batch| (batch, request.validator_config_commitment))
                     .map_err(|err| match err {
                         BatchSubmissionError::InvalidRequest(source) => {
                             SubmissionError::Decode { field: "batch", source }
@@ -48,7 +49,7 @@ macro_rules! impl_submit_authenticated_tx_batch {
 
             async fn handle(
                 &self,
-                (proof, batch, inputs): Self::Input,
+                ((proof, batch, inputs), commitment): Self::Input,
                 _metadata: &tonic::metadata::MetadataMap,
                 _extensions: &tonic::codegen::http::Extensions,
             ) -> Result<Self::Output, Self::Error> {
@@ -56,6 +57,7 @@ macro_rules! impl_submit_authenticated_tx_batch {
                     self.account_admission.check(tx.account_update()).await?;
                 }
 
+                self.check_admission_config(&commitment)?;
                 self.block_producer
                     .submit_authenticated_tx_batch(proof, batch, inputs)
                     .await

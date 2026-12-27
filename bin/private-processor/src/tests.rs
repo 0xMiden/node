@@ -1,4 +1,4 @@
-use miden_node_private_record::EncodedGoldenOperatorKey;
+use miden_node_private_record::test_operator_keys;
 use miden_node_proto::VerifyWith;
 use miden_node_proto::clients::PrivateProcessorClient;
 use miden_node_proto::domain::encryption::{
@@ -82,30 +82,6 @@ async fn reject_invalid_submissions(
     assert_eq!(error.message(), "Invalid transaction: transaction proof verification failed");
 }
 
-async fn check_permit(processor: &PrivateProcessor, tx: &ProvenTransaction) {
-    let permits = processor
-        .permits
-        .acquire_many(u32::try_from(processor.permits.available_permits()).unwrap())
-        .await
-        .unwrap();
-    let invalid = ProvenTransactionSubmission {
-        transaction: tx.clone(),
-        sealed_transaction_inputs: proto::submission::SealedTransactionInputs {
-            key_id: processor.info.key_id.clone(),
-            ciphertext: vec![0],
-        },
-    };
-    let queued = processor.process(invalid);
-    tokio::pin!(queued);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(20), &mut queued)
-            .await
-            .is_err()
-    );
-    drop(permits);
-    assert_eq!(queued.await.unwrap_err().code(), Code::InvalidArgument);
-}
-
 async fn start(
     processor: PrivateProcessor,
 ) -> (
@@ -129,21 +105,12 @@ fn without_signatures(inputs: &TransactionInputs) -> TransactionInputs {
         .unwrap()
 }
 
-fn operator_key() -> miden_node_private_record::GoldenOperatorKey {
-    EncodedGoldenOperatorKey::from_bytes(include_bytes!(
-        "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
-    ))
-    .unwrap()
-    .decode()
-    .unwrap()
-}
-
 fn processor() -> PrivateProcessor {
     PrivateProcessor::new(
         Word::empty(),
         SigningKey::new(),
         KeyExchangeKey::new(),
-        operator_key().sealing_bundle(),
+        test_operator_keys().remove(0).sealing_bundle(),
     )
     .unwrap()
 }
@@ -165,7 +132,9 @@ async fn cancelled_workers_report_only_public_metadata() {
         assert_eq!(error.code(), Code::Internal);
         assert_eq!(error.message(), "Private submission decoding failed");
         let error = processor
-            .run_replay(id, async { panic!("private panic payload") })
+            .run_replay(id, processor.permits.clone().try_acquire_owned().unwrap(), async {
+                panic!("private panic payload")
+            })
             .await
             .unwrap_err();
         assert_eq!(error.code(), Code::Internal);
@@ -261,7 +230,9 @@ fn normalize_log(log: &str) -> String {
 }
 
 async fn shutdown_drains_a_cancelled_submission_decoder() {
-    let processor = processor();
+    let mut processor = processor();
+    processor.permits = Arc::new(Semaphore::new(1));
+    let permits = Arc::clone(&processor.permits);
     let (started, running) = tokio::sync::oneshot::channel();
     let (release, blocked) = tokio::sync::oneshot::channel();
     let decode = move || {
@@ -273,13 +244,21 @@ async fn shutdown_drains_a_cancelled_submission_decoder() {
         _ = processor.decode_submission(decode) => panic!("decoder returned before release"),
         ready = running => ready.unwrap(),
     }
+    let error = processor
+        .decode_submission(|| panic!("decoder ran at capacity"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::ResourceExhausted);
+    assert_eq!(error.message(), "Private processor at capacity");
     drain(processor, release).await;
+    assert_eq!(permits.available_permits(), 1);
 }
 
 async fn cancelled_replay_holds_its_permit(id: TransactionId) {
     let processor = processor();
     let permits = Arc::clone(&processor.permits);
     let available = permits.available_permits();
+    let permit = Arc::clone(&permits).try_acquire_owned().unwrap();
     let (started, running) = tokio::sync::oneshot::channel();
     let (release, blocked) = tokio::sync::oneshot::channel();
     let work = async move {
@@ -293,7 +272,7 @@ async fn cancelled_replay_holds_its_permit(id: TransactionId) {
     };
     // Drop the request future only after the worker has entered the blocking section.
     tokio::select! {
-        result = processor.run_replay(id, work) => panic!("{result:?}"),
+        result = processor.run_replay(id, permit, work) => panic!("{result:?}"),
         ready = running => ready.unwrap(),
     }
     assert_eq!(permits.available_permits(), available - 1);
@@ -324,7 +303,7 @@ fn rejects_reused_key_material() {
         Word::empty(),
         SigningKey::read_from_bytes(&bytes).unwrap(),
         KeyExchangeKey::read_from_bytes(&bytes).unwrap(),
-        operator_key().sealing_bundle(),
+        test_operator_keys().remove(0).sealing_bundle(),
     )
     .err()
     .expect("identical keys must fail");
@@ -336,7 +315,7 @@ async fn replay_uses_only_the_submission_even_after_restart() {
     let (tx, inputs, genesis) = transaction().await;
     let signer = SigningKey::new();
     let trusted = [signer.public_key()];
-    let operator = operator_key();
+    let operator = test_operator_keys().remove(0);
     let encryption = KeyExchangeKey::new();
     let processor = PrivateProcessor::new(
         genesis,
@@ -345,7 +324,6 @@ async fn replay_uses_only_the_submission_even_after_restart() {
         operator.sealing_bundle(),
     )
     .unwrap();
-    check_permit(&processor, &tx).await;
     let (mut client, stop, task) = start(processor).await;
     let key = client
         .get_transaction_encryption_key(wire::GetTransactionEncryptionKeyRequest {})

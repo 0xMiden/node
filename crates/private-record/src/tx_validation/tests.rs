@@ -1,6 +1,8 @@
+use assert_matches::assert_matches;
 use miden_node_utils::testing::captured_foreign_execution;
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::asset::{Asset, FungibleAsset};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::note::NoteType;
 use miden_protocol::testing::account_id::{
     ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET,
@@ -12,6 +14,7 @@ use miden_protocol::transaction::{ExecutedTransaction, RawOutputNote, Transactio
 use miden_testing::{Auth, MockChainBuilder};
 
 use super::*;
+use crate::{PrivateRecordChainId, PrivateRecordSealer, RecordVerificationError, StorageKeyEpoch};
 
 async fn captured_execution() -> ExecutedTransaction {
     let mut builder = MockChainBuilder::new();
@@ -613,14 +616,8 @@ async fn validation_rejects_account_code_upgrades(#[case] account_id: u128) -> a
 async fn two_operators_recover_the_signed_replay_effects() {
     use miden_node_proto::prost::Message;
     use miden_node_proto::{DecodeMessageExt, generated as proto};
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 
-    use crate::{
-        PrivateRecordChainId,
-        PrivateRecordCombiner,
-        PrivateRecordSealer,
-        PrivateRecordShareRequest,
-    };
+    use crate::{PrivateRecordCombiner, PrivateRecordShareRequest};
 
     let (executed, incoming, outgoing) = captured_foreign_execution().await;
     let inputs = executed.executed_transaction().tx_inputs().clone();
@@ -668,14 +665,6 @@ async fn two_operators_recover_the_signed_replay_effects() {
 
 #[tokio::test]
 async fn processor_signature_binds_the_full_submission_and_sealed_record() {
-    use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
-
-    use crate::{
-        PrivateRecordChainId,
-        PrivateRecordSealer,
-        RecordVerificationError,
-        StorageKeyEpoch,
-    };
     let (tx, inputs) = expiration_fixture().await;
     let genesis = PrivateRecordChainId::new([7; 32]);
     let key = crate::storage_key::tests::operator_keys().remove(0);
@@ -687,7 +676,7 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
     let trusted = [processor_key.public_key()];
     let record = signed.verify(tx, &trusted, genesis, &sealer).unwrap();
     assert_eq!(record.record_id().transaction_id(), tx.id());
-    assert_eq!(
+    assert_matches!(
         signed.verify(tx, &[], genesis, &sealer).unwrap_err(),
         RecordVerificationError::UntrustedProcessor
     );
@@ -697,9 +686,10 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
         signed.verify(tx, &trusted, genesis, &wrong).unwrap_err()
     };
     let error = mismatch(retired);
-    assert_eq!(
+    assert_matches!(
         error,
-        RecordVerificationError::KeyEpochMismatch { expected: retired, received: epoch }
+        RecordVerificationError::KeyEpochMismatch { expected, received }
+            if expected == retired && received == epoch
     );
     assert_eq!(
         error.to_string(),
@@ -709,7 +699,11 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
     let expected = crate::storage_key::tests::sealer_for_epoch(epoch).setup_context_id();
     let received = key.setup_context_id();
     assert_ne!(expected, received);
-    assert_eq!(error, RecordVerificationError::SetupContextMismatch { expected, received });
+    assert_matches!(
+        error,
+        RecordVerificationError::SetupContextMismatch { expected: want, received: got }
+            if want == expected && got == received
+    );
     assert_eq!(
         error.to_string(),
         format!(
@@ -738,17 +732,14 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
         change(tx.expiration_block_num(), miden_protocol::testing::dummy_execution_proof()),
     ] {
         assert_eq!(other.id(), tx.id());
-        assert_eq!(
+        assert_matches!(
             signed.verify(&other, &trusted, genesis, &sealer).unwrap_err(),
             RecordVerificationError::InvalidSignature
         );
         let reference = other.ref_block_num();
         let error = validate_transaction(other, inputs.clone()).await.unwrap_err();
         if reference == tx.ref_block_num() {
-            assert!(
-                matches!(error, TransactionValidationError::ProofVerificationFailed(_)),
-                "{error:?}"
-            );
+            assert_matches!(error, TransactionValidationError::ProofVerificationFailed(_));
         } else {
             let TransactionValidationError::ReferenceBlockNumberMismatch { proven, inputs } = error
             else {
@@ -758,14 +749,14 @@ async fn processor_signature_binds_the_full_submission_and_sealed_record() {
             assert_eq!(inputs, tx.ref_block_num());
         }
     }
-    assert_eq!(
+    assert_matches!(
         signed
             .verify(tx, &trusted, PrivateRecordChainId::new([8; 32]), &sealer)
             .unwrap_err(),
         RecordVerificationError::InvalidSignature
     );
     signed.record[0] ^= 1;
-    assert_eq!(
+    assert_matches!(
         signed.verify(tx, &trusted, genesis, &sealer).unwrap_err(),
         RecordVerificationError::InvalidSignature
     );

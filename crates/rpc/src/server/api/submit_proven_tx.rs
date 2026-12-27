@@ -249,15 +249,20 @@ impl RpcService {
         let authenticated_tx = TransactionCandidate::new_unchecked(rebuilt_tx.into(), tx_inputs)
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
-        submit_tx_to_validators(&self.state, validators, &request, &self.encryption_key_cache)
-            .await?;
+        let admitted =
+            submit_tx_to_validators(&self.state, validators, &request, &self.encryption_key_cache)
+                .await?;
+        let validator_config_commitment = admitted.to_commitment().as_bytes().to_vec();
 
         let transaction = Some(authenticated_tx.into());
         let block_num = match api {
             SubmissionApi::V1 => {
                 sequencer
                     .submit_authenticated_tx(
-                        proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction },
+                        proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                            transaction,
+                            validator_config_commitment,
+                        },
                     )
                     .await
                     .map_err(SubmissionError::Forwarded)?
@@ -268,7 +273,10 @@ impl RpcService {
                 sequencer
                     .v2()
                     .submit_authenticated_tx(
-                        proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest { transaction },
+                        proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest {
+                            transaction,
+                            validator_config_commitment,
+                        },
                     )
                     .await
                     .map_err(SubmissionError::Forwarded)?

@@ -46,6 +46,11 @@ pub(super) async fn export(options: PrivateRecordExportOptions) -> anyhow::Resul
             anyhow::bail!("select --record-hash from {}", hashes.join(", "));
         },
         PrivateRecordSelection::Missing => {
+            if let Some(hash) = record_hash {
+                anyhow::bail!(
+                    "private record ({transaction_id}, {processor_id}, {hash}) was not found"
+                );
+            }
             anyhow::bail!("private record ({transaction_id}, {processor_id}) was not found")
         },
     };

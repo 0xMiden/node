@@ -4685,6 +4685,7 @@ name = "miden-node-private-record"
 version = "1.0.0-alpha.3"
 dependencies = [
  "anyhow",
+ "assert_matches",
  "chacha20poly1305",
  "fs-err",
  "golden-core",
@@ -5090,6 +5091,7 @@ dependencies = [
  "clap",
  "fs-err",
  "hex",
+ "miden-node-persistence",
  "miden-node-private-record",
  "miden-node-proto",
  "miden-node-tracing",
@@ -5098,6 +5100,7 @@ dependencies = [
  "miden-testing",
  "miden-tx",
  "subtle",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tonic",
@@ -5486,6 +5489,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rstest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -16,6 +16,8 @@ mod server;
 mod signers;
 
 pub use data_directory::DataDirectory;
+#[cfg(test)]
+use miden_node_private_record::test_operator_keys as operator_keys;
 pub use miden_node_private_record::{
     DkgOutputCommitment,
     EncodedGoldenOperatorKey,
@@ -40,24 +42,3 @@ pub use miden_node_private_record::{
 };
 pub use server::{PrivateRecordPolicy, ValidatorAdminServer, ValidatorServer};
 pub use signers::{KmsSigner, ValidatorSigner};
-
-#[cfg(test)]
-fn operator_keys() -> Vec<GoldenOperatorKey> {
-    [
-        include_bytes!(
-            "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
-        )
-        .as_slice(),
-        include_bytes!(
-            "../../../scripts/testdata/insecure-storage-key/validator-2/storage-key.bundle"
-        )
-        .as_slice(),
-        include_bytes!(
-            "../../../scripts/testdata/insecure-storage-key/validator-3/storage-key.bundle"
-        )
-        .as_slice(),
-    ]
-    .into_iter()
-    .map(|bytes| EncodedGoldenOperatorKey::from_bytes(bytes).unwrap().decode().unwrap())
-    .collect()
-}

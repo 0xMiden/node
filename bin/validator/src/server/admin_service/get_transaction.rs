@@ -62,7 +62,13 @@ impl ValidatorAdminService {
         let hash = record_hash.map(|value| parse_word("record_hash", value)).transpose()?;
         match self.reader.select_private_record(transaction_id, hash, None).await? {
             PrivateRecordSelection::Found { hash, record } => Ok((hash, *record)),
-            PrivateRecordSelection::Missing => Err(ApiError::not_found("transaction not found")),
+            PrivateRecordSelection::Missing => Err(ApiError::not_found(match hash {
+                Some(hash) => format!(
+                    "private record {} not found for transaction {transaction_id}",
+                    hex::encode(hash.as_bytes())
+                ),
+                None => "transaction not found".to_owned(),
+            })),
             PrivateRecordSelection::Ambiguous(hashes) => {
                 let mut error = ApiError::conflict("select a record_hash for this transaction");
                 error.record_hashes =

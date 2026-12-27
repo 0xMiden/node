@@ -35,6 +35,10 @@ same validator. This acknowledgement covers acceptance of the metadata and recor
 no signing call and stays off chain. Each validator checks the signature and Golden setup before consulting
 its database. It authenticates the reference block locally and measures expiration against its confirmed tip.
 
+A trusted replica forwards the commitment to the validator configuration it used for quorum. The
+sequencer compares it with the committed validator configuration before accepting a transaction or
+batch into the mempool. If membership or the threshold changed, the replica must catch up and retry.
+
 Every replay uses fresh randomness. A validator stores each distinct encrypted record under the
 transaction ID and the hash of its canonical bytes. Two nodes can retry through different validators
 and reach quorum without sharing a journal. Transaction counts and block checks ignore duplicate

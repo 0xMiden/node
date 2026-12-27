@@ -20,7 +20,10 @@ use zeroize::Zeroizing;
 
 /// Process encrypted transaction submissions on an internal interface.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    after_help = "Set MIDEN_PROCESSOR_SIGNING_KEY and MIDEN_PROCESSOR_ENCRYPTION_KEY to distinct 32-byte hex secrets."
+)]
 struct Options {
     #[arg(long, default_value = "127.0.0.1:50055")]
     address: SocketAddr,
@@ -43,25 +46,15 @@ struct Options {
     /// Trusted DKG output commitment obtained independently of the bundle.
     #[arg(long, env = "MIDEN_PROCESSOR_SEALING_KEY_COMMITMENT")]
     sealing_key_commitment: DkgOutputCommitment,
-    #[arg(
-        long = "signing-key.hex",
-        env = "MIDEN_PROCESSOR_SIGNING_KEY",
-        hide_env_values = true
-    )]
-    signing_key: String,
-    #[arg(
-        long = "encryption-key.hex",
-        env = "MIDEN_PROCESSOR_ENCRYPTION_KEY",
-        hide_env_values = true
-    )]
-    encryption_key: String,
 }
 
-fn secret(value: String) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-    let value = Zeroizing::new(value);
+fn secret(name: &str) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    let value = Zeroizing::new(
+        std::env::var(name).map_err(|_| anyhow::anyhow!("missing or invalid {name}"))?,
+    );
     let mut bytes = Zeroizing::new([0; 32]);
     hex::decode_to_slice(value.strip_prefix("0x").unwrap_or(&value), bytes.as_mut())
-        .map_err(|_| anyhow::anyhow!("expected a 32-byte hex key"))?;
+        .map_err(|_| anyhow::anyhow!("expected a 32-byte hex key in {name}"))?;
     Ok(bytes)
 }
 
@@ -69,21 +62,23 @@ fn secret(value: String) -> anyhow::Result<Zeroizing<[u8; 32]>> {
 async fn main() -> anyhow::Result<()> {
     let options = Options::parse();
     logging::setup()?;
-    let (processor, listener) = start(options).await?;
+    let signer = SigningKey::read_from_bytes(secret("MIDEN_PROCESSOR_SIGNING_KEY")?.as_slice())
+        .map_err(|_| anyhow::anyhow!("invalid signing key"))?;
+    let decrypter =
+        KeyExchangeKey::read_from_bytes(secret("MIDEN_PROCESSOR_ENCRYPTION_KEY")?.as_slice())
+            .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
+    let (processor, listener) = start(options, signer, decrypter).await?;
     miden_node_utils::shutdown::run_with_shutdown("private-processor", |shutdown| {
         processor.serve(listener, shutdown.cancelled_owned())
     })
     .await
 }
 
-async fn start(options: Options) -> anyhow::Result<(PrivateProcessor, TcpListener)> {
-    let signing = secret(options.signing_key)?;
-    let encryption = secret(options.encryption_key)?;
-    let signer = SigningKey::read_from_bytes(signing.as_slice())
-        .map_err(|_| anyhow::anyhow!("invalid signing key"))?;
-    let decrypter = KeyExchangeKey::read_from_bytes(encryption.as_slice())
-        .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
-    drop((signing, encryption));
+async fn start(
+    options: Options,
+    signer: SigningKey,
+    decrypter: KeyExchangeKey,
+) -> anyhow::Result<(PrivateProcessor, TcpListener)> {
     let genesis = match options.genesis {
         Some(path) => miden_node_utils::genesis::read_genesis_block(&path)?
             .inner()

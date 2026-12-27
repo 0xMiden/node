@@ -167,6 +167,10 @@ impl Drop for TestServerGuard {
 }
 
 impl TestStore {
+    fn admission_commitment(&self) -> Vec<u8> {
+        self.state.validator_config().to_commitment().as_bytes().to_vec()
+    }
+
     fn bootstrap_allowlist(&self) -> Arc<AccountAllowlist> {
         let path = DataDirectory::load(self.data_directory.clone())
             .unwrap()
@@ -885,6 +889,7 @@ async fn sequencer_authenticated_rpc_rejects_transactions_without_native_fees(
     let status = service
         .submit_authenticated_tx(Request::new(
             proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                validator_config_commitment: store.admission_commitment(),
                 transaction: Some(proto::miden::sequencer::v1::AuthenticatedTransaction::from(tx)),
             },
         ))
@@ -921,7 +926,7 @@ async fn start_test_sequencer(store: &TestStore) -> (SequencerClient, TestServer
     (connect_rpc::<SequencerClient>(address).await, guard)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
     use miden_node_proto::generated::miden::sequencer::{v1, v2};
     use miden_protocol::note::Nullifier;
@@ -931,7 +936,16 @@ async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
         TransactionLogs,
     };
 
-    let store = TestStore::start_with_base_fee(0).await;
+    let mut store = TestStore::start_with_base_fee(0).await;
+    let genesis = store.block_header(None).await;
+    let config = store.protocol_config(genesis.protocol_config_commitment()).await.unwrap();
+    let validators = ValidatorConfig::new(
+        vec![genesis_validator().public_key(), replacement_validator().public_key()],
+        2,
+    )
+    .unwrap();
+    let rotation = next_sync_test_block(&store, &config, Some(validators), vec![]).await;
+    store.writer.apply_block(rotation, None).await.unwrap();
     let (mut client, _guard) = start_test_sequencer(&store).await;
     let account_id = AccountId::dummy(
         [0; 15],
@@ -969,7 +983,16 @@ async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
         current_block_height: BlockNumber::GENESIS,
     };
     let tx = TransactionCandidate::new_unchecked(tx.into(), inputs).unwrap();
-    let request = v2::SubmitAuthenticatedTxRequest { transaction: Some(tx.into()) };
+    let request = v2::SubmitAuthenticatedTxRequest {
+        validator_config_commitment: store.admission_commitment(),
+        transaction: Some(tx.into()),
+    };
+    let mut stale = request.clone();
+    stale.validator_config_commitment =
+        genesis.validator_config().to_commitment().as_bytes().to_vec();
+    let status = client.v2().submit_authenticated_tx(stale).await.unwrap_err();
+    assert_eq!(status.code(), Code::Unavailable);
+    error_info(&status, "BACKEND_UNAVAILABLE");
     client.v2().submit_authenticated_tx(request.clone()).await.unwrap();
     let status = client.v2().submit_authenticated_tx(request.clone()).await.unwrap_err();
     assert_eq!(status.code(), Code::Aborted);
@@ -977,6 +1000,7 @@ async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
 
     let status = client
         .submit_authenticated_tx(v1::SubmitAuthenticatedTxRequest {
+            validator_config_commitment: store.admission_commitment(),
             transaction: request.transaction,
         })
         .await
@@ -1017,6 +1041,7 @@ async fn sequencer_authenticated_rpc_checks_account_commitment_without_fees(
         client
             .v2()
             .submit_authenticated_tx(proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest {
+                validator_config_commitment: store.admission_commitment(),
                 transaction,
             })
             .await
@@ -1024,6 +1049,7 @@ async fn sequencer_authenticated_rpc_checks_account_commitment_without_fees(
     } else {
         client
             .submit_authenticated_tx(proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                validator_config_commitment: store.admission_commitment(),
                 transaction,
             })
             .await
@@ -2163,9 +2189,19 @@ async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
         auth_inputs,
     };
 
+    let stale = proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
+        batch: Some(request.clone()),
+        validator_config_commitment: vec![0; 32],
+    };
+    let error = service.submit_authenticated_tx_batch(Request::new(stale)).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(error.message(), "Replica admission used a different validator configuration");
     let response = service
         .submit_authenticated_tx_batch(Request::new(
-            proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch: Some(request) },
+            proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
+                validator_config_commitment: store.admission_commitment(),
+                batch: Some(request),
+            },
         ))
         .await
         .expect("the sequencer should accept a user batch without fee output notes")
@@ -2224,6 +2260,7 @@ async fn v2_authenticated_batch_distinguishes_invalid_inputs_from_invalid_proofs
         let status = client
             .v2()
             .submit_authenticated_tx_batch(v2::SubmitAuthenticatedTxBatchRequest {
+                validator_config_commitment: store.admission_commitment(),
                 batch: Some(batch),
             })
             .await
@@ -2373,7 +2410,10 @@ async fn authenticated_batch_reports_missing_request_fields() {
     ] {
         let error = service
             .submit_authenticated_tx_batch(Request::new(
-                proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch },
+                proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
+                    validator_config_commitment: store.admission_commitment(),
+                    batch,
+                },
             ))
             .await
             .unwrap_err();

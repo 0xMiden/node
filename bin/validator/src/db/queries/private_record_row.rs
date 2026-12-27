@@ -49,7 +49,7 @@ pub fn private_record_from_row(row: &Row<'_>) -> Result<StoredPrivateRecord, Dat
     })
     .map_err(|source| DatabaseError::deserialization("private record", source))?;
     let hash = row.get::<miden_protocol::Word>(9)?;
-    if miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record)) != hash {
+    if record.record_hash() != hash {
         return Err(DatabaseError::deserialization(
             "StoredPrivateRecord",
             std::io::Error::new(

@@ -177,13 +177,14 @@ miden-ntx-builder bootstrap \
 # (sequencer = store + block-producer + RPC), then the ntx-builder which talks
 # back to the node's RPC. The sequencer references the ntx-builder URL up front
 # but tolerates it not being up yet (gRPC clients connect lazily).
-PROCESSOR_PUBLIC_KEY="$(miden-validator pubkey --signing-key.hex "$PROCESSOR_KEY_HEX")"
+PROCESSOR_PUBLIC_KEY="$(MIDEN_VALIDATOR_SIGNING_KEY="$PROCESSOR_KEY_HEX" miden-validator pubkey)"
 miden-validator privacy export-sealing-key --storage-key-path "$MIDEN_VALIDATOR_STORAGE_KEY_FILE" \
     --output "$DATA/genesis/sealing.bundle" > "$LOGS/sealing.log"
+MIDEN_PROCESSOR_SIGNING_KEY="$PROCESSOR_KEY_HEX" \
+MIDEN_PROCESSOR_ENCRYPTION_KEY="$ENCRYPTION_KEY_HEX" \
 start_bg processor miden-private-processor --address "127.0.0.1:$PROCESSOR_PORT" \
     --genesis "$GENESIS_FILE" --sealing-key-path "$DATA/genesis/sealing.bundle" \
-    --sealing-key-commitment "$(sed -n 's/^DKG output commitment: //p' "$LOGS/sealing.log")" \
-    --signing-key.hex "$PROCESSOR_KEY_HEX" --encryption-key.hex "$ENCRYPTION_KEY_HEX"
+    --sealing-key-commitment "$(sed -n 's/^DKG output commitment: //p' "$LOGS/sealing.log")"
 wait_for_port "$PROCESSOR_PORT" processor
 start_bg validator miden-validator start \
     --recovery.url "http://127.0.0.1:$RPC_PORT" \

@@ -57,9 +57,9 @@ impl TryFrom<wire::SignedPrivateRecord> for SignedPrivateRecord {
                 .map_err(|_| RecordVerificationError::InvalidSignature)?,
             processor_public_key: value
                 .processor_public_key
-                .ok_or(RecordVerificationError::UntrustedProcessor)?
+                .ok_or(RecordVerificationError::MissingProcessorKey)?
                 .decode_and_verify()
-                .map_err(|_| RecordVerificationError::UntrustedProcessor)?,
+                .map_err(|_| RecordVerificationError::MalformedProcessorKey)?,
         })
     }
 }
@@ -141,10 +141,9 @@ impl SignedPrivateRecord {
         ) {
             return Err(RecordVerificationError::InvalidSignature);
         }
-        let record: StoredPrivateRecord = miden_node_persistence::decode(&self.record)
-            .map_err(|_| RecordVerificationError::InvalidRecord)?;
+        let record: StoredPrivateRecord = miden_node_persistence::decode(&self.record)?;
         if miden_node_persistence::encode(&record) != self.record {
-            return Err(RecordVerificationError::InvalidRecord);
+            return Err(RecordVerificationError::NonCanonicalRecord);
         }
         if record.record_id() != PrivateRecordId::new(tx.id(), &self.processor_public_key)
             || record.context().chain_id() != genesis
@@ -172,7 +171,7 @@ fn commitment(
     Hasher::hash(&bytes)
 }
 
-#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+#[derive(Debug, thiserror::Error)]
 pub enum RecordVerificationError {
     #[error("expected a 32-byte DKG output commitment, received {0} bytes")]
     CommitmentLength(usize),
@@ -181,12 +180,18 @@ pub enum RecordVerificationError {
         expected: DkgOutputCommitment,
         received: DkgOutputCommitment,
     },
+    #[error("missing private processor public key")]
+    MissingProcessorKey,
+    #[error("malformed private processor public key")]
+    MalformedProcessorKey,
     #[error("untrusted private processor")]
     UntrustedProcessor,
     #[error("invalid private processor signature")]
     InvalidSignature,
     #[error("invalid private record encoding or key")]
-    InvalidRecord,
+    DecodeRecord(#[from] miden_node_persistence::PersistenceError),
+    #[error("noncanonical private record encoding")]
+    NonCanonicalRecord,
     #[error(
         "expected storage key epoch {}, received {}",
         hex::encode(expected.as_bytes()),
@@ -208,6 +213,7 @@ pub enum RecordVerificationError {
 
 #[cfg(test)]
 mod tests {
+    use assert_matches::assert_matches;
     use miden_protocol::transaction::TransactionId;
     use miden_protocol::utils::serde::{Deserializable, Serializable};
 
@@ -254,6 +260,7 @@ mod tests {
         "aa89df9d1b5978f97f3c17c57513a66aacffacbd4d364cfc007512832e75",
         "a6a3bbe0ce9d5a1ce59f5353fd4aa485e3d1738f49c9",
     );
+    const DKG_OUTPUT: &str = "d3d81e36c9b65211235282ce7bb6221a5c605bd20df0b72a5f2a4ca54816c329";
     const DIGEST: &str = "4d8422f91500d851fe932ca094ad5a08a53ca3478708c30e795663727ff0dd0a";
     const PUBKEY: &str =
         concat!("02531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb", "1fe337",);
@@ -271,7 +278,8 @@ mod tests {
         let tx = transaction();
         let record = hex::decode(RECORD).unwrap();
         let key = crate::storage_key::tests::operator_keys().remove(0);
-        let output_commitment = key.sealing_bundle().output_commitment();
+        let output_commitment = DKG_OUTPUT.parse::<DkgOutputCommitment>().unwrap();
+        assert_eq!(key.sealing_bundle().output_commitment(), output_commitment);
         let digest = commitment(CHAIN, &tx, &record, output_commitment);
         assert_eq!(hex::encode(miden_node_persistence::encode(&tx)), TX);
         assert_eq!(hex::encode(digest.to_bytes()), DIGEST);
@@ -293,38 +301,40 @@ mod tests {
         for length in [0, 31, 33] {
             let mut wire = message.clone();
             wire.dkg_output_commitment.resize(length, 0);
-            assert_eq!(
-                SignedPrivateRecord::try_from(wire).unwrap_err(),
-                RecordVerificationError::CommitmentLength(length)
+            assert_matches!(
+                SignedPrivateRecord::try_from(wire),
+                Err(RecordVerificationError::CommitmentLength(actual)) if actual == length
             );
         }
         for signature in [None, Some(proto::primitives::Signature::default())] {
             let invalid = wire::SignedPrivateRecord { signature, ..message.clone() };
-            assert_eq!(
-                SignedPrivateRecord::try_from(invalid).unwrap_err(),
-                RecordVerificationError::InvalidSignature
+            assert_matches!(
+                SignedPrivateRecord::try_from(invalid),
+                Err(RecordVerificationError::InvalidSignature)
             );
         }
-        for processor_public_key in [None, Some(proto::primitives::PublicKey::default())] {
-            let invalid = wire::SignedPrivateRecord { processor_public_key, ..message.clone() };
-            assert_eq!(
-                SignedPrivateRecord::try_from(invalid).unwrap_err(),
-                RecordVerificationError::UntrustedProcessor
-            );
-        }
+        let mut invalid = message.clone();
+        invalid.processor_public_key = None;
+        assert_matches!(
+            SignedPrivateRecord::try_from(invalid.clone()),
+            Err(RecordVerificationError::MissingProcessorKey)
+        );
+        invalid.processor_public_key = Some(proto::primitives::PublicKey::default());
+        assert_matches!(
+            SignedPrivateRecord::try_from(invalid),
+            Err(RecordVerificationError::MalformedProcessorKey)
+        );
         let result = SignedPrivateRecord::try_from(message).unwrap();
         let other = crate::storage_key::fixtures::other_shares();
         let trusted = std::slice::from_ref(&processor_public_key);
-        assert_eq!(
+        assert_matches!(
             result.verify(&tx, trusted, CHAIN, &PrivateRecordSealer::from_operator_key(&other)),
-            Err(RecordVerificationError::OutputMismatch {
-                expected: other.sealing_bundle().output_commitment(),
-                received: output_commitment
-            })
+            Err(RecordVerificationError::OutputMismatch { expected, received })
+                if expected == other.sealing_bundle().output_commitment() && received == output_commitment
         );
         let mut tampered = result.clone();
         tampered.output_commitment = DkgOutputCommitment::from_bytes([0; 32]);
-        assert_eq!(
+        assert_matches!(
             tampered.verify_integrity(&tx, CHAIN),
             Err(RecordVerificationError::InvalidSignature)
         );
@@ -376,14 +386,18 @@ mod tests {
             seal(tx.id(), &SigningKey::new().public_key()),
             seal(TransactionId::from_raw(Word::empty()), &writer),
         ] {
-            assert_eq!(verify(bytes).unwrap_err(), RecordVerificationError::ContextMismatch);
+            assert_matches!(verify(bytes), Err(RecordVerificationError::ContextMismatch));
         }
         let mut record = seal(tx.id(), &writer);
         // Unknown protobuf fields decode successfully but the canonical encoder drops them.
         record.extend_from_slice(&[0x78, 0x01]);
         assert!(miden_node_persistence::decode::<StoredPrivateRecord>(&record).is_ok());
-        for bytes in [record, vec![0xff]] {
-            assert_eq!(verify(bytes).unwrap_err(), RecordVerificationError::InvalidRecord);
-        }
+        assert_matches!(verify(record), Err(RecordVerificationError::NonCanonicalRecord));
+        assert_matches!(
+            verify(vec![0xff]),
+            Err(RecordVerificationError::DecodeRecord(
+                miden_node_persistence::PersistenceError::Wire(_)
+            ))
+        );
     }
 }

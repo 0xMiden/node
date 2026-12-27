@@ -158,11 +158,16 @@ impl EncryptionKeyCache {
                 result
             })
             .await;
-        // A waiter may resume after a different validator set has been committed.
-        if let Ok(key) = result
-            && !is_current(key)
-        {
-            return Err(KeyLookupError::NoTrustedKey);
+        // A waiter can resume after key invalidation or a validator change.
+        if let Ok(key) = result {
+            let state = self.state.lock().expect("encryption key cache poisoned");
+            if !state
+                .entry
+                .as_ref()
+                .is_some_and(|(_, current)| current == key && is_current(key))
+            {
+                return Err(KeyLookupError::NoTrustedKey);
+            }
         }
         result.clone()
     }
@@ -178,8 +183,11 @@ mod tests {
         TransactionEncryptionKey::default()
     }
 
+    #[rstest::rstest]
+    #[case::validator_change(false)]
+    #[case::key_replacement(true)]
     #[tokio::test]
-    async fn delayed_waiter_rechecks_membership_after_a_shared_refresh() {
+    async fn delayed_waiter_rechecks_shared_refresh(#[case] replace: bool) {
         let cache = EncryptionKeyCache::default();
         let current = std::cell::Cell::new(true);
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -197,7 +205,16 @@ mod tests {
         assert!(futures::poll!(&mut waiter).is_pending());
         send.send(key()).unwrap();
         assert_eq!(first.await.unwrap(), key());
-        current.set(false);
+        if replace {
+            cache.invalidate(&key().key_id);
+            let replacement = TransactionEncryptionKey { key_id: vec![1], ..key() };
+            assert_eq!(
+                cache.get_or_refresh(|| async { Ok(replacement.clone()) }).await.unwrap(),
+                replacement
+            );
+        } else {
+            current.set(false);
+        }
         assert!(matches!(waiter.await, Err(KeyLookupError::NoTrustedKey)));
     }
 

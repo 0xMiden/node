@@ -37,6 +37,7 @@ tokio                  = { features = ["macros", "net", "rt-multi-thread"], work
 zeroize                = { workspace = true }
 
 [dev-dependencies]
+assert_matches     = { workspace = true }
 fs-err             = { workspace = true }
 miden-node-utils   = { features = ["testing-prover"], workspace = true }
 miden-processor    = { workspace = true }

@@ -19,10 +19,7 @@ use miden_node_private_record::{
     SignedPrivateRecord,
     validate_transaction,
 };
-use miden_node_proto::domain::encryption::{
-    TransactionEncryptionKeyInfo,
-    transaction_inputs_associated_data,
-};
+use miden_node_proto::domain::encryption::transaction_inputs_associated_data;
 use miden_node_proto::generated::miden::processor::v1 as wire;
 use miden_node_proto::generated::{self as proto};
 use miden_node_proto::prost::Message;
@@ -38,7 +35,7 @@ use miden_protocol::transaction::TransactionId;
 use miden_protocol::utils::serde::Serializable;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::task::TaskTracker;
 use tonic::Status;
 use tonic::codegen::http::Extensions;
@@ -50,7 +47,7 @@ pub struct PrivateProcessor {
     genesis: Word,
     signer: Arc<SigningKey>,
     decrypter: Arc<LocalX25519TransactionInputDecrypter>,
-    info: TransactionEncryptionKeyInfo,
+    key: proto::submission::TransactionEncryptionKey,
     sealer: PrivateRecordSealer,
     permits: Arc<Semaphore>,
     replays: TaskTracker,
@@ -70,6 +67,17 @@ impl PrivateProcessor {
         anyhow::ensure!(!bool::from(same_key), "use distinct signing and encryption keys");
         let decrypter = LocalX25519TransactionInputDecrypter::new(encryption_key);
         let info = decrypter.encryption_key();
+        let signature = signer.sign(info.attestation_commitment(genesis));
+        let key = proto::submission::TransactionEncryptionKey {
+            scheme: info.scheme.as_i32(),
+            key_id: info.key_id,
+            public_key: info.public_key,
+            next_key: None,
+            attestations: vec![proto::submission::ValidatorKeyAttestation {
+                validator_public_key: Some((&signer.public_key()).into()),
+                signature: Some((&signature).into()),
+            }],
+        };
         let concurrency = std::thread::available_parallelism()
             .context("determining private replay concurrency")?
             .get()
@@ -79,7 +87,7 @@ impl PrivateProcessor {
             genesis,
             signer: Arc::new(signer),
             decrypter: Arc::new(decrypter),
-            info,
+            key,
             sealer: PrivateRecordSealer::from_sealing_key(bundle),
             permits: Arc::new(Semaphore::new(concurrency)),
             replays: TaskTracker::new(),
@@ -111,41 +119,34 @@ impl PrivateProcessor {
         result.context("serving private transactions")
     }
 
-    fn encryption_key(&self) -> proto::submission::TransactionEncryptionKey {
-        let signature = self.signer.sign(self.info.attestation_commitment(self.genesis));
-        proto::submission::TransactionEncryptionKey {
-            scheme: self.info.scheme.as_i32(),
-            key_id: self.info.key_id.clone(),
-            public_key: self.info.public_key.clone(),
-            next_key: None,
-            attestations: vec![proto::submission::ValidatorKeyAttestation {
-                validator_public_key: Some((&self.signer.public_key()).into()),
-                signature: Some((&signature).into()),
-            }],
-        }
-    }
-
     async fn decode_submission(
         &self,
         decode: impl FnOnce() -> tonic::Result<ProvenTransactionSubmission> + Send + 'static,
-    ) -> tonic::Result<ProvenTransactionSubmission> {
-        self.observe(spawn_blocking_in_current_span(decode), None, "submission").await
+    ) -> tonic::Result<(ProvenTransactionSubmission, OwnedSemaphorePermit)> {
+        // Limit blocking decodes and replays together. A cancelled request leaves its permit with
+        // the decoder until that worker exits.
+        let permit = Arc::clone(&self.permits)
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("Private processor at capacity"))?;
+        let worker = spawn_blocking_in_current_span(move || Ok((decode()?, permit)));
+        self.observe(worker, None, "submission").await
     }
 
     async fn process(
         &self,
         submission: ProvenTransactionSubmission,
+        permit: OwnedSemaphorePermit,
     ) -> tonic::Result<SignedPrivateRecord> {
         let tx = submission.transaction;
         let sealed = submission.sealed_transaction_inputs;
-        if sealed.key_id != self.info.key_id {
+        if sealed.key_id != self.key.key_id {
             return Err(Status::failed_precondition(
                 "Unknown encryption key. Fetch GetTransactionEncryptionKey and reseal the inputs",
             ));
         }
         let ad = transaction_inputs_associated_data(
-            self.info.scheme.as_u32(),
-            &self.info.key_id,
+            LocalX25519TransactionInputDecrypter::SCHEME.as_u32(),
+            &self.key.key_id,
             self.genesis,
             tx.id(),
         );
@@ -154,7 +155,7 @@ impl PrivateProcessor {
         let signer = Arc::clone(&self.signer);
         let record_sealer = self.sealer.clone();
         let id = tx.id();
-        self.run_replay(id, async move {
+        self.run_replay(id, permit, async move {
             let plaintext = decrypter
                 .decrypt_transaction_inputs(&sealed.ciphertext, &ad)
                 .await
@@ -190,12 +191,9 @@ impl PrivateProcessor {
     async fn run_replay(
         &self,
         id: TransactionId,
+        permit: OwnedSemaphorePermit,
         work: impl Future<Output = tonic::Result<SignedPrivateRecord>> + Send + 'static,
     ) -> tonic::Result<SignedPrivateRecord> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::unavailable("processor shutting down"))?;
         let worker = tokio::spawn(async move {
             let _permit = permit;
             work.await
@@ -265,7 +263,7 @@ impl api::GetTransactionEncryptionKey for PrivateProcessor {
         Ok(wire::GetTransactionEncryptionKeyResponse { key: Some(key) })
     }
     async fn handle(&self, (): (), _: &MetadataMap, _: &Extensions) -> tonic::Result<Self::Output> {
-        Ok(self.encryption_key())
+        Ok(self.key.clone())
     }
 }
 
@@ -285,7 +283,7 @@ impl api::ProcessPrivateTransaction for PrivateProcessor {
         _: &MetadataMap,
         _: &Extensions,
     ) -> tonic::Result<Self::Output> {
-        let submission = self
+        let (submission, permit) = self
             .decode_submission(move || {
                 // SAFETY: Replay verifies the proof and binds the inputs before signing.
                 value
@@ -296,6 +294,6 @@ impl api::ProcessPrivateTransaction for PrivateProcessor {
         if submission.sealed_transaction_inputs.ciphertext.is_empty() {
             return Err(Status::invalid_argument("Empty sealed transaction inputs ciphertext"));
         }
-        self.process(submission).await
+        self.process(submission, permit).await
     }
 }

@@ -126,7 +126,7 @@ pub async fn store_replayed_records(
     validators: &[ValidatorClient],
     records: &[StoreValidatedPrivateRecordRequest],
     request_timeout: Duration,
-) -> Result<(), RecordSubmissionError> {
+) -> Result<ValidatorConfig, RecordSubmissionError> {
     let mut expired_at = BlockNumber::from(u32::MAX);
     for record in records {
         let height = record
@@ -142,8 +142,7 @@ pub async fn store_replayed_records(
     if expired_at <= limit {
         return Err(RecordSubmissionError::Expired { expired_at, limit });
     }
-    store_records(validators, records, request_timeout, || state.validator_config()).await?;
-    Ok(())
+    Ok(store_records(validators, records, request_timeout, || state.validator_config()).await?)
 }
 
 /// Require the same validators to acknowledge every record. Read the quorum after all replies
@@ -153,7 +152,7 @@ pub async fn store_records(
     records: &[StoreValidatedPrivateRecordRequest],
     request_timeout: Duration,
     config: impl FnOnce() -> ValidatorConfig,
-) -> tonic::Result<()> {
+) -> tonic::Result<ValidatorConfig> {
     let replies = futures::future::join_all(validators.iter().map(|validator| {
         submit_records(
             records
@@ -163,7 +162,9 @@ pub async fn store_records(
     }))
     .await;
     let endpoints = validators.iter().map(ValidatorClient::endpoint);
-    check_quorum(&config(), endpoints.zip(replies))
+    let config = config();
+    check_quorum(&config, endpoints.zip(replies))?;
+    Ok(config)
 }
 
 type ValidatorReply = Result<PublicKey, (Option<PublicKey>, Status)>;
@@ -280,7 +281,10 @@ async fn submit_records(
 fn permanent(error: &Status) -> bool {
     matches!(
         error.code(),
-        tonic::Code::InvalidArgument | tonic::Code::FailedPrecondition | tonic::Code::AlreadyExists
+        tonic::Code::InvalidArgument
+            | tonic::Code::FailedPrecondition
+            | tonic::Code::AlreadyExists
+            | tonic::Code::DataLoss
     )
 }
 
@@ -349,6 +353,8 @@ mod tests {
     #[case::rejected_last(1, 1, &[PARTIAL, INVALID], Code::InvalidArgument)]
     #[case::invalid_first(1, 1, &[INVALID, STALE], Code::InvalidArgument)]
     #[case::precondition_first(1, 1, &[STALE, INVALID], Code::FailedPrecondition)]
+    #[case::corruption_blocks_quorum(2, 2, &[ACK, (None, Code::DataLoss)], Code::DataLoss)]
+    #[case::healthy_quorum(3, 2, &[ACK, (None, Code::DataLoss), OTHER_ACK], Code::Ok)]
     #[case::quorum_met(3, 2, &[ACK, CONFLICT, OTHER_ACK], Code::Ok)]
     #[case::quorum_possible(3, 2, &[ACK, CONFLICT, TIMEOUT], Code::Unavailable)]
     #[case::quorum_impossible(3, 2, &[CONFLICT, TIMEOUT, CONFLICT], Code::AlreadyExists)]

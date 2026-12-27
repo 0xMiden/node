@@ -5,14 +5,17 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use iroh::SecretKey;
+use miden_node_private_record::{ROTATION_BUNDLE, ROTATION_PUBLIC};
 use miden_protocol::Hasher;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::utils::serde::Serializable;
 use miden_validator::EncodedGoldenOperatorKey;
 use zeroize::Zeroizing;
 
-fn fixtures() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/private-record/tests/fixtures")
+fn write_fixtures(root: &Path) -> anyhow::Result<()> {
+    fs_err::write(root.join("previous.public"), ROTATION_PUBLIC)?;
+    fs_err::write(root.join("old.bundle"), ROTATION_BUNDLE)?;
+    Ok(())
 }
 
 fn validator(root: &Path) -> Command {
@@ -33,12 +36,9 @@ fn expired_ceremony_never_publishes_a_single_validator_bundle(
     let mut cli = validator(root.path());
     cli.arg(command);
     if command == "reshare" {
-        let fixture = fixtures();
+        write_fixtures(root.path())?;
         let validator = signing_key.public_key().to_string();
-        cli.arg("--previous-public")
-            .arg(fixture.join("rotation-v3.public"))
-            .arg("--old-bundle")
-            .arg(fixture.join("rotation-v4.bundle"))
+        cli.args(["--previous-public", "previous.public", "--old-bundle", "old.bundle"])
             .args(["--old-validator", &validator, "--new-validator", &validator]);
     }
     let output = cli
@@ -81,7 +81,7 @@ enum Scenario {
 }
 
 fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<Output>)> {
-    let fixture = fixtures();
+    write_fixtures(root)?;
     let mut keys = [SigningKey::new(), SigningKey::new()];
     // Process order follows the canonical roster. Each operator lists itself first on the CLI.
     keys.sort_by_key(|key| key.public_key().to_bytes());
@@ -102,8 +102,7 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<O
             command.arg("participate");
         } else {
             command
-                .args(["reshare", "--previous-public"])
-                .arg(fixture.join("rotation-v3.public"))
+                .args(["reshare", "--previous-public", "previous.public"])
                 .args(["--old-validator", &validators[0]]);
             if scenario == Scenario::Retirement {
                 command.args(["--new-validator", &validators[1]]);
@@ -141,7 +140,7 @@ fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<O
             });
         }
         if i == 0 {
-            command.arg("--old-bundle").arg(fixture.join("rotation-v4.bundle"));
+            command.args(["--old-bundle", "old.bundle"]);
         }
         commands.push(command);
     }
@@ -388,10 +387,9 @@ fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
 #[test]
 fn export_reports_a_missing_destination_directory() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let bundle = fixtures().join("rotation-v4.bundle");
+    fs_err::write(root.path().join("old.bundle"), ROTATION_BUNDLE)?;
     let output = validator(root.path())
-        .args(["export-public", "--bundle-file"])
-        .arg(bundle)
+        .args(["export-public", "--bundle-file", "old.bundle"])
         .args(["--output-file", "missing/state.public"])
         .output()?;
     let stderr = String::from_utf8(output.stderr)?;

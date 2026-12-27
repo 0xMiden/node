@@ -864,7 +864,32 @@ pub(crate) mod fixtures {
         GoldenOperatorKey::new(EPOCH, context, public, secret).unwrap()
     }
 
-    pub(super) fn with_shares(
+    pub(super) fn values_for(
+        local_participant: ParticipantIndex,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        ceremony_values(local_participant, 11, SessionId([2; 32]))
+    }
+
+    pub(super) fn ceremony_values(
+        local_participant: ParticipantIndex,
+        secret: u64,
+        decryption_session_id: SessionId,
+    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
+        with_shares(local_participant, secret, decryption_session_id, 7)
+    }
+
+    /// Deterministic two-of-three keys used by the local network.
+    pub fn operator_keys() -> Vec<GoldenOperatorKey> {
+        [participant(1), participant(2), participant(3)]
+            .into_iter()
+            .map(|participant| {
+                let (setup_context, public_key_set, secret_share) = values_for(participant);
+                GoldenOperatorKey::new(EPOCH, setup_context, public_key_set, secret_share).unwrap()
+            })
+            .collect()
+    }
+
+    fn with_shares(
         local_participant: ParticipantIndex,
         secret: u64,
         decryption_session_id: SessionId,
@@ -915,35 +940,12 @@ pub(crate) mod fixtures {
 pub(crate) mod tests {
     use golden_core::{GoldenScalar, SessionId};
 
-    use super::fixtures::{EPOCH, other_shares, participant, scalar, with_shares};
+    pub(crate) use super::fixtures::operator_keys;
+    use super::fixtures::{EPOCH, ceremony_values, other_shares, participant, scalar, values_for};
     use super::*;
-
-    fn values_for(
-        local_participant: ParticipantIndex,
-    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
-        ceremony_values(local_participant, 11, SessionId([2; 32]))
-    }
-
-    fn ceremony_values(
-        local_participant: ParticipantIndex,
-        secret: u64,
-        decryption_session_id: SessionId,
-    ) -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
-        with_shares(local_participant, secret, decryption_session_id, 7)
-    }
 
     fn values() -> (SetupContext, PublicKeySet<StorageGroup>, SecretShare<StorageGroup>) {
         values_for(participant(1))
-    }
-
-    pub(crate) fn operator_keys() -> Vec<GoldenOperatorKey> {
-        [participant(1), participant(2), participant(3)]
-            .into_iter()
-            .map(|participant| {
-                let (setup_context, public_key_set, secret_share) = values_for(participant);
-                GoldenOperatorKey::new(EPOCH, setup_context, public_key_set, secret_share).unwrap()
-            })
-            .collect()
     }
 
     fn operator_key() -> GoldenOperatorKey {

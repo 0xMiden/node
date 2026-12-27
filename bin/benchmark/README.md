@@ -132,11 +132,13 @@ ntx-builder requires a transaction prover.
 
 `scripts/bench-local.sh` bootstraps a validator, node and NTX builder. It starts them alongside the private processor
 and a local transaction prover, runs `create-proofs` then `run-benchmark`, and tears everything down on exit. It expects
-the binaries on `$PATH`:
+the binaries on `$PATH` and the validator's operator bundle from a completed storage key ceremony. For a disposable
+local benchmark, use the insecure test bundle below. Keep it off production networks.
 
 ```sh
 make install-node install-validator install-private-processor install-ntx-builder install-remote-prover install-benchmark install-genesis
 
+export MIDEN_VALIDATOR_STORAGE_KEY_FILE="$PWD/scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
 scripts/bench-local.sh                       # 5 tx pairs, local prover
 N_TXS=20 scripts/bench-local.sh              # 20 tx pairs
 USE_REMOTE_PROVER=1 scripts/bench-local.sh   # offload create-proofs to the remote prover

@@ -440,11 +440,7 @@ impl ValidatorDbWriter {
     ) -> Result<usize, DatabaseError> {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
-                queries::insert_validated_private_transaction(
-                    tx,
-                    &record,
-                    miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record)),
-                )
+                queries::RecordInsert::new(&record).insert(tx)
             })
             .await
     }
@@ -1108,8 +1104,8 @@ mod tests {
         db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config.clone()))
             .await
             .unwrap();
-        // Advance confirmed tip to block 2 (pending = block 3).
-        for height in 1..=3 {
+        // Leave a gap at height 1 and advance the confirmed tip to 2 (pending = 3).
+        for height in 2..=3 {
             db.upsert_block_header_with_protocol_config(
                 BlockHeader::mock(height, None, None, &[]),
                 Some(config.clone()),
@@ -1142,6 +1138,22 @@ mod tests {
             expiration_block_num: BlockNumber::from(3),
             ..expired_meta
         };
+        for (height, expected) in [
+            (1, InsertValidatedTransactionResult::UnknownReferenceBlock),
+            (4, InsertValidatedTransactionResult::FutureReferenceBlock),
+        ] {
+            let metadata = ValidatedTransactionMetadata {
+                ref_block_num: BlockNumber::from(height),
+                expiration_block_num: BlockNumber::from(5),
+                ..valid_meta
+            };
+            assert_eq!(
+                db.insert_validated_transaction(private_record(valid_id, 2), metadata)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
         let valid_record = private_record(valid_id, 2);
         assert_eq!(
             db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),

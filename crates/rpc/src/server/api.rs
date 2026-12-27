@@ -19,7 +19,7 @@ use miden_node_utils::limiter::QueryParamLimiter;
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
-use miden_protocol::block::{BlockHeader, BlockNumber};
+use miden_protocol::block::{BlockHeader, BlockNumber, ValidatorConfig};
 use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::mmr::MmrError;
 use miden_protocol::errors::AssetError;
@@ -57,7 +57,7 @@ pub(crate) async fn submit_tx_to_validators(
     validators: &ValidatorClients,
     request: &proto::submission::ProvenTransactionSubmission,
     cache: &EncryptionKeyCache,
-) -> Result<(), SubmissionError> {
+) -> Result<ValidatorConfig, SubmissionError> {
     let record = process_submission(validators, cache, request.clone())
         .await
         .map_err(SubmissionError::Validator)?;
@@ -70,29 +70,25 @@ pub(crate) async fn submit_batch_to_validators(
     proposed_batch: &miden_protocol::batch::ProposedBatch,
     sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
     cache: &EncryptionKeyCache,
-) -> Result<(), SubmissionError> {
+) -> Result<ValidatorConfig, SubmissionError> {
     if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
         return Err(SubmissionError::Validator(Status::invalid_argument(
             "transaction inputs do not match the batch's transactions",
         )));
     }
-    let records =
-        futures::future::try_join_all(
-            proposed_batch.transactions().iter().zip(sealed_transaction_inputs).map(
-                |(tx, inputs)| {
-                    process_submission(
-                        validators,
-                        cache,
-                        proto::submission::ProvenTransactionSubmission {
-                            transaction: Some(tx.as_ref().into()),
-                            sealed_transaction_inputs: Some(inputs.clone()),
-                        },
-                    )
-                },
-            ),
-        )
-        .await
-        .map_err(SubmissionError::Validator)?;
+    // Even a processor with a single replay slot must be able to accept the entire batch.
+    let mut records = Vec::with_capacity(sealed_transaction_inputs.len());
+    for (tx, inputs) in proposed_batch.transactions().iter().zip(sealed_transaction_inputs) {
+        let request = proto::submission::ProvenTransactionSubmission {
+            transaction: Some(tx.as_ref().into()),
+            sealed_transaction_inputs: Some(inputs.clone()),
+        };
+        records.push(
+            process_submission(validators, cache, request)
+                .await
+                .map_err(SubmissionError::Validator)?,
+        );
+    }
     store_records(state, validators, &records).await
 }
 
@@ -100,7 +96,7 @@ async fn store_records(
     state: &State,
     validators: &ValidatorClients,
     records: &[proto::miden::validator::v1::StoreValidatedPrivateRecordRequest],
-) -> Result<(), SubmissionError> {
+) -> Result<ValidatorConfig, SubmissionError> {
     use miden_node_block_producer::RecordSubmissionError;
     miden_node_block_producer::store_replayed_records(
         state,
@@ -340,6 +336,18 @@ pub(crate) struct SequencerInternalService {
     pub(crate) state: Arc<State>,
     pub(crate) block_producer: BlockProducerApi,
     pub(crate) account_admission: AccountAdmission,
+}
+
+impl SequencerInternalService {
+    /// The trusted replica checked quorum for this exact validator set and threshold.
+    fn check_admission_config(&self, commitment: &[u8]) -> Result<(), SubmissionError> {
+        if self.state.validator_config().to_commitment().as_bytes() != commitment {
+            return Err(SubmissionError::Validator(Status::unavailable(
+                "Replica admission used a different validator configuration",
+            )));
+        }
+        Ok(())
+    }
 }
 
 // HELPERS
@@ -603,11 +611,11 @@ mod tests {
             )
             .expect_err("submission is required").into_v1_status(),
             <SequencerInternalService as miden_sequencer_v1_sequencer_service::SubmitAuthenticatedTx>::decode(
-                proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction: None },
+                proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction: None, ..Default::default() },
             )
             .expect_err("transaction is required").into_v1_status(),
             <SequencerInternalService as miden_sequencer_v1_sequencer_service::SubmitAuthenticatedTxBatch>::decode(
-                proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch: None },
+                proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch: None, ..Default::default() },
             )
             .expect_err("batch is required").into_v1_status(),
             <RpcService as miden_node_v1_node_service::GetNetworkNoteStatus>::decode(

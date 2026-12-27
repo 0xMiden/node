@@ -788,6 +788,14 @@ async fn stored_shares_select_one_ciphertext_across_replays() {
         ] {
             let response = app.clone().oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), status);
+            if status == StatusCode::NOT_FOUND {
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(
+                    body["error"],
+                    format!("private record {} not found for transaction {tx}", "00".repeat(32))
+                );
+            }
         }
     }
     let hash = &hashes[1];
@@ -1063,15 +1071,15 @@ async fn decrypt_classifies_record_failures(#[case] defect: &str, #[case] expect
             // compatibility with the active operator key is checked.
             let rotated = miden_node_private_record::reshare_to_one(&keys, 99).unwrap();
             fields = target_record(&rotated, tx, 10, b"secret plaintext").into_storage_fields();
-            PrivateRecordError::KeyEpochMismatch.to_string()
+            "private record key epoch does not match"
         },
         "setup" => {
             fields.setup_context_id = [99; 32];
-            PrivateRecordError::SetupContextMismatch.to_string()
+            "private record Golden setup does not match the operator"
         },
         "payload" => {
             fields.encrypted_record[0] ^= 1;
-            "failed to decrypt private record".to_owned()
+            "failed to decrypt private record"
         },
         _ => unreachable!(),
     };
