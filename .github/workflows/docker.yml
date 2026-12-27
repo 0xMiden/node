@@ -278,9 +278,9 @@ jobs:
         run: |
           set -euo pipefail
           processor_support() {
-            local bake=false compose=false
-            if grep -Fxq private-processor <<< "$1"; then bake=true; fi
-            if grep -Fxq private-processor <<< "$2"; then compose=true; fi
+            local bake=false compose=false processor=$'\nprivate-processor\n'
+            if [[ $'\n'"$1"$'\n' == *"$processor"* ]]; then bake=true; fi
+            if [[ $'\n'"$2"$'\n' == *"$processor"* ]]; then compose=true; fi
             if [[ "$bake" != "$compose" ]]; then
               echo "::error::Inconsistent private-processor support (Bake validate=$bake, Compose=$compose)" >&2
               return 1
@@ -289,13 +289,22 @@ jobs:
           }
 
           # Older revisions lack both entries. Losing just one must fail the dry run.
-          both=$'node\nprivate-processor'
-          [[ $(processor_support node node) == "enabled=false" ]]
-          [[ $(processor_support "$both" "$both") == "enabled=true" ]]
-          if processor_support node "$both" 2>/dev/null || processor_support "$both" node 2>/dev/null; then
-            echo "::error::Processor support check accepted a partial deployment" >&2
-            exit 1
-          fi
+          check_support() {
+            local actual status=0
+            actual=$(processor_support "$1" "$2" 2>&1) || status=$?
+            if [[ "$status" != "$3" || "$actual" != "$4" ]]; then
+              echo "::error::Expected exit $3 and '$4', got exit $status and '$actual'" >&2
+              exit 1
+            fi
+          }
+          with_processor=$'node\nprivate-processor'
+          without_processor=$'node\nprivate-processor-test'
+          check_support "$without_processor" "$without_processor" 0 "enabled=false"
+          check_support "$with_processor" "$with_processor" 0 "enabled=true"
+          check_support "$with_processor" "$without_processor" 1 \
+            "::error::Inconsistent private-processor support (Bake validate=true, Compose=false)"
+          check_support "$without_processor" "$with_processor" 1 \
+            "::error::Inconsistent private-processor support (Bake validate=false, Compose=true)"
 
           targets=$(docker buildx bake -f docker-bake.hcl --print validate | jq -er '.target | keys[]')
           services=$(docker compose config --services)
