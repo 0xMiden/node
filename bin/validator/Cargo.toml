@@ -45,7 +45,6 @@ miden-node-proto-build    = { features = ["internal"], workspace = true }
 miden-node-tracing        = { workspace = true }
 miden-node-utils          = { features = ["testing"], workspace = true }
 miden-protocol            = { workspace = true }
-miden-tx                  = { features = ["concurrent"], workspace = true }
 miden-tx-batch            = { workspace = true }
 rand_core_06              = { workspace = true }
 serde                     = { workspace = true }
@@ -81,5 +80,3 @@ rand_chacha_03            = { workspace = true }
 rstest                    = { workspace = true }
 tokio                     = { features = ["macros", "rt-multi-thread", "sync", "test-util"], workspace = true }
 tower                     = { features = ["util"], workspace = true }
-tracing                   = { workspace = true }
-tracing-subscriber        = { workspace = true }

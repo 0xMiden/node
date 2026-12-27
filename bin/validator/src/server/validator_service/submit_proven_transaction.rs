@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use miden_node_private_record::validate_transaction;
 use miden_node_proto::domain::encryption::transaction_inputs_associated_data;
 use miden_node_proto::prost::Message;
 use miden_node_proto::{DecodeExecution, DecodeMessageExt, generated as grpc};
@@ -13,7 +14,6 @@ use zeroize::Zeroizing;
 
 use super::{StatusResultExt, ValidatorService};
 use crate::db::{InsertValidatedTransactionResult, ValidatedTransactionMetadata};
-use crate::tx_validation::validate_transaction;
 use crate::{PrivateRecordContext, PrivateRecordId};
 
 #[tonic::async_trait]
@@ -76,16 +76,17 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .or_internal("validation semaphore closed")?;
 
         // Validate the transaction.
-        let effects = validate_transaction(tx, inputs)
+        let validated = validate_transaction(tx, inputs)
             .await
             .map_err(|err| Status::invalid_argument(format!("Invalid transaction: {err}")))?;
 
         // Encode the transaction effects in their canonical Protobuf form. The effects are the
         // forensic record of what the transaction did. They exclude the account, blockchain and
         // witness data that execution requires, which keeps the record small.
-        let private_record_payload =
-            Zeroizing::new(grpc::transaction::TransactionEffects::from(&effects).encode_to_vec());
-        drop(effects);
+        let private_record_payload = Zeroizing::new(
+            grpc::transaction::TransactionEffects::from(validated.effects()).encode_to_vec(),
+        );
+        drop(validated);
 
         // Encrypt the effects under a fresh content key. Sealing runs secp256k1 group operations,
         // so it goes to a blocking thread rather than stalling an async worker.

@@ -79,7 +79,6 @@ use crate::{
     PrivateRecordSealer,
     PrivateRecordShareRequest,
     StoredPrivateRecord,
-    TransactionInputDecrypter,
     ValidatorSigner,
     operator_keys,
 };
@@ -1465,7 +1464,7 @@ async fn transaction_encryption_key_is_attested() {
     let genesis = tv.chain_tip.commitment();
     let response = tv.call_get_transaction_encryption_key().await;
 
-    let info = test_decrypter().encryption_key().await.expect("key info should be available");
+    let info = test_decrypter().encryption_key();
     let scheme = TransactionEncryptionScheme::try_from(response.scheme).unwrap();
     assert_eq!(scheme, info.scheme);
     assert_eq!(response.key_id, info.key_id);
@@ -1611,7 +1610,7 @@ async fn sealed_inputs_omit_builtin_dependencies_and_replay_foreign_calls() -> a
     use miden_protocol::assembly::mast::SparseMastForest;
     use proto::transaction::transaction_inputs::Version;
 
-    let execution = crate::tx_validation::tests::captured_foreign_execution().await;
+    let (execution, ..) = miden_node_utils::testing::captured_foreign_execution().await;
     let inputs = execution.executed_transaction().tx_inputs();
 
     // Model GetAccount responses with the library dependencies linked into each account.

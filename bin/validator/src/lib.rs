@@ -3,7 +3,6 @@ extern crate miden_node_tracing as tracing;
 
 miden_node_tracing::declare_targets! {
     default: "miden::validation",
-    "miden_validator::tx_validation" => "miden::validation::transactions",
     "miden_validator::db" => "miden::storage::sqlite",
     "miden_validator::server" => "miden::rpc::server",
     "miden_validator::server::validator_service::block_validation" => "miden::validation::blocks",
@@ -15,7 +14,6 @@ pub mod db;
 pub(crate) mod metrics;
 mod server;
 mod signers;
-mod tx_validation;
 
 pub use data_directory::DataDirectory;
 pub use miden_node_private_record::{

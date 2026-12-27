@@ -1,6 +1,6 @@
 [package]
 authors.workspace      = true
-description            = "Golden private record encryption"
+description            = "Private transaction replay and Golden record encryption"
 edition.workspace      = true
 homepage.workspace     = true
 license.workspace      = true
@@ -27,15 +27,27 @@ golden-halo2curves     = { workspace = true }
 golden-vess            = { workspace = true }
 hex                    = { workspace = true }
 miden-node-persistence = { workspace = true }
+miden-node-proto       = { workspace = true }
+miden-node-tracing     = { workspace = true }
 miden-protocol         = { workspace = true }
+miden-tx               = { features = ["concurrent"], workspace = true }
 rand_core_06           = { workspace = true }
 thiserror              = { workspace = true }
+tokio                  = { features = ["macros", "net", "rt-multi-thread"], workspace = true }
 zeroize                = { workspace = true }
 
 [dev-dependencies]
-fs-err           = { workspace = true }
-miden-node-proto = { workspace = true }
-miden-protocol   = { default-features = true, features = ["testing"], workspace = true }
-miden-testing    = { workspace = true }
-rand_chacha_03   = { workspace = true }
-rstest           = { workspace = true }
+fs-err             = { workspace = true }
+miden-node-utils   = { features = ["testing-prover"], workspace = true }
+miden-processor    = { workspace = true }
+miden-protocol     = { default-features = true, features = ["testing"], workspace = true }
+miden-standards    = { features = ["testing"], workspace = true }
+miden-testing      = { workspace = true }
+miden-tx           = { features = ["concurrent", "testing"], workspace = true }
+miden-tx-batch     = { workspace = true }
+rand               = { workspace = true }
+rand_chacha_03     = { workspace = true }
+rstest             = { workspace = true }
+tokio              = { features = ["macros", "rt-multi-thread", "sync"], workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }

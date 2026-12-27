@@ -53,9 +53,10 @@ enum IesScheme {
   IES_SCHEME_X25519_XCHACHA20_POLY1305 = 1;
 }
 
-// A validator's attestation of the shared transaction encryption key.
+// An attestation of the transaction encryption key. Clients receive validator endorsements.
 message ValidatorKeyAttestation {
-  // Canonical signing public key; it must be committed by a trusted chain header.
+  // The public RPC requires a validator key committed by a trusted chain header.
+  // The internal processor service uses the configured processor signing key here.
   primitives.PublicKey validator_public_key = 1;
 
   // Signature over the attestation commitment described on TransactionEncryptionKey.
@@ -94,7 +95,7 @@ message TransactionEncryptionKey {
   // Raw public-key encoding expected by the selected IES scheme.
   bytes public_key = 3;
 
-  // Validator signatures binding this key, network genesis, and any scheduled rotation.
+  // Signatures binding this key, network genesis, and any scheduled rotation.
   repeated ValidatorKeyAttestation attestations = 4;
 
   // Scheduled replacement, when a rotation has been announced.

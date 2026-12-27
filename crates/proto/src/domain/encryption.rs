@@ -1,9 +1,7 @@
-//! Sealing of transaction inputs against the validator set's shared encryption key.
+//! Sealing of transaction inputs against the private processor's encryption key.
 //!
-//! This module is the single definition of the associated-data transcript, so the sealing side
-//! (clients and the node's own submitters) and the unsealing side (the validator) cannot drift.
-//! A drift would not fail to compile: it would reject every submission at runtime with an opaque
-//! AEAD error, so the transcript is pinned by a golden vector in the tests below.
+//! Clients and the private processor share the associated-data transcript. A golden vector pins
+//! its encoding because a mismatch would cause every submission to fail authentication.
 
 use miden_protobuf::{DecodeMessageExt, VerifyWith};
 use miden_protocol::Word;
@@ -85,7 +83,7 @@ pub struct NextEncryptionKeyInfo {
     pub rotation_block_num: u32,
 }
 
-/// Public metadata for the transaction encryption key served by a validator.
+/// Public metadata for the processor's transaction encryption key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransactionEncryptionKeyInfo {
     /// Encryption scheme for the current key.
@@ -200,8 +198,7 @@ pub fn transaction_inputs_associated_data(
     );
     transcript.extend_from_slice(TX_INPUT_SEAL_DOMAIN);
     transcript.extend_from_slice(&scheme.to_le_bytes());
-    // Callers bound `key_id` to MAX_KEY_ID_LEN, so this cast cannot realistically fail. Saturate
-    // rather than panic anyway: this runs inside a request handler on the validator.
+    // Callers bound `key_id` to MAX_KEY_ID_LEN. Saturate to keep request handling panic-free.
     let key_id_len = u32::try_from(key_id.len()).unwrap_or(u32::MAX);
     transcript.extend_from_slice(&key_id_len.to_le_bytes());
     transcript.extend_from_slice(key_id);
@@ -365,7 +362,7 @@ impl proto::submission::TransactionEncryptionKey {
 }
 
 /// Validates a key identifier before it is used in a transcript or allocation.
-fn validate_key_id(
+pub fn validate_key_id(
     key_id: &[u8],
     field: &'static str,
 ) -> Result<(), TransactionEncryptionKeyError> {
@@ -423,7 +420,7 @@ fn extend_with_length_prefixed(payload: &mut Vec<u8>, field: &[u8], name: &str) 
 // SEALER
 // ================================================================================================
 
-/// Seals transaction inputs against the validator set's shared encryption key.
+/// Seals transaction inputs against the private processor's encryption key.
 ///
 /// Built from a verified transaction encryption key and reusable for any number of transactions.
 /// Holding one avoids re-fetching the key per submission; callers should discard it when the
@@ -613,18 +610,31 @@ mod tests {
             .unwrap();
     }
 
-    /// A valid signature does not help when its signer is absent from trusted chain state.
+    /// A processor attestation is valid for the validator, but clients require its endorsement.
     #[test]
-    fn rejects_untrusted_validator_attestation() {
-        let trusted_signer = signing_key(1);
-        let untrusted_signer = signing_key(2);
-        let trusted_keys = [trusted_signer.public_key()];
-
+    fn processor_and_validator_attestations_require_their_own_trusted_signers() {
+        let processor = signing_key(1);
+        let validator = signing_key(2);
+        let processors = [processor.public_key()];
+        let validators = [validator.public_key()];
+        let internal = TrustedTransactionEncryptionState::new(genesis(), &processors);
+        let public = TrustedTransactionEncryptionState::new(genesis(), &validators);
+        let mut key = signed_encryption_key(&processor, genesis());
         assert_matches!(
-            signed_encryption_key(&untrusted_signer, genesis())
-                .verify_with(TrustedTransactionEncryptionState::new(genesis(), &trusted_keys)),
+            key.clone().verify_with(public),
             Err(TransactionEncryptionKeyError::NoTrustedAttestation)
         );
+        let verified = key.clone().verify_with(internal).unwrap();
+        let digest = verified.info().attestation_commitment(genesis());
+        key.attestations = vec![proto::submission::ValidatorKeyAttestation {
+            validator_public_key: Some(validator.public_key().into()),
+            signature: Some(validator.sign(digest).into()),
+        }];
+        assert_matches!(
+            key.clone().verify_with(internal),
+            Err(TransactionEncryptionKeyError::NoTrustedAttestation)
+        );
+        assert_eq!(key.verify_with(public).unwrap().info(), verified.info());
     }
 
     /// Every served key field and the network identity are covered by the signature.
@@ -653,6 +663,23 @@ mod tests {
             rotation_block_num: 100,
         });
 
+        let mut rotating = injected_next_key.clone();
+        let (info, _) = rotating.decode_key_info().unwrap();
+        rotating.attestations[0].signature =
+            Some(signer.sign(info.attestation_commitment(genesis())).into());
+        rotating.clone().verify_with(trusted).unwrap();
+        let mut changed_id = rotating.clone();
+        changed_id.next_key.as_mut().unwrap().key_id[0] ^= 1;
+        let mut changed_public = rotating.clone();
+        changed_public.next_key.as_mut().unwrap().public_key =
+            KeyExchangeKey::read_from_bytes(&[10u8; 32]).unwrap().public_key().to_bytes();
+        rotating.next_key.as_mut().unwrap().rotation_block_num += 1;
+        for rotating in [rotating, changed_id, changed_public] {
+            assert_matches!(
+                rotating.verify_with(trusted),
+                Err(TransactionEncryptionKeyError::InvalidAttestation)
+            );
+        }
         for changed in [changed_scheme, changed_key_id, changed_public_key, injected_next_key] {
             assert!(changed.verify_with(trusted).is_err());
         }
