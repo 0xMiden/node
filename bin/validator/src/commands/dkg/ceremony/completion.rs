@@ -161,7 +161,10 @@ mod tests {
 
     #[test]
     fn reshare_completion_commits_to_both_accepted_boards() -> anyhow::Result<()> {
-        let bundle = include_bytes!("../../../../tests/fixtures/rotation-v4.bundle");
+        let bundle = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/private-record/tests/fixtures/rotation-v4.bundle"
+        ));
         let dealer = EncodedGoldenOperatorKey::from_bytes(bundle)?.decode()?;
         let epoch = StorageKeyEpoch::new([13; 32]);
         let index = ParticipantIndex::new(1)?;

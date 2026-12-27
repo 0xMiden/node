@@ -72,7 +72,6 @@ use tokio::sync::OnceCell;
 use super::{ValidatorError, ValidatorService};
 use crate::db::{ValidatorDbWriter, setup};
 use crate::metrics::InitialMetrics;
-use crate::storage_key::tests::operator_keys;
 use crate::{
     LocalX25519TransactionInputDecrypter,
     PrivateRecordCombiner,
@@ -82,6 +81,7 @@ use crate::{
     StoredPrivateRecord,
     TransactionInputDecrypter,
     ValidatorSigner,
+    operator_keys,
 };
 
 // TEST HELPERS
@@ -1047,30 +1047,18 @@ async fn sign_block_links_transactions_to_the_signed_block() {
     use miden_protocol::batch::ProposedBatch;
     use miden_protocol::block::account_tree::AccountTree;
     use miden_tx_batch::{BatchExecutor, LocalBatchProver};
-    use rand_chacha_03::rand_core::SeedableRng;
     use tokio_stream::StreamExt;
 
     use crate::db::{ListTransactionsParams, ValidatedTransactionMetadata};
-    use crate::private_record::test_private_record_sealer;
-    use crate::{PrivateRecordChainId, PrivateRecordContext, PrivateRecordId, StorageKeyEpoch};
 
     let tv = TestValidator::new().await;
     let genesis_header = tv.chain_tip.clone();
 
-    // Build a dummy transaction and record it as validated, as `submit_proven_transaction` would.
     let tx = dummy_proven_tx_at(1, genesis_header.commitment());
     let metadata = ValidatedTransactionMetadata::from(&tx);
     let account_id = tx.account_update().account_id();
     let tx_id = tx.id();
-    let key_epoch = StorageKeyEpoch::new([2; 32]);
-    let record = test_private_record_sealer(key_epoch, [4; 32])
-        .seal(
-            &mut rand_chacha_03::ChaCha20Rng::from_seed([1; 32]),
-            PrivateRecordId::new(tx_id, &random_secret_key().public_key()),
-            PrivateRecordContext::new(PrivateRecordChainId::new([1; 32]), key_epoch, tx_id),
-            b"private transaction inputs",
-        )
-        .unwrap();
+    let record = block_checks::private_record_for(&tv, tx_id);
 
     // Build a block containing the transaction and have the validator sign it.
     let proposal = ProposedBatch::new_unverified(

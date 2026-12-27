@@ -11,6 +11,10 @@ use miden_protocol::utils::serde::Serializable;
 use miden_validator::EncodedGoldenOperatorKey;
 use zeroize::Zeroizing;
 
+fn fixtures() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/private-record/tests/fixtures")
+}
+
 fn validator(root: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_miden-validator"));
     command.current_dir(root).args(["privacy", "dkg"]);
@@ -29,7 +33,7 @@ fn expired_ceremony_never_publishes_a_single_validator_bundle(
     let mut cli = validator(root.path());
     cli.arg(command);
     if command == "reshare" {
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let fixture = fixtures();
         let validator = signing_key.public_key().to_string();
         cli.arg("--previous-public")
             .arg(fixture.join("rotation-v3.public"))
@@ -77,7 +81,7 @@ enum Scenario {
 }
 
 fn rotate(root: &Path, scenario: Scenario) -> anyhow::Result<([String; 2], Vec<Output>)> {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let fixture = fixtures();
     let mut keys = [SigningKey::new(), SigningKey::new()];
     // Process order follows the canonical roster. Each operator lists itself first on the CLI.
     keys.sort_by_key(|key| key.public_key().to_bytes());
@@ -384,7 +388,7 @@ fn mixed_commands_fail_before_establishing_a_session() -> anyhow::Result<()> {
 #[test]
 fn export_reports_a_missing_destination_directory() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rotation-v4.bundle");
+    let bundle = fixtures().join("rotation-v4.bundle");
     let output = validator(root.path())
         .args(["export-public", "--bundle-file"])
         .arg(bundle)

@@ -13,14 +13,18 @@ miden_node_tracing::declare_targets! {
 pub mod data_directory;
 pub mod db;
 pub(crate) mod metrics;
-mod private_record;
 mod server;
 mod signers;
-mod storage_key;
 mod tx_validation;
 
 pub use data_directory::DataDirectory;
-pub use private_record::{
+pub use miden_node_private_record::{
+    DkgOutputCommitment,
+    EncodedGoldenOperatorKey,
+    EncodedGoldenSealingBundle,
+    GoldenOperatorKey,
+    GoldenOperatorKeyError,
+    GoldenSealingBundle,
     PrivateRecordChainId,
     PrivateRecordCombiner,
     PrivateRecordContext,
@@ -30,7 +34,11 @@ pub use private_record::{
     PrivateRecordSealer,
     PrivateRecordShareRequest,
     PrivateRecordStorageFields,
+    StorageKeyEpoch,
+    StorageKeyHistoryError,
+    StorageKeyPublicState,
     StoredPrivateRecord,
+    UnverifiedBundleCommitment,
 };
 pub use server::{ValidatorAdminServer, ValidatorServer};
 pub use signers::{
@@ -40,15 +48,24 @@ pub use signers::{
     ValidatorSigner,
     decrypt_key_material,
 };
-pub use storage_key::{
-    DkgOutputCommitment,
-    EncodedGoldenOperatorKey,
-    EncodedGoldenSealingBundle,
-    GoldenOperatorKey,
-    GoldenOperatorKeyError,
-    GoldenSealingBundle,
-    StorageKeyEpoch,
-    StorageKeyHistoryError,
-    StorageKeyPublicState,
-    UnverifiedBundleCommitment,
-};
+
+#[cfg(test)]
+fn operator_keys() -> Vec<GoldenOperatorKey> {
+    [
+        include_bytes!(
+            "../../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../scripts/testdata/insecure-storage-key/validator-2/storage-key.bundle"
+        )
+        .as_slice(),
+        include_bytes!(
+            "../../../scripts/testdata/insecure-storage-key/validator-3/storage-key.bundle"
+        )
+        .as_slice(),
+    ]
+    .into_iter()
+    .map(|bytes| EncodedGoldenOperatorKey::from_bytes(bytes).unwrap().decode().unwrap())
+    .collect()
+}

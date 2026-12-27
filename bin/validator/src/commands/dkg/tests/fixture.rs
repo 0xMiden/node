@@ -11,6 +11,7 @@ async fn committed_fixture_has_one_valid_share_per_participant() -> anyhow::Resu
     let fixture =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/testdata/insecure-storage-key");
     let mut shares = Vec::new();
+    let public = fs_err::read(fixture.join("sealing-key-v1.bundle"))?;
 
     for participant in 1..=3 {
         let bundle_file = fixture.join(format!("validator-{participant}/storage-key.bundle"));
@@ -23,6 +24,9 @@ async fn committed_fixture_has_one_valid_share_per_participant() -> anyhow::Resu
         .handle(CancellationToken::new())
         .await?;
         let bytes = Zeroizing::new(fs_err::read(bundle_file)?);
+        let key = EncodedGoldenOperatorKey::from_bytes(&bytes)?.decode()?;
+        assert_eq!(key.encode().to_bytes(), bytes);
+        assert_eq!(key.export_sealing_bundle().0.to_bytes(), public);
         shares.push(EncodedGoldenOperatorKey::from_bytes(&bytes)?.into_parts().unwrap().3);
     }
 

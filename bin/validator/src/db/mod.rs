@@ -669,8 +669,6 @@ mod tests {
     use rand_chacha_03::rand_core::SeedableRng;
 
     use super::*;
-    use crate::private_record::test_private_record_sealer;
-    use crate::storage_key::tests::operator_keys;
     use crate::{
         PrivateRecordChainId,
         PrivateRecordCombiner,
@@ -679,11 +677,10 @@ mod tests {
         PrivateRecordId,
         PrivateRecordSealer,
         PrivateRecordShareRequest,
+        operator_keys,
     };
 
     const CHAIN_ID: PrivateRecordChainId = PrivateRecordChainId::new([1; 32]);
-    const KEY_EPOCH: StorageKeyEpoch = StorageKeyEpoch::new([2; 32]);
-    const SETUP_CONTEXT_ID: [u8; 32] = [4; 32];
 
     fn record_id(transaction_id: TransactionId) -> PrivateRecordId {
         let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
@@ -691,9 +688,10 @@ mod tests {
     }
 
     fn private_record(transaction_id: TransactionId, seed: u8) -> StoredPrivateRecord {
-        let context = PrivateRecordContext::new(CHAIN_ID, KEY_EPOCH, transaction_id);
+        let sealer = PrivateRecordSealer::from_operator_key(&operator_keys()[0]);
+        let context = PrivateRecordContext::new(CHAIN_ID, sealer.key_epoch(), transaction_id);
         let mut rng = ChaCha20Rng::from_seed([seed; 32]);
-        test_private_record_sealer(KEY_EPOCH, SETUP_CONTEXT_ID)
+        sealer
             .seal(&mut rng, record_id(transaction_id), context, b"private transaction inputs")
             .unwrap()
     }
@@ -1137,10 +1135,16 @@ mod tests {
         let by_record = db.load_private_record(transaction_id).await.unwrap();
         assert_eq!(by_record, Some(expected.clone()));
 
-        let by_epoch = db.load_private_records_by_key_epoch(KEY_EPOCH).await.unwrap();
+        let by_epoch = db
+            .load_private_records_by_key_epoch(expected.context().key_epoch())
+            .await
+            .unwrap();
         assert_eq!(by_epoch, vec![expected.clone()]);
 
-        let by_setup = db.load_private_records_by_setup_context(SETUP_CONTEXT_ID).await.unwrap();
+        let by_setup = db
+            .load_private_records_by_setup_context(*expected.setup_context_id())
+            .await
+            .unwrap();
         assert_eq!(by_setup, vec![expected.clone()]);
     }
 

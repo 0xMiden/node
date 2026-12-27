@@ -1,0 +1,41 @@
+[package]
+authors.workspace      = true
+description            = "Golden private record encryption"
+edition.workspace      = true
+homepage.workspace     = true
+license.workspace      = true
+name                   = "miden-node-private-record"
+repository.workspace   = true
+rust-version.workspace = true
+version.workspace      = true
+
+[lints]
+workspace = true
+
+[features]
+testing = []
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow                 = { workspace = true }
+chacha20poly1305       = { workspace = true }
+golden-core            = { workspace = true }
+golden-ehtdh1          = { workspace = true }
+golden-halo2curves     = { workspace = true }
+golden-vess            = { workspace = true }
+hex                    = { workspace = true }
+miden-node-persistence = { workspace = true }
+miden-protocol         = { workspace = true }
+rand_core_06           = { workspace = true }
+thiserror              = { workspace = true }
+zeroize                = { workspace = true }
+
+[dev-dependencies]
+fs-err           = { workspace = true }
+miden-node-proto = { workspace = true }
+miden-protocol   = { default-features = true, features = ["testing"], workspace = true }
+miden-testing    = { workspace = true }
+rand_chacha_03   = { workspace = true }
+rstest           = { workspace = true }

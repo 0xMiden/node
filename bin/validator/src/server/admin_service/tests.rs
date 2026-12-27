@@ -39,7 +39,6 @@ use super::list_transactions::{
 };
 use super::{ISSUE_SHARE_PATH, LIST_TRANSACTIONS_PATH, ValidatorAdminService, router};
 use crate::db::{ValidatorDbReader, ValidatorDbWriter, block_with_header};
-use crate::storage_key::tests::operator_keys;
 use crate::{
     GoldenOperatorKey,
     PrivateRecordChainId,
@@ -51,6 +50,7 @@ use crate::{
     PrivateRecordShareRequest,
     StorageKeyEpoch,
     StoredPrivateRecord,
+    operator_keys,
 };
 
 fn target_record(
@@ -476,8 +476,9 @@ async fn get_transaction_returns_the_full_record() {
 
 #[tokio::test]
 async fn recovery_after_two_rotations_uses_the_latest_shares() -> anyhow::Result<()> {
+    use miden_node_private_record::reshare_to_one;
+
     use crate::EncodedGoldenOperatorKey;
-    use crate::storage_key::reshare::tests::reshare_to_one;
 
     let old = operator_keys();
     let middle = reshare_to_one(&old, 10)?;
@@ -902,28 +903,24 @@ async fn decrypt_classifies_record_failures(#[case] defect: &str, #[case] expect
         })
         .collect::<Vec<_>>();
     let mut fields = record.into_storage_fields();
-    match defect {
+    let message = match defect {
         "epoch" => {
             // Seal a valid record under a different epoch, so decoding succeeds before
             // compatibility with the active operator key is checked.
-            let context = PrivateRecordContext::new(
-                PrivateRecordChainId::new([7; 32]),
-                StorageKeyEpoch::new([99; 32]),
-                tx,
-            );
-            let sealer = crate::private_record::test_private_record_sealer(
-                context.key_epoch(),
-                keys[2].setup_context_id(),
-            );
-            fields = sealer
-                .seal(&mut rand_core_06::OsRng, fields.record_id, context, b"secret plaintext")
-                .unwrap()
-                .into_storage_fields();
+            let rotated = miden_node_private_record::reshare_to_one(&keys, 99).unwrap();
+            fields = target_record(&rotated, tx, 10, b"secret plaintext").into_storage_fields();
+            PrivateRecordError::KeyEpochMismatch.to_string()
         },
-        "setup" => fields.setup_context_id = [99; 32],
-        "payload" => fields.encrypted_record[0] ^= 1,
+        "setup" => {
+            fields.setup_context_id = [99; 32];
+            PrivateRecordError::SetupContextMismatch.to_string()
+        },
+        "payload" => {
+            fields.encrypted_record[0] ^= 1;
+            "failed to decrypt private record".to_owned()
+        },
         _ => unreachable!(),
-    }
+    };
     let record = StoredPrivateRecord::from_storage_fields(fields).unwrap();
     writer.insert_validated_private_transaction(record.clone()).await.unwrap();
     let (status, body) = decrypt_http(
@@ -938,8 +935,6 @@ async fn decrypt_classifies_record_failures(#[case] defect: &str, #[case] expect
     for share in shares {
         assert!(!body.to_string().contains(&share));
     }
-    if expected == StatusCode::INTERNAL_SERVER_ERROR {
-        assert_eq!(body["error"], "failed to decrypt private record");
-    }
+    assert_eq!(body["error"], message);
     assert_eq!(reader.load_private_record(tx).await.unwrap().unwrap(), record);
 }
