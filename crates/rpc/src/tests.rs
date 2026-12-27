@@ -943,7 +943,7 @@ fn assert_admission_error(v1: &tonic::Status, v2: &tonic::Status, code: Code) {
         assert_eq!(v1.message(), "Validator configuration changed before mempool admission");
         error_info(v2, "BACKEND_UNAVAILABLE");
     } else {
-        assert!(v1.message().contains("validator_config_commitment"));
+        assert_eq!(v1.message(), "validator_config_commitment must be a canonical 32-byte word");
         assert_eq!(
             error_info(v2, "INVALID_REQUEST").metadata["field"],
             "validator_config_commitment"

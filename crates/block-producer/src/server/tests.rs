@@ -25,12 +25,31 @@ use crate::{
     Sequencer,
 };
 
+/// Signal when admission reaches the shared mempool lock after passing the RPC queue.
+struct LockAttempt(std::sync::mpsc::Sender<()>);
+
+impl tracing_subscriber::Layer<tracing_subscriber::Registry> for LockAttempt {
+    fn on_new_span(
+        &self,
+        attrs: &miden_node_tracing::span::Attributes<'_>,
+        _: &miden_node_tracing::span::Id,
+        _: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        if attrs.metadata().target() == "miden::mempool" && attrs.metadata().name() == "lock" {
+            let _ = self.0.send(());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admission_rechecks_quorum_after_waiting_for_the_mempool() -> anyhow::Result<()> {
+    use miden_node_tracing::spawn::spawn_blocking_in_current_span;
     use miden_node_utils::genesis::GenesisBlock;
     use miden_node_utils::shutdown::CancellationToken;
     use miden_protocol::block::{BlockSignatures, SignedBlock};
     use miden_testing::MockChain;
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
 
     let signer = random_secret_key();
     let mut chain = MockChain::builder().validator_signing_keys(vec![signer.clone()]).build()?;
@@ -56,22 +75,28 @@ async fn admission_rechecks_quorum_after_waiting_for_the_mempool() -> anyhow::Re
     let tx =
         MockTransactionCandidateBuilder::new(MockProvenTxBuilder::with_account_index(100).build())
             .build();
-    let lock = api.mempool.lock().await;
-    let mut pending =
-        Box::pin(api.submit_authenticated_tx(tx, state.validator_config().to_commitment()));
-    assert!(futures::poll!(&mut pending).is_pending());
-
     let (header, body, signatures, _) = chain
         .prove_next_block_with_validator_config_rotation(vec![signer, random_secret_key()])?
         .into_parts();
-    writer.apply_block(SignedBlock::new(header, body, signatures)?, None).await?;
-    assert_eq!(state.validator_quorum(), 2);
-    drop(lock);
+    let rotation = SignedBlock::new(header, body, signatures)?;
+    let admission = state.validator_config().to_commitment();
+    let shared = api.mempool.lock().await.clone();
+    let pending = tokio::task::block_in_place(|| -> anyhow::Result<_> {
+        let _mempool = shared.lock()?;
+        let (attempt, waiting) = std::sync::mpsc::channel();
+        let pending = spawn_blocking_in_current_span(move || {
+            let _guard = tracing_subscriber::registry().with(LockAttempt(attempt)).set_default();
+            tokio::runtime::Handle::current().block_on(api.submit_authenticated_tx(tx, admission))
+        });
+        waiting.recv_timeout(Duration::from_secs(10))?;
+        tokio::runtime::Handle::current().block_on(writer.apply_block(rotation, None))?;
+        assert_eq!(state.validator_quorum(), 2);
+        Ok(pending)
+    })?;
     assert!(matches!(
-        pending.await,
+        pending.await?,
         Err(super::MempoolSubmissionError::ValidatorConfigChanged)
     ));
-    let shared = api.mempool.lock().await;
     assert_eq!(MempoolStats::from_mempool(&shared.lock().unwrap()).uncommitted_transactions, 0);
     shutdown.cancel();
     Ok(())

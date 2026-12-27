@@ -276,8 +276,13 @@ jobs:
       - name: Check whether this revision includes the private processor
         id: processor_support
         run: |
-          if [[ -f bin/private-processor/Cargo.toml ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          targets=$(docker buildx bake -f docker-bake.hcl --print validate | jq -er '.target | keys[]')
+          if grep -Fxq private-processor <<< "$targets"; then
+            services=$(docker compose config --services)
+            if grep -Fxq private-processor <<< "$services"; then
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Validate Docker images

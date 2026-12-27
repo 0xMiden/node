@@ -246,14 +246,16 @@ fn check_quorum<'a>(
     warn!(
         "Transaction validation requires {quorum} validator acknowledgements, received {accepted}"
     );
-    if possible_endpoints.min(possible_members) < quorum
-        && let Some(error) = first_rejection
+    let rejection = if possible_endpoints.min(possible_members) < quorum {
+        first_rejection
+    } else if (possible_endpoints - exhausted_endpoints).min(possible_members - exhausted_members)
+        < quorum
     {
-        return Err(error);
-    }
-    if (possible_endpoints - exhausted_endpoints).min(possible_members - exhausted_members) < quorum
-        && let Some(error) = first_exhausted
-    {
+        first_exhausted
+    } else {
+        None
+    };
+    if let Some(error) = rejection {
         return Err(error);
     }
     Err(Status::unavailable(format!(
@@ -357,6 +359,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::full(1, 1, &[FULL], Code::ResourceExhausted)]
+    #[case::too_few_endpoints(2, 2, &[FULL], Code::Unavailable)]
     #[case::full_with_quorum(3, 2, &[ACK, FULL, OTHER_ACK], Code::Ok)]
     #[case::full_with_alternative(3, 2, &[ACK, FULL, TIMEOUT], Code::Unavailable)]
     #[case::rejection_over_full(2, 2, &[FULL, INVALID], Code::InvalidArgument)]
@@ -407,6 +410,9 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.code(), expected);
         let message = match expected {
+            Code::Unavailable if replies == [FULL] => {
+                "transaction validation requires 2 validator acknowledgements, received 0"
+            },
             Code::Unavailable => {
                 "transaction validation requires 2 validator acknowledgements, received 1"
             },
