@@ -349,6 +349,7 @@ jobs:
       - name: Run benchmark with N=5
         env:
           N_TXS: "5"
+          CONCURRENCY: "1"
           USE_REMOTE_PROVER: "0"
           WAIT_BLOCKS: "30"
           RUN_DIR: ${{ runner.temp }}/bench-local-run

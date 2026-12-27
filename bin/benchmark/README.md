@@ -144,6 +144,9 @@ N_TXS=20 scripts/bench-local.sh              # 20 tx pairs
 USE_REMOTE_PROVER=1 scripts/bench-local.sh   # offload create-proofs to the remote prover
 ```
 
+The script submits one transaction at a time so it works with a single replay slot. Increase `CONCURRENCY` only when the
+private processor has enough slots for the requested load.
+
 Logs and data land under `./bench-local-run/`.
 
 The script creates the native USDCx faucet and funding account before genesis. It uses a zero verification base fee

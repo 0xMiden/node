@@ -926,6 +926,31 @@ async fn start_test_sequencer(store: &TestStore) -> (SequencerClient, TestServer
     (connect_rpc::<SequencerClient>(address).await, guard)
 }
 
+fn invalid_admissions(stale: Vec<u8>) -> [(Vec<u8>, Code); 5] {
+    [
+        (vec![], Code::InvalidArgument),
+        (vec![0; 31], Code::InvalidArgument),
+        (vec![0; 33], Code::InvalidArgument),
+        (vec![0xff; 32], Code::InvalidArgument),
+        (stale, Code::Unavailable),
+    ]
+}
+
+fn assert_admission_error(v1: &tonic::Status, v2: &tonic::Status, code: Code) {
+    assert_eq!(v1.code(), code);
+    assert_eq!(v2.code(), code);
+    if code == Code::Unavailable {
+        assert_eq!(v1.message(), "Validator configuration changed before mempool admission");
+        error_info(v2, "BACKEND_UNAVAILABLE");
+    } else {
+        assert!(v1.message().contains("validator_config_commitment"));
+        assert_eq!(
+            error_info(v2, "INVALID_REQUEST").metadata["field"],
+            "validator_config_commitment"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
     use miden_node_proto::generated::miden::sequencer::{v1, v2};
@@ -987,12 +1012,25 @@ async fn authenticated_pass_through_retry_reports_pending_only_in_v2() {
         validator_config_commitment: store.admission_commitment(),
         transaction: Some(tx.into()),
     };
-    let mut stale = request.clone();
-    stale.validator_config_commitment =
-        genesis.validator_config().to_commitment().as_bytes().to_vec();
-    let status = client.v2().submit_authenticated_tx(stale).await.unwrap_err();
-    assert_eq!(status.code(), Code::Unavailable);
-    error_info(&status, "BACKEND_UNAVAILABLE");
+    let stale = genesis.validator_config().to_commitment().as_bytes().to_vec();
+    for (commitment, code) in invalid_admissions(stale) {
+        let v1 = client
+            .submit_authenticated_tx(v1::SubmitAuthenticatedTxRequest {
+                validator_config_commitment: commitment.clone(),
+                transaction: request.transaction.clone(),
+            })
+            .await
+            .unwrap_err();
+        let v2 = client
+            .v2()
+            .submit_authenticated_tx(v2::SubmitAuthenticatedTxRequest {
+                validator_config_commitment: commitment,
+                ..request.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_admission_error(&v1, &v2, code);
+    }
     client.v2().submit_authenticated_tx(request.clone()).await.unwrap();
     let status = client.v2().submit_authenticated_tx(request.clone()).await.unwrap_err();
     assert_eq!(status.code(), Code::Aborted);
@@ -2165,20 +2203,11 @@ async fn full_node_forwards_complete_transaction_batch_to_source_rpc(#[case] inc
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
+    use proto::miden::sequencer::{v1, v2};
+
     let fixture = build_valid_batch_fixture(false).await;
     let store = TestStore::start_from_mock_genesis(&fixture.chain).await;
-    let guard = TestServerGuard(CancellationToken::new());
-    let block_producer = BlockProducerApi::new(
-        Arc::clone(&store.state),
-        store.state.committed_tip(),
-        BlockProducerApiConfig::default(),
-        guard.0.clone(),
-    );
-    let service = SequencerInternalService {
-        state: Arc::clone(&store.state),
-        block_producer,
-        account_admission: AccountAdmission::enabled(store.bootstrap_allowlist()),
-    };
+    let (mut client, _guard) = start_test_sequencer(&store).await;
     let mut auth_inputs = Vec::new();
     for tx in fixture.proposed_batch.transactions() {
         auth_inputs.push(get_tx_inputs(&store.state, tx).await.unwrap().into());
@@ -2189,20 +2218,29 @@ async fn sequencer_authenticated_rpc_accepts_user_batch_without_fee_notes() {
         auth_inputs,
     };
 
-    let stale = proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
-        batch: Some(request.clone()),
-        validator_config_commitment: vec![0; 32],
-    };
-    let error = service.submit_authenticated_tx_batch(Request::new(stale)).await.unwrap_err();
-    assert_eq!(error.code(), tonic::Code::Unavailable);
-    assert_eq!(error.message(), "Replica admission used a different validator configuration");
-    let response = service
-        .submit_authenticated_tx_batch(Request::new(
-            proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
-                validator_config_commitment: store.admission_commitment(),
-                batch: Some(request),
-            },
-        ))
+    for (commitment, code) in invalid_admissions(vec![0; 32]) {
+        let v1 = client
+            .submit_authenticated_tx_batch(v1::SubmitAuthenticatedTxBatchRequest {
+                validator_config_commitment: commitment.clone(),
+                batch: Some(request.clone()),
+            })
+            .await
+            .unwrap_err();
+        let v2 = client
+            .v2()
+            .submit_authenticated_tx_batch(v2::SubmitAuthenticatedTxBatchRequest {
+                validator_config_commitment: commitment,
+                batch: Some(request.clone()),
+            })
+            .await
+            .unwrap_err();
+        assert_admission_error(&v1, &v2, code);
+    }
+    let response = client
+        .submit_authenticated_tx_batch(v1::SubmitAuthenticatedTxBatchRequest {
+            validator_config_commitment: store.admission_commitment(),
+            batch: Some(request),
+        })
         .await
         .expect("the sequencer should accept a user batch without fee output notes")
         .into_inner();

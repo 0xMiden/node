@@ -36,7 +36,7 @@ set -euo pipefail
 # --- knobs --------------------------------------------------------------------
 N_TXS="${N_TXS:-5}"
 USE_REMOTE_PROVER="${USE_REMOTE_PROVER:-0}"
-CONCURRENCY="${CONCURRENCY:-8}"
+CONCURRENCY="${CONCURRENCY:-1}"
 WAIT_BLOCKS="${WAIT_BLOCKS:-30}"
 RUN_DIR="${RUN_DIR:-./bench-local-run}"
 # Send collected fees to an arbitrary non-existent account ID for now.

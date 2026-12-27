@@ -25,6 +25,58 @@ use crate::{
     Sequencer,
 };
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_rechecks_quorum_after_waiting_for_the_mempool() -> anyhow::Result<()> {
+    use miden_node_utils::genesis::GenesisBlock;
+    use miden_node_utils::shutdown::CancellationToken;
+    use miden_protocol::block::{BlockSignatures, SignedBlock};
+    use miden_testing::MockChain;
+
+    let signer = random_secret_key();
+    let mut chain = MockChain::builder().validator_signing_keys(vec![signer.clone()]).build()?;
+    let directory = tempfile::tempdir()?;
+    let (header, body, ..) = chain.latest_block().into_parts();
+    State::bootstrap_mock_genesis(
+        GenesisBlock::new(
+            SignedBlock::new(header, body, BlockSignatures::new(vec![])?)?,
+            chain.protocol_config().clone(),
+        )?,
+        directory.path(),
+        chain.code_registry(),
+    )
+    .await?;
+    let (state, mut writer, _proof_writer) = State::for_tests(directory.path()).await;
+    let shutdown = CancellationToken::new();
+    let api = super::BlockProducerApi::new(
+        Arc::clone(&state),
+        BlockNumber::GENESIS,
+        super::BlockProducerApiConfig::default(),
+        shutdown.clone(),
+    );
+    let tx =
+        MockTransactionCandidateBuilder::new(MockProvenTxBuilder::with_account_index(100).build())
+            .build();
+    let lock = api.mempool.lock().await;
+    let mut pending =
+        Box::pin(api.submit_authenticated_tx(tx, state.validator_config().to_commitment()));
+    assert!(futures::poll!(&mut pending).is_pending());
+
+    let (header, body, signatures, _) = chain
+        .prove_next_block_with_validator_config_rotation(vec![signer, random_secret_key()])?
+        .into_parts();
+    writer.apply_block(SignedBlock::new(header, body, signatures)?, None).await?;
+    assert_eq!(state.validator_quorum(), 2);
+    drop(lock);
+    assert!(matches!(
+        pending.await,
+        Err(super::MempoolSubmissionError::ValidatorConfigChanged)
+    ));
+    let shared = api.mempool.lock().await;
+    assert_eq!(MempoolStats::from_mempool(&shared.lock().unwrap()).uncommitted_transactions, 0);
+    shutdown.cancel();
+    Ok(())
+}
+
 #[test]
 fn mempool_stats_track_uncommitted_work_and_the_canonical_tip() {
     let shared = Mempool::shared(BlockNumber::GENESIS, MempoolConfig::default());

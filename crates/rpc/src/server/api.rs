@@ -338,16 +338,11 @@ pub(crate) struct SequencerInternalService {
     pub(crate) account_admission: AccountAdmission,
 }
 
-impl SequencerInternalService {
-    /// The trusted replica checked quorum for this exact validator set and threshold.
-    fn check_admission_config(&self, commitment: &[u8]) -> Result<(), SubmissionError> {
-        if self.state.validator_config().to_commitment().as_bytes() != commitment {
-            return Err(SubmissionError::Validator(Status::unavailable(
-                "Replica admission used a different validator configuration",
-            )));
-        }
-        Ok(())
-    }
+fn decode_admission_config(bytes: &[u8]) -> Result<Word, SubmissionError> {
+    Word::try_from(bytes).map_err(|_| SubmissionError::Invalid {
+        field: "validator_config_commitment",
+        message: "validator_config_commitment must be a canonical 32-byte word".into(),
+    })
 }
 
 // HELPERS

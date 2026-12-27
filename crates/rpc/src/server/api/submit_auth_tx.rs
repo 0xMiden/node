@@ -17,7 +17,7 @@ macro_rules! impl_submit_authenticated_tx {
             const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
             type Error = SubmissionError;
-            type Input = (TransactionCandidate, Vec<u8>);
+            type Input = (TransactionCandidate, miden_protocol::Word);
             type Output = proto::blockchain::BlockNumber;
 
             fn decode(
@@ -28,6 +28,7 @@ macro_rules! impl_submit_authenticated_tx {
                     field: "transaction",
                     message: "missing transaction".into(),
                 })?;
+                let commitment = super::decode_admission_config(&commitment)?;
                 request
                     // SAFETY: Network isolation must restrict this endpoint to trusted full nodes.
                     // The sender supplies proof and store validation. The handler checks the
@@ -88,9 +89,8 @@ macro_rules! impl_submit_authenticated_tx {
                     reference_header.fee_parameters(),
                 )?;
 
-                self.check_admission_config(&admission)?;
                 self.block_producer
-                    .submit_authenticated_tx(tx)
+                    .submit_authenticated_tx(tx, admission)
                     .await
                     .map(Into::into)
                     .map_err(SubmissionError::from)

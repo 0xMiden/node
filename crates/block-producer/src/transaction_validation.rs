@@ -221,6 +221,9 @@ fn check_quorum<'a>(
     let mut possible_endpoints = responses.len();
     let mut possible_members = config.len();
     let mut first_rejection = None;
+    let mut first_exhausted = None;
+    let mut exhausted_endpoints = 0;
+    let mut exhausted_members = 0;
     for reply in responses {
         match reply {
             Ok(_) => accepted += 1,
@@ -228,6 +231,11 @@ fn check_quorum<'a>(
                 possible_endpoints -= 1;
                 possible_members -= usize::from(identity.is_some());
                 first_rejection.get_or_insert(error);
+            },
+            Err((identity, error)) if error.code() == tonic::Code::ResourceExhausted => {
+                exhausted_endpoints += 1;
+                exhausted_members += usize::from(identity.is_some());
+                first_exhausted.get_or_insert(error);
             },
             Err(_) => (),
         }
@@ -243,6 +251,11 @@ fn check_quorum<'a>(
     {
         return Err(error);
     }
+    if (possible_endpoints - exhausted_endpoints).min(possible_members - exhausted_members) < quorum
+        && let Some(error) = first_exhausted
+    {
+        return Err(error);
+    }
     Err(Status::unavailable(format!(
         "transaction validation requires {quorum} validator acknowledgements, received {accepted}"
     )))
@@ -250,8 +263,9 @@ fn check_quorum<'a>(
 
 fn priority(response: &ValidatorReply) -> u8 {
     match response {
-        Ok(_) => 2,
-        Err((_, error)) if permanent(error) => 1,
+        Ok(_) => 3,
+        Err((_, error)) if permanent(error) => 2,
+        Err((_, error)) if error.code() == tonic::Code::ResourceExhausted => 1,
         Err(_) => 0,
     }
 }
@@ -338,9 +352,15 @@ mod tests {
     const INVALID: Reply = (Some(0), Code::InvalidArgument);
     const STALE: Reply = (Some(0), Code::FailedPrecondition);
     const CONFLICT: Reply = (None, Code::AlreadyExists);
+    const FULL: Reply = (None, Code::ResourceExhausted);
     const TIMEOUT: Reply = (None, Code::Unavailable);
 
     #[rstest::rstest]
+    #[case::full(1, 1, &[FULL], Code::ResourceExhausted)]
+    #[case::full_with_quorum(3, 2, &[ACK, FULL, OTHER_ACK], Code::Ok)]
+    #[case::full_with_alternative(3, 2, &[ACK, FULL, TIMEOUT], Code::Unavailable)]
+    #[case::rejection_over_full(2, 2, &[FULL, INVALID], Code::InvalidArgument)]
+    #[case::known_full(2, 2, &[ACK, (Some(1), Code::ResourceExhausted), TIMEOUT], Code::ResourceExhausted)]
     #[case::partial_duplicate(2, 2, &[ACK, CONFLICT, PARTIAL], Code::AlreadyExists)]
     #[case::duplicate_ack(2, 2, &[ACK, CONFLICT, ACK], Code::AlreadyExists)]
     #[case::first_rejection(2, 2, &[INVALID, TIMEOUT, CONFLICT], Code::InvalidArgument)]

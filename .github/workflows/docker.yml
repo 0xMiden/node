@@ -273,6 +273,13 @@ jobs:
         with:
           cache-binary: false
 
+      - name: Check whether this revision includes the private processor
+        id: processor_support
+        run: |
+          if [[ -f bin/private-processor/Cargo.toml ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Validate Docker images
         uses: docker/bake-action@v7.5.0
         with:
@@ -293,13 +300,12 @@ jobs:
             genesis.tags=miden-genesis:smoke
             validator.output=type=docker
             validator.tags=miden-validator:smoke
-            ${{ inputs.ref != 'release/v0.18' && 'private-processor.output=type=docker' || '' }}
-            ${{ inputs.ref != 'release/v0.18' && 'private-processor.tags=miden-private-processor:smoke' || '' }}
+            ${{ steps.processor_support.outputs.enabled == 'true' && 'private-processor.output=type=docker' || '' }}
+            ${{ steps.processor_support.outputs.enabled == 'true' && 'private-processor.tags=miden-private-processor:smoke' || '' }}
 
       - name: Deploy the fee collector with the private processor
         id: processor_smoke
-        # Nightly also validates release/v0.18, which predates the private processor.
-        if: inputs.ref != 'release/v0.18'
+        if: steps.processor_support.outputs.enabled == 'true'
         timeout-minutes: 10
         env: &processor-smoke
           COMPOSE_PROJECT_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.architecture }}

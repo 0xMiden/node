@@ -424,6 +424,13 @@ fn mempool(err: &MempoolSubmissionError) -> GoogleRpcStatus {
         Rejection::AuthenticationFailed(_) => {
             (Code::Aborted, ErrorReason::TransactionAuthenticationFailed)
         },
+        Rejection::ValidatorConfigChanged => {
+            return simple(
+                Code::Unavailable,
+                ErrorReason::BackendUnavailable,
+                "Validator configuration changed before mempool admission. Retry after a delay.",
+            );
+        },
         Rejection::StoreStateReadFailed(err) => return database(err),
         other => return log_internal(other),
     };

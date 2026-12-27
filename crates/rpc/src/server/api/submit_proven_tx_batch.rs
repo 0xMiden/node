@@ -160,7 +160,7 @@ impl RpcService {
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
-                submit_batch_to_validators(
+                let admitted = submit_batch_to_validators(
                     &self.state,
                     validators,
                     &submission.proposed_batch,
@@ -169,7 +169,11 @@ impl RpcService {
                 )
                 .await?;
                 block_producer
-                    .submit_proven_tx_batch(submission.batch, submission.proposed_batch)
+                    .submit_proven_tx_batch(
+                        submission.batch,
+                        submission.proposed_batch,
+                        admitted.to_commitment(),
+                    )
                     .await
                     .map(Into::into)
                     .map_err(SubmissionError::from)

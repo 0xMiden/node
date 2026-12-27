@@ -45,7 +45,7 @@ struct Service {
     identity: Arc<Mutex<Option<SigningKey>>>,
     override_ack: Arc<Mutex<VecDeque<StoreValidatedPrivateRecordResponse>>>,
     calls: Arc<Mutex<Vec<Vec<u8>>>>,
-    responses: Arc<Mutex<VecDeque<Code>>>,
+    responses: Arc<Mutex<VecDeque<Status>>>,
     stalled: Arc<AtomicBool>,
     /// Time the validator spends on each transaction before responding.
     processing_time: Arc<Mutex<Duration>>,
@@ -65,15 +65,10 @@ impl ValidatorService for Service {
         }
         let processing_time = *self.processing_time.lock().unwrap();
         tokio::time::sleep(processing_time).await;
-        let code = self.responses.lock().unwrap().pop_front().unwrap_or(Code::Ok);
-        if code != Code::Ok {
-            let message = match code {
-                Code::DataLoss => "The validator could not read stored transaction data",
-                Code::InvalidArgument => "invalid transaction inputs",
-                Code::FailedPrecondition => "re-fetch the encryption key and seal the inputs again",
-                _ => "connection closed",
-            };
-            return Err(Status::new(code, message));
+        if let Some(status) = self.responses.lock().unwrap().pop_front()
+            && status.code() != Code::Ok
+        {
+            return Err(status);
         }
         if let Some(ack) = self.override_ack.lock().unwrap().pop_front() {
             return Ok(Response::new(ack));
@@ -122,7 +117,20 @@ impl Server {
     #[expect(deprecated, reason = "Transport tests use a raw tonic service.")]
     async fn new(responses: Vec<Code>, retirement: Option<h2::Reason>) -> Self {
         let service = Service::default();
-        *service.responses.lock().unwrap() = responses.into();
+        *service.responses.lock().unwrap() = responses
+            .into_iter()
+            .map(|code| {
+                let message = match code {
+                    Code::DataLoss => "The validator could not read stored transaction data",
+                    Code::InvalidArgument => "invalid transaction inputs",
+                    Code::FailedPrecondition => {
+                        "re-fetch the encryption key and seal the inputs again"
+                    },
+                    _ => "connection closed",
+                };
+                Status::new(code, message)
+            })
+            .collect();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
         let shutdown = CancellationToken::new();
@@ -696,6 +704,33 @@ async fn batch_quorum_requires_the_same_validators_to_validate_every_transaction
 }
 
 #[tokio::test]
+async fn validator_capacity_errors_reach_both_submission_apis() {
+    let submission = Submission::new();
+    let server = Server::new(vec![], None).await;
+    for message in ["Private record admission at capacity", "Private record storage is full"] {
+        for batch in [false, true] {
+            server
+                .service
+                .responses
+                .lock()
+                .unwrap()
+                .push_back(Status::resource_exhausted(message));
+            let error = submission
+                .submit(std::slice::from_ref(&server.client), batch)
+                .await
+                .unwrap_err();
+            let v1 = super::SubmissionError::Validator(error.clone()).into_v1_status();
+            assert_eq!(v1.code(), Code::ResourceExhausted);
+            assert_eq!(v1.message(), message);
+            let v2 = super::SubmissionError::Validator(error).into_v2_status();
+            assert_eq!(v2.code(), Code::ResourceExhausted);
+            crate::tests::error_info(&v2, "UPSTREAM_REQUEST_REJECTED");
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn submission_rejections_preserve_the_validator_status_and_message() {
     let submission = Submission::new();
     for batch in [false, true] {
@@ -797,8 +832,9 @@ async fn quorum_tracks_changes_while_validators_are_processing(#[case] batch: bo
     second.task.abort();
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct ReplayProbe {
+    slots: Arc<tokio::sync::Semaphore>,
     pause: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>>,
     calls: Arc<Mutex<Vec<StoreValidatedPrivateRecordRequest>>>,
     fail: Arc<AtomicBool>,
@@ -810,6 +846,7 @@ impl wire::private_processor_service_server::PrivateProcessorService for ReplayP
         &self,
         request: Request<wire::ProcessPrivateTransactionRequest>,
     ) -> tonic::Result<Response<wire::ProcessPrivateTransactionResponse>> {
+        let _slot = self.slots.try_acquire().map_err(|_| Status::resource_exhausted("busy"))?;
         let submission = request.into_inner().submission.unwrap();
         if submission.sealed_transaction_inputs.unwrap().key_id == [0] {
             return Err(Status::failed_precondition("Unknown encryption key"));
@@ -934,6 +971,58 @@ async fn check_expired_replays(
     }
 }
 
+async fn check_single_slot_batch(
+    state: &super::State,
+    clients: &ValidatorClients,
+    probe: &ReplayProbe,
+    submission: &Submission,
+    cache: &super::EncryptionKeyCache,
+    [first, second]: [&Server; 2],
+) {
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    *probe.pause.lock().unwrap() = Some(Arc::clone(&barrier));
+    let batch = super::submit_batch_to_validators(
+        state,
+        clients,
+        &submission.batch,
+        &submission.sealed,
+        cache,
+    );
+    let inspect = async {
+        barrier.wait().await;
+        assert_eq!(first.calls().len(), 1);
+        assert_eq!(second.calls().len(), 1);
+        barrier.wait().await;
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(batch, inspect) })
+            .await
+            .unwrap();
+    result.unwrap();
+    let calls = probe.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 3);
+    for (call, index) in calls.iter().zip([0, 0, 1]) {
+        assert_eq!(call.transaction, submission.transaction(index).transaction);
+    }
+    assert_ne!(calls[0].result, calls[1].result);
+    let expected: Vec<_> = calls.iter().map(Message::encode_to_vec).collect();
+    assert_eq!(first.calls(), expected);
+    assert_eq!(second.calls(), expected);
+
+    // If replay of the second transaction fails, neither record may reach a validator.
+    let mut sealed = submission.sealed.clone();
+    sealed[1].key_id = vec![0];
+    let error =
+        super::submit_batch_to_validators(state, clients, &submission.batch, &sealed, cache)
+            .await
+            .unwrap_err()
+            .into_v1_status();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert_eq!(probe.calls.lock().unwrap().len(), 4);
+    assert_eq!(first.calls(), expected);
+    assert_eq!(second.calls(), expected);
+}
+
 async fn check_key_rotation(
     state: &super::State,
     clients: &ValidatorClients,
@@ -965,7 +1054,12 @@ async fn replay_runs_once_per_submission_before_fan_out() {
     let first = Server::new(vec![], None).await;
     let second = Server::new(vec![], None).await;
     *first.service.identity.lock().unwrap() = Some(SigningKey::read_from_bytes(&[7; 32]).unwrap());
-    let probe = ReplayProbe::default();
+    let probe = ReplayProbe {
+        slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        pause: Arc::default(),
+        calls: Arc::default(),
+        fail: Arc::default(),
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap()).parse().unwrap();
     let stop = CancellationToken::new();
@@ -995,28 +1089,9 @@ async fn replay_runs_once_per_submission_before_fan_out() {
     super::submit_tx_to_validators(&store.state, &clients, &submission.transaction(0), &cache)
         .await
         .unwrap();
-    super::submit_batch_to_validators(
-        &store.state,
-        &clients,
-        &submission.batch,
-        &submission.sealed,
-        &cache,
-    )
-    .await
-    .unwrap();
-    let mut calls = probe.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 3);
-    // Concurrent batch replays may reach the processor in either order.
-    if calls[1].transaction != submission.transaction(0).transaction {
-        calls.swap(1, 2);
-    }
-    for (call, index) in calls.iter().zip([0, 0, 1]) {
-        assert_eq!(call.transaction, submission.transaction(index).transaction);
-    }
-    assert_ne!(calls[0].result, calls[1].result);
-    let expected: Vec<_> = calls.iter().map(Message::encode_to_vec).collect();
-    assert_eq!(first.calls(), expected);
-    assert_eq!(second.calls(), expected);
+    check_single_slot_batch(&store.state, &clients, &probe, &submission, &cache, [&first, &second])
+        .await;
+    probe.slots.add_permits(1);
     let replica = &clients.processor;
     let mut fresh = submission.transaction(0);
     fresh
@@ -1029,12 +1104,14 @@ async fn replay_runs_once_per_submission_before_fan_out() {
         .block_num += 1;
     let (a, b) = tokio::join!(replica.process(fresh.clone()), replica.process(fresh),);
     assert_ne!(a.unwrap(), b.unwrap());
-    assert_eq!(probe.calls.lock().unwrap().len(), 5);
+    assert_eq!(probe.calls.lock().unwrap().len(), 6);
     probe.fail.store(true, Ordering::SeqCst);
     let failure = replica.process(submission.transaction(0)).await.unwrap_err();
     assert_eq!(failure.code(), Code::Unavailable);
-    assert_eq!(probe.calls.lock().unwrap().len(), 6);
+    assert_eq!(probe.calls.lock().unwrap().len(), 7);
     probe.fail.store(false, Ordering::SeqCst);
+    // Hold one slot while a replay is paused across two block commits.
+    let _reserved = probe.slots.try_acquire().unwrap();
     check_expired_replays(&mut store, &clients, &probe).await;
     assert_eq!(first.calls().len(), 3);
     assert_eq!(second.calls().len(), 3);
