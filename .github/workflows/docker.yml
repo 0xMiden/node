@@ -277,13 +277,29 @@ jobs:
         id: processor_support
         run: |
           set -euo pipefail
-          targets=$(docker buildx bake -f docker-bake.hcl --print validate | jq -er '.target | keys[]')
-          if grep -Fxq private-processor <<< "$targets"; then
-            services=$(docker compose config --services)
-            if grep -Fxq private-processor <<< "$services"; then
-              echo "enabled=true" >> "$GITHUB_OUTPUT"
+          processor_support() {
+            local bake=false compose=false
+            if grep -Fxq private-processor <<< "$1"; then bake=true; fi
+            if grep -Fxq private-processor <<< "$2"; then compose=true; fi
+            if [[ "$bake" != "$compose" ]]; then
+              echo "::error::Inconsistent private-processor support (Bake validate=$bake, Compose=$compose)" >&2
+              return 1
             fi
+            echo "enabled=$bake"
+          }
+
+          # Older revisions lack both entries. Losing just one must fail the dry run.
+          both=$'node\nprivate-processor'
+          [[ $(processor_support node node) == "enabled=false" ]]
+          [[ $(processor_support "$both" "$both") == "enabled=true" ]]
+          if processor_support node "$both" 2>/dev/null || processor_support "$both" node 2>/dev/null; then
+            echo "::error::Processor support check accepted a partial deployment" >&2
+            exit 1
           fi
+
+          targets=$(docker buildx bake -f docker-bake.hcl --print validate | jq -er '.target | keys[]')
+          services=$(docker compose config --services)
+          processor_support "$targets" "$services" >> "$GITHUB_OUTPUT"
 
       - name: Validate Docker images
         uses: docker/bake-action@v7.5.0
