@@ -23,8 +23,8 @@ transaction flows. The USDCx bridge check is enabled by `MIDEN_MONITOR_XRESERVE_
 
 End-to-end transaction checks require the validator's signing public key. Set
 `MIDEN_MONITOR_VALIDATOR_SIGNING_PUBLIC_KEY` to the key printed by `miden-validator pubkey`. The monitor uses it to
-verify the validator's transaction encryption key before it submits private inputs. It obtains the active fee asset from
-RPC and verifies the returned protocol configuration against each transaction's reference block. Remote
+verify the validator's endorsement of the processor key before it submits private inputs. It obtains the active fee
+asset from RPC and verifies the returned protocol configuration against each transaction's reference block. Remote
 transaction-prover probes use the same RPC configuration discovery.
 
 On a chain that charges fees, those checks also need the native asset, because the monitor's accounts pay their own

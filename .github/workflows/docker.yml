@@ -9,6 +9,9 @@ on:
       - Dockerfile
       - .dockerignore
       - docker-bake.hcl
+      - docker-compose.yml
+      - compose/bootstrap.yml
+      - compose/validator.yml
       - scripts/build-container-binaries.sh
       - .github/actions/build-docker-binaries/**
       - .github/workflows/docker.yml
@@ -284,6 +287,43 @@ jobs:
             *.args.CREATED=${{ needs.preflight.outputs.created }}
             *.args.VERSION=${{ needs.preflight.outputs.tag }}
             *.args.COMMIT=${{ needs.preflight.outputs.commit }}
+            node.output=type=docker
+            node.tags=miden-node:smoke
+            genesis.output=type=docker
+            genesis.tags=miden-genesis:smoke
+            validator.output=type=docker
+            validator.tags=miden-validator:smoke
+            private-processor.output=type=docker
+            private-processor.tags=miden-private-processor:smoke
+
+      - name: Deploy the fee collector with the private processor
+        id: processor_smoke
+        timeout-minutes: 10
+        env: &processor-smoke
+          COMPOSE_PROJECT_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.architecture }}
+          MIDEN_NODE_IMAGE: miden-node:smoke
+          MIDEN_GENESIS_IMAGE: miden-genesis:smoke
+          MIDEN_VALIDATOR_IMAGE: miden-validator:smoke
+          MIDEN_PRIVATE_PROCESSOR_IMAGE: miden-private-processor:smoke
+          MIDEN_VALIDATOR_USE_STORAGE_KEY_FIXTURE: "true"
+        run: |
+          set -euo pipefail
+          deployment="${COMPOSE_PROJECT_NAME}-deploy"
+          echo "Running fee collector deployment in $deployment"
+          docker compose run --rm -T --name "$deployment" deploy-fee-collector
+          docker compose ps --status running --services | grep -Fx private-processor
+          docker compose run --rm --no-deps -T --entrypoint test deploy-fee-collector \
+            -f /data/node/.fee-collector-deployed
+
+      - name: Show services after a failed deployment
+        if: failure() && steps.processor_smoke.outcome == 'failure'
+        env: *processor-smoke
+        run: docker compose logs --no-color
+
+      - name: Remove the processor smoke test volume and containers
+        if: always() && steps.processor_smoke.outcome != 'skipped'
+        env: *processor-smoke
+        run: docker compose down --volumes
 
   stage-images:
     name: Stage Docker images (${{ matrix.platform }})

@@ -130,12 +130,12 @@ ntx-builder requires a transaction prover.
 
 ### Option A: one-shot script (easiest)
 
-`scripts/bench-local.sh` bootstraps a fresh validator + node + ntx-builder, starts the stack plus a local transaction
-prover, runs `create-proofs` then `run-benchmark`, and tears everything down on exit. It expects the binaries on
-`$PATH`:
+`scripts/bench-local.sh` bootstraps a validator, node and NTX builder. It starts them alongside the private processor
+and a local transaction prover, runs `create-proofs` then `run-benchmark`, and tears everything down on exit. It expects
+the binaries on `$PATH`:
 
 ```sh
-make install-node install-validator install-ntx-builder install-remote-prover install-benchmark install-genesis
+make install-node install-validator install-private-processor install-ntx-builder install-remote-prover install-benchmark install-genesis
 
 scripts/bench-local.sh                       # 5 tx pairs, local prover
 N_TXS=20 scripts/bench-local.sh              # 20 tx pairs
@@ -166,20 +166,20 @@ make local-network-up      # bootstrap (first run) and start the stack; RPC at h
 Install the binaries:
 
 ```sh
-make install-node install-validator install-ntx-builder install-remote-prover
+make install-node install-validator install-private-processor install-ntx-builder install-remote-prover
 ```
 
 Prepare the native faucet and public funding account files with nonzero nonces. The benchmark requires a zero-fee
 network.
 
-Bootstrap a fresh data directory (one-time). Generate the validator key material first (`keygen` prints the signing
-secret, its public key, and the shared transaction encryption key), then `miden-genesis build` creates the genesis
-block, committing the signing public key, and every component bootstraps its storage from it:
+Generate separate signing keys for the validator and processor. Only the validator public key goes into genesis. For
+this local benchmark, supply a fresh 32-byte hex secret as `MIDEN_PROCESSOR_ENCRYPTION_KEY` and put the processor
+signing secret in `MIDEN_PROCESSOR_SIGNING_KEY`.
 
 ```sh
 DATA=./node-data
 
-miden-validator keygen   # note the printed signing-key, validator-key, and encryption-key values
+miden-validator keygen   # run once per signing key
 
 miden-genesis build \
   --genesis-block-directory "$DATA/genesis" \
@@ -212,18 +212,25 @@ Pass the validator's completed bundle with `--storage-key.file`; it need not be 
 mkdir -p logs
 DATA=./node-data
 
+miden-validator privacy export-sealing-key --storage-key-path "<storage-key-bundle-file>" \
+  --output "$DATA/sealing.bundle"
+nohup miden-private-processor --genesis "$DATA/genesis/genesis.dat" \
+  --sealing-key-path "$DATA/sealing.bundle" --sealing-key-commitment "<trusted-commitment-hex>" \
+  > logs/processor.log 2>&1 &
+
 nohup miden-validator start \
   --recovery.url       http://127.0.0.1:57291 \
   --listen             127.0.0.1:50101 \
   --data-directory     "$DATA/validator" \
   --storage-key.file    "<storage-key-bundle-file>" \
   --signing-key.hex    "<signing-key-hex>" \
-  --encryption-key.hex "<encryption-key-hex>" \
+  --private-processor-public-key "<processor-public-key-hex>" \
   > logs/validator.log 2>&1 &
 
 miden-node fee-collector create --data-directory "$DATA/node"
 miden-node fee-collector deploy \
   --data-directory "$DATA/node" \
+  --private-processor-url http://127.0.0.1:50055 \
   --validator.url http://127.0.0.1:50101
 
 # The ntx-builder needs a transaction prover, so start one regardless.
@@ -240,6 +247,7 @@ BATCH_BUILDER_WALLET_ACCOUNT_ID=0xcc0000000000dd010000ee000000ff
 nohup miden-node sequencer \
   --data-directory                            "$DATA/node" \
   --rpc.listen                                127.0.0.1:57291 \
+  --private-processor-url http://127.0.0.1:50055 \
   --validator.url                             http://127.0.0.1:50101 \
   --ntx-builder.url                           http://127.0.0.1:50301 \
   --batch.builder.wallet-account-id           "$BATCH_BUILDER_WALLET_ACCOUNT_ID" \
@@ -268,6 +276,7 @@ pkill -f miden-ntx-builder
 pkill -f 'miden-node sequencer'
 pkill -f miden-remote-prover
 pkill -f miden-validator
+pkill -f miden-private-processor
 ```
 
 ## Lifting the TPS ceiling
