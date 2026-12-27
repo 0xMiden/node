@@ -5081,6 +5081,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "miden-private-processor"
+version = "1.0.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
+ "hex",
+ "miden-node-private-record",
+ "miden-node-proto",
+ "miden-node-tracing",
+ "miden-node-utils",
+ "miden-protocol",
+ "miden-testing",
+ "miden-tx",
+ "subtle",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "zeroize",
+]
+
+[[package]]
 name = "miden-processor"
 version = "1.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
