@@ -298,9 +298,14 @@ jobs:
             fi
           }
           with_processor=$'node\nprivate-processor'
-          without_processor=$'node\nprivate-processor-test'
-          check_support "$without_processor" "$without_processor" 0 "enabled=false"
-          check_support "$with_processor" "$with_processor" 0 "enabled=true"
+          without_processor=$'other-private-processor\nnode\nprivate-processor-test'
+          for entries in "" node "$without_processor"; do
+            check_support "$entries" "$entries" 0 "enabled=false"
+          done
+          for entries in private-processor $'private-processor\nnode' \
+            $'node\nprivate-processor\nvalidator' "$with_processor"; do
+            check_support "$entries" "$entries" 0 "enabled=true"
+          done
           check_support "$with_processor" "$without_processor" 1 \
             "::error::Inconsistent private-processor support (Bake validate=true, Compose=false)"
           check_support "$without_processor" "$with_processor" 1 \
