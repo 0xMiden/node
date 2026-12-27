@@ -340,6 +340,7 @@ jobs:
         run: |
           cargo build --release --locked \
             --bin miden-node \
+            --bin miden-private-processor \
             --bin miden-validator \
             --bin miden-ntx-builder \
             --bin miden-remote-prover \

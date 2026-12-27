@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use futures::TryFutureExt;
 use miden_node_proto::clients::ValidatorClient;
-use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::State;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Span, error, instrument, miden_span_record};
@@ -15,7 +14,6 @@ use miden_objects::account_file::AccountFile;
 use miden_protocol::MIN_PROOF_SECURITY_LEVEL;
 use miden_protocol::account::AccountId;
 use miden_protocol::batch::{BatchId, ProposedBatch, ProvenBatch};
-use miden_protocol::block::BlockHeader;
 use miden_protocol::note::Note;
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{ProvableTransaction, ProvenTransaction, TransactionId};
@@ -48,6 +46,7 @@ pub struct BatchBuilder {
     batch_interval: Duration,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
+    processor: crate::Processor,
     validators: Vec<ValidatorClient>,
     /// Deadline for one transaction-validation request to a validator.
     validator_request_timeout: Duration,
@@ -67,6 +66,7 @@ impl BatchBuilder {
         batch_prover: BatchProver,
         builder_account_id: AccountId,
         fee_collector_account: AccountFile,
+        processor: crate::Processor,
         validators: Vec<ValidatorClient>,
         validator_request_timeout: Duration,
     ) -> anyhow::Result<Self> {
@@ -81,6 +81,7 @@ impl BatchBuilder {
             batch_interval,
             batch_prover,
             fee_collector,
+            processor,
             validators,
             validator_request_timeout,
             state,
@@ -139,6 +140,7 @@ impl BatchBuilder {
             mempool,
             batch_prover: self.batch_prover.clone(),
             fee_collector: self.fee_collector.clone(),
+            processor: self.processor.clone(),
             validators: self.validators.clone(),
             validator_request_timeout: self.validator_request_timeout,
         };
@@ -198,6 +200,7 @@ struct BatchJob {
     state: Arc<State>,
     batch_prover: BatchProver,
     fee_collector: FeeCollectorTransactionBuilder,
+    processor: crate::Processor,
     validators: Vec<ValidatorClient>,
     validator_request_timeout: Duration,
     mempool: SharedMempool,
@@ -295,8 +298,7 @@ impl BatchJob {
             .collect();
 
         if let Some((executed, genesis)) = executed_fee_collection {
-            let fee_collection_tx =
-                self.prove_fee_collection(executed, genesis, &reference_block_header).await?;
+            let fee_collection_tx = self.prove_fee_collection(executed, genesis).await?;
             transactions.push(Arc::new(fee_collection_tx));
         }
 
@@ -334,7 +336,6 @@ impl BatchJob {
         &self,
         executed: ProvableTransaction,
         genesis: miden_protocol::Word,
-        header: &BlockHeader,
     ) -> Result<ProvenTransaction, BuildBatchError> {
         let inputs = executed.executed_transaction().tx_inputs().clone();
         let fee_collection_tx =
@@ -342,15 +343,14 @@ impl BatchJob {
                 .await
                 .map_err(BuildBatchError::JoinError)?
                 .map_err(BuildBatchError::BuildBatchFeeTransaction)?;
-        let trusted =
-            TrustedTransactionEncryptionState::new(genesis, header.validator_config().keys());
         crate::transaction_validation::validate_transaction(
+            &self.state,
+            &self.processor,
             &self.validators,
             self.validator_request_timeout,
             &fee_collection_tx,
             &inputs,
-            trusted,
-            || self.state.validator_quorum(),
+            genesis,
         )
         .await
         .map_err(BuildBatchError::ValidateBatchFeeTransaction)?;
@@ -491,6 +491,12 @@ mod tests {
             state,
             batch_prover: BatchProver::new(),
             fee_collector,
+            processor: crate::Processor::new(
+                "http://127.0.0.1:1".parse().unwrap(),
+                crate::DEFAULT_VALIDATOR_TIMEOUT,
+                1024,
+            )
+            .unwrap(),
             validators: Vec::new(),
             validator_request_timeout: crate::DEFAULT_VALIDATOR_TRANSACTION_REQUEST_TIMEOUT,
             mempool,

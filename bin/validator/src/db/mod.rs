@@ -274,37 +274,6 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// A duplicate submission can skip validation only if all matching records are intact.
-    pub(crate) async fn has_verified_record(
-        &self,
-        id: TransactionId,
-        metadata: ValidatedTransactionMetadata,
-    ) -> Result<bool, DatabaseError> {
-        self.reader
-            .read("has_verified_record", move |tx| {
-                let hashes = tx.query(
-                    "SELECT record_hash FROM validated_transaction_metadata
-                     WHERE transaction_id = ?1 AND ref_block_num = ?2 AND ref_block_commitment = ?3
-                       AND account_id = ?4 AND expiration_block_num = ?5
-                     ORDER BY record_hash",
-                    &[
-                        &id,
-                        &metadata.ref_block_num,
-                        &metadata.ref_block_commitment,
-                        &metadata.account_id,
-                        &metadata.expiration_block_num,
-                    ],
-                    |row| row.get::<Word>(0),
-                )?;
-                for &hash in &hashes {
-                    queries::load_private_record(tx, id, hash)?
-                        .ok_or_else(|| missing_record(id, hash))?;
-                }
-                Ok(!hashes.is_empty())
-            })
-            .await
-    }
-
     /// Select a stored ciphertext. Only an unambiguous transaction can omit the hash.
     pub async fn select_private_record(
         &self,

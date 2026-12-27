@@ -15,7 +15,6 @@ use miden_node_utils::shutdown::CancellationToken;
 use miden_protocol::block::SignedBlock;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::utils::serde::Deserializable;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -76,10 +75,6 @@ pub async fn reopen_validator(
         "/../../scripts/testdata/insecure-storage-key/validator-1/storage-key.bundle",
     )))?
     .decode()?;
-    let key_exchange =
-        miden_protocol::crypto::dsa::eddsa_25519_sha512::KeyExchangeKey::read_from_bytes(
-            &[3u8; 32],
-        )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = miden_validator::ValidatorServer {
@@ -87,10 +82,10 @@ pub async fn reopen_validator(
         address,
         grpc_options: GrpcOptions::default(),
         signer: miden_validator::ValidatorSigner::new_local(key),
-        decrypter: Arc::new(miden_validator::LocalX25519TransactionInputDecrypter::new(
-            key_exchange,
-        )),
-        private_record_sealer: miden_validator::PrivateRecordSealer::from_operator_key(&operator),
+        private_records: miden_validator::PrivateRecordPolicy::new(
+            vec![SigningKey::new().public_key()],
+            operator.sealing_bundle(),
+        ),
         db,
         signing_lock: Arc::default(),
     };
@@ -290,14 +285,14 @@ macro_rules! unsupported {
 }
 unsupported!(SignBlock, SignBlockRequest, SignBlockResponse);
 unsupported!(
-    SubmitProvenTransaction,
-    SubmitProvenTransactionRequest,
-    SubmitProvenTransactionResponse
+    StoreValidatedPrivateRecord,
+    StoreValidatedPrivateRecordRequest,
+    StoreValidatedPrivateRecordResponse
 );
 unsupported!(
-    GetTransactionEncryptionKey,
-    GetTransactionEncryptionKeyRequest,
-    GetTransactionEncryptionKeyResponse
+    EndorseTransactionEncryptionKey,
+    EndorseTransactionEncryptionKeyRequest,
+    EndorseTransactionEncryptionKeyResponse
 );
 
 pub struct RunningProxy {

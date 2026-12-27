@@ -821,7 +821,7 @@ pub enum GoldenOperatorKeyError {
     InvalidSealingKey(#[source] golden_ehtdh1::Error),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) mod fixtures {
     use std::collections::BTreeMap;
 

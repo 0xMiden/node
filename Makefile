@@ -153,6 +153,10 @@ build: ## Builds all crates and re-builds protobuf bindings for proto crates
 install-node: ## Installs node
 	cargo install --path bin/node --locked
 
+.PHONY: install-private-processor
+install-private-processor: ## Installs the private transaction processor
+	cargo install --path bin/private-processor --locked
+
 .PHONY: install-validator
 install-validator: ## Installs validator
 	cargo install --path bin/validator --locked
@@ -228,6 +232,7 @@ local-network-logs: ## Follows logs for the local development network
 .PHONY: docker-build
 docker-build: ## Builds all Docker images
 docker-build: docker-build-node \
+              docker-build-private-processor \
               docker-build-validator \
               docker-build-note-transport \
               docker-build-ntx-builder \
@@ -262,6 +267,19 @@ docker-build-validator: ## Builds the Miden validator using Docker
                  --build-arg BIN=miden-validator \
                  --build-arg PORT=50101 \
                  -t miden-validator .
+
+.PHONY: docker-build-private-processor
+docker-build-private-processor: ## Builds the Miden private-processor using Docker
+	@CREATED=$$(date -u +'%Y-%m-%dT%H:%M:%SZ') && \
+	VERSION="$(DOCKER_VERSION)" && \
+	COMMIT=$$(git rev-parse HEAD) && \
+	$(DOCKER_COMMAND) build $(DOCKER_PULL_ARG) $(DOCKER_PLATFORM_ARG) \
+                 --build-arg CREATED="$$CREATED" \
+                 --build-arg VERSION="$$VERSION" \
+                 --build-arg COMMIT="$$COMMIT" \
+                 --build-arg BIN=miden-private-processor \
+                 --build-arg PORT=50055 \
+                 -t miden-private-processor .
 
 .PHONY: docker-build-note-transport
 docker-build-note-transport: ## Builds the Miden note transport service using Docker

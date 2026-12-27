@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use miden_node_proto::clients::ValidatorClient;
-use miden_node_proto::domain::encryption::TrustedTransactionEncryptionState;
 use miden_node_store::state::{BlockWriter, ProofWriter, State};
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{info, instrument, miden_span_record};
@@ -25,12 +24,17 @@ use crate::store::{ChainInputs, read_chain_inputs, read_fee_collection_inputs};
 ///
 /// The deployment requires no funds and pays no fee. The sequencer must be stopped.
 /// Returns without creating a block if the matching collector is already deployed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Deployment needs both store writers and the internal service endpoints."
+)]
 #[instrument(name = "deploy_fee_collector", err)]
 pub async fn deploy_fee_collector(
     state: &State,
     block_writer: &mut BlockWriter,
     proof_writer: &mut ProofWriter,
     account_file: AccountFile,
+    processor_url: Url,
     validator_urls: Vec<Url>,
     validator_timeouts: ValidatorTimeouts,
     max_decoding_message_size: usize,
@@ -55,9 +59,14 @@ pub async fn deploy_fee_collector(
         .map(|url| ValidatorClient::new(url, validator_timeouts.total, max_decoding_message_size))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    crate::check_validator_endpoints(&validators)?;
     let deployment = Box::pin(DeploymentTransaction::create(state, account_file)).await?;
     miden_span_record!(transaction.id = deployment.transaction.id());
-    deployment.validate(&validators, validator_timeouts.transaction_request).await?;
+    let processor =
+        crate::Processor::new(processor_url, validator_timeouts.total, max_decoding_message_size)?;
+    deployment
+        .validate(state, &processor, &validators, validator_timeouts.transaction_request)
+        .await?;
     let batch = deployment.prove_batch().await?;
     let block_number = commit_deployment(
         state,
@@ -121,20 +130,19 @@ impl DeploymentTransaction {
     /// Seals the execution inputs and requires a validator quorum to accept the deployment.
     async fn validate(
         &self,
+        state: &State,
+        processor: &crate::Processor,
         validators: &[ValidatorClient],
         request_timeout: Duration,
     ) -> anyhow::Result<()> {
-        let trusted = TrustedTransactionEncryptionState::new(
-            self.genesis,
-            self.header.validator_config().keys(),
-        );
         crate::transaction_validation::validate_transaction(
+            state,
+            processor,
             validators,
             request_timeout,
             &self.transaction,
             &self.inputs,
-            trusted,
-            || self.header.validator_config().quorum(),
+            self.genesis,
         )
         .await
     }

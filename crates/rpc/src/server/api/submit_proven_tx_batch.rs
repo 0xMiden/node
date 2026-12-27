@@ -61,6 +61,7 @@ impl RpcService {
             field: "submission",
             message: "missing submission".into(),
         })?;
+        super::validate_key_ids(&submission.sealed_transaction_inputs)?;
         if matches!(api, SubmissionApi::V2)
             && submission
                 .sealed_transaction_inputs
@@ -160,13 +161,13 @@ impl RpcService {
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
                 submit_batch_to_validators(
+                    &self.state,
                     validators,
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
-                    self.state.validator_quorum(),
+                    &self.encryption_key_cache,
                 )
-                .await
-                .map_err(SubmissionError::Validator)?;
+                .await?;
                 block_producer
                     .submit_proven_tx_batch(submission.batch, submission.proposed_batch)
                     .await
@@ -225,7 +226,7 @@ impl RpcService {
 
     /// Pre-authenticated transaction submission path for a batch.
     ///
-    /// Requires a validator quorum to re-execute every transaction, authenticates each against the
+    /// Requires a validator quorum to accept every transaction, authenticates each against the
     /// local (replica) store, then submits the authenticated batch to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_batch_to_sequencer(
@@ -238,13 +239,13 @@ impl RpcService {
         api: SubmissionApi,
     ) -> Result<proto::blockchain::BlockNumber, SubmissionError> {
         submit_batch_to_validators(
+            &self.state,
             validators,
             &proposed_batch,
             sealed_transaction_inputs,
-            self.state.validator_quorum(),
+            &self.encryption_key_cache,
         )
-        .await
-        .map_err(SubmissionError::Validator)?;
+        .await?;
 
         let mut auth_inputs = Vec::with_capacity(proposed_batch.transactions().len());
         for tx in proposed_batch.transactions() {

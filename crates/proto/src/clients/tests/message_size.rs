@@ -154,21 +154,21 @@ impl crate::generated::miden::validator::v1::validator_service_server::Validator
         Err(Status::unimplemented("unused test method"))
     }
 
-    async fn submit_proven_transaction(
+    async fn store_validated_private_record(
         &self,
-        _: Request<crate::generated::miden::validator::v1::SubmitProvenTransactionRequest>,
+        _: Request<crate::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest>,
     ) -> Result<
-        Response<crate::generated::miden::validator::v1::SubmitProvenTransactionResponse>,
+        Response<crate::generated::miden::validator::v1::StoreValidatedPrivateRecordResponse>,
         Status,
     > {
         Err(Status::unimplemented("unused test method"))
     }
 
-    async fn get_transaction_encryption_key(
+    async fn endorse_transaction_encryption_key(
         &self,
-        _: Request<crate::generated::miden::validator::v1::GetTransactionEncryptionKeyRequest>,
+        _: Request<crate::generated::miden::validator::v1::EndorseTransactionEncryptionKeyRequest>,
     ) -> Result<
-        Response<crate::generated::miden::validator::v1::GetTransactionEncryptionKeyResponse>,
+        Response<crate::generated::miden::validator::v1::EndorseTransactionEncryptionKeyResponse>,
         Status,
     > {
         Err(Status::unimplemented("unused test method"))

@@ -65,8 +65,8 @@ fn sealing_key_commitment_from_environment() -> anyhow::Result<()> {
                 "http://127.0.0.1:57291",
                 "--signing-key.hex",
                 &"01".repeat(32),
-                "--encryption-key.hex",
-                &"02".repeat(32),
+                "--private-processor-public-key",
+                "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
                 "--sealing-key-path",
                 "sealing.bundle",
             ]);

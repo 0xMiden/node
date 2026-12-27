@@ -13,6 +13,7 @@ BATCH_BUILDER_WALLET_ACCOUNT_ID="${BATCH_BUILDER_WALLET_ACCOUNT_ID:-0xcc00000000
 # "Network transactions may not be submitted by users yet".
 NETWORK_TX_AUTH="${NETWORK_TX_AUTH:-local-dev-ntx-secret}"
 NODE_BINARY="${MIDEN_NODE_BIN:-./target/debug/miden-node}"
+PROCESSOR_BINARY="${MIDEN_PRIVATE_PROCESSOR_BIN:-./target/debug/miden-private-processor}"
 VALIDATOR_BINARY="${MIDEN_VALIDATOR_BIN:-./target/debug/miden-validator}"
 NTX_BUILDER_BINARY="${MIDEN_NTX_BUILDER_BIN:-./target/debug/miden-ntx-builder}"
 REMOTE_PROVER_BINARY="${MIDEN_REMOTE_PROVER_BIN:-./target/debug/miden-remote-prover}"
@@ -32,8 +33,9 @@ fi
 # genesis validator set rejects duplicate keys.
 VALIDATOR_1_KEY_HEX="0101010101010101010101010101010101010101010101010101010101010101"
 VALIDATOR_2_KEY_HEX="0202020202020202020202020202020202020202020202020202020202020202"
-# Insecure, hard-coded local dev shared transaction encryption key. Unlike the signing keys,
-# this value must be identical across both validators.
+# Local processor secrets, distinct from both validator signing keys.
+PROCESSOR_KEY_HEX="0505050505050505050505050505050505050505050505050505050505050505"
+PROCESSOR_PORT=50055
 ENCRYPTION_KEY_HEX="0303030303030303030303030303030303030303030303030303030303030303"
 
 # Insecure, hard-coded local dev storage encryption setup.
@@ -75,7 +77,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 kill_ports() {
-    local ports=("$VALIDATOR_1_PORT" "$VALIDATOR_2_PORT" "$SEQUENCER_INTERNAL_PORT" "$NTX_BUILDER_PORT" "$RPC_PORT" "$REMOTE_PROVER_PORT" "$SEQUENCER_ADMIN_PORT")
+    local ports=("$PROCESSOR_PORT" "$VALIDATOR_1_PORT" "$VALIDATOR_2_PORT" "$SEQUENCER_INTERNAL_PORT" "$NTX_BUILDER_PORT" "$RPC_PORT" "$REMOTE_PROVER_PORT" "$SEQUENCER_ADMIN_PORT")
 
     if [[ "$ENABLE_FULL_NODES" == "true" ]]; then
         ports+=("$FULL_NODE_1_RPC_PORT" "$FULL_NODE_2_RPC_PORT")
@@ -239,12 +241,26 @@ else
     KMS_START_ARGS_2+=(--signing-key.hex "$VALIDATOR_2_KEY_HEX")
 fi
 
+PROCESSOR_PUBLIC_KEY=$("$VALIDATOR_BINARY" pubkey --signing-key.hex "$PROCESSOR_KEY_HEX")
+if [[ "$SKIP_BOOTSTRAP" != "true" ]]; then
+    "$VALIDATOR_BINARY" privacy export-sealing-key \
+        --storage-key-path "$VALIDATOR_INSECURE_STORAGE_KEY_DIRECTORY/validator-1/storage-key.bundle" \
+        --output "$GENESIS_DIR/sealing.bundle" > "$GENESIS_DIR/sealing.log"
+fi
+"$PROCESSOR_BINARY" --address "127.0.0.1:$PROCESSOR_PORT" \
+    --genesis "$GENESIS_DIR/genesis.dat" \
+    --sealing-key-path "$GENESIS_DIR/sealing.bundle" \
+    --sealing-key-commitment "$(sed -n 's/^DKG output commitment: //p' "$GENESIS_DIR/sealing.log")" \
+    --signing-key.hex "$PROCESSOR_KEY_HEX" --encryption-key.hex "$ENCRYPTION_KEY_HEX" &
+PIDS+=($!)
+wait_for_port "$PROCESSOR_PORT"
+
 echo "Starting validator 1..."
 "$VALIDATOR_BINARY" start --listen "0.0.0.0:$VALIDATOR_1_PORT" \
     --recovery.url "http://127.0.0.1:$RPC_PORT" \
     --data-directory "$VALIDATOR_1_DIR" \
     --storage-key.file "$VALIDATOR_INSECURE_STORAGE_KEY_DIRECTORY/validator-1/storage-key.bundle" \
-    --encryption-key.hex "$ENCRYPTION_KEY_HEX" \
+    --private-processor-public-key "$PROCESSOR_PUBLIC_KEY" \
     $EXTRA_ARGS \
     "${KMS_START_ARGS_1[@]}" &
 PIDS+=($!)
@@ -254,7 +270,7 @@ echo "Starting validator 2..."
     --recovery.url "http://127.0.0.1:$RPC_PORT" \
     --data-directory "$VALIDATOR_2_DIR" \
     --storage-key.file "$VALIDATOR_INSECURE_STORAGE_KEY_DIRECTORY/validator-2/storage-key.bundle" \
-    --encryption-key.hex "$ENCRYPTION_KEY_HEX" \
+    --private-processor-public-key "$PROCESSOR_PUBLIC_KEY" \
     $EXTRA_ARGS \
     "${KMS_START_ARGS_2[@]}" &
 PIDS+=($!)
@@ -271,6 +287,7 @@ wait_for_port "$VALIDATOR_2_PORT"
 echo "Deploying fee collector..."
 "$NODE_BINARY" fee-collector deploy \
     --data-directory "$NODE_DIR" \
+    --private-processor-url "http://127.0.0.1:$PROCESSOR_PORT" \
     --validator.url "http://127.0.0.1:$VALIDATOR_1_PORT" \
     --validator.url "http://127.0.0.1:$VALIDATOR_2_PORT"
 
@@ -282,6 +299,7 @@ OTEL_RESOURCE_ATTRIBUTES="$(node_resource_attributes sequencer)" \
     --rpc.network-tx-auth-header-value "$NETWORK_TX_AUTH" \
     --admin.listen "127.0.0.1:$SEQUENCER_ADMIN_PORT" \
     --data-directory "$NODE_DIR" \
+    --private-processor-url "http://127.0.0.1:$PROCESSOR_PORT" \
     --validator.url "http://127.0.0.1:$VALIDATOR_1_PORT" \
     --validator.url "http://127.0.0.1:$VALIDATOR_2_PORT" \
     --ntx-builder.url "http://127.0.0.1:$NTX_BUILDER_PORT" \
@@ -318,6 +336,7 @@ if [[ "$ENABLE_FULL_NODES" == "true" ]]; then
         --rpc.listen "0.0.0.0:$FULL_NODE_1_RPC_PORT" \
         --sync.block-source.url "http://127.0.0.1:$RPC_PORT" \
         --data-directory "$FULL_NODE_1_DIR" \
+        --private-processor-url "http://127.0.0.1:$PROCESSOR_PORT" \
         --validator.url "http://127.0.0.1:$VALIDATOR_1_PORT" \
         --validator.url "http://127.0.0.1:$VALIDATOR_2_PORT" \
         --sequencer.internal.url "http://127.0.0.1:$SEQUENCER_INTERNAL_PORT" \

@@ -102,6 +102,7 @@ impl SequencerCommand {
         let _disk_monitor = state.spawn_disk_monitor(shutdown.clone());
 
         let sequencer = Sequencer {
+            processor: validator_clients.processor().clone(),
             state: Arc::clone(&state),
             block_writer,
             proof_writer,
@@ -239,6 +240,10 @@ impl SequencerCommand {
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct SequencerExternalServiceOptions {
+    /// Internal private transaction processor.
+    #[arg(long, env = "MIDEN_NODE_PRIVATE_PROCESSOR_URL")]
+    pub private_processor_url: Url,
+
     /// The validator service gRPC URLs.
     ///
     /// Repeat the flag once per validator (`--validator.url <URL> --validator.url <URL>`); the
@@ -308,7 +313,15 @@ impl SequencerExternalServiceOptions {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let clients =
             builders.iter().cloned().map(Builder::connect_lazy::<ValidatorClient>).collect();
-        let clients = ValidatorClients::new(clients, timeouts.transaction_request)?;
+        let clients = ValidatorClients::new(
+            miden_node_block_producer::Processor::new(
+                self.private_processor_url.clone(),
+                timeouts.total,
+                max_decoding_message_size,
+            )?,
+            clients,
+            timeouts.transaction_request,
+        )?;
         Ok((clients, builders))
     }
 
@@ -351,12 +364,16 @@ pub struct FullNodeCommand {
         env = "MIDEN_NODE_VALIDATOR_URL",
         value_name = "URL",
         value_delimiter = ',',
-        requires = "sequencer_url"
+        requires_all = ["sequencer_url", "private_processor_url"]
     )]
     pub validator_urls: Vec<Url>,
 
     #[command(flatten)]
     pub validator_timeouts: ValidatorSubmissionTimeoutOptions,
+
+    /// Internal private transaction processor for pre-authenticated submission.
+    #[arg(long, env = "MIDEN_NODE_PRIVATE_PROCESSOR_URL", requires = "validator_urls")]
+    pub private_processor_url: Option<Url>,
 
     /// The sequencer's internal service gRPC URL.
     #[arg(
@@ -470,6 +487,11 @@ impl FullNodeCommand {
             .map(Builder::connect_lazy::<ValidatorClient>)
             .collect();
         let pre_auth = PreAuthSubmission::new(
+            miden_node_block_producer::Processor::new(
+                self.private_processor_url.clone().context("missing processor URL")?,
+                self.validator_timeouts.timeout.into(),
+                max_decoding_message_size,
+            )?,
             validators,
             self.validator_timeouts.transaction_request_timeout.into(),
             sequencer,

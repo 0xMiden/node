@@ -38,14 +38,8 @@ pub use miden_node_private_record::{
     StoredPrivateRecord,
     UnverifiedBundleCommitment,
 };
-pub use server::{ValidatorAdminServer, ValidatorServer};
-pub use signers::{
-    KmsSigner,
-    LocalX25519TransactionInputDecrypter,
-    TransactionInputDecrypter,
-    ValidatorSigner,
-    decrypt_key_material,
-};
+pub use server::{PrivateRecordPolicy, ValidatorAdminServer, ValidatorServer};
+pub use signers::{KmsSigner, ValidatorSigner};
 
 #[cfg(test)]
 fn operator_keys() -> Vec<GoldenOperatorKey> {
