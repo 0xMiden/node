@@ -48,6 +48,7 @@ pub(super) struct ListTransactionsQuery {
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct ListedValidatedTransaction {
     pub(super) transaction_id: String,
+    pub(super) record_hash: String,
     /// Block that includes this transaction.
     pub(super) block_num: u32,
     /// Index of this transaction within its block. Together with `block_num` this is the
@@ -62,6 +63,7 @@ pub(super) struct ListedValidatedTransaction {
 impl From<ListedTransaction> for ListedValidatedTransaction {
     fn from(item: ListedTransaction) -> Self {
         Self {
+            record_hash: hex::encode(item.record_hash.as_bytes()),
             transaction_id: hex::encode(item.transaction_id.as_word().to_bytes()),
             block_num: item.block_num.as_u32(),
             block_tx_index: item.block_tx_index,

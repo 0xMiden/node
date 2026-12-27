@@ -11,11 +11,13 @@ use serde::Serialize;
 pub(super) struct ApiError {
     pub(super) status: StatusCode,
     pub(super) message: String,
+    pub(super) record_hashes: Vec<String>,
 }
 
 impl ApiError {
     pub(super) fn bad_request(message: impl Into<String>) -> Self {
         Self {
+            record_hashes: Vec::new(),
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
         }
@@ -23,6 +25,7 @@ impl ApiError {
 
     pub(super) fn conflict(message: impl Into<String>) -> Self {
         Self {
+            record_hashes: Vec::new(),
             status: StatusCode::CONFLICT,
             message: message.into(),
         }
@@ -30,6 +33,7 @@ impl ApiError {
 
     pub(super) fn not_found(message: impl Into<String>) -> Self {
         Self {
+            record_hashes: Vec::new(),
             status: StatusCode::NOT_FOUND,
             message: message.into(),
         }
@@ -49,6 +53,7 @@ impl ApiError {
             response.message = message #[nonstandard]
         );
         Self {
+            record_hashes: Vec::new(),
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.to_owned(),
         }
@@ -64,10 +69,19 @@ impl From<DatabaseError> for ApiError {
 #[derive(Serialize)]
 struct ErrorResponse {
     error: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    record_hashes: Vec<String>,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(ErrorResponse { error: self.message })).into_response()
+        (
+            self.status,
+            Json(ErrorResponse {
+                error: self.message,
+                record_hashes: self.record_hashes,
+            }),
+        )
+            .into_response()
     }
 }

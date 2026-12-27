@@ -24,6 +24,28 @@ impl<'tx> ReadTransaction<'tx> {
         Self { inner }
     }
 
+    /// Check the exact signed result before considering expiration, including on the writer.
+    pub(crate) fn existing_record(
+        &self,
+        id: miden_protocol::transaction::TransactionId,
+        metadata: super::ValidatedTransactionMetadata,
+        hash: miden_protocol::Word,
+    ) -> Result<bool, DatabaseError> {
+        let rows = self.inner.query(
+            include_str!("../queries/insert_validated_private_transaction/record_hash.sql"),
+            &[
+                &id,
+                &metadata.ref_block_num,
+                &metadata.ref_block_commitment,
+                &metadata.account_id,
+                &metadata.expiration_block_num,
+                &hash,
+            ],
+            |_| Ok(()),
+        )?;
+        Ok(!rows.is_empty())
+    }
+
     /// Loads the header stored at the given height from this snapshot.
     pub(crate) fn select_block_header(
         &self,

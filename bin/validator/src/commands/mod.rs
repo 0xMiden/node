@@ -94,10 +94,13 @@ pub struct PrivateRecordExportOptions {
     #[arg(long, value_name = "TRANSACTION_ID")]
     transaction_id: String,
 
-    /// `0x`-prefixed signing public key of the validator that produced the record, as printed by
-    /// `pubkey`.
-    #[arg(long, value_name = "VALIDATOR_ID")]
-    validator_id: String,
+    /// `0x`-prefixed signing public key of the processor that produced the record.
+    #[arg(long, value_name = "PROCESSOR_ID")]
+    processor_id: String,
+
+    /// Hex-encoded record hash. Required when several ciphertexts exist for this transaction.
+    #[arg(long)]
+    record_hash: Option<String>,
 
     /// File that receives the canonical private-record bundle.
     #[arg(long, value_name = "FILE")]
@@ -707,25 +710,42 @@ mod tests {
                 record.nonce().to_vec(),
                 record.encrypted_record().to_vec(),
                 record.encrypted_record_key().to_vec(),
+                miden_protocol::Hasher::hash(&miden_node_persistence::encode(record))
+                    .as_bytes()
+                    .to_vec(),
             ),
         )
         .unwrap();
     }
 
-    async fn export_record_file(
-        data_directory: &Path,
-        encoded_transaction_id: &str,
-        encoded_validator_id: &str,
-        output: &Path,
+    async fn assert_export_errors(
+        directory: &Path,
+        tx: &str,
+        processor: &str,
+        other: &miden_validator::StoredPrivateRecord,
     ) {
-        export_private_record::export(PrivateRecordExportOptions {
-            data_directory: data_directory.to_path_buf(),
-            transaction_id: encoded_transaction_id.to_owned(),
-            validator_id: encoded_validator_id.to_owned(),
-            output: output.to_path_buf(),
-        })
-        .await
-        .unwrap();
+        let existing = directory.join("existing-record.bin");
+        let original = miden_node_persistence::encode(other);
+        fs_err::write(&existing, &original).unwrap();
+        let export = |id| {
+            export_private_record::export(PrivateRecordExportOptions {
+                data_directory: directory.to_path_buf(),
+                transaction_id: tx.to_owned(),
+                processor_id: id,
+                record_hash: None,
+                output: existing.clone(),
+            })
+        };
+        let error = export(processor.to_owned()).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<tempfile::PersistError>().unwrap().error.kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let missing = format!("0x{}", hex::encode(other.record_id().validator_id()));
+        let error = export(missing.clone()).await.unwrap_err();
+        let id = other.record_id().transaction_id();
+        assert_eq!(error.to_string(), format!("private record ({id}, {missing}) was not found"));
+        assert_eq!(fs_err::read(existing).unwrap(), original);
     }
 
     #[test]
@@ -998,7 +1018,7 @@ mod tests {
                 "validator",
                 "--transaction-id",
                 "00",
-                "--validator-id",
+                "--processor-id",
                 "00",
                 "--output",
                 "record.bin",
@@ -1155,20 +1175,74 @@ mod tests {
         }
     }
 
-    /// Two participants recover a third validator's exported record through offline commands.
+    async fn assert_export_by_hash(
+        directory: &Path,
+        target: &miden_validator::StoredPrivateRecord,
+        other: &miden_validator::StoredPrivateRecord,
+        sealer: &miden_validator::PrivateRecordSealer,
+    ) {
+        let mut rng = ChaCha20Rng::from_seed([42; 32]);
+        let replay = sealer
+            .seal(
+                &mut rng,
+                target.record_id(),
+                target.context(),
+                &miden_node_persistence::encode(&transaction_inputs()),
+            )
+            .unwrap();
+        store_private_record(&directory.join("validator.sqlite3"), &replay);
+        let id = target.record_id().transaction_id();
+        let processor = format!("0x{}", hex::encode(target.record_id().validator_id()));
+        let export = |record_hash, output| {
+            export_private_record::export(PrivateRecordExportOptions {
+                data_directory: directory.to_path_buf(),
+                transaction_id: hex::encode(id.as_word().to_bytes()),
+                processor_id: processor.clone(),
+                record_hash,
+                output,
+            })
+        };
+        let hash = |record: &miden_validator::StoredPrivateRecord| {
+            hex::encode(
+                miden_protocol::Hasher::hash(&miden_node_persistence::encode(record)).as_bytes(),
+            )
+        };
+        let mut hashes = [hash(target), hash(&replay)];
+        hashes.sort();
+        let output = directory.join("invalid-export.bin");
+        for (selector, expected) in [
+            (None, format!("select --record-hash from {}", hashes.join(", "))),
+            (Some("zz".into()), "record hash is not valid hex".into()),
+            (Some("00".into()), "record hash must be 32 bytes".into()),
+            (Some("ff".repeat(32)), "record hash is not canonical".into()),
+            (Some(hash(other)), format!("private record ({id}, {processor}) was not found")),
+        ] {
+            let error = export(selector, output.clone()).await.unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert!(!output.exists());
+        }
+        for record in [target, &replay] {
+            let selected = hash(record);
+            let output = directory.join(&selected);
+            export(Some(selected), output.clone()).await.unwrap();
+            assert_eq!(fs_err::read(output).unwrap(), miden_node_persistence::encode(record));
+        }
+    }
+
+    /// Two participants recover an exported processor record through offline commands.
     #[tokio::test]
-    async fn two_validators_issue_shares_for_third_validator_record() {
+    async fn two_validators_issue_shares_for_processor_record() {
         let directory = tempfile::tempdir().unwrap();
         let db_path = directory.path().join("validator.sqlite3");
         let _writer = miden_validator::db::setup(db_path.clone()).await.unwrap();
         let operator_keys = test_operator_keys(9, 3);
-        let validator_signers = [7u8, 8, 9].map(|seed| {
+        let processor_signers = [7u8, 8, 9].map(|seed| {
             SigningKey::read_from_bytes(&[seed; 32]).expect("test signing key should decode")
         });
         let transaction_id = TransactionId::from_raw(Word::from([1u32, 2, 3, 4]));
         let inputs = transaction_inputs();
         let mut records = Vec::new();
-        for (index, signer) in validator_signers.iter().enumerate() {
+        for (index, signer) in processor_signers.iter().enumerate() {
             let record_id =
                 miden_validator::PrivateRecordId::new(transaction_id, &signer.public_key());
             let context = miden_validator::PrivateRecordContext::new(
@@ -1189,17 +1263,27 @@ mod tests {
         assert_ne!(records[1].encrypted_record_key(), records[2].encrypted_record_key());
 
         let target = records.remove(2);
+        store_private_record(&db_path, &records[1]);
         store_private_record(&db_path, &target);
         let target_file = directory.path().join("target-record.bin");
         let encoded_transaction_id = hex::encode(transaction_id.as_word().to_bytes());
-        let encoded_validator_id = format!("0x{}", hex::encode(target.record_id().validator_id()));
-        export_record_file(
+        let encoded_processor_id = format!("0x{}", hex::encode(target.record_id().validator_id()));
+        assert_export_errors(
             directory.path(),
             &encoded_transaction_id,
-            &encoded_validator_id,
-            &target_file,
+            &encoded_processor_id,
+            &records[0],
         )
         .await;
+        export_private_record::export(PrivateRecordExportOptions {
+            data_directory: directory.path().to_path_buf(),
+            transaction_id: encoded_transaction_id,
+            processor_id: encoded_processor_id,
+            record_hash: None,
+            output: target_file.clone(),
+        })
+        .await
+        .unwrap();
         assert_eq!(
             miden_node_persistence::decode::<miden_validator::StoredPrivateRecord>(
                 &fs_err::read(&target_file).unwrap()
@@ -1208,6 +1292,13 @@ mod tests {
             target,
         );
 
+        assert_export_by_hash(
+            directory.path(),
+            &target,
+            &records[1],
+            &miden_validator::PrivateRecordSealer::from_operator_key(&operator_keys[2]),
+        )
+        .await;
         let first_output = directory.path().join("share-1.bin");
         let second_output = directory.path().join("share-2.bin");
         let first_share = issue_share_file(&target_file, &first_output, &operator_keys[0]);
@@ -1218,20 +1309,15 @@ mod tests {
             assert_eq!(to_wire_bytes(&decoded), *share);
         }
         let output = directory.path().join("plaintext.bin");
-        decrypt_record_file(
-            &target_file,
-            &[first_output.clone(), second_output.clone()],
-            &output,
-            &operator_keys[2],
-        )
-        .await;
+        let share_files = [first_output, second_output];
+        decrypt_record_file(&target_file, &share_files, &output, &operator_keys[2]).await;
         let opened = fs_err::read(&output).unwrap();
         assert_eq!(opened, miden_node_persistence::encode(&inputs));
         assert_eq!(miden_node_persistence::decode::<TransactionInputs>(&opened).unwrap(), inputs);
 
         assert_decrypt_preserves_output(
             &target_file,
-            &[first_output.clone(), second_output.clone()],
+            &share_files,
             &output,
             &operator_keys,
             &records[0],
@@ -1239,29 +1325,13 @@ mod tests {
 
         // Successful recovery replaces a pre-existing output.
         fs_err::write(&output, b"replace on success").unwrap();
-        decrypt_record_file(
-            &target_file,
-            &[first_output.clone(), second_output.clone()],
-            &output,
-            &operator_keys[2],
-        )
-        .await;
+        decrypt_record_file(&target_file, &share_files, &output, &operator_keys[2]).await;
         assert_eq!(fs_err::read(&output).unwrap(), miden_node_persistence::encode(&inputs));
 
         let wrong_epoch = test_operator_keys(10, 3).remove(0);
-        assert_issue_error(&target_file, &first_output, &wrong_epoch, "key epoch does not match");
+        assert_issue_error(&target_file, &share_files[0], &wrong_epoch, "key epoch does not match");
 
         let wrong_setup = test_operator_keys(9, 7).remove(0);
-        assert_issue_error(&target_file, &first_output, &wrong_setup, "setup does not match");
-
-        let missing_validator_id = validator_signers[0].public_key().to_string();
-        let error = export_private_record::export(PrivateRecordExportOptions {
-            data_directory: directory.path().to_path_buf(),
-            transaction_id: encoded_transaction_id,
-            validator_id: missing_validator_id,
-            output: target_file,
-        })
-        .await;
-        assert!(format!("{:#}", error.unwrap_err()).contains("was not found"));
+        assert_issue_error(&target_file, &share_files[0], &wrong_setup, "setup does not match");
     }
 }

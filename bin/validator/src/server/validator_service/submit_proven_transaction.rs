@@ -52,13 +52,11 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
         // Short-circuit retries whose exact validation metadata tuple was already validated and
         // stored. Re-submissions with any different reference block or expiration (including a
         // shorter expiration) fall through to full authentication and proof verification.
-        let existing = self
+        let duplicate = self
             .db
-            .load_validated_transactions(vec![tx_id])
+            .has_verified_record(tx_id, tx_metadata)
             .await
             .or_internal("Failed to query transaction")?;
-        let duplicate =
-            existing.get(&tx_id).is_some_and(|variants| variants.contains(&tx_metadata));
         miden_span_record!(transaction.duplicate = duplicate #[nonstandard]);
         if duplicate {
             return Ok(());
@@ -149,6 +147,12 @@ impl grpc::server::miden_validator_v1_validator_service::SubmitProvenTransaction
             .or_internal("Failed to insert transaction")?;
         match outcome {
             InsertValidatedTransactionResult::Stored { .. } => Ok(()),
+            InsertValidatedTransactionResult::FutureReferenceBlock => {
+                Err(Status::unavailable("Unknown reference block"))
+            },
+            InsertValidatedTransactionResult::UnknownReferenceBlock => {
+                Err(Status::invalid_argument("Unknown reference block"))
+            },
             InsertValidatedTransactionResult::StaleReferenceBlock => {
                 Err(Status::invalid_argument("Reference block commitment mismatch"))
             },

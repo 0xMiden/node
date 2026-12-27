@@ -2135,6 +2135,8 @@ mod proven_fixture_tests {
         tv.assert_transaction_absent(tx.id(), 0).await;
     }
 
+    const RETRY_ERROR: &str = "Failed to query transaction: \ncaused by: conversion from SQL to rust type StoredPrivateRecord failed\ncaused by:";
+
     /// A valid submission stores one marker and one protected record.
     #[tokio::test]
     async fn valid_submission_stores_one_protected_record() {
@@ -2152,11 +2154,95 @@ mod proven_fixture_tests {
         tv.call_submit_proven_transaction(tx, second).await.unwrap();
 
         assert!(tv.transaction_exists(tx.id()).await);
-        let stored_record =
-            tv.server.db.load_private_record(transaction_id).await.unwrap().unwrap();
-        assert_eq!(stored_record, first_record);
+        let crate::db::PrivateRecordSelection::Found { hash, record } =
+            tv.server.db.select_private_record(transaction_id, None, None).await.unwrap()
+        else {
+            panic!("expected a single stored record");
+        };
+        assert_eq!(
+            hash,
+            miden_protocol::Hasher::hash(&miden_node_persistence::encode(&first_record))
+        );
+        assert_eq!(*record, first_record);
         assert_eq!(tv.validated_transaction_count().await, 1);
         assert_eq!(tv.call_status().await.validated_transactions_count, 1);
+        assert_eq!(
+            tv.server
+                .db
+                .execute_raw_sql("UPDATE validated_transactions SET cipher_nonce = zeroblob(24)")
+                .await
+                .unwrap(),
+            1
+        );
+        let error = tv.call_submit_proven_transaction(tx, first).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error.message(),
+            format!("{RETRY_ERROR} record hash mismatch for transaction {transaction_id}")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::first(0)]
+    #[case::last(1)]
+    #[tokio::test]
+    async fn retry_checks_every_matching_ciphertext(#[case] index: usize) {
+        let tv = TestValidator::new().await;
+        let fixture = proven_transaction_fixture().await;
+        tv.seed_reference_header(&fixture.inputs).await;
+        let tx = &fixture.transaction;
+        let id = tx.id();
+        let metadata = crate::db::ValidatedTransactionMetadata::from(tx);
+        let db = &tv.server.db;
+        let mut records = [(); 2].map(|()| block_checks::private_record_for(&tv, id));
+        let hash = |record: &crate::StoredPrivateRecord| {
+            miden_protocol::Hasher::hash(&miden_node_persistence::encode(record))
+        };
+        records.sort_by_key(|record| hash(record).as_bytes());
+        assert_ne!(hash(&records[0]), hash(&records[1]));
+        for record in &records {
+            db.insert_validated_transaction(record.clone(), metadata).await.unwrap();
+        }
+        let selected = hash(&records[index]);
+        let sealed = tv.seal(id, &miden_node_persistence::encode(&fixture.inputs));
+        tv.call_submit_proven_transaction(tx, sealed.clone()).await.unwrap();
+        let conn =
+            miden_node_db::Connection::open(tv.temp_dir.path().join("validator.sqlite3")).unwrap();
+        assert_eq!(conn.execute(
+            "UPDATE validated_transactions SET cipher_nonce = zeroblob(24) WHERE record_hash = ?1",
+            [selected.as_bytes().to_vec()],
+        ).unwrap(), 1);
+        let error = tv.call_submit_proven_transaction(tx, sealed.clone()).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error.message(),
+            format!("{RETRY_ERROR} record hash mismatch for transaction {id}")
+        );
+
+        // Simulate a dangling metadata row without changing foreign key enforcement on the pool.
+        conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+        assert_eq!(
+            conn.execute(
+                "DELETE FROM validated_transactions WHERE record_hash = ?1",
+                [selected.as_bytes().to_vec()],
+            )
+            .unwrap(),
+            1
+        );
+        let error = tv.call_submit_proven_transaction(tx, sealed).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert_eq!(
+            error.message(),
+            format!("{RETRY_ERROR} missing record {selected} for transaction {id}")
+        );
+        let error = db
+            .insert_validated_transaction(records[index].clone(), metadata)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().to_string(),
+            format!("missing record {selected} for transaction {id}")
+        );
     }
 
     /// `ValidatorClient::submit_batch` forwards items through this handler one at a time. A failed

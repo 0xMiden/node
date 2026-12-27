@@ -3,47 +3,55 @@ use miden_protocol::Word;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::transaction::TransactionId;
 use miden_protocol::utils::serde::Deserializable;
-use miden_validator::{DataDirectory, PrivateRecordId};
+use miden_validator::DataDirectory;
+use miden_validator::db::PrivateRecordSelection;
 
 use super::PrivateRecordExportOptions;
 
-/// Exports one validator-qualified private-record bundle.
+/// Exports one processor-qualified private-record bundle.
 pub(super) async fn export(options: PrivateRecordExportOptions) -> anyhow::Result<()> {
     let PrivateRecordExportOptions {
         data_directory,
         transaction_id,
-        validator_id,
+        processor_id,
+        record_hash,
         output,
     } = options;
-    let record_id = parse_record_id(&transaction_id, &validator_id)?;
+    let transaction_id = parse_transaction_id(&transaction_id)?;
+    let processor = PublicKey::from_hex(&processor_id)
+        .context("processor id is not a valid signing public key")?;
     let data_directory =
         DataDirectory::load(data_directory).context("failed to load validator data directory")?;
     let db = miden_validator::db::load(data_directory.database_path())
         .await
         .context("failed to load validator database")?;
-    let transaction_id = record_id.transaction_id();
-    let record = db
-        .load_private_record(transaction_id)
+    let hash = record_hash
+        .as_deref()
+        .map(|value| {
+            let bytes = hex::decode(value).context("record hash is not valid hex")?;
+            anyhow::ensure!(bytes.len() == 32, "record hash must be 32 bytes");
+            Word::read_from_bytes(&bytes).context("record hash is not canonical")
+        })
+        .transpose()?;
+    let record = match db
+        .select_private_record(transaction_id, hash, Some(&processor))
         .await
         .context("failed to load private record")?
-        .filter(|record| record.record_id() == record_id)
-        .with_context(|| {
-            format!("private record ({transaction_id}, {validator_id}) was not found")
-        })?;
+    {
+        PrivateRecordSelection::Found { record, .. } => {
+            miden_node_persistence::encode(record.as_ref())
+        },
+        PrivateRecordSelection::Ambiguous(hashes) => {
+            let hashes = hashes.iter().map(|hash| hex::encode(hash.as_bytes())).collect::<Vec<_>>();
+            anyhow::bail!("select --record-hash from {}", hashes.join(", "));
+        },
+        PrivateRecordSelection::Missing => {
+            anyhow::bail!("private record ({transaction_id}, {processor_id}) was not found")
+        },
+    };
 
-    fs_err::write(&output, miden_node_persistence::encode(&record))
+    super::privacy::persist_bundle(&output, &record)
         .with_context(|| format!("failed to write private record bundle to {}", output.display()))
-}
-
-/// Parses one validator-qualified private-record identity.
-fn parse_record_id(
-    encoded_transaction_id: &str,
-    encoded_validator_id: &str,
-) -> anyhow::Result<PrivateRecordId> {
-    let transaction_id = parse_transaction_id(encoded_transaction_id)?;
-    let validator_public_key = PublicKey::from_hex(encoded_validator_id)
-        .context("validator id is not a valid signing public key")?;
-    Ok(PrivateRecordId::new(transaction_id, &validator_public_key))
 }
 
 /// Parses one canonical transaction identifier.

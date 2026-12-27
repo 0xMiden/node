@@ -67,9 +67,7 @@ pub use load_private_records_by_setup_context::load_private_records_by_setup_con
 mod load_validated_transactions;
 pub use load_validated_transactions::load_validated_transactions;
 
-#[cfg(test)]
 mod transaction_exists;
-#[cfg(test)]
 pub use transaction_exists::transaction_exists;
 
 mod load_block;

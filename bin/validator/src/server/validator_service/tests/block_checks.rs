@@ -490,7 +490,7 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
     let InsertValidatedTransactionResult::Stored { inserted_count } = tv
         .server
         .db
-        .insert_validated_transaction(renewed_record, extended_meta)
+        .insert_validated_transaction(renewed_record.clone(), extended_meta)
         .await
         .unwrap()
     else {
@@ -500,6 +500,23 @@ async fn duplicate_transaction_metadata_reconciles_without_regression() {
     assert_eq!(
         tv.server.db.load_private_record(tx_id).await.unwrap(),
         Some(initial_record.clone()),
+    );
+
+    assert_eq!(
+        tv.server
+            .db
+            .insert_validated_transaction(renewed_record, extended_meta)
+            .await
+            .unwrap(),
+        InsertValidatedTransactionResult::Stored { inserted_count: 0 },
+    );
+    assert_eq!(
+        tv.server
+            .db
+            .insert_validated_transaction(initial_record.clone(), extended_meta)
+            .await
+            .unwrap(),
+        InsertValidatedTransactionResult::Stored { inserted_count: 0 },
     );
 
     // Replaying a shorter-expiration variant for the same reference block preserves the longer

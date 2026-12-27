@@ -34,7 +34,7 @@ pub fn private_record_from_row(row: &Row<'_>) -> Result<StoredPrivateRecord, Dat
     let record_id = PrivateRecordId::from_parts(transaction_id, validator_id)
         .map_err(|source| DatabaseError::deserialization("private record id", source))?;
 
-    StoredPrivateRecord::from_storage_fields(PrivateRecordStorageFields {
+    let record = StoredPrivateRecord::from_storage_fields(PrivateRecordStorageFields {
         record_id,
         context: PrivateRecordContext::with_format_version(
             PrivateRecordChainId::new(chain_id),
@@ -47,7 +47,18 @@ pub fn private_record_from_row(row: &Row<'_>) -> Result<StoredPrivateRecord, Dat
         encrypted_record,
         encrypted_record_key,
     })
-    .map_err(|source| DatabaseError::deserialization("private record", source))
+    .map_err(|source| DatabaseError::deserialization("private record", source))?;
+    let hash = row.get::<miden_protocol::Word>(9)?;
+    if miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record)) != hash {
+        return Err(DatabaseError::deserialization(
+            "StoredPrivateRecord",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("record hash mismatch for transaction {transaction_id}"),
+            ),
+        ));
+    }
+    Ok(record)
 }
 
 pub(super) fn fixed_32(bytes: Vec<u8>, field: &'static str) -> Result<[u8; 32], DatabaseError> {
