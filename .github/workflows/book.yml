@@ -42,7 +42,7 @@ jobs:
 
       # Installation from source takes a fair while, so we install the binaries directly instead.
       - name: Install mdbook and plugins
-        uses: taiki-e/install-action@v2.90.16
+        uses: taiki-e/install-action@v2.91.5
         with:
           tool: mdbook@0.4.52, mdbook-linkcheck@0.7.7, mdbook-alerts@0.8.0, mdbook-katex@0.9.4
 
@@ -57,7 +57,7 @@ jobs:
 
       - name: Upload book artifact
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/next' }}
-        uses: actions/upload-pages-artifact@v5.0.0
+        uses: actions/upload-pages-artifact@v5.0.1
         with:
           # Multiple output sections in book.toml place the generated HTML in its own subdirectory.
           path: ./docs/internal/book/html
