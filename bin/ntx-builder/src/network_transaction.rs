@@ -8,12 +8,13 @@ use anyhow::Context;
 use miden_node_tracing::{error, info, instrument};
 use miden_node_utils::lru_cache::LruCache;
 use miden_protocol::Word;
-use miden_protocol::account::{AccountId, PartialAccount};
+use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
 use miden_protocol::note::{Note, NoteScript, Nullifier};
 use miden_protocol::transaction::TransactionId;
 use miden_standards::tx_script::ExpirationTransactionScript;
 
+use crate::account_cache::AccountCache;
 use crate::candidate::TransactionCandidate;
 use crate::chain_state::ChainState;
 use crate::clients::{RemoteTransactionProver, RpcClient};
@@ -67,6 +68,8 @@ pub struct NetworkTransactionContext {
     pub db: NtxDbReader,
     /// Shared LRU cache for note scripts retrieved over RPC.
     pub script_cache: LruCache<Word, NoteScript>,
+    /// Network accounts kept in memory between transactions.
+    pub account_cache: AccountCache,
     /// Expiration script attached to every network transaction, which bounds how long a submitted
     /// transaction stays valid.
     pub expiration_script: ExpirationTransactionScript,
@@ -105,6 +108,7 @@ impl NetworkTransactionContext {
             },
             db: db.clone(),
             script_cache: LruCache::new(NonZeroUsize::new(1).unwrap()),
+            account_cache: AccountCache::new(NonZeroUsize::new(1).unwrap()),
             expiration_script: ExpirationTransactionScript::new(
                 std::num::NonZeroU16::new(30).expect("literal is non-zero"),
             ),
@@ -273,6 +277,7 @@ impl NetworkTransactionContext {
             self.clients.prover.clone(),
             self.clients.rpc.clone(),
             self.script_cache.clone(),
+            self.account_cache.clone(),
             self.db.clone(),
             self.config.max_cycles,
             self.expiration_script,
@@ -286,7 +291,7 @@ impl NetworkTransactionContext {
     async fn execute_candidate(
         &self,
         context: execute::NtxContext,
-        account: PartialAccount,
+        account: execute::NativeAccount,
         candidate: TransactionCandidate,
         notes: &mut NoteUpdates,
     ) -> NetworkTransactionResult {

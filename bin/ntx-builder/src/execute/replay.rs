@@ -157,7 +157,11 @@ mod tests {
         let (db, _dir) = crate::db::test_setup().await;
         let context = NetworkTransactionContext::test(&db.reader());
         let account = mock_network_account([root]);
-        let store = NtxDataStore::new((&account).into(), chain, &context.ntx_context())?;
+        let store = NtxDataStore::new(
+            miden_protocol::account::PartialAccount::from(&account).into(),
+            chain,
+            &context.ntx_context(),
+        )?;
 
         let reference = |root| {
             NoteBuilder::new(sender, rand::rng())

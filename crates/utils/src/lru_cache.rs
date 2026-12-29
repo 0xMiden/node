@@ -29,6 +29,11 @@ where
         self.lock().put(key, value);
     }
 
+    /// Removes a value from the cache.
+    pub fn remove(&self, key: &K) {
+        self.lock().pop(key);
+    }
+
     /// Retrieves multiple values from the cache while holding the cache lock once.
     pub fn get_many<'a>(&self, keys: impl IntoIterator<Item = &'a K>) -> Vec<Option<V>>
     where

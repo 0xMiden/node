@@ -4,24 +4,31 @@ use std::time::Duration;
 
 use backon::ExponentialBuilder;
 use miden_node_code_registry::CodeRegistry;
-use miden_node_proto::domain::account::AccountHeaders;
+use miden_node_proto::domain::account::{AccountHeaders, AccountSyncState};
 use miden_node_proto::generated::miden::node::v2::ErrorReason;
 use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{ErrorSpanExt, Instrument, info, instrument, miden_span_record, warn};
 use miden_node_utils::lru_cache::LruCache;
 use miden_node_utils::retry::{self, Retryable};
 use miden_protocol::account::{
+    Account,
+    AccountCode,
+    AccountHeader,
     AccountId,
+    AccountStorage,
     AccountStorageHeader,
     PartialAccount,
     PartialStorage,
+    StorageMap,
     StorageMapKey,
     StorageMapWitness,
+    StorageSlot,
+    StorageSlotContent,
     StorageSlotName,
     StorageSlotType,
 };
 use miden_protocol::assembly::mast::MastForestError;
-use miden_protocol::asset::{AssetId, AssetWitness, PartialVault};
+use miden_protocol::asset::{Asset, AssetId, AssetVault, AssetWitness, PartialVault};
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::block::code_tree::{CodeTreeRoot, CodeWitness};
 use miden_protocol::block::{BlockHeader, BlockNumber};
@@ -60,6 +67,7 @@ use miden_tx::{
     TransactionProverError,
 };
 
+use crate::account_cache::{AccountCache, CachedAccount};
 use crate::candidate::{SponsoredFeatureNote, TransactionCandidate};
 use crate::clients::{RemoteTransactionProver, RpcClient, RpcError, log_transient_retry};
 use crate::db::NtxDbReader;
@@ -110,6 +118,8 @@ pub enum AccountLoadError {
     NotFound,
     #[error("account headers and code do not form a valid account")]
     InvalidAccount(#[source] AccountError),
+    #[error("account storage map entries and vault assets do not form a valid account")]
+    InvalidContents(#[source] anyhow::Error),
     #[error("account procedure {0} is not in the code registry")]
     UnregisteredProcedure(Word),
     #[error("failed to extract the account code from the code registry")]
@@ -238,6 +248,9 @@ pub struct NtxContext {
     /// LRU cache for storing retrieved note scripts to avoid repeated RPC calls.
     script_cache: LruCache<Word, NoteScript>,
 
+    /// Network accounts kept in memory between transactions.
+    account_cache: AccountCache,
+
     /// Local database for persistent note script caching.
     db: NtxDbReader,
 
@@ -262,6 +275,7 @@ impl NtxContext {
         prover: RemoteTransactionProver,
         rpc: RpcClient,
         script_cache: LruCache<Word, NoteScript>,
+        account_cache: AccountCache,
         db: NtxDbReader,
         max_cycles: u32,
         expiration_script: ExpirationTransactionScript,
@@ -273,6 +287,7 @@ impl NtxContext {
             prover,
             rpc,
             script_cache,
+            account_cache,
             db,
             max_cycles,
             expiration_script,
@@ -291,25 +306,66 @@ impl NtxContext {
     /// transaction builds against gives exactly the state the transaction must start from. The
     /// account is checked against the reference block header rather than trusted: its witness must
     /// open to the block's account root, and the account state must match the witness.
+    ///
+    /// A cached account is used when it passes these checks. Otherwise the account is read from
+    /// the RPC service and cached, unless it is too large to read in one response.
     #[instrument(name = "load_account", err)]
     pub async fn load_account(
         &self,
         account_id: AccountId,
         chain: &crate::chain_state::ChainState,
-    ) -> Result<PartialAccount, AccountLoadError> {
+    ) -> Result<NativeAccount, AccountLoadError> {
         let reference_block = &chain.chain_tip_header;
-        let inputs = fetch_account_inputs(
-            &self.rpc,
-            self.request_backoff(),
-            &chain.code_registry,
-            account_id,
-            reference_block.block_num(),
-        )
-        .await?;
+        let ref_block = reference_block.block_num();
+        let backoff = self.request_backoff();
+        let witness = fetch_account_witness(&self.rpc, backoff, account_id, ref_block)
+            .await
+            .map_err(AccountLoadError::Rpc)?;
 
-        verify_account_inputs(&inputs, reference_block)?;
+        let cached = self.account_cache.get(account_id);
+        if let Some(CachedAccount::Full(account)) = &cached {
+            match NativeAccount::verify(Arc::clone(account), witness.clone(), reference_block) {
+                Ok(account) => return Ok(account),
+                Err(err) => {
+                    info!(
+                        &err,
+                        "cached account does not match the reference block, loading it again",
+                        account.id = account_id
+                    );
+                    self.account_cache.remove(account_id);
+                },
+            }
+        }
 
-        Ok(inputs.into_parts().0)
+        let headers = fetch_account_headers(&self.rpc, backoff, account_id, ref_block)
+            .await
+            .map_err(AccountLoadError::Rpc)?
+            .ok_or(AccountLoadError::NotFound)?;
+        let code = replay::executable_account_code(&headers.code, &chain.code_registry)?;
+        let contents = match cached {
+            Some(CachedAccount::TooLarge) => None,
+            _ => fetch_account_contents(&self.rpc, backoff, account_id, ref_block)
+                .await
+                .map_err(AccountLoadError::Rpc)?,
+        };
+
+        let Some(contents) = contents else {
+            self.account_cache.mark_too_large(account_id);
+            let partial = partial_account(&headers.account_header, headers.storage_header, code)?;
+            let inputs = AccountInputs::new(partial, witness);
+            verify_account_inputs(&inputs, reference_block)?;
+            return Ok(NativeAccount {
+                partial: inputs.into_parts().0,
+                full: None,
+            });
+        };
+
+        let account = Arc::new(
+            full_account(&headers, code, contents).map_err(AccountLoadError::InvalidContents)?,
+        );
+        let native = NativeAccount::verify(Arc::clone(&account), witness, reference_block)?;
+        self.account_cache.insert(account);
+        Ok(native)
     }
 
     /// Creates a [`TransactionExecutor`] configured with the network transaction cycle limit.
@@ -359,7 +415,7 @@ impl NtxContext {
     #[instrument(name = "execute_transaction", err)]
     pub fn execute_transaction(
         self,
-        account: PartialAccount,
+        account: NativeAccount,
         tx: TransactionCandidate,
     ) -> impl FutureMaybeSend<NtxResult<NtxExecutionResult>> {
         let num_notes = tx.num_notes();
@@ -698,20 +754,69 @@ async fn fetch_account_inputs(
     let AccountHeaders { account_header, storage_header, code } =
         headers.ok_or(AccountLoadError::NotFound)?;
     let code = replay::executable_account_code(&code, code_registry)?;
-
-    let storage =
-        PartialStorage::new(storage_header, []).map_err(AccountLoadError::InvalidAccount)?;
-    let account = PartialAccount::new(
-        account_header.id(),
-        account_header.nonce(),
-        code,
-        storage,
-        PartialVault::new(account_header.vault_root()),
-        None,
-    )
-    .map_err(AccountLoadError::InvalidAccount)?;
+    let account = partial_account(&account_header, storage_header, code)?;
 
     Ok(AccountInputs::new(account, witness))
+}
+
+/// Builds a partial account with the headers and code of an account, and none of its storage map
+/// entries or vault assets.
+fn partial_account(
+    header: &AccountHeader,
+    storage_header: AccountStorageHeader,
+    code: AccountCode,
+) -> Result<PartialAccount, AccountLoadError> {
+    let storage =
+        PartialStorage::new(storage_header, []).map_err(AccountLoadError::InvalidAccount)?;
+    PartialAccount::new(
+        header.id(),
+        header.nonce(),
+        code,
+        storage,
+        PartialVault::new(header.vault_root()),
+        None,
+    )
+    .map_err(AccountLoadError::InvalidAccount)
+}
+
+/// Builds the full account from its headers, executable code, and storage map entries and vault
+/// assets.
+///
+/// The caller must check the account against its account witness.
+fn full_account(
+    headers: &AccountHeaders,
+    code: AccountCode,
+    contents: AccountSyncState,
+) -> anyhow::Result<Account> {
+    let AccountSyncState { mut maps, vault } = contents;
+    let slots = headers
+        .storage_header
+        .slots()
+        .map(|slot| {
+            let name = slot.name().clone();
+            Ok(match slot.slot_type() {
+                StorageSlotType::Value => StorageSlot::with_value(name, slot.value()),
+                StorageSlotType::Map => {
+                    let entries = maps.remove(&name).unwrap_or_default();
+                    StorageSlot::with_map(name, StorageMap::with_entries(entries)?)
+                },
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let assets = vault
+        .into_iter()
+        .map(|(id, value)| Asset::new(id, value))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let header = &headers.account_header;
+    Ok(Account::new_unchecked(
+        header.id(),
+        AssetVault::new(&assets)?,
+        AccountStorage::new(slots)?,
+        code,
+        header.nonce(),
+        None,
+    ))
 }
 
 /// Fetches an account's headers at `ref_block`, retrying transient RPC failures.
@@ -742,6 +847,23 @@ async fn fetch_account_witness(
         .await
 }
 
+/// Fetches an account's storage map entries and vault assets at `ref_block`, retrying transient
+/// RPC failures.
+///
+/// Returns `None` if the account is too large to read in one response.
+async fn fetch_account_contents(
+    rpc: &RpcClient,
+    backoff: ExponentialBuilder,
+    account_id: AccountId,
+    ref_block: BlockNumber,
+) -> Result<Option<AccountSyncState>, RpcError> {
+    (|| rpc.get_account_contents(account_id, ref_block))
+        .retry(backoff)
+        .when(is_transient_rpc_error)
+        .notify(|err, dur| log_transient_retry("rpc.get_account_contents", err, dur))
+        .await
+}
+
 /// Checks that account inputs fetched from the RPC service describe the account state committed in
 /// `reference_block`.
 ///
@@ -762,6 +884,48 @@ fn verify_account_inputs(
     Ok(())
 }
 
+/// The native account of a transaction at its reference block.
+pub struct NativeAccount {
+    /// The headers and code of the account. The executor requests storage map entries and vault
+    /// assets as it needs them.
+    partial: PartialAccount,
+    /// The full account, if it is cached. Requested storage map entries and vault assets are opened
+    /// from it instead of fetched from the RPC service.
+    full: Option<Arc<Account>>,
+}
+
+impl NativeAccount {
+    pub fn id(&self) -> AccountId {
+        self.partial.id()
+    }
+
+    /// Checks a full account against its account witness and the reference block.
+    fn verify(
+        account: Arc<Account>,
+        witness: AccountWitness,
+        reference_block: &BlockHeader,
+    ) -> Result<Self, AccountLoadError> {
+        let partial = partial_account(
+            &AccountHeader::from(account.as_ref()),
+            account.storage().to_header(),
+            account.code().clone(),
+        )?;
+        let inputs = AccountInputs::new(partial, witness);
+        verify_account_inputs(&inputs, reference_block)?;
+        Ok(Self {
+            partial: inputs.into_parts().0,
+            full: Some(account),
+        })
+    }
+}
+
+#[cfg(test)]
+impl From<PartialAccount> for NativeAccount {
+    fn from(partial: PartialAccount) -> Self {
+        Self { partial, full: None }
+    }
+}
+
 // NETWORK TRANSACTION DATA STORE
 // ================================================================================================
 
@@ -777,6 +941,9 @@ struct NtxDataStore {
     /// The native account at the reference block. It holds the account header, storage header and
     /// code; storage map entries and vault assets are fetched on demand.
     account: PartialAccount,
+    /// The full native account, if it is cached. Storage map entries and vault assets of the native
+    /// account are opened from it.
+    full_account: Option<Arc<Account>>,
     reference_block: BlockHeader,
     protocol_config: Arc<ProtocolConfig>,
     /// The chain MMR, wrapped in `Arc` to avoid expensive clones when reading the chain state.
@@ -811,10 +978,11 @@ struct NtxDataStore {
 impl NtxDataStore {
     /// Pins the transaction's reference block and its code registry.
     fn new(
-        account: PartialAccount,
+        account: NativeAccount,
         chain_state: crate::chain_state::ChainState,
         ctx: &NtxContext,
     ) -> NtxResult<Self> {
+        let NativeAccount { partial: account, full: full_account } = account;
         let mast_store = TransactionMastStore::new();
         mast_store.load_account_code(account.code());
         let crate::chain_state::ChainState {
@@ -846,6 +1014,7 @@ impl NtxDataStore {
 
         Ok(Self {
             account,
+            full_account,
             reference_block,
             protocol_config,
             chain_mmr,
@@ -865,6 +1034,24 @@ impl NtxDataStore {
         self.mast_store
             .get(&root.as_word())
             .or_else(|| self.code_registry.resolve(&root).map(LoadedMastForest::new))
+    }
+
+    /// Returns the vault of the cached native account if it has the given root.
+    fn cached_vault(&self, account_id: AccountId, vault_root: Word) -> Option<&AssetVault> {
+        self.full_account
+            .as_ref()
+            .filter(|account| account.id() == account_id)
+            .map(|account| account.vault())
+            .filter(|vault| vault.root() == vault_root)
+    }
+
+    /// Returns a storage map of the cached native account with the given root.
+    fn cached_storage_map(&self, account_id: AccountId, map_root: Word) -> Option<&StorageMap> {
+        let account = self.full_account.as_ref().filter(|account| account.id() == account_id)?;
+        account.storage().slots().iter().find_map(|slot| match slot.content() {
+            StorageSlotContent::Map(map) if map.root() == map_root => Some(map),
+            StorageSlotContent::Map(_) | StorageSlotContent::Value(_) => None,
+        })
     }
 
     /// Returns the [`ExponentialBuilder`] used for per-request retry backoff against the RPC
@@ -974,6 +1161,9 @@ impl DataStore for NtxDataStore {
         vault_keys: BTreeSet<AssetId>,
     ) -> impl FutureMaybeSend<Result<Vec<AssetWitness>, DataStoreError>> {
         async move {
+            if let Some(vault) = self.cached_vault(account_id, vault_root) {
+                return Ok(vault_keys.into_iter().map(|key| vault.open(key)).collect());
+            }
             let ref_block = self.reference_block.block_num();
 
             // Get vault asset witnesses from RPC, retrying on transient gRPC failures.
@@ -1006,6 +1196,10 @@ impl DataStore for NtxDataStore {
         map_key: StorageMapKey,
     ) -> impl FutureMaybeSend<Result<StorageMapWitness, DataStoreError>> {
         async move {
+            if let Some(map) = self.cached_storage_map(account_id, map_root) {
+                return Ok(map.open(&map_key));
+            }
+
             // The slot name that corresponds to the given account ID and map root must have been
             // registered during previous calls of this data store.
             let slot_name = {
@@ -1145,10 +1339,12 @@ mod tests {
 
     use super::{
         AccountLoadError,
+        NativeAccount,
         NtxDataStore,
         NtxError,
         RpcError,
         SponsoredFeatureNote,
+        full_account,
         is_transient_rpc_error,
         is_transient_status,
         is_transient_submission,
@@ -1158,6 +1354,7 @@ mod tests {
         verify_account_inputs,
     };
     use crate::test_utils::{
+        mock_account_contents,
         mock_network_account,
         mock_network_account_id,
         mock_single_target_note,
@@ -1184,7 +1381,7 @@ mod tests {
             Arc::default(),
         );
         let data_store =
-            NtxDataStore::new(account.clone(), chain_state, &context.ntx_context()).unwrap();
+            NtxDataStore::new(account.clone().into(), chain_state, &context.ntx_context()).unwrap();
 
         let (_, returned_header, returned_config, _) = data_store
             .get_transaction_inputs(account.id(), BTreeSet::from([block_header.block_num()]))
@@ -1227,7 +1424,8 @@ mod tests {
         let script =
             mock_single_target_note(mock_network_account_id(), 77).as_note().script().root();
         let account = PartialAccount::from(&mock_network_account([script]));
-        let previous = NtxDataStore::new(account.clone(), chain, &context.ntx_context()).unwrap();
+        let previous =
+            NtxDataStore::new(account.clone().into(), chain, &context.ntx_context()).unwrap();
         registry.apply_patch(BlockNumber::ONE, &patch, tree.root()).unwrap();
         assert!(previous.resolve_local_code(procedure).is_none());
         assert!(previous.get_code_witnesses(tree.root(), vec![procedure]).await.is_err());
@@ -1238,7 +1436,7 @@ mod tests {
             ProtocolConfig::mock(),
             registry,
         );
-        let data_store = NtxDataStore::new(account, chain, &context.ntx_context()).unwrap();
+        let data_store = NtxDataStore::new(account.into(), chain, &context.ntx_context()).unwrap();
         assert_eq!(
             data_store.get_code_witnesses(tree.root(), vec![procedure]).await.unwrap(),
             [tree.open(&procedure)]
@@ -1321,6 +1519,86 @@ mod tests {
             verify_account_inputs(&inputs, &header),
             Err(AccountLoadError::StateCommitmentMismatch)
         ));
+    }
+
+    /// A network account with one asset in its vault.
+    fn test_network_account_with_asset() -> miden_protocol::account::Account {
+        use miden_protocol::asset::{AssetVault, FungibleAsset};
+
+        let account = test_network_account();
+        let asset = FungibleAsset::new(FungibleAsset::mock_issuer(), 10).unwrap();
+        miden_protocol::account::Account::new_unchecked(
+            account.id(),
+            AssetVault::new(&[asset.into()]).unwrap(),
+            account.storage().clone(),
+            account.code().clone(),
+            account.nonce(),
+            None,
+        )
+    }
+
+    #[test]
+    fn full_account_is_rebuilt_from_its_headers_and_contents() {
+        use miden_node_proto::domain::account::AccountHeaders;
+
+        let account = test_network_account_with_asset();
+        let headers = AccountHeaders {
+            account_header: (&account).into(),
+            storage_header: account.storage().to_header(),
+            code: account.code().to_minimal(),
+        };
+
+        let rebuilt =
+            full_account(&headers, account.code().clone(), mock_account_contents(&account))
+                .unwrap();
+
+        assert_eq!(rebuilt, account);
+    }
+
+    /// The data store opens storage map entries and vault assets of a cached native account without
+    /// the RPC service, which the test context cannot reach.
+    #[tokio::test]
+    async fn data_store_opens_witnesses_of_the_cached_account() {
+        use miden_protocol::account::StorageSlotContent;
+
+        let (db, _dir) = crate::db::test_setup().await;
+        let context = crate::network_transaction::NetworkTransactionContext::test(&db.reader());
+        let account = test_network_account_with_asset();
+        let header = BlockHeader::mock(5_u32, None, None, std::slice::from_ref(&account));
+        let (_, witness) = account_inputs(&account, std::slice::from_ref(&account)).into_parts();
+        let native = NativeAccount::verify(Arc::new(account.clone()), witness, &header).unwrap();
+        let chain_state = crate::chain_state::ChainState::new(
+            header,
+            miden_protocol::crypto::merkle::mmr::PartialMmr::default(),
+            ProtocolConfig::mock(),
+            Arc::default(),
+        );
+        let data_store = NtxDataStore::new(native, chain_state, &context.ntx_context()).unwrap();
+
+        let asset_id = account.vault().assets().next().unwrap().id();
+        let vault_witnesses = data_store
+            .get_vault_asset_witnesses(
+                account.id(),
+                account.vault().root(),
+                BTreeSet::from([asset_id]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vault_witnesses, [account.vault().open(asset_id)]);
+
+        let map = account
+            .storage()
+            .slots()
+            .iter()
+            .find_map(|slot| match slot.content() {
+                StorageSlotContent::Map(map) => Some(map),
+                StorageSlotContent::Value(_) => None,
+            })
+            .unwrap();
+        let key = *map.entries().next().unwrap().0;
+        let map_witness =
+            data_store.get_storage_map_witness(account.id(), map.root(), key).await.unwrap();
+        assert_eq!(map_witness, map.open(&key));
     }
 
     fn sponsored_note_with_two_sponsorships() -> SponsoredFeatureNote {

@@ -32,6 +32,7 @@ use miden_protocol::testing::account_id::AccountIdBuilder;
 use rpc::get_account_infos_response::AccountInfo;
 use rpc::get_account_infos_response::account_info::Result as InfoResult;
 use rpc::get_account_storage_witnesses_response::MapWitness;
+use rpc::sync_account_response::Update;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::Body;
@@ -41,7 +42,12 @@ use tonic_prost::ProstCodec;
 use tower::Service;
 
 use super::{RpcClient, RpcError};
-use crate::test_utils::{mock_account, mock_network_account_id};
+use crate::test_utils::{
+    mock_account,
+    mock_account_contents,
+    mock_network_account_id,
+    mock_v2_error,
+};
 
 /// Block at which every test reads.
 const BLOCK: u32 = 7;
@@ -61,6 +67,8 @@ enum Fault {
     WrongRoot,
     /// The response is for another account or storage slot.
     WrongTarget,
+    /// The account has more entries than one response holds.
+    TooLarge,
 }
 
 /// A mock node service that answers account reads from one account and one storage map.
@@ -222,6 +230,27 @@ impl UnaryService<rpc::GetAccountStorageWitnessesRequest> for AccountRpc {
     }
 }
 
+impl UnaryService<rpc::SyncAccountRequest> for AccountRpc {
+    type Response = rpc::SyncAccountResponse;
+    type Future = Reply<Self::Response>;
+
+    fn call(&mut self, request: tonic::Request<rpc::SyncAccountRequest>) -> Self::Future {
+        let range = request.get_ref().range.unwrap();
+        assert_eq!((range.from_block_exclusive, range.to_block_inclusive), (None, BLOCK));
+        if self.fault == Fault::TooLarge {
+            return ready(Err(mock_v2_error(
+                tonic::Code::ResourceExhausted,
+                rpc::ErrorReason::AccountTooLarge,
+            )));
+        }
+        let contents = mock_account_contents(&self.account).try_into().unwrap();
+        ready(Ok(tonic::Response::new(rpc::SyncAccountResponse {
+            block_num: self.block_num(),
+            update: Some(Update::Snapshot(contents)),
+        })))
+    }
+}
+
 impl NamedService for AccountRpc {
     const NAME: &'static str = "miden.node.v2.NodeService";
 }
@@ -264,6 +293,13 @@ impl Service<http::Request<Body>> for AccountRpc {
                     let mut grpc = Grpc::new(ProstCodec::<
                         rpc::GetAccountStorageWitnessesResponse,
                         rpc::GetAccountStorageWitnessesRequest,
+                    >::default());
+                    grpc.unary(service, request).await
+                },
+                "/miden.node.v2.NodeService/SyncAccount" => {
+                    let mut grpc = Grpc::new(ProstCodec::<
+                        rpc::SyncAccountResponse,
+                        rpc::SyncAccountRequest,
                     >::default());
                     grpc.unary(service, request).await
                 },
@@ -404,6 +440,35 @@ async fn account_witness_rejects_a_response_for_another_block() {
     let server = TestServer::start(AccountRpc::new(account.clone(), Fault::WrongBlock)).await;
 
     let result = server.client.get_account_witness(account.id(), BLOCK.into()).await;
+
+    assert_rejected(&result);
+}
+
+// ACCOUNT CONTENTS
+// ================================================================================================
+
+#[rstest::rstest]
+#[case::small_account(Fault::None, true)]
+#[case::too_large_account(Fault::TooLarge, false)]
+#[tokio::test]
+async fn account_contents_are_read_unless_the_account_is_too_large(
+    #[case] fault: Fault,
+    #[case] returned: bool,
+) {
+    let (account, _) = account_with_vault(3);
+    let server = TestServer::start(AccountRpc::new(account.clone(), fault)).await;
+
+    let contents = server.client.get_account_contents(account.id(), BLOCK.into()).await.unwrap();
+
+    assert_eq!(contents, returned.then(|| mock_account_contents(&account)));
+}
+
+#[tokio::test]
+async fn account_contents_reject_a_response_for_another_block() {
+    let (account, _) = account_with_vault(3);
+    let server = TestServer::start(AccountRpc::new(account.clone(), Fault::WrongBlock)).await;
+
+    let result = server.client.get_account_contents(account.id(), BLOCK.into()).await;
 
     assert_rejected(&result);
 }

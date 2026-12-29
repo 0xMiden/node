@@ -832,19 +832,23 @@ impl From<AccountStorageDetails> for proto::miden::node::v1::AccountStorageDetai
 //================================================================================================
 
 /// Absolute storage-map and vault values for synchronization.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AccountSyncState {
     pub maps: BTreeMap<StorageSlotName, BTreeMap<StorageMapKey, Word>>,
     pub vault: BTreeMap<AssetId, Word>,
 }
 
 /// Account contents to replace or apply to the client's starting state.
+#[derive(Debug, PartialEq)]
 pub enum AccountSyncUpdate {
     Snapshot(AccountSyncState),
     Delta(AccountSyncState),
 }
 
 /// Account contents at the requested target.
+///
+/// A client must authenticate the contents against the account commitment at the target block.
+#[derive(Debug, PartialEq)]
 pub struct SyncAccountResponse {
     pub block_num: BlockNumber,
     pub update: AccountSyncUpdate,
@@ -897,6 +901,73 @@ impl TryFrom<AccountSyncState> for proto::miden::node::v2::AccountContents {
                 .collect(),
             vault,
         })
+    }
+}
+
+impl Verify for proto::miden::node::v2::DecodedSyncAccountResponse {
+    type Verified = SyncAccountResponse;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        use proto::miden::node::v2::sync_account_response::DecodedUpdate;
+
+        let Self { block_num, update } = self;
+        let update = match update {
+            DecodedUpdate::Snapshot(contents) => {
+                AccountSyncUpdate::Snapshot(contents.verify().context("snapshot")?)
+            },
+            DecodedUpdate::Delta(contents) => {
+                AccountSyncUpdate::Delta(contents.verify().context("delta")?)
+            },
+        };
+
+        Ok(SyncAccountResponse { block_num: block_num.into(), update })
+    }
+}
+
+impl Verify for proto::miden::node::v2::DecodedAccountContents {
+    type Verified = AccountSyncState;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { maps, vault } = self;
+
+        Ok(AccountSyncState {
+            maps: maps.verify().context("maps")?.into_iter().collect(),
+            vault: vault.verify().context("vault")?.into_iter().collect(),
+        })
+    }
+}
+
+impl Verify for proto::miden::node::v2::account_contents::DecodedMapEntries {
+    type Verified = (StorageSlotName, BTreeMap<StorageMapKey, Word>);
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { slot_name, entries } = self;
+
+        let slot_name = StorageSlotName::new(slot_name).context("slot_name")?;
+        Ok((slot_name, entries.verify_infallible().into_iter().collect()))
+    }
+}
+
+/// An absent asset decodes to an empty value, which deletes the asset in a delta.
+impl Verify for proto::miden::node::v2::account_contents::DecodedVaultEntry {
+    type Verified = (AssetId, Word);
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { asset_id, asset } = self;
+
+        let asset_id: AssetId = asset_id.verify().context("asset_id")?;
+        let asset: Option<Asset> = asset.verify().context("asset")?;
+        match asset {
+            None => Ok((asset_id, Word::empty())),
+            Some(asset) if asset.id() == asset_id => Ok((asset_id, asset.to_value_word())),
+            Some(_) => {
+                Err(ConversionError::message("asset does not match its asset ID").context("asset"))
+            },
+        }
     }
 }
 
