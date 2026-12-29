@@ -139,7 +139,7 @@ validation.
 | ------------------------ | ------------------------------------------------------------------------------------------- |
 | `SyncAccount`            | Returns a complete account snapshot or delta for accounts within the advertised size limit. |
 | `SyncNotes`              | Streams block frames and compact matching notes with target-anchored block paths.           |
-| `SyncCodeRegistry`       | Returns one merged code patch for the requested block range.                                |
+| `SyncCodeRegistry`       | Streams stored code patches in block order through the target.                              |
 | `SyncNullifiers`         | Streams every matching 16-bit-prefix consumption through the target.                        |
 | `SyncAccountVault`       | Streams the final target value of every changed vault key.                                  |
 | `SyncAccountStorageMaps` | Streams the final target value of every changed storage-map key.                            |
@@ -147,8 +147,11 @@ validation.
 | `SyncTransactions`       | Streams complete account transaction events in block and execution order.                   |
 
 Skip `SyncCodeRegistry` when your local code tree root matches the authenticated target header. Otherwise, request
-changes since the block represented by your local registry. Apply the returned `code_patch` once and verify the
-resulting root against the target header before saving the update. An unchanged range returns an empty patch.
+changes since the block represented by your local registry. Each item reports the patch, its block height, and the
+resulting code tree root. Apply the patches in order to a working copy so later patches can use code from earlier ones.
+Blocks without changes produce no item, and a range with no updates completes with an empty stream. Save the working
+copy only after the stream completes successfully and its final root matches the authenticated target header. If the
+stream fails or the root differs, keep the last verified registry.
 
 Vault, storage-map, and nullifier stream items report the block of their last update in `last_updated_at`. This is a
 block number, not a timestamp or the authenticated target.

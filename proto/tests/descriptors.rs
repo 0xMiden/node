@@ -181,7 +181,7 @@ fn node_service_versions_expose_their_sync_contracts() {
                 ("GetAccountStorageWitnesses", false),
                 ("GetTransactionsById", true),
                 ("SyncAccount", false),
-                ("SyncCodeRegistry", false),
+                ("SyncCodeRegistry", true),
                 ("SyncChainMmr", false),
                 ("SyncAccountStorageMaps", true),
                 ("SyncAccountVault", true),
