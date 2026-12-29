@@ -6,6 +6,7 @@ miden_node_tracing::declare_targets! {
     "miden_node_block_producer::batch_builder" => "miden::production::batches",
     "miden_node_block_producer::batch_builder::prover" => "miden::proving::batches",
     "miden_node_block_producer::block_builder" => "miden::production::blocks",
+    "miden_node_block_producer::fee_collector::prover" => "miden::proving::transactions",
     "miden_node_block_producer::mempool" => "miden::mempool",
     "miden_node_block_producer::proof_scheduler" => "miden::proving::blocks",
     "miden_node_block_producer::block_prover" => "miden::proving::blocks",
@@ -97,6 +98,12 @@ pub const DEFAULT_SIGNATURE_COLLECTION_WINDOW: Duration = Duration::from_millis(
 
 /// Maximum delay before pending transactions are selected for a partial batch.
 pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The default deadline for one remote fee collection proof.
+///
+/// A local proof takes under a second, so waiting longer for a remote prover costs more than
+/// proving locally.
+pub const DEFAULT_FEE_PROVER_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The default timeout for a validator operation, including retries.
 pub const DEFAULT_VALIDATOR_TIMEOUT: Duration = Duration::from_secs(5);

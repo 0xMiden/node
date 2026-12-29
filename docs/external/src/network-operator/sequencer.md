@@ -67,6 +67,23 @@ remote request follows the normal batch rollback policy and never falls back to 
 attempts count toward the transaction failure limit. Check the batch-prover connection logs and `prove_batch` spans to
 confirm the endpoint is reachable and remote jobs succeed.
 
+## Fee Collection Proving
+
+The sequencer proves fee collection transactions locally by default. To move that work to a dedicated machine, start a
+[remote prover](./remote-provers.md) configured for `transaction` proofs and add this option when starting the
+sequencer:
+
+```bash
+--fee-prover.url http://fee-prover:50051
+```
+
+The corresponding environment variable is `MIDEN_NODE_FEE_PROVER_URL`. Give the sequencer its own prover. A prover
+shared with other services queues the fee proof behind their requests.
+
+If the remote prover fails, returns an invalid proof, or takes longer than `--fee-prover.timeout` (1 s by default), the
+sequencer logs a warning and proves the transaction locally. A slow or unreachable prover delays batches but does not
+stop them. The `prover.kind` field of `prove_fee_collection` spans shows which prover served each proof.
+
 ## RPC Source
 
 The sequencer implements the full RPC API and can act as an RPC source. This is useful for networks without full nodes,
@@ -280,6 +297,7 @@ available when planning failover: losing it requires completing proofs before de
 | `--ntx-builder.url`                  | Internal network transaction builder service URL.                         |
 | `--batch.interval`                   | Maximum delay before building a partial batch when a worker is available. |
 | `--batch-prover.url`                 | Optional remote batch prover URL; defaults to local proving.              |
+| `--fee-prover.url`                   | Optional remote prover URL for fee collection; defaults to local proving. |
 | `--block.interval`                   | Block production interval.                                                |
 
 Set `--block.signature-collection-window` (or `MIDEN_NODE_BLOCK_SIGNATURE_COLLECTION_WINDOW`) to control how long the

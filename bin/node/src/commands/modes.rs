@@ -110,6 +110,8 @@ impl SequencerCommand {
             max_decoding_message_size,
             block_prover_url: self.block_producer.block_prover.url,
             batch_prover_url: self.block_producer.batch_prover.url,
+            fee_prover_url: self.block_producer.fee_prover.url,
+            fee_prover_timeout: self.block_producer.fee_prover.timeout.into(),
             batch_interval: self.block_producer.batch.interval.into(),
             block_interval: self.block_producer.block.interval.into(),
             signature_collection_window: self
@@ -555,6 +557,7 @@ fn remote_prover_monitors(
     for (name, endpoint) in [
         ("block-prover", &options.block_prover.url),
         ("batch-prover", &options.batch_prover.url),
+        ("fee-prover", &options.fee_prover.url),
     ] {
         if let Some(endpoint) = endpoint {
             let monitor = Builder::new(endpoint.clone())
