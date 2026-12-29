@@ -4,33 +4,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use backon::ExponentialBuilder;
-use futures::stream::{BoxStream, TryStreamExt};
 use futures::StreamExt;
-use miden_node_proto::clients::{Builder, RpcClient as RpcV1Client, RpcV2Client};
-use miden_node_proto::domain::account::{
-    AccountDetails,
-    AccountVaultDetails,
-    GetAccountResponse,
-    StorageMapEntries,
-};
+use futures::stream::{BoxStream, TryStreamExt};
+use miden_node_proto::clients::{Builder, RpcV2Client};
+use miden_node_proto::domain::account::{AccountHeaders, AccountInfoResult};
 use miden_node_proto::domain::encryption::{
     TransactionInputsSealer,
     TrustedTransactionEncryptionState,
 };
 use miden_node_proto::domain::protocol_config::ensure_protocol_config_is_present_and_matches_header;
 use miden_node_proto::errors::ConversionError;
-use miden_node_proto::generated::miden::node::v1::get_account_request::account_detail_request::{
-    StorageMapDetailRequest,
-    StorageMapDetailRequests,
-    StorageRequest,
-    VaultAssetIds,
-    VaultRequest,
-    storage_map_detail_request,
-};
-use miden_node_proto::generated::miden::node::v1::get_account_request::account_detail_request::storage_map_detail_request::MapKeys;
+use miden_node_proto::generated::miden::node::v2::get_account_infos_request::AccountQuery;
+use miden_node_proto::generated::miden::node::v2::get_account_storage_witnesses_request::MapQuery;
 use miden_node_proto::generated::miden::node::v2::{
     BlockSubscriptionRequest,
     ErrorReason,
+    GetAccountInfosRequest,
+    GetAccountStorageWitnessesRequest,
+    GetAccountVaultWitnessesRequest,
+    GetAccountWitnessesRequest,
     GetBlockHeaderByNumberRequest,
     GetBlockHeaderByNumberResponse,
     GetNoteScriptByRootRequest,
@@ -40,23 +32,18 @@ use miden_node_proto::generated::miden::node::v2::{
 use miden_node_proto::generated::{self as proto};
 use miden_node_proto::{DecodeMessageExt, VerifyWith};
 use miden_node_tracing::{ErrorReport, info, instrument, warn};
+use miden_node_utils::limiter::{QueryParamLimiter, QueryParamVaultAssetLimit};
 use miden_node_utils::retry::{self, Retryable};
 use miden_protocol::Word;
-use miden_protocol::account::{
-    AccountCode,
-    AccountId,
-    PartialAccount,
-    PartialStorage,
-    StorageMapKey,
-    StorageMapWitness,
-    StorageSlotName,
-};
+use miden_protocol::account::{AccountId, StorageMapKey, StorageMapWitness, StorageSlotName};
 use miden_protocol::asset::{AssetId, AssetWitness, PartialVault};
+use miden_protocol::block::account_tree::{AccountIdKey, AccountWitness};
 use miden_protocol::block::{BlockNumber, SignedBlock};
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublicKey;
+use miden_protocol::crypto::merkle::smt::PartialSmt;
 use miden_protocol::note::NoteScript;
 use miden_protocol::protocol_config::ProtocolConfig;
-use miden_protocol::transaction::{AccountInputs, ProvenTransaction, TransactionInputs};
+use miden_protocol::transaction::{ProvenTransaction, TransactionInputs};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tonic::Status;
@@ -64,8 +51,8 @@ use tonic::metadata::AsciiMetadataValue;
 use url::Url;
 
 #[cfg(test)]
-#[path = "rpc/vault_tests.rs"]
-mod vault_tests;
+#[path = "rpc/account_tests.rs"]
+mod account_tests;
 
 // RPC CLIENT
 // ================================================================================================
@@ -120,10 +107,8 @@ impl ProtocolConfigTracker {
 /// blocks, load execution inputs, and submit transactions.
 #[derive(Clone, Debug)]
 pub struct RpcClient {
-    /// Client for the v1 service, used only for account reads.
-    v1: RpcV1Client,
-    /// Client for all other requests, sharing the v1 client's channel and request settings.
-    v2: RpcV2Client,
+    /// Client for the v2 node service.
+    inner: RpcV2Client,
     /// Backoff schedule applied to repeated `block_subscription` connection attempts. Built once at
     /// construction time and cloned cheaply on each retry loop.
     backoff: ExponentialBuilder,
@@ -193,14 +178,12 @@ impl RpcClient {
             Some(value) => builder.with_auth_header_value(value),
             None => builder.without_auth_header(),
         };
-        let v1 = builder.with_otel_context_injection().connect_lazy::<RpcV1Client>();
-        let v2 = v1.v2();
+        let inner = builder.with_otel_context_injection().connect_lazy::<RpcV2Client>();
 
         let backoff = retry::exponential(backoff.0, backoff.1);
 
         Ok(Self {
-            v1,
-            v2,
+            inner,
             backoff,
             genesis_commitment,
             sealer: Arc::new(RwLock::new(None)),
@@ -215,7 +198,7 @@ impl RpcClient {
         }
 
         let key = self
-            .v2
+            .inner
             .clone()
             .get_transaction_encryption_key(GetTransactionEncryptionKeyRequest {})
             .await?
@@ -249,7 +232,7 @@ impl RpcClient {
     ) -> Result<ProtocolConfig, RpcError> {
         (|| async {
             let response = self
-                .v2
+                .inner
                 .clone()
                 .get_block_header_by_number(startup_header_request(expected_header.block_num()))
                 .await
@@ -291,7 +274,7 @@ impl RpcClient {
             let request =
                 tonic::Request::new(BlockSubscriptionRequest { block_from: block_from.as_u32() });
             let stream = self
-                .v2
+                .inner
                 .clone()
                 .block_subscription(request)
                 .await
@@ -343,7 +326,7 @@ impl RpcClient {
         let stale_key = AtomicBool::new(false);
 
         (|| {
-            let mut client = self.v2.clone();
+            let mut client = self.inner.clone();
             let transaction = transaction.clone();
             let transaction_inputs = transaction_inputs.clone();
             let stale_key = &stale_key;
@@ -422,39 +405,80 @@ fn decode_startup_header_response(
 //
 // Required endpoint implementations for the NTX `DataStore` implementation
 impl RpcClient {
-    /// Fetches the transaction inputs for a specific account.
+    /// Fetches the account and storage headers of a public account at `block_num`.
     ///
-    /// These inputs reference a specific `block_num`, and include a minimal partial account,
-    /// plus its witness.
-    ///
-    /// `known_code` is the caller's cached code for the account. Its commitment is sent with the
-    /// request, so the RPC service only returns the code when the account's code differs from it.
-    pub async fn get_account_inputs(
+    /// Returns `None` if the account does not exist at that block. The caller must authenticate
+    /// the headers against the account tree of the block.
+    pub async fn get_account_headers(
         &self,
         account_id: AccountId,
         block_num: BlockNumber,
-        known_code: Option<&AccountCode>,
-    ) -> Result<AccountInputs, RpcError> {
-        // Request only the account code, and only if it differs from the known code.
-        let code_commitment = known_code.map_or_else(Word::default, AccountCode::commitment);
-        let request = proto::miden::node::v1::GetAccountRequest {
-            account_id: Some(account_id.into()),
-            block_num: Some(block_num.into()),
-            details: Some(proto::miden::node::v1::get_account_request::AccountDetailRequest {
-                code_commitment: Some(code_commitment.into()),
-                vault_request: None,
-                storage_request: None,
-            }),
+    ) -> Result<Option<AccountHeaders>, RpcError> {
+        let request = GetAccountInfosRequest {
+            block_num: block_num.as_u32(),
+            accounts: vec![AccountQuery {
+                account_id: Some(account_id.into()),
+                known_commitment: None,
+            }],
         };
 
-        let response = self.get_account(request).await?;
-        let details = response.details.as_ref().expect("requested account details were verified");
-        let partial_account = build_minimal_partial_account(details, known_code)?;
+        let response = self
+            .inner
+            .clone()
+            .get_account_infos(request)
+            .await
+            .map_err(RpcError::GrpcClientError)?
+            .into_inner()
+            .decode_and_verify()
+            .map_err(RpcError::Conversion)?;
+        ensure_block(response.block_num, block_num)?;
 
-        Ok(AccountInputs::new(partial_account, response.witness))
+        let [(id, result)] = <[_; 1]>::try_from(response.accounts).map_err(|accounts| {
+            RpcError::InvalidResponse(format!("expected one account, got {}", accounts.len()))
+        })?;
+        if id != account_id {
+            return Err(RpcError::InvalidResponse("response is for another account".into()));
+        }
+
+        match result {
+            AccountInfoResult::Headers(headers) => Ok(Some(*headers)),
+            AccountInfoResult::NotFound => Ok(None),
+            AccountInfoResult::Unchanged => Err(RpcError::InvalidResponse(
+                "response reports an unchanged account for a request without a commitment".into(),
+            )),
+        }
+    }
+
+    /// Fetches the witness of an account in the account tree at `block_num`.
+    ///
+    /// The caller must check the witness against the account root of the block.
+    pub async fn get_account_witness(
+        &self,
+        account_id: AccountId,
+        block_num: BlockNumber,
+    ) -> Result<AccountWitness, RpcError> {
+        let request = GetAccountWitnessesRequest {
+            account_ids: vec![account_id.into()],
+            block_num: block_num.as_u32(),
+        };
+
+        let response = self
+            .inner
+            .clone()
+            .get_account_witnesses(request)
+            .await
+            .map_err(RpcError::GrpcClientError)?
+            .into_inner()
+            .decode_and_verify()
+            .map_err(RpcError::Conversion)?;
+        ensure_block(response.block_num, block_num)?;
+
+        open_account_witness(&response.account_tree, account_id)
     }
 
     /// Fetches asset vault witnesses for the given keys at the reference block.
+    ///
+    /// Keys are requested in batches of at most the per-request asset limit of the RPC service.
     pub async fn get_vault_asset_witnesses(
         &self,
         account_id: AccountId,
@@ -462,36 +486,33 @@ impl RpcClient {
         vault_keys: BTreeSet<AssetId>,
         block_num: BlockNumber,
     ) -> Result<Vec<AssetWitness>, RpcError> {
-        if vault_keys.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let mut witnesses = Vec::with_capacity(vault_keys.len());
         let vault_keys = vault_keys.into_iter().collect::<Vec<_>>();
-        for keys in vault_keys.chunks(AccountVaultDetails::MAX_PROOF_ENTRIES) {
-            let request = proto::miden::node::v1::GetAccountRequest {
+        for keys in vault_keys.chunks(QueryParamVaultAssetLimit::LIMIT) {
+            let request = GetAccountVaultWitnessesRequest {
                 account_id: Some(account_id.into()),
-                block_num: Some(block_num.into()),
-                details: Some(proto::miden::node::v1::get_account_request::AccountDetailRequest {
-                    code_commitment: None,
-                    vault_request: Some(VaultRequest::AssetIds(VaultAssetIds {
-                        asset_ids: keys.iter().copied().map(Into::into).collect(),
-                    })),
-                    storage_request: None,
-                }),
+                block_num: block_num.as_u32(),
+                asset_ids: keys.iter().copied().map(Into::into).collect(),
             };
 
-            let response = self.get_account(request).await?;
-            let AccountVaultDetails::Partial { vault, .. } =
-                response.details.expect("requested account details were verified").vault_details
-            else {
-                unreachable!("requested partial vault was verified")
-            };
-            if vault.root() != vault_root {
+            let response = self
+                .inner
+                .clone()
+                .get_account_vault_witnesses(request)
+                .await
+                .map_err(RpcError::GrpcClientError)?
+                .into_inner()
+                .decode_and_verify()
+                .map_err(RpcError::Conversion)?;
+            ensure_block(response.block_num, block_num)?;
+
+            if response.vault.root() != vault_root {
                 return Err(RpcError::InvalidResponse(
                     "partial vault root does not match the expected vault root".into(),
                 ));
             }
+            let vault = PartialVault::try_from_parts(response.vault, keys.iter().copied())
+                .map_err(|err| RpcError::InvalidResponse(err.as_report()))?;
             for key in keys {
                 witnesses.push(
                     vault.open(*key).map_err(|err| RpcError::InvalidResponse(err.as_report()))?,
@@ -502,57 +523,52 @@ impl RpcClient {
     }
 
     /// Fetches a storage map witness for a single key at the reference block.
+    ///
+    /// The partial map must open to `map_root`, the value of the slot in the account's
+    /// authenticated storage header.
     pub async fn get_storage_map_witness(
         &self,
         account_id: AccountId,
         slot_name: StorageSlotName,
+        map_root: Word,
         map_key: StorageMapKey,
-        block_num: Option<BlockNumber>,
+        block_num: BlockNumber,
     ) -> Result<StorageMapWitness, RpcError> {
-        let request = proto::miden::node::v1::GetAccountRequest {
+        let request = GetAccountStorageWitnessesRequest {
             account_id: Some(account_id.into()),
-            block_num: block_num.map(Into::into),
-            details: Some(proto::miden::node::v1::get_account_request::AccountDetailRequest {
-                code_commitment: None,
-                vault_request: None,
-                storage_request: Some(StorageRequest::StorageMaps(StorageMapDetailRequests {
-                    storage_maps: vec![StorageMapDetailRequest {
-                        slot_name: slot_name.to_string(),
-                        slot_data: Some(storage_map_detail_request::SlotData::MapKeys(MapKeys {
-                            map_keys: vec![map_key.as_word().into()],
-                        })),
-                    }],
-                })),
-            }),
+            block_num: block_num.as_u32(),
+            maps: vec![MapQuery {
+                slot_name: slot_name.to_string(),
+                keys: vec![map_key.as_word().into()],
+            }],
         };
 
-        let response = self.get_account(request).await?;
-        let details = response.details.as_ref().expect("requested account details were verified");
+        let response = self
+            .inner
+            .clone()
+            .get_account_storage_witnesses(request)
+            .await
+            .map_err(RpcError::GrpcClientError)?
+            .into_inner()
+            .decode_and_verify()
+            .map_err(RpcError::Conversion)?;
+        ensure_block(response.block_num, block_num)?;
 
-        let map_details = details
-            .storage_details
-            .map_details
-            .iter()
-            .find(|detail| detail.slot_name == slot_name)
-            .ok_or_else(|| {
-                RpcError::InvalidResponse(format!(
-                    "response is missing storage map details for slot {slot_name}"
-                ))
-            })?;
-
-        let StorageMapEntries::PartialMap { map_keys, partial_smt } = &map_details.entries else {
+        let [(name, map)] = <[_; 1]>::try_from(response.maps).map_err(|maps| {
+            RpcError::InvalidResponse(format!("expected one storage map, got {}", maps.len()))
+        })?;
+        if name != slot_name {
+            return Err(RpcError::InvalidResponse(format!(
+                "response is for storage slot {name}, not {slot_name}"
+            )));
+        }
+        if map.root() != map_root {
             return Err(RpcError::InvalidResponse(
-                "response did not include a partial storage map".into(),
-            ));
-        };
-
-        if !map_keys.contains(&map_key) {
-            return Err(RpcError::InvalidResponse(
-                "response partial storage map did not include the requested key".into(),
+                "partial storage map root does not match the expected map root".into(),
             ));
         }
 
-        let proof = partial_smt.open(&map_key.hash().as_word()).map_err(|err| {
+        let proof = map.open(&map_key.hash().as_word()).map_err(|err| {
             RpcError::InvalidResponse(format!(
                 "response did not track the requested storage map key: {err}"
             ))
@@ -570,7 +586,7 @@ impl RpcClient {
     ) -> Result<Option<NoteScript>, RpcError> {
         let request = GetNoteScriptByRootRequest { root: Some(script_root.into()) };
 
-        self.v2
+        self.inner
             .clone()
             .get_note_script_by_root(request)
             .await
@@ -579,53 +595,37 @@ impl RpcClient {
             .decode_and_verify()
             .map_err(RpcError::Conversion)
     }
-
-    /// Issues a `GetAccount` request and verifies the response against the requested account and
-    /// block.
-    async fn get_account(
-        &self,
-        request: proto::miden::node::v1::GetAccountRequest,
-    ) -> Result<GetAccountResponse, RpcError> {
-        let expected = request.clone().decode_and_verify().map_err(RpcError::Conversion)?;
-        let response = self
-            .v1
-            .clone()
-            .get_account(request)
-            .await
-            .map_err(RpcError::GrpcClientError)?
-            .into_inner();
-
-        response.decode_and_verify_with(&expected).map_err(RpcError::Conversion)
-    }
 }
 
-/// Builds a minimal partial account from account details.
+/// Checks that a response was read at the requested block.
+fn ensure_block(actual: BlockNumber, requested: BlockNumber) -> Result<(), RpcError> {
+    if actual != requested {
+        return Err(RpcError::InvalidResponse(format!(
+            "response is for block {actual}, not the requested block {requested}"
+        )));
+    }
+    Ok(())
+}
+
+/// Opens the witness of an account in a partial account tree.
 ///
-/// The RPC service omits the code when it matches the requester's known code, in which case
-/// `known_code` is used.
-fn build_minimal_partial_account(
-    details: &AccountDetails,
-    known_code: Option<&AccountCode>,
-) -> Result<PartialAccount, RpcError> {
-    let account_code =
-        details.account_code.clone().or_else(|| known_code.cloned()).ok_or_else(|| {
-            RpcError::InvalidResponse("response did not include account code".into())
-        })?;
+/// If the leaf of the account holds another account with the same ID prefix, the witness reports
+/// an empty commitment and does not open to the root of the tree. Checking the witness against the
+/// block's account root rejects it.
+fn open_account_witness(
+    account_tree: &PartialSmt,
+    account_id: AccountId,
+) -> Result<AccountWitness, RpcError> {
+    let key = AccountIdKey::from(account_id).as_word();
+    let proof = account_tree.open(&key).map_err(|err| {
+        RpcError::InvalidResponse(format!("account tree does not track the account: {err}"))
+    })?;
+    let commitment = proof.get(&key).ok_or_else(|| {
+        RpcError::InvalidResponse("account tree proof is for another leaf".into())
+    })?;
 
-    let partial_storage = PartialStorage::new(details.storage_details.header.clone(), [])
-        .map_err(|err| RpcError::InvalidResponse(err.as_report()))?;
-
-    let partial_vault = PartialVault::new(details.account_header.vault_root());
-
-    PartialAccount::new(
-        details.account_header.id(),
-        details.account_header.nonce(),
-        account_code,
-        partial_storage,
-        partial_vault,
-        None,
-    )
-    .map_err(|err| RpcError::InvalidResponse(err.as_report()))
+    AccountWitness::new(account_id, commitment, proof.into_parts().0)
+        .map_err(|err| RpcError::InvalidResponse(err.as_report()))
 }
 
 // RPC ERROR

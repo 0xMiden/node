@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{Debug, Formatter};
+use std::sync::Arc;
 
 use miden_node_utils::limiter::{
     QueryParamLimiter,
@@ -23,17 +24,21 @@ use miden_protocol::account::{
     AccountCode,
     AccountHeader,
     AccountId,
+    AccountProcedureRoot,
     AccountStorageHeader,
     StorageMap,
     StorageMapKey,
     StorageSlotName,
     StorageSlotType,
 };
+use miden_protocol::assembly::mast::{ExternalNodeBuilder, MastForest, MastNode, MastNodeId};
 use miden_protocol::asset::{Asset, AssetId, AssetVault, PartialVault};
 use miden_protocol::block::BlockNumber;
 use miden_protocol::block::account_tree::AccountWitness;
 use miden_protocol::crypto::merkle::MerkleError;
 use miden_protocol::crypto::merkle::smt::{PartialSmt, SmtProof};
+use miden_protocol::utils::IndexVec;
+use miden_protocol::vm::AdviceMap;
 
 use crate::errors::ConversionError;
 use crate::generated::{self as proto};
@@ -1115,5 +1120,229 @@ impl From<AccountDetails> for proto::miden::node::v1::get_account_response::Acco
             code,
             vault_details,
         }
+    }
+}
+
+// V2 ACCOUNT READS
+// ================================================================================================
+
+/// The account and storage headers of a public account, with its minimal code.
+///
+/// The storage header and the code are checked against the commitments in the account header, so
+/// authenticating the account header also authenticates them. The minimal code lists the
+/// procedure roots without their MAST, which the code registry provides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountHeaders {
+    pub account_header: AccountHeader,
+    pub storage_header: AccountStorageHeader,
+    pub code: AccountCode,
+}
+
+impl Verify for proto::miden::node::v2::DecodedAccountHeaders {
+    type Verified = AccountHeaders;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self {
+            account_header,
+            storage_header,
+            procedure_roots,
+        } = self;
+
+        let account_header: AccountHeader = account_header.verify().context("account_header")?;
+        let storage_header: AccountStorageHeader =
+            storage_header.verify().context("storage_header")?;
+
+        if storage_header.to_commitment() != account_header.storage_commitment() {
+            return Err(ConversionError::message(
+                "storage header does not match the account header",
+            )
+            .context("storage_header"));
+        }
+
+        let code = minimal_account_code(procedure_roots.map(AccountProcedureRoot::from_raw))
+            .context("procedure_roots")?;
+        if code.commitment() != account_header.code_commitment() {
+            return Err(ConversionError::message(
+                "procedure roots do not match the account header",
+            )
+            .context("procedure_roots"));
+        }
+
+        Ok(AccountHeaders { account_header, storage_header, code })
+    }
+}
+
+/// Builds account code that references each procedure through an external node.
+///
+/// The result equals [`AccountCode::to_minimal`] of the full code with these procedures. The
+/// protocol builds that forest with a crate-private helper, so the same raw construction is
+/// repeated here.
+fn minimal_account_code(
+    procedures: Vec<AccountProcedureRoot>,
+) -> Result<AccountCode, ConversionError> {
+    let mut nodes = IndexVec::<MastNodeId, MastNode>::new();
+    let mut roots = Vec::with_capacity(procedures.len());
+    for procedure in &procedures {
+        let node = ExternalNodeBuilder::new(*procedure.mast_root()).build();
+        roots.push(
+            nodes
+                .push(node.into())
+                .map_err(|_| ConversionError::message("too many procedure roots"))?,
+        );
+    }
+    let mast = MastForest::from_raw_parts(nodes, roots, AdviceMap::default())
+        .map_err(ConversionError::new)?;
+
+    AccountCode::from_parts(Arc::new(mast), procedures).map_err(ConversionError::new)
+}
+
+/// The result for one account requested from `GetAccountInfos`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccountInfoResult {
+    /// The headers of the account at the requested block.
+    Headers(Box<AccountHeaders>),
+    /// The account commitment matches the commitment supplied in the request.
+    Unchanged,
+    /// The public account does not exist at the requested block.
+    NotFound,
+}
+
+impl Verify for proto::miden::node::v2::get_account_infos_response::DecodedAccountInfo {
+    type Verified = (AccountId, AccountInfoResult);
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        use proto::miden::node::v2::get_account_infos_response::account_info::DecodedResult;
+
+        let Self { account_id, result } = self;
+
+        let account_id: AccountId = account_id.verify().context("account_id")?;
+        let result = match result {
+            DecodedResult::Headers(headers) => {
+                let headers = headers.verify().context("headers")?;
+                if headers.account_header.id() != account_id {
+                    return Err(ConversionError::message(
+                        "account header belongs to another account",
+                    )
+                    .context("headers"));
+                }
+                AccountInfoResult::Headers(Box::new(headers))
+            },
+            DecodedResult::Unchanged(()) => AccountInfoResult::Unchanged,
+            DecodedResult::NotFound(()) => AccountInfoResult::NotFound,
+        };
+
+        Ok((account_id, result))
+    }
+}
+
+/// A verified `GetAccountInfos` response.
+///
+/// The caller must check that the accounts and block match the request, and authenticate the
+/// account headers against the account tree of that block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GetAccountInfosResponse {
+    pub block_num: BlockNumber,
+    pub accounts: Vec<(AccountId, AccountInfoResult)>,
+}
+
+impl Verify for proto::miden::node::v2::DecodedGetAccountInfosResponse {
+    type Verified = GetAccountInfosResponse;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { block_num, accounts } = self;
+
+        Ok(GetAccountInfosResponse {
+            block_num: block_num.into(),
+            accounts: accounts.verify().context("accounts")?,
+        })
+    }
+}
+
+/// A verified `GetAccountWitnesses` response.
+///
+/// The caller must check that the block matches the request and that the account tree root
+/// matches the account root of that block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GetAccountWitnessesResponse {
+    pub block_num: BlockNumber,
+    pub account_tree: PartialSmt,
+}
+
+impl Verify for proto::miden::node::v2::DecodedGetAccountWitnessesResponse {
+    type Verified = GetAccountWitnessesResponse;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { block_num, account_tree } = self;
+
+        Ok(GetAccountWitnessesResponse {
+            block_num: block_num.into(),
+            account_tree: account_tree.verify().context("account_tree")?,
+        })
+    }
+}
+
+/// A verified `GetAccountVaultWitnesses` response.
+///
+/// The caller must check that the block matches the request and that the vault root matches the
+/// vault root of the authenticated account header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GetAccountVaultWitnessesResponse {
+    pub block_num: BlockNumber,
+    pub vault: PartialSmt,
+}
+
+impl Verify for proto::miden::node::v2::DecodedGetAccountVaultWitnessesResponse {
+    type Verified = GetAccountVaultWitnessesResponse;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { block_num, vault } = self;
+
+        Ok(GetAccountVaultWitnessesResponse {
+            block_num: block_num.into(),
+            vault: vault.verify().context("vault")?,
+        })
+    }
+}
+
+/// A verified `GetAccountStorageWitnesses` response, with one partial map per requested slot.
+///
+/// The caller must check that the block and slots match the request and that each map root
+/// matches the slot value in the authenticated storage header.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GetAccountStorageWitnessesResponse {
+    pub block_num: BlockNumber,
+    pub maps: Vec<(StorageSlotName, PartialSmt)>,
+}
+
+impl Verify for proto::miden::node::v2::get_account_storage_witnesses_response::DecodedMapWitness {
+    type Verified = (StorageSlotName, PartialSmt);
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { slot_name, map } = self;
+
+        let slot_name = StorageSlotName::new(slot_name).context("slot_name")?;
+        let map = map.verify().context("map")?;
+
+        Ok((slot_name, map))
+    }
+}
+
+impl Verify for proto::miden::node::v2::DecodedGetAccountStorageWitnessesResponse {
+    type Verified = GetAccountStorageWitnessesResponse;
+    type Error = ConversionError;
+
+    fn verify(self) -> Result<Self::Verified, Self::Error> {
+        let Self { block_num, maps } = self;
+
+        Ok(GetAccountStorageWitnessesResponse {
+            block_num: block_num.into(),
+            maps: maps.verify().context("maps")?,
+        })
     }
 }

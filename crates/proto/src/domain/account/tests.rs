@@ -785,3 +785,105 @@ fn selective_vault_request_rejects_duplicate_ids() {
         }
     }
 }
+
+// V2 ACCOUNT READS
+// ================================================================================================
+
+/// Returns a `GetAccountInfos` entry whose headers and code match each other and the entry's
+/// account.
+fn account_info() -> proto::miden::node::v2::get_account_infos_response::AccountInfo {
+    use proto::miden::node::v2::get_account_infos_response::account_info::Result;
+
+    let id = invitation_account_id();
+    let storage = AccountStorageHeader::new(vec![StorageSlotHeader::new(
+        test_slot_name(),
+        StorageSlotType::Value,
+        Word::from([1u32, 2, 3, 4]),
+    )])
+    .unwrap();
+    let header = AccountHeader::new(
+        id,
+        Felt::ONE,
+        Word::empty(),
+        storage.to_commitment(),
+        AccountCode::mock().commitment(),
+    );
+    proto::miden::node::v2::get_account_infos_response::AccountInfo {
+        account_id: Some(id.into()),
+        result: Some(Result::Headers(proto::miden::node::v2::AccountHeaders {
+            account_header: Some(header.into()),
+            storage_header: Some(storage.into()),
+            procedure_roots: AccountCode::mock().procedure_roots().map(Into::into).collect(),
+        })),
+    }
+}
+
+/// Returns the headers of an account info entry for modification.
+fn account_headers(
+    info: &mut proto::miden::node::v2::get_account_infos_response::AccountInfo,
+) -> &mut proto::miden::node::v2::AccountHeaders {
+    use proto::miden::node::v2::get_account_infos_response::account_info::Result;
+
+    let Some(Result::Headers(headers)) = info.result.as_mut() else {
+        panic!("account info should carry headers");
+    };
+    headers
+}
+
+#[test]
+fn account_info_accepts_matching_headers() {
+    let info = account_info();
+    let expected_storage = account_headers(&mut info.clone()).storage_header.clone();
+
+    let (id, result) = info.decode_fields().and_then(Verify::verify).unwrap();
+
+    assert_eq!(id, invitation_account_id());
+    let AccountInfoResult::Headers(headers) = result else {
+        panic!("expected headers, got {result:?}");
+    };
+    assert_eq!(headers.account_header.id(), id);
+    assert_eq!(Some(headers.storage_header.into()), expected_storage);
+    assert_eq!(headers.code, AccountCode::mock().to_minimal());
+}
+
+#[rstest::rstest]
+#[case::roots_of_other_code(
+    |roots: &mut Vec<proto::primitives::Word>| { roots.pop(); },
+    "procedure roots do not match"
+)]
+#[case::no_roots(|roots: &mut Vec<proto::primitives::Word>| roots.clear(), "procedure_roots")]
+fn account_info_rejects_procedure_roots_that_do_not_match_header(
+    #[case] change_roots: fn(&mut Vec<proto::primitives::Word>),
+    #[case] expected: &str,
+) {
+    let mut info = account_info();
+    change_roots(&mut account_headers(&mut info).procedure_roots);
+
+    let error = info.decode_fields().and_then(Verify::verify).unwrap_err();
+    assert!(error.to_string().contains(expected), "{error}");
+}
+
+#[test]
+fn account_info_rejects_storage_that_does_not_match_header() {
+    let mut info = account_info();
+    account_headers(&mut info).storage_header =
+        Some(AccountStorageHeader::new(Vec::new()).unwrap().into());
+
+    let error = info.decode_fields().and_then(Verify::verify).unwrap_err();
+    assert!(error.to_string().contains("storage header does not match"), "{error}");
+}
+
+#[test]
+fn account_info_rejects_headers_of_another_account() {
+    let mut info = account_info();
+    let other_id = AccountId::dummy(
+        [8; 15],
+        AccountIdVersion::Version1,
+        AccountType::Public,
+        AssetCallbackFlag::Disabled,
+    );
+    account_headers(&mut info).account_header.as_mut().unwrap().account_id = Some(other_id.into());
+
+    let error = info.decode_fields().and_then(Verify::verify).unwrap_err();
+    assert!(error.to_string().contains("belongs to another account"), "{error}");
+}

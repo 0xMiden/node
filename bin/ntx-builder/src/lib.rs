@@ -151,10 +151,6 @@ pub const DEFAULT_NOTE_RETENTION: u32 = 28_800;
 const DEFAULT_SCRIPT_CACHE_SIZE: NonZeroUsize =
     NonZeroUsize::new(1_000).expect("literal is non-zero");
 
-/// Number of accounts whose code is cached between transactions.
-const ACCOUNT_CODE_CACHE_SIZE: NonZeroUsize =
-    NonZeroUsize::new(1_000).expect("literal is non-zero");
-
 /// Default per-request timeout for node RPC requests.
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -563,7 +559,6 @@ impl NtxBuilderConfig {
             },
             db,
             script_cache: LruCache::new(self.script_cache_size),
-            code_cache: LruCache::new(ACCOUNT_CODE_CACHE_SIZE),
             expiration_script: ExpirationTransactionScript::new(self.tx_expiration_delta),
             config: NetworkTransactionConfig {
                 max_notes_per_tx: self.max_notes_per_tx,
