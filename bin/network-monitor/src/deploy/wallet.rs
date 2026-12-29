@@ -4,7 +4,6 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use miden_node_tracing::instrument;
-use miden_protocol::Word;
 use miden_protocol::account::auth::AuthScheme;
 use miden_protocol::account::{
     Account,
@@ -12,12 +11,20 @@ use miden_protocol::account::{
     AccountComponent,
     AccountComponentCode,
     AccountComponentMetadata,
+    AccountId,
     AccountType,
     StorageSlot,
     StorageSlotName,
 };
 use miden_protocol::crypto::dsa::falcon512_eidos::SecretKey;
-use miden_standards::account::auth::{Approver, AuthSingleSig};
+use miden_protocol::crypto::rand::EidosRandomCoin;
+use miden_protocol::{Felt, Word};
+use miden_standards::account::auth::{
+    Approver,
+    AuthSingleSig,
+    FeeConversionInfo,
+    commit_fee_conversion_info,
+};
 use miden_standards::account::wallets::BasicWallet;
 use miden_standards::code_builder::CodeBuilder;
 use rand::{RngExt, SeedableRng};
@@ -90,4 +97,16 @@ pub fn create_wallet_account() -> Result<(Account, SecretKey)> {
         .context("failed to build wallet account")?;
 
     Ok((account, secret_key))
+}
+
+/// Build the auth args committing to paying the transaction fee in the chain's native fee asset at
+/// rate 1/1, together with the advice-map preimage `miden::standards::fee::load_conversion_info`
+/// verifies against them in-VM.
+pub fn fee_conversion_auth_args(
+    fee_faucet_id: AccountId,
+    rng: &mut EidosRandomCoin,
+) -> (Word, Vec<Felt>) {
+    // The salt keeps the auth args usable as a per-transaction unique value for replay protection.
+    let salt = rng.random();
+    commit_fee_conversion_info(FeeConversionInfo::one_to_one(fee_faucet_id), salt)
 }

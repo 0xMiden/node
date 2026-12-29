@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use backon::{ExponentialBuilder, Retryable};
+use backon::{ConstantBuilder, ExponentialBuilder, Retryable};
 use miden_node_proto::clients::{Builder, ForeignAccount, RpcClient, UsdcxFaucet};
 use miden_node_proto::domain::account::{AccountVaultDetails, StorageMapEntries};
 use miden_node_proto::domain::encryption::{
@@ -31,6 +31,7 @@ use miden_node_tracing::spawn::spawn_blocking_in_current_span;
 use miden_node_tracing::{debug, info, instrument, warn};
 use miden_node_utils::retry;
 use miden_node_utils::usdcx_p2id::UsdcxP2Id;
+use miden_protocol::account::auth::AuthSecretKey;
 use miden_protocol::account::{
     Account,
     AccountId,
@@ -51,6 +52,7 @@ use miden_protocol::code::ProcedureRoot;
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey as ValidatorPublicKey;
 use miden_protocol::crypto::dsa::falcon512_eidos::SecretKey;
 use miden_protocol::crypto::merkle::mmr::{Forest, MmrDelta, MmrPeaks, PartialMmr};
+use miden_protocol::crypto::rand::EidosRandomCoin;
 use miden_protocol::note::{Note, NoteAssets, NoteType, PartialNote, PartialNoteMetadata};
 use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{
@@ -80,7 +82,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 use crate::deploy::counter::create_counter_account;
-use crate::deploy::wallet::create_wallet_account;
+use crate::deploy::wallet::{create_wallet_account, fee_conversion_auth_args};
 use crate::funding::{
     FeeFunder,
     FundingClient,
@@ -89,6 +91,7 @@ use crate::funding::{
     counter_funding_amount,
 };
 use crate::registration::{MonitorAccountPair, RegistrationPool};
+use crate::status::{ServiceDetails, ServiceStatus};
 
 mod code_witnesses;
 pub(crate) use code_witnesses::CodeWitnessCache;
@@ -101,14 +104,44 @@ const UNKNOWN_NOTE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const UNKNOWN_NOTE_RETRY_MAX_TIMES: usize = 5;
 
 /// Monitor accounts and signing key created as one deployment unit.
+///
+/// Both accounts are on chain when the unit is returned.
 pub struct DeployedMonitorAccounts {
+    /// The wallet as committed by its creation transaction.
     pub wallet: Account,
     pub secret_key: SecretKey,
     pub counter: Account,
     pub counter_anchor: CounterAnchor,
-    /// Funding note for the wallet's fees, consumed by its first increment transaction once it
-    /// commits. `None` on zero-fee chains.
-    pub wallet_funding_note: Option<PendingFunding>,
+}
+
+/// Message of the transaction cards while the accounts' creation transactions have not committed.
+const ACCOUNT_DEPLOYMENT_WAIT: &str = "waiting for the account deployments to be committed";
+
+/// A wait which holds back the deployment of the monitor accounts, reported as the status of the
+/// transaction checks.
+#[derive(Clone, Debug)]
+pub enum DeploymentWait {
+    /// A funding note which pays for an account's creation has not committed yet.
+    Funding(FundingWait),
+    /// The transactions which create the accounts have not committed yet.
+    AccountDeployment,
+}
+
+impl DeploymentWait {
+    /// Builds the status of a service which waits for the deployment.
+    ///
+    /// The wait for the accounts' deployment stays unknown: it is bounded, and exceeding the bound
+    /// fails the deployment, which is reported as unhealthy.
+    pub fn status(&self, name: &str, details: ServiceDetails) -> ServiceStatus {
+        match self {
+            Self::Funding(wait) => wait.status(name, details),
+            Self::AccountDeployment => {
+                let mut status = ServiceStatus::unknown(name, details);
+                status.error = Some(ACCOUNT_DEPLOYMENT_WAIT.to_string());
+                status
+            },
+        }
+    }
 }
 
 /// RPC client and verified transaction-input sealer shared by monitor submission workflows.
@@ -373,20 +406,24 @@ pub async fn create_genesis_aware_rpc_client(
     .await
 }
 
-/// Prepare an in-memory wallet/counter pair and deploy the counter to the network.
+/// Prepare an in-memory wallet/counter pair and deploy both accounts to the network.
 ///
 /// Used at startup. The accounts are never persisted to disk; the monitor re-creates them on every
 /// restart. When a registration pool is provided, unresolved registrations reuse their existing
 /// accounts and codes. On a fee-charging chain the wallet receives `wallet_funding_amount` base
-/// units of the fee asset, and the counter is deployed only once its own funding note has
-/// committed; `on_wait` receives each unsuccessful check until then.
+/// units of the fee asset, and the accounts are deployed only once their funding notes have
+/// committed. `on_wait` receives each unsuccessful check of those notes, and then the wait for the
+/// deployments to commit.
+///
+/// Each account is created by its own transaction, and both are on chain when this returns, so the
+/// monitoring services never observe a missing account.
 pub async fn create_and_deploy_accounts(
     submission_client: &TransactionSubmissionClient,
     prover: &LocalTransactionProver,
     funding: Option<&FundingClient>,
     wallet_funding_amount: NonZeroU64,
     registration: Option<&mut RegistrationPool>,
-    on_wait: &(impl Fn(&FundingWait) + Sync),
+    on_wait: &(impl Fn(DeploymentWait) + Sync),
 ) -> Result<DeployedMonitorAccounts> {
     info!("Preparing monitor accounts");
 
@@ -413,9 +450,9 @@ pub async fn create_and_deploy_accounts(
         None => create()?,
     };
 
-    // Both vaults start empty, so each account's first transaction pays its fee from a faucet note
-    // consumed in that same transaction.
-    let (counter_funding_note, wallet_funding_note) = match funder.as_mut() {
+    // Both vaults start empty, so each account's creation transaction pays its fee from a funding
+    // note consumed in that same transaction.
+    let funding_notes = match funder.as_mut() {
         Some(funder) => {
             let counter_note = funder
                 .fund(counter_account.id(), counter_funding_amount(verification_base_fee))
@@ -425,47 +462,64 @@ pub async fn create_and_deploy_accounts(
                 .fund(wallet_account.id(), wallet_funding_amount.get())
                 .await
                 .context("failed to fund the wallet account")?;
-            (Some(PendingFunding::new(counter_note)), Some(PendingFunding::new(wallet_note)))
+
+            let on_funding_wait =
+                |wait: &FundingWait| on_wait(DeploymentWait::Funding(wait.clone()));
+            let counter_note = PendingFunding::new(counter_note)
+                .wait_until_committed(&mut rpc_client, &on_funding_wait)
+                .await;
+            let wallet_note = PendingFunding::new(wallet_note)
+                .wait_until_committed(&mut rpc_client, &on_funding_wait)
+                .await;
+            Some((counter_note, wallet_note))
         },
-        None => (None, None),
-    };
-    let counter_funding_note = match counter_funding_note {
-        Some(pending) => Some(pending.wait_until_committed(&mut rpc_client, on_wait).await),
         None => None,
     };
+    let (counter_funding_note, wallet_funding_note) = funding_notes.unzip();
 
-    let creation_anchor =
-        fetch_tip_chain_state(&mut rpc_client, submission_client.genesis_commitment).await?;
-    let anchor_fee_faucet_id = creation_anchor.protocol_config.fee_asset_id().faucet_id();
-    let creation_fee_faucet = match funder.as_ref() {
-        Some(_) => Some(
-            UsdcxFaucet::load_at(
-                &mut rpc_client.clone(),
-                anchor_fee_faucet_id,
-                creation_anchor.block_header.block_num(),
-            )
-            .await
-            .context("failed to fetch the fee faucet's state at the reference block")?,
-        ),
-        None => None,
-    };
-
-    let committed_counter = Box::pin(deploy_counter_account(
-        &counter_account,
-        creation_anchor.block_header,
-        creation_anchor.protocol_config,
-        creation_anchor.blockchain,
-        counter_funding_note,
-        creation_fee_faucet.clone(),
-        submission_client,
-        prover,
-    ))
+    let (creation_anchor, creation_fee_faucet) = fetch_creation_anchor(
+        &mut rpc_client,
+        submission_client.genesis_commitment,
+        funder.is_some(),
+    )
     .await?;
+
+    // The two creation transactions are independent, so they are proven and submitted together.
+    let (committed_counter, ()) = tokio::try_join!(
+        Box::pin(deploy_counter_account(
+            &counter_account,
+            creation_anchor.block_header.clone(),
+            creation_anchor.protocol_config.clone(),
+            creation_anchor.blockchain.clone(),
+            counter_funding_note,
+            creation_fee_faucet.clone(),
+            submission_client,
+            prover,
+        )),
+        Box::pin(deploy_wallet_account(
+            &wallet_account,
+            &secret_key,
+            creation_anchor.block_header,
+            creation_anchor.protocol_config,
+            creation_anchor.blockchain,
+            wallet_funding_note,
+            creation_fee_faucet.clone(),
+            submission_client,
+            prover,
+        )),
+    )?;
+    on_wait(DeploymentWait::AccountDeployment);
     let counter_anchor = resolve_counter_anchor(
         &mut rpc_client,
         &committed_counter,
         submission_client.genesis_commitment,
         creation_fee_faucet.as_ref(),
+    )
+    .await?;
+    let wallet_account = load_deployed_wallet(
+        &rpc_client,
+        wallet_account.id(),
+        submission_client.genesis_commitment,
     )
     .await?;
 
@@ -476,8 +530,32 @@ pub async fn create_and_deploy_accounts(
         secret_key,
         counter: counter_account,
         counter_anchor,
-        wallet_funding_note,
     })
+}
+
+/// Fetches the chain tip the creation transactions are anchored at, together with the fee faucet as
+/// committed in that block when the chain charges fees.
+async fn fetch_creation_anchor(
+    rpc_client: &mut RpcClient,
+    genesis_commitment: Word,
+    charges_fees: bool,
+) -> Result<(ChainState, Option<UsdcxFaucet>)> {
+    let anchor = fetch_tip_chain_state(rpc_client, genesis_commitment).await?;
+    let fee_faucet = if charges_fees {
+        let fee_faucet_id = anchor.protocol_config.fee_asset_id().faucet_id();
+        let fee_faucet = UsdcxFaucet::load_at(
+            &mut rpc_client.clone(),
+            fee_faucet_id,
+            anchor.block_header.block_num(),
+        )
+        .await
+        .context("failed to fetch the fee faucet's state at the reference block")?;
+        Some(fee_faucet)
+    } else {
+        None
+    };
+
+    Ok((anchor, fee_faucet))
 }
 
 /// A fee-charging chain without a configured funding service. Permanent, so the NTX bootstrap
@@ -652,11 +730,11 @@ pub struct CounterAnchor {
     pub fee_faucet: Option<UsdcxFaucet>,
 }
 
-/// Number of attempts to resolve the counter anchor before giving up.
-const ANCHOR_RESOLUTION_ATTEMPTS: usize = 30;
+/// Number of checks for a deployed account at the chain tip before giving up.
+const DEPLOYMENT_CHECK_ATTEMPTS: usize = 30;
 
-/// Delay between counter anchor resolution attempts.
-const ANCHOR_RESOLUTION_DELAY: Duration = Duration::from_secs(1);
+/// Delay between the checks for a deployed account.
+const DEPLOYMENT_CHECK_DELAY: Duration = Duration::from_secs(1);
 
 /// Resolve the [`CounterAnchor`] for a freshly deployed counter account.
 ///
@@ -671,9 +749,9 @@ async fn resolve_counter_anchor(
     let expected_state = committed_counter.to_commitment();
     let mut last_error = None;
 
-    for attempt in 1..=ANCHOR_RESOLUTION_ATTEMPTS {
+    for attempt in 1..=DEPLOYMENT_CHECK_ATTEMPTS {
         if attempt > 1 {
-            tokio::time::sleep(ANCHOR_RESOLUTION_DELAY).await;
+            tokio::time::sleep(DEPLOYMENT_CHECK_DELAY).await;
         }
 
         match try_resolve_counter_anchor(
@@ -717,8 +795,42 @@ async fn resolve_counter_anchor(
     anyhow::bail!(
         "could not resolve the FPI anchor for counter account {} within {} attempts: {reason}",
         committed_counter.id(),
-        ANCHOR_RESOLUTION_ATTEMPTS
+        DEPLOYMENT_CHECK_ATTEMPTS
     )
+}
+
+/// Loads the wallet account from the chain once its creation transaction has committed.
+///
+/// Retries while the RPC does not serve the account, since the creation transaction needs a block
+/// to land in first.
+///
+/// The wallet is read from the RPC instead of being derived from its creation patch. The patch of
+/// a new public account carries the code without its procedure bodies, while the node serves the
+/// executable code, and every increment calls the wallet's own procedures.
+async fn load_deployed_wallet(
+    rpc_client: &RpcClient,
+    wallet_id: AccountId,
+    genesis_commitment: Word,
+) -> Result<Account> {
+    (|| async {
+        let mut rpc_client = rpc_client.clone();
+        fetch_account_at_tip(&mut rpc_client, wallet_id, genesis_commitment).await
+    })
+    .retry(
+        ConstantBuilder::default()
+            .with_delay(DEPLOYMENT_CHECK_DELAY)
+            .with_max_times(DEPLOYMENT_CHECK_ATTEMPTS - 1),
+    )
+    .notify(|err: &anyhow::Error, _delay: Duration| {
+        debug!(err, "Wallet account not yet committed; retrying", account.id = wallet_id);
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "wallet account {wallet_id} was not committed within {DEPLOYMENT_CHECK_ATTEMPTS} \
+             attempts"
+        )
+    })
 }
 
 /// Reads a public account as committed at the current chain tip.
@@ -1142,6 +1254,108 @@ pub async fn deploy_counter_account(
     Ok(committed_counter)
 }
 
+/// Execute the wallet account's creation transaction in-memory.
+///
+/// Builds a [`MonitorDataStore`] over the given reference block and executes the creation
+/// transaction. Does not prove or submit.
+///
+/// The transaction has no script. On a fee-charging chain it consumes `funding_note`, which pays
+/// its fee. On a zero-fee chain it only creates the account, which is enough of an effect: the
+/// wallet's signature authentication increments the nonce in every transaction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments describe the account, its key, and its complete transaction anchor"
+)]
+pub(crate) async fn execute_wallet_creation_tx(
+    wallet_account: &Account,
+    secret_key: &SecretKey,
+    reference_header: BlockHeader,
+    protocol_config: ProtocolConfig,
+    blockchain: PartialBlockchain,
+    funding_note: Option<UsdcxP2Id>,
+    fee_faucet: Option<UsdcxFaucet>,
+    rpc_client: RpcClient,
+) -> Result<ProvableTransaction> {
+    let reference_block = reference_header.block_num();
+    let fee_faucet_id = protocol_config.fee_asset_id().faucet_id();
+    let mut data_store = MonitorDataStore::new(
+        reference_header,
+        protocol_config,
+        blockchain,
+        rpc_client,
+        CodeWitnessCache::default(),
+    );
+    data_store.add_account(wallet_account.clone());
+    // Paying the fee moves the callback-enabled asset, which loads the issuing faucet.
+    if let Some(faucet) = fee_faucet {
+        data_store.add_foreign_account(faucet.into_foreign_account());
+    }
+
+    let authenticator =
+        BasicAuthenticator::new(&[AuthSecretKey::Falcon512Eidos(secret_key.clone())]);
+    let executor = TransactionExecutor::new(&data_store).with_authenticator(&authenticator);
+
+    let mut rng = EidosRandomCoin::new(Word::from(rand::random::<[u32; 4]>()));
+    let (auth_args, conversion_info_preimage) = fee_conversion_auth_args(fee_faucet_id, &mut rng);
+    let mut tx_args = TransactionArgs::default().with_auth_args(auth_args);
+    tx_args.extend_advice_map([(auth_args, conversion_info_preimage)]);
+
+    let input_notes = match funding_note {
+        Some(note) => InputNotes::new(vec![InputNote::unauthenticated(note.into_note())])
+            .context("failed to build the creation transaction's input notes")?,
+        None => InputNotes::default(),
+    };
+
+    let executed_tx = executor
+        .execute_provable_transaction(wallet_account.id(), reference_block, input_notes, tx_args)
+        .await
+        .context("Failed to execute transaction")?;
+
+    Ok(executed_tx)
+}
+
+/// Deploy the wallet account to the network by submitting its creation transaction via RPC.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments describe the account, its complete transaction anchor, and submission"
+)]
+#[instrument(name = "deploy-wallet-account")]
+pub async fn deploy_wallet_account(
+    wallet_account: &Account,
+    secret_key: &SecretKey,
+    reference_header: BlockHeader,
+    protocol_config: ProtocolConfig,
+    blockchain: PartialBlockchain,
+    funding_note: Option<UsdcxP2Id>,
+    fee_faucet: Option<UsdcxFaucet>,
+    submission_client: &TransactionSubmissionClient,
+    prover: &LocalTransactionProver,
+) -> Result<()> {
+    let executed_tx = Box::pin(execute_wallet_creation_tx(
+        wallet_account,
+        secret_key,
+        reference_header,
+        protocol_config,
+        blockchain,
+        funding_note,
+        fee_faucet,
+        submission_client.rpc_client(),
+    ))
+    .await?;
+
+    let transaction_inputs = executed_tx.executed_transaction().tx_inputs().clone();
+
+    let prover = prover.clone();
+    let proven_tx = spawn_blocking_in_current_span(move || prover.prove(executed_tx))
+        .await
+        .context("prover task panicked")?
+        .context("Failed to prove transaction")?;
+
+    submission_client.submit(&proven_tx, &transaction_inputs).await?;
+
+    Ok(())
+}
+
 // MONITOR DATA STORE
 // ================================================================================================
 
@@ -1371,7 +1585,9 @@ mod tests {
     use miden_testing::MockChain;
 
     use super::{
+        ACCOUNT_DEPLOYMENT_WAIT,
         DataStore,
+        DeploymentWait,
         FundingClient,
         MonitorDataStore,
         active_fee_funding,
@@ -1379,6 +1595,20 @@ mod tests {
         ensure_protocol_config_is_present_and_matches_header,
     };
     use crate::deploy::wallet::create_wallet_account;
+    use crate::status::{IncrementDetails, ServiceDetails, Status};
+
+    /// The wait for the accounts' deployment is bounded, so the transaction checks report it
+    /// without turning unhealthy.
+    #[test]
+    fn account_deployment_wait_is_reported_as_unknown() {
+        let status = DeploymentWait::AccountDeployment.status(
+            "Local Transactions",
+            ServiceDetails::NtxIncrement(IncrementDetails::default()),
+        );
+
+        assert_eq!(status.status, Status::Unknown);
+        assert_eq!(status.error.as_deref(), Some(ACCOUNT_DEPLOYMENT_WAIT));
+    }
 
     /// A fee-charging chain without the funding service must fail at startup; a zero-fee chain must
     /// not fund even when the service is configured.
