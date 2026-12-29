@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::error::Error as _;
-use std::iter::once;
 
 use miden_node_proto::domain::proof_request::BlockProofRequest;
 use miden_node_proto::generated::block_proving::BlockProofRequest as ProtoBlockProofRequest;
@@ -46,9 +45,9 @@ use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
     PartialBlockchain,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
+    TransactionLogsCollection,
 };
 use prost::Message;
 use tokio::net::TcpListener;
@@ -103,7 +102,7 @@ fn empty_batch(reference_block_num: u32) -> ProvenBatch {
         Vec::new(),
         BlockNumber::from(reference_block_num + 1),
         OrderedTransactionHeaders::new_unchecked(Vec::new()),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BatchCodePatch::default(),
         miden_protocol::testing::dummy_execution_proof(),
     )
@@ -211,7 +210,10 @@ fn nonempty_block_request() -> BlockProofRequest {
                 Vec::new(),
                 BlockNumber::from(10),
                 OrderedTransactionHeaders::new_unchecked(vec![transaction]),
-                PublicTransactionLogs::default(),
+                TransactionLogsCollection::new(vec![
+                    miden_protocol::transaction::TransactionLogs::default(),
+                ])
+                .unwrap(),
                 BatchCodePatch::merge([&patch]).unwrap(),
                 miden_protocol::testing::dummy_execution_proof(),
             )
@@ -768,7 +770,7 @@ fn authentication_inputs_preserve_distinct_spent_and_unspent_nullifiers() {
     assert_eq!(inputs.nullifiers[&spent].unwrap().get(), 10);
 }
 
-fn public_log_batch() -> ProvenBatch {
+fn log_batch() -> ProvenBatch {
     use miden_protocol::account::{
         AccountCodePatch,
         AccountPatch,
@@ -778,10 +780,10 @@ fn public_log_batch() -> ProvenBatch {
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
     use miden_protocol::transaction::{
         LogTopic,
-        PublicTransactionLogs,
         TransactionCodePatch,
         TransactionLog,
         TransactionLogs,
+        TransactionLogsCollection,
     };
     let id = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1.try_into().unwrap();
     let patch = AccountPatch::new(
@@ -811,7 +813,7 @@ fn public_log_batch() -> ProvenBatch {
         TransactionCodePatch::default().commitment(),
     )
     .unwrap();
-    let public = PublicTransactionLogs::new(vec![(header.id(), logs)], once(&header)).unwrap();
+    let transaction_logs = TransactionLogsCollection::new(vec![logs]).unwrap();
     let update = BatchAccountUpdate::new(
         id,
         Word::from([1_u32; 4]),
@@ -827,7 +829,7 @@ fn public_log_batch() -> ProvenBatch {
         vec![],
         BlockNumber::MAX,
         OrderedTransactionHeaders::new_unchecked(vec![header]),
-        public,
+        transaction_logs,
         BatchCodePatch::default(),
         dummy_execution_proof(),
     )
@@ -865,7 +867,7 @@ impl Prove for BatchTransport {
 }
 
 #[tokio::test]
-async fn public_logs_survive_complete_prover_envelopes_and_size_limits() {
+async fn logs_survive_complete_prover_envelopes_and_size_limits() {
     use generated::miden::remote_prover::v1::{
         ProveRequest,
         ProveResponse,
@@ -874,7 +876,7 @@ async fn public_logs_survive_complete_prover_envelopes_and_size_limits() {
     };
     use miden_node_proto::clients::{Builder, RemoteProverClient};
     use miden_node_utils::shutdown::CancellationToken;
-    let batch = public_log_batch();
+    let batch = log_batch();
     let mut block = ProtoBlockProofRequest::from(nonempty_block_request());
     block.batches = vec![(&batch).into()];
     let request = ProveRequest {

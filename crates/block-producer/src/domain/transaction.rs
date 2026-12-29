@@ -115,12 +115,7 @@ mod tests {
         use miden_protocol::block::BlockNumber;
         use miden_protocol::testing::account_id::ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE;
         use miden_protocol::testing::dummy_execution_proof;
-        use miden_protocol::transaction::{
-            InputNoteCommitment,
-            TransactionLogDetails,
-            TransactionLogs,
-            TxAccountUpdate,
-        };
+        use miden_protocol::transaction::{InputNoteCommitment, TransactionLogs, TxAccountUpdate};
 
         let id = ACCOUNT_ID_REGULAR_PUBLIC_ACCOUNT_UPDATABLE_CODE.try_into().unwrap();
         let patch = AccountPatch::new(
@@ -147,7 +142,7 @@ mod tests {
             Word::empty(),
             BlockNumber::ONE,
             dummy_execution_proof(),
-            TransactionLogDetails::Public(TransactionLogs::default()),
+            TransactionLogs::default(),
             TransactionCodePatch::default(),
         )
         .unwrap();
@@ -183,7 +178,7 @@ mod tests {
             base.ref_block_commitment(),
             base.expiration_block_num(),
             base.proof().clone(),
-            base.log_details().clone(),
+            base.logs().clone(),
             patch,
         )
         .unwrap();

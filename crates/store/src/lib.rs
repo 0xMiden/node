@@ -190,11 +190,7 @@ pub mod test_support {
                     &[&block],
                     |row| row.get::<u32>(0),
                 )?[0];
-                let counts = headers
-                    .iter()
-                    .filter(|header| header.account_id().is_public())
-                    .map(|header| (header.id(), 0))
-                    .collect();
+                let counts = headers.iter().map(|header| (header.id(), 0)).collect();
                 crate::db::queries::insert_transactions(
                     tx,
                     block,

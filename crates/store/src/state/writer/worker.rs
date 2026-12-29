@@ -673,7 +673,6 @@ fn raise_thread_priority() {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::once;
     use std::sync::Arc;
 
     use assert_matches::assert_matches;
@@ -708,7 +707,7 @@ mod tests {
     use miden_protocol::testing::add_component::AddComponent;
     use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
     use miden_protocol::testing::random_secret_key::random_secret_key;
-    use miden_protocol::transaction::{PublicTransactionLogs, TransactionCodePatch};
+    use miden_protocol::transaction::{TransactionCodePatch, TransactionLogsCollection};
     use tempfile::TempDir;
 
     use crate::db::HISTORICAL_BLOCK_RETENTION;
@@ -775,7 +774,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BlockCodePatch::default(),
         )
         .unwrap();
@@ -1286,10 +1285,10 @@ mod tests {
             InputNotes,
             LogTopic,
             OrderedTransactionHeaders,
-            PublicTransactionLogs,
             TransactionHeader,
             TransactionLog,
             TransactionLogs,
+            TransactionLogsCollection,
         };
         let account = AccountBuilder::new([99; 32])
             .account_type(AccountType::Public)
@@ -1323,13 +1322,13 @@ mod tests {
             TransactionCodePatch::default().commitment(),
         )
         .unwrap();
-        let public = PublicTransactionLogs::new(vec![(header.id(), logs)], once(&header)).unwrap();
+        let transaction_logs = TransactionLogsCollection::new(vec![logs]).unwrap();
         let body = BlockBody::new(
             vec![update],
             vec![],
             vec![],
             vec![OrderedTransactionHeaders::new_unchecked(vec![header])],
-            public,
+            transaction_logs,
             BlockCodePatch::default(),
         )
         .unwrap();
@@ -1474,7 +1473,7 @@ mod tests {
         let stored: SignedBlock =
             decode(&reopened.load_block(BlockNumber::ONE).await.unwrap().unwrap()).unwrap();
         assert_eq!(stored.header().commitment(), block.header().commitment());
-        assert_eq!(stored.body().public_logs(), block.body().public_logs());
+        assert_eq!(stored.body().transaction_logs(), block.body().transaction_logs());
         let witness = reopened
             .read(move |view| Ok::<_, DatabaseError>(view.account_tree().open_latest(id)))
             .await

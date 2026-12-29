@@ -87,8 +87,6 @@ mod tests {
         )
         .unwrap();
         let logs = miden_protocol::transaction::TransactionLogs::default();
-        let log_details =
-            miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment());
         ProvenTransaction::new(
             update,
             Vec::<InputNoteCommitment>::new(),
@@ -97,7 +95,7 @@ mod tests {
             Word::empty(),
             (seed + 1).into(),
             miden_protocol::testing::dummy_execution_proof(),
-            log_details,
+            logs,
             TransactionCodePatch::default(),
         )
         .unwrap()

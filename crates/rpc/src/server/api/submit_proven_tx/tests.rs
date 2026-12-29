@@ -30,8 +30,8 @@ use miden_protocol::testing::noop_auth_component::NoopAuthComponent;
 use miden_protocol::testing::random_secret_key::random_secret_key;
 use miden_protocol::transaction::{
     InputNoteCommitment,
-    PublicTransactionLogs,
     TransactionCodePatch,
+    TransactionLogsCollection,
 };
 use miden_standards::account::wallets::BasicWallet;
 use tonic::Code;
@@ -180,8 +180,6 @@ impl Fixture {
         )
         .unwrap();
         let logs = miden_protocol::transaction::TransactionLogs::default();
-        let log_details =
-            miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment());
         ProvenTransaction::new(
             update,
             nullifiers.iter().map(|n| InputNoteCommitment::from_parts_unchecked(*n, None)),
@@ -190,7 +188,7 @@ impl Fixture {
             self.genesis.commitment(),
             expiration.into(),
             dummy_execution_proof(),
-            log_details,
+            logs,
             TransactionCodePatch::default(),
         )
         .unwrap()
@@ -204,7 +202,7 @@ impl Fixture {
             vec![],
             nullifiers.to_vec(),
             Vec::new(),
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BlockCodePatch::default(),
         )
         .unwrap();
@@ -232,7 +230,6 @@ impl Fixture {
 
 #[tokio::test]
 async fn decorator_stripping_preserves_logs_and_code_patch() {
-    use miden_protocol::transaction::TransactionLogDetails;
     let fixture = Fixture::new().await;
     let base = fixture.transaction(fixture.account.id(), &[], 2);
     let package = assemble_test_package(
@@ -269,11 +266,6 @@ async fn decorator_stripping_preserves_logs_and_code_patch() {
             .unwrap(),
         ])
         .unwrap();
-        let details = if update.account_id().is_public() {
-            TransactionLogDetails::Public(logs)
-        } else {
-            TransactionLogDetails::Private(logs.commitment())
-        };
         let tx = ProvenTransaction::new(
             update,
             base.input_notes().iter().cloned(),
@@ -282,13 +274,13 @@ async fn decorator_stripping_preserves_logs_and_code_patch() {
             base.ref_block_commitment(),
             base.expiration_block_num(),
             base.proof().clone(),
-            details,
+            logs,
             patch.clone(),
         )
         .unwrap();
         let forwarded = strip_transaction_decorators(&tx).unwrap();
         assert_eq!(forwarded.id(), tx.id());
-        assert_eq!(forwarded.log_details(), tx.log_details());
+        assert_eq!(forwarded.logs(), tx.logs());
         assert_eq!(forwarded.code_patch(), tx.code_patch());
     }
 }

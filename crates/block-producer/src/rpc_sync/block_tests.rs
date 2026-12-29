@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::iter::once;
 
 use anyhow::Result as AnyhowResult;
 use miden_node_persistence::decode;
@@ -99,7 +98,7 @@ impl miden_node_v1_node_service::BlockSubscription for Upstream {
             .map(|block| {
                 let mut wire: ProtoSignedBlock = block.into();
                 if self.omit_logs {
-                    wire.body.as_mut().unwrap().public_logs = None;
+                    wire.body.as_mut().unwrap().transaction_logs.clear();
                 }
                 Ok(BlockSubscriptionResponse {
                     block: Some(wire),
@@ -189,10 +188,10 @@ async fn sync_blocks_with_log_mutation(
         let rows = connection.prepare("SELECT emitter, content FROM transaction_logs ORDER BY transaction_index, log_index").unwrap().query_map([], |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
         let expected_rows: Vec<_> = expected
             .body()
-            .public_logs()
-            .entries()
+            .transaction_logs()
+            .as_slice()
             .iter()
-            .flat_map(|(_, logs)| logs.iter())
+            .flat_map(miden_protocol::transaction::TransactionLogs::iter)
             .map(|log| {
                 (
                     log.emitter().to_bytes(),
@@ -282,7 +281,7 @@ async fn synced_blocks_follow_validator_rotation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
+async fn synced_logs_survive_restart_and_reject_missing_payloads() {
     use miden_protocol::Word;
     use miden_protocol::block::BlockBody;
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
@@ -290,10 +289,10 @@ async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
         InputNotes,
         LogTopic,
         OrderedTransactionHeaders,
-        PublicTransactionLogs,
         TransactionHeader,
         TransactionLog,
         TransactionLogs,
+        TransactionLogsCollection,
     };
     let signer = SigningKey::new();
     let genesis = genesis(&signer);
@@ -317,14 +316,13 @@ async fn synced_public_logs_survive_restart_and_reject_missing_payloads() {
         TransactionCodePatch::default().commitment(),
     )
     .unwrap();
-    let public =
-        PublicTransactionLogs::new(vec![(transaction.id(), logs)], once(&transaction)).unwrap();
+    let transaction_logs = TransactionLogsCollection::new(vec![logs]).unwrap();
     let body = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(vec![transaction])],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();

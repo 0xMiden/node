@@ -12,7 +12,7 @@ use miden_protocol::block::{
 };
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::merkle::smt::Smt;
-use miden_protocol::transaction::PublicTransactionLogs;
+use miden_protocol::transaction::TransactionLogsCollection;
 use miden_protocol::utils::serde::Deserializable;
 
 use super::*;
@@ -39,7 +39,7 @@ fn genesis(block_num: BlockNumber, config: &ProtocolConfig) -> SignedBlock {
         Vec::new(),
         Vec::new(),
         Vec::new(),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     );
     let key = SigningKey::read_from_bytes(&[7; 32]).unwrap();

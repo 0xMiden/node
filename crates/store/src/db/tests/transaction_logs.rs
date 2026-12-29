@@ -4,10 +4,10 @@ use miden_node_proto::domain::transaction_logs::GetTransactionLogsResponse;
 use miden_protocol::block::{BlockBody, BlockCodePatch, SignedBlock};
 use miden_protocol::transaction::{
     LogTopic,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionLog,
     TransactionLogs,
+    TransactionLogsCollection,
 };
 use miden_protocol::utils::serde::Serializable;
 use pretty_assertions::assert_eq;
@@ -47,10 +47,11 @@ fn log_block() -> SignedBlock {
             .unwrap()
         })
         .collect();
-    let public = PublicTransactionLogs::new(
-        vec![(headers[1].id(), logs), (headers[2].id(), TransactionLogs::default())],
-        headers.iter(),
-    )
+    let transaction_logs = TransactionLogsCollection::new(vec![
+        TransactionLogs::default(),
+        logs,
+        TransactionLogs::default(),
+    ])
     .unwrap();
     let body = BlockBody::new(
         vec![],
@@ -60,7 +61,7 @@ fn log_block() -> SignedBlock {
             OrderedTransactionHeaders::new_unchecked(headers[..2].to_vec()),
             OrderedTransactionHeaders::new_unchecked(headers[2..].to_vec()),
         ],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();
@@ -98,7 +99,7 @@ fn apply(db: &TestDb, block: SignedBlock) -> Result<usize> {
 }
 
 #[test]
-fn transaction_logs_preserve_order_privacy_and_content_after_restart() {
+fn transaction_logs_preserve_order_and_content_after_restart() {
     let root = tempdir().unwrap();
     let path = root.path().join("store.sqlite3");
     bootstrap_database(&path).unwrap();
@@ -127,9 +128,9 @@ fn transaction_logs_preserve_order_privacy_and_content_after_restart() {
         |row| Ok((row.get::<u32>(0)?, row.get::<Option<u32>>(1)?, row.get::<Word>(2)?)))).unwrap();
     assert_eq!(
         metadata.iter().map(|(i, c, _)| (*i, *c)).collect::<Vec<_>>(),
-        vec![(0, None), (1, Some(3)), (2, Some(0))]
+        vec![(0, Some(0)), (1, Some(3)), (2, Some(0))]
     );
-    assert_eq!(metadata[1].2, block.body().public_logs().entries()[0].1.commitment());
+    assert_eq!(metadata[1].2, block.body().transaction_logs().as_slice()[1].commitment());
     let rows = db.read::<_, SqliteDatabaseError, _>(|tx| tx.query(
         "SELECT native_account_id, block_num, transaction_index, log_index, emitter, topic, content FROM transaction_logs ORDER BY block_num, transaction_index, log_index", &[],
         |row| Ok((row.get::<AccountId>(0)?, row.get::<BlockNumber>(1)?, row.get::<u32>(2)?, row.get::<u32>(3)?, row.get::<AccountId>(4)?, row.get::<Vec<u8>>(5)?, row.get::<Vec<u8>>(6)?)))).unwrap();
@@ -177,7 +178,7 @@ fn lookup(
 }
 
 #[test]
-fn lookup_preserves_visibility_positions_and_native_ownership() {
+fn lookup_preserves_positions_and_native_ownership() {
     let root = tempdir().unwrap();
     let path = root.path().join("store.sqlite3");
     bootstrap_database(&path).unwrap();
@@ -201,16 +202,18 @@ fn lookup_preserves_visibility_positions_and_native_ownership() {
         assert_eq!(result.transaction_index, index as u32);
         assert_eq!(result.logs_commitment, header.logs_commitment());
         match index {
-            0 => assert!(result.logs.is_none()),
             1 => {
-                let logs = result.logs.unwrap();
+                let logs = result.logs;
                 assert_eq!(
                     logs,
-                    block.body().public_logs().entries()[0].1.iter().cloned().collect::<Vec<_>>()
+                    block.body().transaction_logs().as_slice()[1]
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
                 );
                 assert_ne!(logs[0].emitter(), header.account_id());
             },
-            2 => assert_eq!(result.logs, Some(vec![])),
+            0 | 2 => assert_eq!(result.logs, vec![]),
             _ => unreachable!(),
         }
     }
@@ -230,7 +233,6 @@ fn lookup_rejects_corrupt_log_collections() {
         "INSERT INTO transaction_logs SELECT native_account_id, block_num, transaction_index, 64, transaction_id, emitter, topic, content FROM transaction_logs WHERE log_index = 0",
         "WITH RECURSIVE positions(i) AS (SELECT 3 UNION ALL SELECT i + 1 FROM positions WHERE i < 64) INSERT INTO transaction_logs SELECT native_account_id, block_num, transaction_index, i, transaction_id, emitter, topic, content FROM transaction_logs CROSS JOIN positions WHERE log_index = 0",
         "UPDATE transactions SET public_log_count = NULL WHERE transaction_index = 1",
-        "UPDATE transactions SET public_log_count = 0 WHERE transaction_index = 0",
         "UPDATE transaction_logs SET native_account_id = (SELECT account_id FROM transactions WHERE transaction_index = 0), transaction_index = 0, transaction_id = (SELECT transaction_id FROM transactions WHERE transaction_index = 0) WHERE log_index = 0",
         "UPDATE transaction_logs SET log_index = 8 WHERE log_index = 2",
         "UPDATE transaction_logs SET transaction_id = (SELECT transaction_id FROM transactions WHERE transaction_index = 2) WHERE log_index = 0",
@@ -279,7 +281,7 @@ fn lookup_accepts_the_protocol_log_and_content_limits() {
     }).unwrap();
     let header = &block.body().transactions()[0].as_slice()[1];
     let response = lookup(&db, header.account_id(), header.id()).unwrap().unwrap();
-    let logs = response.logs.unwrap();
+    let logs = response.logs;
     assert_eq!(logs.len(), TransactionLogs::MAX_COUNT);
     assert_eq!(
         logs.iter().map(|log| log.content().len()).sum::<usize>(),

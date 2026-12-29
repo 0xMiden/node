@@ -158,10 +158,10 @@ mod tests {
         InputNoteCommitment,
         InputNotes,
         OrderedTransactionHeaders,
-        PublicTransactionLogs,
         RawOutputNote,
         TransactionCodePatch,
         TransactionHeader,
+        TransactionLogsCollection,
     };
 
     use super::*;
@@ -207,6 +207,10 @@ mod tests {
             AccountUpdateDetails::Private,
         )
         .unwrap();
+        let transaction_logs = TransactionLogsCollection::new(
+            vec![miden_protocol::transaction::TransactionLogs::default(); transactions.len()],
+        )
+        .unwrap();
         ProvenBatch::new(
             Word::from([99_u32, 0, 0, 0]),
             BlockNumber::from(ref_block_num),
@@ -215,7 +219,7 @@ mod tests {
             batch_outputs,
             BlockNumber::from(ref_block_num + 10),
             OrderedTransactionHeaders::new_unchecked(transactions),
-            PublicTransactionLogs::default(),
+            transaction_logs,
             BatchCodePatch::default(),
             dummy_execution_proof(),
         )

@@ -176,11 +176,6 @@ impl Submission {
                 )
                 .unwrap();
                 let logs = miden_protocol::transaction::TransactionLogs::default();
-                let log_details = if update.account_id().is_public() {
-                    miden_protocol::transaction::TransactionLogDetails::Public(logs)
-                } else {
-                    miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment())
-                };
 
                 Arc::new(
                     ProvenTransaction::new(
@@ -191,7 +186,7 @@ impl Submission {
                         header.commitment(),
                         100.into(),
                         dummy_execution_proof(),
-                        log_details,
+                        logs,
                         TransactionCodePatch::default(),
                     )
                     .unwrap(),

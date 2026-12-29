@@ -155,8 +155,6 @@ impl MockProvenTxBuilder {
             .chain(self.nullifiers.unwrap_or_default().into_iter().map(InputNoteCommitment::from))
             .collect();
         let logs = miden_protocol::transaction::TransactionLogs::default();
-        let log_details =
-            miden_protocol::transaction::TransactionLogDetails::Private(logs.commitment());
 
         ProvenTransaction::new(
             account_update,
@@ -166,7 +164,7 @@ impl MockProvenTxBuilder {
             Word::empty(),
             self.expiration_block_num,
             miden_protocol::testing::dummy_execution_proof(),
-            log_details,
+            logs,
             TransactionCodePatch::default(),
         )
         .unwrap()

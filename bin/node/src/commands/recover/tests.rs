@@ -20,7 +20,7 @@ use miden_protocol::block::{
 use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::crypto::merkle::smt::Smt;
 use miden_protocol::protocol_config::{KernelConfig, ProtocolConfig};
-use miden_protocol::transaction::{PartialBlockchain, PublicTransactionLogs};
+use miden_protocol::transaction::{PartialBlockchain, TransactionLogsCollection};
 use tokio::sync::mpsc;
 use url::Url;
 
@@ -218,7 +218,7 @@ async fn coalescer_rejects_protocol_config_disagreement() {
         vec![],
         vec![],
         Vec::new(),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::default(),
         BlockCodePatch::default(),
     )
     .unwrap();

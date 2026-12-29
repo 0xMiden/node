@@ -17,8 +17,7 @@ fn corrupt() -> DatabaseError {
 }
 
 impl ReadTransaction<'_> {
-    /// Returns a transaction's stored log collection under its native account, preserving private
-    /// and empty collections.
+    /// Returns a transaction's stored log collection under its native account.
     ///
     /// Returns `None` if the transaction is not in this transaction's snapshot or belongs to a
     /// different native account. The transaction header and ordered log rows are read from the
@@ -34,7 +33,7 @@ impl ReadTransaction<'_> {
                 Ok((
                     row.get::<BlockNumber>(0)?,
                     row.get::<u32>(1)?,
-                    row.get::<Option<u32>>(2)?,
+                    row.get::<u32>(2)?,
                     row.get::<Word>(3)?,
                 ))
             })?
@@ -43,9 +42,8 @@ impl ReadTransaction<'_> {
         let Some((block_num, transaction_index, count, logs_commitment)) = header else {
             return Ok(None);
         };
-        let expected = count.unwrap_or_default() as usize;
-        if native_account_id.is_public() != count.is_some() || expected > TransactionLogs::MAX_COUNT
-        {
+        let expected = count as usize;
+        if expected > TransactionLogs::MAX_COUNT {
             return Err(corrupt());
         }
         let limit = u32::try_from(TransactionLogs::MAX_COUNT + 1).expect("log limit fits u32");
@@ -93,7 +91,7 @@ impl ReadTransaction<'_> {
             block_num,
             transaction_index,
             logs_commitment,
-            logs: count.is_some().then_some(logs),
+            logs,
         }))
     }
 }

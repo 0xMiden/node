@@ -361,7 +361,7 @@ fn strip_transaction_decorators(
         tx.ref_block_commitment(),
         tx.expiration_block_num(),
         tx.proof().clone(),
-        tx.log_details().clone(),
+        tx.logs().clone(),
         tx.code_patch().clone(),
     )
     .map_err(|e| SubmissionError::Invalid {

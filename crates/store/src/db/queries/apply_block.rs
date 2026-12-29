@@ -53,7 +53,7 @@ pub(crate) fn apply_block(
             block.header().block_num(),
             batch,
             first_index,
-            &logs.public_log_counts,
+            &logs.log_counts,
         )?;
         first_index +=
             u32::try_from(batch.as_slice().len()).expect("batch transaction count fits u32");

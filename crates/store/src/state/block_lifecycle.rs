@@ -339,9 +339,9 @@ mod tests {
         OrderedTransactionHeaders,
         OutputNote,
         PrivateOutputNote,
-        PublicTransactionLogs,
         TransactionCodePatch,
         TransactionHeader,
+        TransactionLogsCollection,
     };
 
     use super::*;
@@ -403,7 +403,10 @@ mod tests {
                     vec![group]
                 }
             },
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::new(vec![
+                miden_protocol::transaction::TransactionLogs::default(),
+            ])
+            .unwrap(),
             BlockCodePatch::default(),
         );
 
@@ -454,7 +457,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BlockCodePatch::default(),
         );
 

@@ -6,10 +6,10 @@ use miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER;
 use miden_protocol::transaction::{
     InputNotes,
     OrderedTransactionHeaders,
-    PublicTransactionLogs,
     TransactionCodePatch,
     TransactionHeader,
     TransactionLogs,
+    TransactionLogsCollection,
 };
 use prost::Message;
 
@@ -36,7 +36,11 @@ fn block_transport_preserves_batch_boundaries_and_order() {
         vec![],
         vec![],
         groups.clone(),
-        PublicTransactionLogs::default(),
+        TransactionLogsCollection::new(vec![
+            miden_protocol::transaction::TransactionLogs::default();
+            groups.len()
+        ])
+        .unwrap(),
         BlockCodePatch::default(),
     )
     .unwrap();
@@ -58,7 +62,7 @@ fn block_transport_preserves_batch_boundaries_and_order() {
             vec![],
             vec![],
             vec![OrderedTransactionHeaders::new_unchecked(vec![])],
-            PublicTransactionLogs::default(),
+            TransactionLogsCollection::default(),
             BlockCodePatch::default()
         )
         .is_err()
@@ -66,9 +70,9 @@ fn block_transport_preserves_batch_boundaries_and_order() {
 }
 
 #[test]
-fn block_transport_preserves_complete_public_logs() {
+fn block_transport_preserves_complete_logs() {
     use miden_protocol::testing::account_id::ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1;
-    use miden_protocol::transaction::{LogTopic, PublicTransactionLogs, TransactionLog};
+    use miden_protocol::transaction::{LogTopic, TransactionLog, TransactionLogsCollection};
 
     let native = ACCOUNT_ID_PUBLIC_FUNGIBLE_FAUCET_1.try_into().unwrap();
     let emitter = ACCOUNT_ID_PRIVATE_SENDER.try_into().unwrap();
@@ -91,22 +95,22 @@ fn block_transport_preserves_complete_public_logs() {
             .unwrap()
         })
         .collect();
-    let public =
-        PublicTransactionLogs::new(vec![(headers[1].id(), logs.clone())], headers.iter()).unwrap();
+    let transaction_logs =
+        TransactionLogsCollection::new(vec![TransactionLogs::default(), logs.clone()]).unwrap();
     let body = BlockBody::new(
         vec![],
         vec![],
         vec![],
         vec![OrderedTransactionHeaders::new_unchecked(headers)],
-        public,
+        transaction_logs,
         BlockCodePatch::default(),
     )
     .unwrap();
     let encoded = ProtoBlockBody::from(&body);
     let decoded = encoded.clone().decode_and_build_unchecked().unwrap();
     assert_eq!(decoded, body);
-    assert_eq!(decoded.public_logs().entries()[0].1, logs);
+    assert_eq!(decoded.transaction_logs().as_slice()[1], logs);
     let mut missing = encoded;
-    missing.public_logs = None;
+    missing.transaction_logs.pop();
     assert!(missing.decode_and_build_unchecked().is_err());
 }
