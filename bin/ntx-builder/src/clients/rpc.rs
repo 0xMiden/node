@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use anyhow::Context;
 use backon::ExponentialBuilder;
 use futures::stream::{BoxStream, TryStreamExt};
 use futures::StreamExt;
@@ -59,10 +60,13 @@ use miden_protocol::protocol_config::ProtocolConfig;
 use miden_protocol::transaction::{AccountInputs, ProvenTransaction, TransactionInputs};
 use thiserror::Error;
 use tokio::sync::RwLock;
-use tonic::Status;
 use tonic::metadata::AsciiMetadataValue;
+use tonic::{Code, Status};
 use url::Url;
 
+#[cfg(test)]
+#[path = "rpc/key_tests.rs"]
+mod key_tests;
 #[cfg(test)]
 #[path = "rpc/vault_tests.rs"]
 mod vault_tests;
@@ -124,8 +128,7 @@ pub struct RpcClient {
     v1: RpcV1Client,
     /// Client for all other requests, sharing the v1 client's channel and request settings.
     v2: RpcV2Client,
-    /// Backoff schedule applied to repeated `block_subscription` connection attempts. Built once at
-    /// construction time and cloned cheaply on each retry loop.
+    /// Backoff schedule for startup and block subscription retries.
     backoff: ExponentialBuilder,
     /// Genesis commitment of the network being submitted to, bound into the associated data of
     /// sealed transaction inputs.
@@ -142,8 +145,8 @@ impl RpcClient {
     /// `request_timeout` bounds each gRPC request, including establishment of the long-lived block
     /// subscription but not the lifetime of its response stream.
     ///
-    /// `backoff_initial` / `backoff_max` configure the exponential backoff schedule applied to
-    /// `block_subscription` retries (the only operation that retries today).
+    /// `backoff_initial` / `backoff_max` configure the exponential backoff schedule for startup
+    /// and block subscription retries.
     pub fn new(
         rpc_url: Url,
         genesis_commitment: Word,
@@ -206,6 +209,24 @@ impl RpcClient {
             sealer: Arc::new(RwLock::new(None)),
             trusted_validator_signing_keys: trusted_validator_signing_keys.into(),
         })
+    }
+
+    /// Initializes the sealer before serving, allowing time for validators to become available.
+    pub(crate) async fn initialize_sealer(&self) -> anyhow::Result<()> {
+        let lookup = (|| self.sealer())
+            .retry(self.backoff)
+            .when(|status| status.code() == Code::Unavailable)
+            .notify(|err, dur| {
+                warn!(
+                    err,
+                    "Transaction encryption key unavailable at startup, retrying",
+                    retry.delay_ms = dur
+                );
+            });
+        tokio::time::timeout(Duration::from_secs(600), lookup)
+            .await
+            .context("transaction encryption key lookup timed out after 10 minutes")??;
+        Ok(())
     }
 
     /// Returns a sealer for transaction inputs, fetching the encryption key if the cache is empty.
