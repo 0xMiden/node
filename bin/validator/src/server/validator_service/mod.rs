@@ -2,11 +2,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
 use miden_node_db::DatabaseError;
-use miden_node_proto::domain::encryption::TransactionEncryptionKeyInfo;
 use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::block::BlockNumber;
-use miden_protocol::crypto::dsa::ecdsa_k256_keccak::{PublicKey, Signature};
+use miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey;
 use miden_protocol::crypto::utils::Serializable;
 use miden_protocol::note::NoteId;
 use miden_protocol::transaction::TransactionId;
@@ -14,12 +13,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, Semaphore, watch};
 
 use crate::db::ValidatorDbWriter;
 use crate::metrics::InitialMetrics;
-use crate::{
-    PrivateRecordChainId,
-    PrivateRecordSealer,
-    TransactionInputDecrypter,
-    ValidatorSigner,
-};
+use crate::{PrivateRecordChainId, ValidatorSigner};
 
 #[cfg(test)]
 mod tests;
@@ -27,11 +21,11 @@ mod tests;
 mod batch_notes;
 mod block_subscription;
 mod block_validation;
-mod get_transaction_encryption_key;
+mod endorse_transaction_encryption_key;
 mod recovery;
 mod sign_block;
 mod status;
-mod submit_proven_transaction;
+mod store_validated_private_record;
 
 // VALIDATOR ERROR
 // ================================================================================================
@@ -100,8 +94,8 @@ pub enum ValidatorError {
     NoChainTip,
     #[error("no genesis block header exists")]
     NoGenesisHeader,
-    #[error("failed to attest the transaction encryption key: {0}")]
-    EncryptionKeyAttestationFailed(String),
+    #[error("at least one trusted private processor is required")]
+    NoPrivateProcessor,
 }
 
 /// Maps a `Result`'s error into a `tonic::Status` carrying `context` and the error's full source
@@ -164,19 +158,11 @@ pub(crate) struct ValidatorService {
     signer: ValidatorSigner,
     /// Database handle for persisting signed blocks and validated transactions.
     db: ValidatorDbWriter,
-    /// Decrypter for transaction inputs sealed against the shared encryption key.
-    decrypter: Arc<dyn TransactionInputDecrypter>,
+    private_records: super::PrivateRecordPolicy,
     /// Commitment of the genesis block, loaded once at construction.
     genesis_commitment: Word,
-    /// Public Golden key used to seal private records.
-    private_record_sealer: PrivateRecordSealer,
     /// Genesis commitment bound into every private record context.
     private_record_chain_id: PrivateRecordChainId,
-    /// Public metadata of the shared encryption key, fetched once at construction.
-    encryption_key_info: TransactionEncryptionKeyInfo,
-    /// Signature by this validator's own signing key over the encryption key attestation
-    /// commitment, computed once at construction.
-    encryption_key_attestation: Signature,
     /// Serializes block signing, catch-up, backup streams, and admin quorum updates.
     signing_lock: Arc<Mutex<()>>,
     /// Test-only signal notified once the detached block commit task owns `signing_guard`.
@@ -187,13 +173,7 @@ pub(crate) struct ValidatorService {
     tx_commit_started: Arc<tokio::sync::Notify>,
     /// Lets signing requests fail promptly when a backup or catch-up holds the lock.
     signing_pause: watch::Sender<Option<SigningPause>>,
-    /// Bounds concurrently executing transaction validations. Proof verification and re-execution
-    /// each pin a CPU on the blocking pool, and unbounded concurrency saturates every core,
-    /// starving the async runtime — and with it `sign_block` — of CPU time. A delayed block
-    /// signature stalls the whole chain. A delayed validation only slows transaction admission: the
-    /// RPC submits every transaction to every validator before it may enter the mempool, so blocks
-    /// are proposed exclusively from already-validated transactions and signing never waits on
-    /// validation. Validation is therefore capped below the core count to keep signing headroom.
+    /// Bounds processor signature verification and outstanding writes.
     tx_validation_semaphore: Arc<Semaphore>,
     /// In-memory count of validated transactions, incremented after each new insert.
     validated_transactions_count: Arc<AtomicU64>,
@@ -220,26 +200,27 @@ impl ValidatorService {
     pub(crate) async fn new(
         signer: ValidatorSigner,
         db: ValidatorDbWriter,
-        decrypter: Arc<dyn TransactionInputDecrypter>,
-        private_record_sealer: PrivateRecordSealer,
+        private_records: super::PrivateRecordPolicy,
         signing_lock: Arc<Mutex<()>>,
         initial_metrics: InitialMetrics,
     ) -> Result<Self, ValidatorError> {
         // The chain tip's header commits to the validator set authorized to sign the next block, so
         // the signing key must be a member of that set for this validator to be useful. Reject a
         // misconfigured key here.
-        let chain_tip = db
-            .load_chain_tip()
+        let chain = db
+            .read("validator_chain_state", |tx| tx.select_chain_state())
             .await
             .map_err(ValidatorError::DatabaseError)?
             .ok_or(ValidatorError::NoChainTip)?;
+        let chain_tip = chain.pending.as_ref().unwrap_or(&chain.tip);
         let signing_key = signer.public_key();
         if !chain_tip.validator_config().keys().contains(&signing_key) {
             return Err(ValidatorError::ValidatorKeyNotInSet { actual: signing_key });
         }
 
-        // Both keys are fixed for the process lifetime, so the attestation is computed once. This
-        // also keeps KMS-backed signers to a single signing call.
+        if private_records.processors.is_empty() {
+            return Err(ValidatorError::NoPrivateProcessor);
+        }
         let genesis_commitment = db
             .load_block_header(BlockNumber::GENESIS)
             .await
@@ -252,23 +233,12 @@ impl ValidatorService {
                 .try_into()
                 .expect("a Miden block commitment is always 32 bytes"),
         );
-        let encryption_key_info = decrypter
-            .encryption_key()
-            .await
-            .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
-        let encryption_key_attestation = signer
-            .sign_commitment(encryption_key_info.attestation_commitment(genesis_commitment))
-            .await
-            .map_err(|err| ValidatorError::EncryptionKeyAttestationFailed(err.to_string()))?;
         Ok(Self {
             recovery: None,
             signer,
-            decrypter,
+            private_records,
             genesis_commitment,
-            private_record_sealer,
             private_record_chain_id,
-            encryption_key_info,
-            encryption_key_attestation,
             signing_pause: watch::channel(None).0,
             db,
             signing_lock,

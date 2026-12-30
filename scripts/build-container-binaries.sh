@@ -6,7 +6,7 @@ set -euo pipefail
 # Docker and CI use the same command so selecting prebuilt binaries does not
 # change the release profile, binary selection, or build environment.
 binaries=(
-    miden-node miden-validator miden-note-transport miden-ntx-builder
+    miden-node miden-validator miden-private-processor miden-note-transport miden-ntx-builder
     miden-network-monitor miden-funding-service miden-remote-prover
     miden-benchmark miden-genesis
 )

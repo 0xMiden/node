@@ -24,7 +24,6 @@ use miden_protocol::transaction::{
 
 use super::{ValidatorClient, ValidatorClientError};
 use crate::SignBlockRequest;
-use crate::generated::submission::SealedTransactionInputs;
 
 #[tokio::test]
 async fn validator_retries_stop_at_the_overall_deadline() {
@@ -56,9 +55,11 @@ async fn validator_retries_stop_at_the_overall_deadline() {
 
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        client.submit_transaction(
-            &transaction(),
-            &SealedTransactionInputs::default(),
+        client.store_private_record(
+            &crate::generated::miden::validator::v1::StoreValidatedPrivateRecordRequest {
+                transaction: Some((&transaction()).into()),
+                result: None,
+            },
             Duration::from_millis(500),
         ),
     )

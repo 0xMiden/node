@@ -39,14 +39,11 @@ use miden_node_tracing::grpc::client::{GrpcClientTrace, trace_grpc_client};
 use miden_node_tracing::{debug, info, warn};
 use miden_node_utils::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
 use miden_protocol::Word;
-use miden_protocol::batch::ProposedBatch;
 use tonic::metadata::AsciiMetadataValue;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Error as TransportError};
 use tonic::{Request, Status};
 use url::Url;
-
-use crate::generated;
 
 /// Default deadline for complete unary responses and subscription establishment.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -204,7 +201,6 @@ mod tests {
 // ================================================================================================
 
 type InterceptedChannel = GrpcClientTrace<InterceptedService<Channel, Interceptor>>;
-type SealedTransactionInputs = generated::submission::SealedTransactionInputs;
 
 /// Per-clone request configuration sharing one recoverable connection with other clones.
 #[derive(Clone)]
@@ -330,6 +326,7 @@ pub use services::miden_node_v1_node_service::NodeServiceClient as RpcClient;
 pub use services::miden_node_v2_node_service::NodeServiceClient as RpcV2Client;
 pub use services::miden_note_transport_v1_note_transport_service::NoteTransportServiceClient as NoteTransportClient;
 pub use services::miden_ntx_builder_v1_network_transaction_builder_service::NetworkTransactionBuilderServiceClient as NtxBuilderClient;
+pub use services::miden_processor_v1_private_processor_service::PrivateProcessorServiceClient as PrivateProcessorClient;
 pub use services::miden_remote_prover_v1_prover_service::ProverServiceClient as RemoteProverClient;
 pub use services::miden_remote_prover_v1_proxy_status_service::ProxyStatusServiceClient as RemoteProverProxyStatusClient;
 pub use services::miden_sequencer_v1_sequencer_service::SequencerServiceClient as SequencerClient;
@@ -667,31 +664,5 @@ impl Builder<WantsConnection> {
         T::with_interceptor(channel, interceptor)
             .with_timeout(self.request_timeout)
             .max_decoding_message_size(self.max_decoding_message_size)
-    }
-}
-
-impl ValidatorClient {
-    /// Submits each transaction in the batch to the validator for re-execution. Each transaction
-    /// has its own retry deadline, with attempts bounded by `request_timeout`; a failed
-    /// transaction stops submission to this validator.
-    ///
-    /// # Errors
-    ///
-    /// - If `sealed_transaction_inputs` does not match the batch's transactions in length
-    pub async fn submit_batch(
-        &self,
-        proposed_batch: &ProposedBatch,
-        sealed_transaction_inputs: &[SealedTransactionInputs],
-        request_timeout: Duration,
-    ) -> Result<(), Status> {
-        if proposed_batch.transactions().len() != sealed_transaction_inputs.len() {
-            return Err(Status::invalid_argument(
-                "transaction inputs do not match the batch's transactions",
-            ));
-        }
-        for (tx, inputs) in proposed_batch.transactions().iter().zip(sealed_transaction_inputs) {
-            self.submit_transaction(tx.as_ref(), inputs, request_timeout).await?;
-        }
-        Ok(())
     }
 }

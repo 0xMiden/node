@@ -89,6 +89,8 @@ message NullifierRecord {
 
 message SubmitAuthenticatedTxRequest {
     AuthenticatedTransaction transaction = 1;
+    // Commitment to the validator keys and quorum checked by the trusted replica.
+    bytes validator_config_commitment = 2;
 }
 
 message SubmitAuthenticatedTxResponse {
@@ -97,6 +99,8 @@ message SubmitAuthenticatedTxResponse {
 
 message SubmitAuthenticatedTxBatchRequest {
     AuthenticatedTransactionBatch batch = 1;
+    // Commitment to the validator keys and quorum checked by the trusted replica.
+    bytes validator_config_commitment = 2;
 }
 
 message SubmitAuthenticatedTxBatchResponse {

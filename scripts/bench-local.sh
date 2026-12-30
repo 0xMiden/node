@@ -12,10 +12,11 @@
 # additionally offloads the benchmark's `create-proofs` proving to that prover.
 #
 # Assumes these binaries are on $PATH (install with `make install-node`,
-# `make install-validator`, `make install-ntx-builder`,
+# `make install-validator`, `make install-private-processor`, `make install-ntx-builder`,
 # `make install-remote-prover`, `make install-benchmark`, `make install-genesis`):
 #   - miden-node
 #   - miden-validator
+#   - miden-private-processor
 #   - miden-ntx-builder
 #   - miden-remote-prover
 #   - miden-benchmark
@@ -35,7 +36,7 @@ set -euo pipefail
 # --- knobs --------------------------------------------------------------------
 N_TXS="${N_TXS:-5}"
 USE_REMOTE_PROVER="${USE_REMOTE_PROVER:-0}"
-CONCURRENCY="${CONCURRENCY:-8}"
+CONCURRENCY="${CONCURRENCY:-1}"
 WAIT_BLOCKS="${WAIT_BLOCKS:-30}"
 RUN_DIR="${RUN_DIR:-./bench-local-run}"
 # Send collected fees to an arbitrary non-existent account ID for now.
@@ -44,7 +45,9 @@ BATCH_BUILDER_WALLET_ACCOUNT_ID="${BATCH_BUILDER_WALLET_ACCOUNT_ID:-0xcc00000000
 # genesis). Generate a fresh pair with `miden-validator keygen`.
 VALIDATOR_SIGNING_KEY_HEX="${VALIDATOR_SIGNING_KEY_HEX:-0101010101010101010101010101010101010101010101010101010101010101}"
 VALIDATOR_SIGNING_PUBLIC_KEY="${VALIDATOR_SIGNING_PUBLIC_KEY:-0x031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f}"
-# Insecure, hard-coded local dev shared transaction encryption key.
+# Insecure, hard-coded local dev processor keys.
+PROCESSOR_KEY_HEX="0505050505050505050505050505050505050505050505050505050505050505"
+PROCESSOR_PORT="${PROCESSOR_PORT:-50055}"
 ENCRYPTION_KEY_HEX="${ENCRYPTION_KEY_HEX:-0303030303030303030303030303030303030303030303030303030303030303}"
 
 # --- ports --------------------------------------------------------------------
@@ -104,7 +107,7 @@ wait_for_port() {
 }
 
 # --- preflight ----------------------------------------------------------------
-required_bins=(miden-node miden-validator miden-ntx-builder miden-remote-prover miden-benchmark miden-genesis)
+required_bins=(miden-node miden-validator miden-private-processor miden-ntx-builder miden-remote-prover miden-benchmark miden-genesis)
 for bin in "${required_bins[@]}"; do
     command -v "$bin" >/dev/null || die "$bin not on PATH"
 done
@@ -174,19 +177,29 @@ miden-ntx-builder bootstrap \
 # (sequencer = store + block-producer + RPC), then the ntx-builder which talks
 # back to the node's RPC. The sequencer references the ntx-builder URL up front
 # but tolerates it not being up yet (gRPC clients connect lazily).
+PROCESSOR_PUBLIC_KEY="$(MIDEN_VALIDATOR_SIGNING_KEY="$PROCESSOR_KEY_HEX" miden-validator pubkey)"
+miden-validator privacy export-sealing-key --storage-key-path "$MIDEN_VALIDATOR_STORAGE_KEY_FILE" \
+    --output "$DATA/genesis/sealing.bundle" > "$LOGS/sealing.log"
+MIDEN_PROCESSOR_SIGNING_KEY="$PROCESSOR_KEY_HEX" \
+MIDEN_PROCESSOR_ENCRYPTION_KEY="$ENCRYPTION_KEY_HEX" \
+start_bg processor miden-private-processor --address "127.0.0.1:$PROCESSOR_PORT" \
+    --genesis "$GENESIS_FILE" --sealing-key-path "$DATA/genesis/sealing.bundle" \
+    --sealing-key-commitment "$(sed -n 's/^DKG output commitment: //p' "$LOGS/sealing.log")"
+wait_for_port "$PROCESSOR_PORT" processor
 start_bg validator miden-validator start \
     --recovery.url "http://127.0.0.1:$RPC_PORT" \
     --listen             "127.0.0.1:$VALIDATOR_PORT" \
     --data-directory     "$DATA/validator" \
     --storage-key.file    "$MIDEN_VALIDATOR_STORAGE_KEY_FILE" \
     --signing-key.hex    "$VALIDATOR_SIGNING_KEY_HEX" \
-    --encryption-key.hex "$ENCRYPTION_KEY_HEX"
+    --private-processor-public-key "$PROCESSOR_PUBLIC_KEY"
 wait_for_port "$VALIDATOR_PORT" validator
 
 say "deploying fee collector"
 miden-node fee-collector create --data-directory "$DATA/node"
 miden-node fee-collector deploy \
     --data-directory "$DATA/node" \
+    --private-processor-url "http://127.0.0.1:$PROCESSOR_PORT" \
     --validator.url "http://127.0.0.1:$VALIDATOR_PORT" \
     > "$LOGS/deploy-fee-collector.log" 2>&1
 
@@ -203,6 +216,7 @@ start_bg node miden-node sequencer \
     --data-directory                            "$DATA/node" \
     --disable-account-allowlist \
     --rpc.listen                                "127.0.0.1:$RPC_PORT" \
+    --private-processor-url "http://127.0.0.1:$PROCESSOR_PORT" \
     --validator.url                             "http://127.0.0.1:$VALIDATOR_PORT" \
     --ntx-builder.url                           "http://127.0.0.1:$NTX_PORT" \
     --batch.builder.wallet-account-id           "$BATCH_BUILDER_WALLET_ACCOUNT_ID" \

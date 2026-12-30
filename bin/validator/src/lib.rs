@@ -3,7 +3,6 @@ extern crate miden_node_tracing as tracing;
 
 miden_node_tracing::declare_targets! {
     default: "miden::validation",
-    "miden_validator::tx_validation" => "miden::validation::transactions",
     "miden_validator::db" => "miden::storage::sqlite",
     "miden_validator::server" => "miden::rpc::server",
     "miden_validator::server::validator_service::block_validation" => "miden::validation::blocks",
@@ -13,14 +12,19 @@ miden_node_tracing::declare_targets! {
 pub mod data_directory;
 pub mod db;
 pub(crate) mod metrics;
-mod private_record;
 mod server;
 mod signers;
-mod storage_key;
-mod tx_validation;
 
 pub use data_directory::DataDirectory;
-pub use private_record::{
+#[cfg(test)]
+use miden_node_private_record::test_operator_keys as operator_keys;
+pub use miden_node_private_record::{
+    DkgOutputCommitment,
+    EncodedGoldenOperatorKey,
+    EncodedGoldenSealingBundle,
+    GoldenOperatorKey,
+    GoldenOperatorKeyError,
+    GoldenSealingBundle,
     PrivateRecordChainId,
     PrivateRecordCombiner,
     PrivateRecordContext,
@@ -30,25 +34,11 @@ pub use private_record::{
     PrivateRecordSealer,
     PrivateRecordShareRequest,
     PrivateRecordStorageFields,
-    StoredPrivateRecord,
-};
-pub use server::{ValidatorAdminServer, ValidatorServer};
-pub use signers::{
-    KmsSigner,
-    LocalX25519TransactionInputDecrypter,
-    TransactionInputDecrypter,
-    ValidatorSigner,
-    decrypt_key_material,
-};
-pub use storage_key::{
-    DkgOutputCommitment,
-    EncodedGoldenOperatorKey,
-    EncodedGoldenSealingBundle,
-    GoldenOperatorKey,
-    GoldenOperatorKeyError,
-    GoldenSealingBundle,
     StorageKeyEpoch,
     StorageKeyHistoryError,
     StorageKeyPublicState,
+    StoredPrivateRecord,
     UnverifiedBundleCommitment,
 };
+pub use server::{PrivateRecordPolicy, ValidatorAdminServer, ValidatorServer};
+pub use signers::{KmsSigner, ValidatorSigner};

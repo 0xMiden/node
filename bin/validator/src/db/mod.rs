@@ -98,6 +98,27 @@ pub(crate) struct BlockTransactionData {
     pub commitments: HashMap<BlockNumber, Word>,
 }
 
+/// Result of looking up one ciphertext in a single validator database snapshot.
+#[derive(Debug)]
+pub enum PrivateRecordSelection {
+    Missing,
+    Found {
+        hash: Word,
+        record: Box<StoredPrivateRecord>,
+    },
+    Ambiguous(Vec<Word>),
+}
+
+fn missing_record(id: TransactionId, hash: Word) -> DatabaseError {
+    DatabaseError::deserialization(
+        "StoredPrivateRecord",
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing record {hash} for transaction {id}"),
+        ),
+    )
+}
+
 impl ValidatorDbReader {
     /// Runs the caller's queries against one read-only snapshot.
     pub(crate) async fn read<R, E>(
@@ -136,6 +157,7 @@ impl ValidatorDbReader {
     }
 
     /// Loads all validated submissions for the requested transaction IDs.
+    #[cfg(test)]
     #[instrument]
     pub(crate) async fn load_validated_transactions(
         &self,
@@ -252,16 +274,53 @@ impl ValidatorDbReader {
             .await
     }
 
-    /// Loads one encrypted private record by transaction id.
-    pub async fn load_private_record(
+    /// Select a stored ciphertext. Only an unambiguous transaction can omit the hash.
+    pub async fn select_private_record(
+        &self,
+        transaction_id: TransactionId,
+        hash: Option<Word>,
+        processor: Option<&miden_protocol::crypto::dsa::ecdsa_k256_keccak::PublicKey>,
+    ) -> Result<PrivateRecordSelection, DatabaseError> {
+        let processor =
+            processor.map(|key| *crate::PrivateRecordId::new(transaction_id, key).validator_id());
+        self.reader.read("select_private_record", move |tx| {
+            let hash = if let Some(hash) = hash {
+                hash
+            } else {
+                let hashes = tx.query(
+                    "SELECT record_hash FROM validated_transactions WHERE id = ?1 AND (?2 IS NULL OR validator_id = ?2) ORDER BY record_hash",
+                    &[&transaction_id, &processor.map(|id| id.to_vec())], |row| row.get::<Word>(0),
+                )?;
+                match hashes.as_slice() {
+                    [] => return Ok(PrivateRecordSelection::Missing),
+                    [hash] => *hash,
+                    _ => return Ok(PrivateRecordSelection::Ambiguous(hashes)),
+                }
+            };
+            Ok(match queries::load_private_record(tx, transaction_id, hash)? {
+                Some(record) if processor.is_some_and(|key| record.record_id().validator_id() != &key) => PrivateRecordSelection::Missing,
+                Some(record) => PrivateRecordSelection::Found { hash, record: Box::new(record) },
+                None => PrivateRecordSelection::Missing,
+            })
+        }).await
+    }
+
+    /// Inspect the first ciphertext to check that a retry never overwrites it.
+    #[cfg(test)]
+    pub(crate) async fn load_private_record(
         &self,
         transaction_id: TransactionId,
     ) -> Result<Option<StoredPrivateRecord>, DatabaseError> {
-        self.reader
-            .read("load_private_record", move |tx| {
-                queries::load_private_record(tx, transaction_id)
-            })
-            .await
+        self.reader.read("load_private_record", move |tx| {
+            let hashes = tx.query(
+                "SELECT record_hash FROM validated_transactions WHERE id = ?1 ORDER BY insertion_sequence LIMIT 1",
+                &[&transaction_id], |row| row.get::<Word>(0),
+            )?;
+            match hashes.first() {
+                Some(hash) => queries::load_private_record(tx, transaction_id, *hash),
+                None => Ok(None),
+            }
+        }).await
     }
 
     /// Loads the encrypted private records sealed under one storage key epoch.
@@ -381,7 +440,7 @@ impl ValidatorDbWriter {
     ) -> Result<usize, DatabaseError> {
         self.writer
             .write("insert_validated_private_transaction", move |tx| {
-                queries::insert_validated_private_transaction(tx, &record)
+                queries::RecordInsert::new(&record).insert(tx)
             })
             .await
     }
@@ -669,8 +728,6 @@ mod tests {
     use rand_chacha_03::rand_core::SeedableRng;
 
     use super::*;
-    use crate::private_record::test_private_record_sealer;
-    use crate::storage_key::tests::operator_keys;
     use crate::{
         PrivateRecordChainId,
         PrivateRecordCombiner,
@@ -679,11 +736,10 @@ mod tests {
         PrivateRecordId,
         PrivateRecordSealer,
         PrivateRecordShareRequest,
+        operator_keys,
     };
 
     const CHAIN_ID: PrivateRecordChainId = PrivateRecordChainId::new([1; 32]);
-    const KEY_EPOCH: StorageKeyEpoch = StorageKeyEpoch::new([2; 32]);
-    const SETUP_CONTEXT_ID: [u8; 32] = [4; 32];
 
     fn record_id(transaction_id: TransactionId) -> PrivateRecordId {
         let signer = SigningKey::read_from_bytes(&[7; 32]).unwrap();
@@ -691,9 +747,10 @@ mod tests {
     }
 
     fn private_record(transaction_id: TransactionId, seed: u8) -> StoredPrivateRecord {
-        let context = PrivateRecordContext::new(CHAIN_ID, KEY_EPOCH, transaction_id);
+        let sealer = PrivateRecordSealer::from_operator_key(&operator_keys()[0]);
+        let context = PrivateRecordContext::new(CHAIN_ID, sealer.key_epoch(), transaction_id);
         let mut rng = ChaCha20Rng::from_seed([seed; 32]);
-        test_private_record_sealer(KEY_EPOCH, SETUP_CONTEXT_ID)
+        sealer
             .seal(&mut rng, record_id(transaction_id), context, b"private transaction inputs")
             .unwrap()
     }
@@ -1047,8 +1104,8 @@ mod tests {
         db.upsert_block_header_with_protocol_config(genesis.header().clone(), Some(config.clone()))
             .await
             .unwrap();
-        // Advance confirmed tip to block 2 (pending = block 3).
-        for height in 1..=3 {
+        // Leave a gap at height 1 and advance the confirmed tip to 2 (pending = 3).
+        for height in 2..=3 {
             db.upsert_block_header_with_protocol_config(
                 BlockHeader::mock(height, None, None, &[]),
                 Some(config.clone()),
@@ -1081,6 +1138,22 @@ mod tests {
             expiration_block_num: BlockNumber::from(3),
             ..expired_meta
         };
+        for (height, expected) in [
+            (1, InsertValidatedTransactionResult::UnknownReferenceBlock),
+            (4, InsertValidatedTransactionResult::FutureReferenceBlock),
+        ] {
+            let metadata = ValidatedTransactionMetadata {
+                ref_block_num: BlockNumber::from(height),
+                expiration_block_num: BlockNumber::from(5),
+                ..valid_meta
+            };
+            assert_eq!(
+                db.insert_validated_transaction(private_record(valid_id, 2), metadata)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
         let valid_record = private_record(valid_id, 2);
         assert_eq!(
             db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
@@ -1101,16 +1174,61 @@ mod tests {
         );
         assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
 
-        // An exact duplicate reaching the writer (e.g. from concurrent submissions) is a no-op that
-        // preserves the original ciphertext and single metadata variant.
+        // Independent replays retain both ciphertexts without double counting the transaction.
         let duplicate_record = private_record(valid_id, 4);
         assert_ne!(duplicate_record, valid_record);
         assert_eq!(
-            db.insert_validated_transaction(duplicate_record, valid_meta).await.unwrap(),
+            db.insert_validated_transaction(duplicate_record.clone(), valid_meta)
+                .await
+                .unwrap(),
             InsertValidatedTransactionResult::Stored { inserted_count: 0 },
         );
-        assert_eq!(db.load_private_record(valid_id).await.unwrap(), Some(valid_record));
+        assert_eq!(
+            db.insert_validated_transaction(valid_record.clone(), valid_meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored { inserted_count: 0 },
+        );
+        assert_eq!(db.load_private_record(valid_id).await.unwrap().as_ref(), Some(&valid_record));
+        assert_record_variants(&db, valid_id, valid_meta, [valid_record, duplicate_record]).await;
+        assert_eq!(
+            db.load_validated_transactions(vec![valid_id]).await.unwrap()[&valid_id],
+            [valid_meta]
+        );
         assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
+    }
+
+    fn record_hash(record: &StoredPrivateRecord) -> Word {
+        miden_protocol::Hasher::hash(&miden_node_persistence::encode(record))
+    }
+
+    async fn assert_record_variants(
+        db: &ValidatorDbReader,
+        id: TransactionId,
+        metadata: ValidatedTransactionMetadata,
+        records: [StoredPrivateRecord; 2],
+    ) {
+        let mut hashes = records.each_ref().map(record_hash);
+        hashes.sort_by_key(Word::as_bytes);
+        let PrivateRecordSelection::Ambiguous(actual) =
+            db.select_private_record(id, None, None).await.unwrap()
+        else {
+            panic!("expected both ciphertexts")
+        };
+        assert_eq!(actual, hashes);
+        for expected in records {
+            let selected = record_hash(&expected);
+            assert!(
+                db.read("check_metadata", move |tx| tx.existing_record(id, metadata, selected))
+                    .await
+                    .unwrap()
+            );
+            let PrivateRecordSelection::Found { hash, record } =
+                db.select_private_record(id, Some(selected), None).await.unwrap()
+            else {
+                panic!("missing ciphertext for {selected}")
+            };
+            assert_eq!(hash, selected);
+            assert_eq!(*record, expected);
+        }
     }
 
     #[tokio::test]
@@ -1125,23 +1243,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_record_indexes_work() {
-        let temp_dir = tempfile::tempdir().expect("failed to create temp directory");
+    async fn corruption_prevents_reads_and_exact_retry_acknowledgement() {
+        let temp_dir = tempfile::tempdir().unwrap();
         let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+        let id = TransactionId::from_raw(Word::from([5u32, 6, 7, 8]));
+        let record = private_record(id, 9);
+        let config = test_protocol_config();
+        let genesis = genesis_header(&config);
+        db.upsert_block_header_with_protocol_config(genesis.clone(), Some(config))
+            .await
+            .unwrap();
+        let meta = ValidatedTransactionMetadata {
+            account_id: miden_protocol::testing::account_id::ACCOUNT_ID_PRIVATE_SENDER
+                .try_into()
+                .unwrap(),
+            ref_block_num: BlockNumber::GENESIS,
+            ref_block_commitment: genesis.commitment(),
+            expiration_block_num: BlockNumber::ONE,
+        };
+        assert_eq!(
+            db.insert_validated_transaction(record.clone(), meta).await.unwrap(),
+            InsertValidatedTransactionResult::Stored { inserted_count: 1 }
+        );
+        let key = SigningKey::read_from_bytes(&[7; 32]).unwrap().public_key();
+        assert!(matches!(
+            db.select_private_record(id, None, Some(&key)).await.unwrap(),
+            PrivateRecordSelection::Found { .. }
+        ));
+        assert!(matches!(
+            db.select_private_record(id, None, Some(&SigningKey::new().public_key()))
+                .await
+                .unwrap(),
+            PrivateRecordSelection::Missing
+        ));
+        db.insert_validated_private_transaction(private_record(id, 10)).await.unwrap();
+        assert!(
+            matches!(db.select_private_record(id, None, Some(&key)).await.unwrap(), PrivateRecordSelection::Ambiguous(hashes) if hashes.len() == 2)
+        );
+        let hash = miden_protocol::Hasher::hash(&miden_node_persistence::encode(&record));
+        db.insert_legacy_signed_block(
+            block_with_header(BlockHeader::mock(1, None, None, &[])),
+            ProtocolConfig::mock(),
+            vec![id],
+        )
+        .await
+        .unwrap();
+        db.execute_raw_sql("UPDATE validated_transactions SET cipher_nonce = zeroblob(24)")
+            .await
+            .unwrap();
+        for error in [
+            db.insert_validated_transaction(record, meta).await.unwrap_err(),
+            db.select_private_record(id, Some(hash), None).await.unwrap_err(),
+            db.list_validated_transactions(ListTransactionsParams {
+                start: None,
+                block_to: None,
+                limit: 1,
+                include_records: true,
+            })
+            .await
+            .unwrap_err(),
+            db.load_private_records_by_key_epoch(operator_keys()[0].key_epoch())
+                .await
+                .unwrap_err(),
+            db.load_private_records_by_setup_context(operator_keys()[0].setup_context_id())
+                .await
+                .unwrap_err(),
+        ] {
+            let DatabaseError::ConversionSqlToRust {
+                to: "StoredPrivateRecord",
+                inner: Some(cause),
+            } = error
+            else {
+                panic!("unexpected failure: {error:?}");
+            };
+            assert_eq!(cause.to_string(), format!("record hash mismatch for transaction {id}"));
+        }
+        assert_eq!(db.count_validated_transactions().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn private_record_indexes_work() {
         let transaction_id = TransactionId::from_raw(Word::from([5u32, 6, 7, 8]));
-        let record = private_record(transaction_id, 9);
-
-        let expected = record.clone();
-        db.insert_validated_private_transaction(record).await.unwrap();
-
-        let by_record = db.load_private_record(transaction_id).await.unwrap();
-        assert_eq!(by_record, Some(expected.clone()));
-
-        let by_epoch = db.load_private_records_by_key_epoch(KEY_EPOCH).await.unwrap();
-        assert_eq!(by_epoch, vec![expected.clone()]);
-
-        let by_setup = db.load_private_records_by_setup_context(SETUP_CONTEXT_ID).await.unwrap();
-        assert_eq!(by_setup, vec![expected.clone()]);
+        let mut expected = [9, 10].map(|seed| private_record(transaction_id, seed));
+        expected.sort_by_key(|record| record_hash(record).as_bytes());
+        for order in [[0, 1], [1, 0]] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let db = setup(temp_dir.path().join("validator.sqlite3")).await.unwrap();
+            for index in order {
+                db.insert_validated_private_transaction(expected[index].clone()).await.unwrap();
+            }
+            let first = &expected[order[0]];
+            assert_eq!(db.load_private_record(transaction_id).await.unwrap().as_ref(), Some(first));
+            let by_epoch =
+                db.load_private_records_by_key_epoch(first.context().key_epoch()).await.unwrap();
+            assert_eq!(by_epoch, expected);
+            let by_setup = db
+                .load_private_records_by_setup_context(*first.setup_context_id())
+                .await
+                .unwrap();
+            assert_eq!(by_setup, expected);
+        }
     }
 
     #[tokio::test]
@@ -1365,6 +1566,10 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let first = db.load_private_record(transaction_ids[1]).await.unwrap().unwrap();
+        db.insert_validated_private_transaction(private_record(transaction_ids[1], 7))
+            .await
+            .unwrap();
         // Blocks 1 and 2 include two transactions each; the fifth is never committed. The later
         // insertion is committed in the earlier block, to prove the listing follows committed order
         // rather than insertion order.
@@ -1405,6 +1610,21 @@ mod tests {
             swept.extend(page.into_iter().map(|item| item.transaction_id));
         }
         assert_eq!(swept, expected_order);
+        let page = db
+            .list_validated_transactions(ListTransactionsParams {
+                start: Some((BlockNumber::from(2u32), 0)),
+                block_to: None,
+                limit: 1,
+                include_records: true,
+            })
+            .await
+            .unwrap();
+        let item = &page.transactions[0];
+        assert_eq!(
+            item.record_hash,
+            miden_protocol::Hasher::hash(&miden_node_persistence::encode(&first))
+        );
+        assert_eq!(item.record.as_ref(), Some(&first));
 
         // Bounding by block number: `start` excludes block 1, `block_to` excludes block 2.
         let from_block_2 = db
@@ -1500,7 +1720,7 @@ mod tests {
             .join("\n");
 
         assert!(schema.contains("insertion_sequence    INTEGER PRIMARY KEY AUTOINCREMENT"));
-        assert!(schema.contains("id                    BLOB NOT NULL UNIQUE"));
+        assert!(schema.contains("UNIQUE (id, record_hash)"));
         assert!(schema.contains("idx_validated_transactions_key_epoch"));
         assert!(schema.contains("idx_validated_transactions_setup_context_id"));
         assert!(schema.contains("PRIMARY KEY (block_num, block_tx_index)"));

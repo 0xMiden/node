@@ -17,22 +17,25 @@ macro_rules! impl_submit_authenticated_tx {
             const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
             type Error = SubmissionError;
-            type Input = TransactionCandidate;
+            type Input = (TransactionCandidate, miden_protocol::Word);
             type Output = proto::blockchain::BlockNumber;
 
             fn decode(
                 request: $api::SubmitAuthenticatedTxRequest,
             ) -> Result<Self::Input, Self::Error> {
+                let commitment = request.validator_config_commitment;
                 let request = request.transaction.ok_or_else(|| SubmissionError::Invalid {
                     field: "transaction",
                     message: "missing transaction".into(),
                 })?;
+                let commitment = super::decode_admission_config(&commitment)?;
                 request
                     // SAFETY: Network isolation must restrict this endpoint to trusted full nodes.
                     // The sender supplies proof and store validation. The handler checks the
                     // reference block locally, and the mempool checks conflicts, dependencies, and
                     // expiration.
                     .decode_and_build_unchecked()
+                    .map(|tx| (tx, commitment))
                     .map_err(|err| SubmissionError::Invalid {
                         field: "transaction",
                         message: err
@@ -49,7 +52,7 @@ macro_rules! impl_submit_authenticated_tx {
 
             async fn handle(
                 &self,
-                tx: Self::Input,
+                (tx, admission): Self::Input,
                 _metadata: &tonic::metadata::MetadataMap,
                 _extensions: &tonic::codegen::http::Extensions,
             ) -> Result<Self::Output, Self::Error> {
@@ -87,7 +90,7 @@ macro_rules! impl_submit_authenticated_tx {
                 )?;
 
                 self.block_producer
-                    .submit_authenticated_tx(tx)
+                    .submit_authenticated_tx(tx, admission)
                     .await
                     .map(Into::into)
                     .map_err(SubmissionError::from)

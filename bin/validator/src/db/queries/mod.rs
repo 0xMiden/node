@@ -29,7 +29,7 @@ pub use insert_block_notes::insert_block_notes;
 
 mod insert_validated_private_transaction;
 #[cfg(test)]
-pub use insert_validated_private_transaction::insert_validated_private_transaction;
+pub use insert_validated_private_transaction::RecordInsert;
 pub use insert_validated_private_transaction::{
     InsertValidatedTransactionResult,
     insert_validated_transaction,
@@ -67,9 +67,7 @@ pub use load_private_records_by_setup_context::load_private_records_by_setup_con
 mod load_validated_transactions;
 pub use load_validated_transactions::load_validated_transactions;
 
-#[cfg(test)]
 mod transaction_exists;
-#[cfg(test)]
 pub use transaction_exists::transaction_exists;
 
 mod load_block;

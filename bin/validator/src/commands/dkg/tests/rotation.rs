@@ -10,6 +10,7 @@ use miden_protocol::crypto::dsa::ecdsa_k256_keccak::SigningKey;
 use miden_protocol::transaction::TransactionId;
 use miden_protocol::utils::serde::Serializable;
 use miden_validator::{
+    EncodedGoldenSealingBundle,
     PrivateRecordChainId,
     PrivateRecordCombiner,
     PrivateRecordContext,
@@ -76,7 +77,11 @@ async fn rotate_storage_key_over_direct_connections(
     let mut keys = (0..5).map(|_| SigningKey::new()).collect::<Vec<_>>();
     keys.sort_by_key(|key| key.public_key().to_bytes());
     let tx = TransactionId::from_raw(Word::from([1u32, 2, 3, 4]));
-    let record = PrivateRecordSealer::from_operator_key(&old).seal(
+    let bytes = fs_err::read(fixture.join("sealing-key-v1.bundle"))?;
+    let sealing = EncodedGoldenSealingBundle::from_bytes(&bytes)?
+        .decode(old.sealing_bundle().output_commitment())?;
+    assert_eq!(sealing.encode().to_bytes(), bytes);
+    let record = PrivateRecordSealer::from_sealing_key(&sealing).seal(
         &mut OsRng,
         PrivateRecordId::new(tx, &keys[0].public_key()),
         PrivateRecordContext::new(PrivateRecordChainId::new([7; 32]), old.key_epoch(), tx),
@@ -84,6 +89,15 @@ async fn rotate_storage_key_over_direct_connections(
     )?;
     let request = PrivateRecordShareRequest::for_record(&record);
     let old_share = old.issue_private_record_share(&mut OsRng, &request, &record)?;
+    let second = ValidatorStorageKey { file: bundle(2) }.load()?;
+    let third = ValidatorStorageKey { file: bundle(3) }.load()?;
+    let second_share = second.issue_private_record_share(&mut OsRng, &request, &record)?;
+    let opened = PrivateRecordCombiner::from_operator_key(&third)?.open(
+        &request,
+        &record,
+        &[old_share.clone(), second_share],
+    )?;
+    assert_eq!(opened.as_slice(), b"sealed before rotation");
 
     let results = run_rotation(root.path(), &fixture, &public, &keys, scenario).await?;
     match scenario {

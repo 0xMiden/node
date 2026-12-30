@@ -1,7 +1,5 @@
-use anyhow::Context;
 use aws_sdk_kms::error::SdkError;
 use aws_sdk_kms::operation::sign::SignError;
-use aws_sdk_kms::primitives::Blob;
 use aws_sdk_kms::types::SigningAlgorithmSpec;
 use aws_smithy_http_client::proxy::ProxyConfig;
 use aws_smithy_http_client::tls::Provider;
@@ -137,30 +135,4 @@ impl KmsSigner {
     pub fn public_key(&self) -> PublicKey {
         self.pub_key.clone()
     }
-}
-
-// KMS KEY MATERIAL DECRYPTION
-// ================================================================================================
-
-/// Recovers key material wrapped with an AWS KMS key by calling `kms:Decrypt`.
-///
-/// The ciphertext must have been produced by `kms:Encrypt` under a symmetric KMS key. The KMS key
-/// ID is embedded in the ciphertext blob, so it does not need to be supplied. The caller's AWS
-/// identity requires the `kms:Decrypt` permission on that key, analogous to the policy documented
-/// on [`KmsSigner::new`].
-///
-/// Note that unlike [`KmsSigner`], where the private key never leaves KMS, the decrypted key
-/// material is returned to and held by the calling process.
-pub async fn decrypt_key_material(ciphertext: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-    let client = kms_client().await;
-
-    let output = client
-        .decrypt()
-        .ciphertext_blob(Blob::new(ciphertext))
-        .send()
-        .await
-        .context("KMS decrypt request failed")?;
-
-    let plaintext = output.plaintext().context("KMS decrypt returned no plaintext")?;
-    Ok(plaintext.as_ref().to_vec())
 }

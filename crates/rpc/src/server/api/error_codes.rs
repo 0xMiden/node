@@ -6,7 +6,7 @@ use miden_node_proto::errors::IntoV1Status;
 use miden_node_tracing::error;
 use tonic::{Code, Status};
 
-use super::{HeaderReadError, SubmissionError};
+use super::{HeaderReadError, MempoolSubmissionError, SubmissionError};
 
 macro_rules! error_codes {
     ($name:ident { $($variant:ident = $value:literal),* $(,)? }) => {
@@ -100,6 +100,9 @@ impl IntoV1Status for HeaderReadError {
 impl IntoV1Status for SubmissionError {
     fn into_v1_status(self) -> Status {
         match self {
+            Self::Mempool(MempoolSubmissionError::ValidatorConfigChanged) => {
+                Status::unavailable(self.to_string())
+            },
             Self::Mempool(err) => err.into(),
             Self::Database(err) => super::database_error_to_status(&err),
             Self::Header(err) => err.into_v1_status(),
@@ -110,6 +113,7 @@ impl IntoV1Status for SubmissionError {
             Self::Validator(err) | Self::Forwarded(err) => err,
             Self::Invalid { .. }
             | Self::InvalidProof(_)
+            | Self::InvalidKeyId { .. }
             | Self::InvalidSealedInputs
             | Self::NetworkAccount
             | Self::ReferenceMismatch { .. } => Status::invalid_argument(self.to_string()),

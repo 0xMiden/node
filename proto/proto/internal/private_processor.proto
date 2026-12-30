@@ -1,0 +1,51 @@
+// Internal API for private replay.
+syntax = "proto3";
+package miden.processor.v1;
+
+import "primitives.proto";
+import "types/submission.proto";
+
+service PrivateProcessorService {
+    rpc Status(StatusRequest) returns (StatusResponse) {}
+    rpc GetTransactionEncryptionKey(GetTransactionEncryptionKeyRequest) returns (GetTransactionEncryptionKeyResponse) {}
+    rpc ProcessPrivateTransaction(ProcessPrivateTransactionRequest) returns (ProcessPrivateTransactionResponse) {}
+}
+
+message StatusRequest {}
+message StatusResponse {
+    string version = 1;
+    primitives.PublicKey processor_public_key = 2;
+    reserved 3, 4;
+}
+
+message GetTransactionEncryptionKeyRequest {}
+message GetTransactionEncryptionKeyResponse {
+    // The processor signs the key. Validators verify the signature against their configured
+    // processor keys and replace it with their own endorsements for the public RPC.
+    submission.TransactionEncryptionKey key = 1;
+}
+
+message ProcessPrivateTransactionRequest {
+    submission.ProvenTransactionSubmission submission = 1;
+}
+message ProcessPrivateTransactionResponse {
+    SignedPrivateRecord result = 1;
+}
+
+// The processor signs H("MIDEN_PRIVATE_PROCESSOR_RESULT_V2" || genesis ||
+// dkg_output_commitment || transaction_id || H(transaction) || H(record)) using
+// ECDSA K256 Keccak. H is the Miden Eidos byte hash. Concatenate the ASCII tag
+// without a terminator and five 32-byte values without length prefixes. Encode
+// each Miden word as four canonical little-endian u64s in element order.
+//
+// Use the canonical miden-node-persistence encodings of the full ProvenTransaction
+// (including its proof) and persistence.PrivateRecordFile (V1). These are Prost
+// encodings of the domain values. Re-encode the transaction before hashing it.
+// Hash the exact record bytes and reject records that change on re-encoding.
+message SignedPrivateRecord {
+    bytes record = 1;
+    primitives.Signature signature = 2;
+    primitives.PublicKey processor_public_key = 3;
+    // Commits to both the Golden setup context and the public key set.
+    bytes dkg_output_commitment = 4;
+}

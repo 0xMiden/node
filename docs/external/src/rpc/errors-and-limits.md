@@ -61,8 +61,13 @@ unrecognized domain or reason. Infrastructure errors, including connection failu
 | `ABORTED`             | `ACCOUNT_COMMITMENT_MISMATCH`                                     | `accountId`, `currentCommitment`     | Compare the current commitment against the account states expected from recent submissions. |
 | `RESOURCE_EXHAUSTED`  | `MEMPOOL_CAPACITY_EXCEEDED`                                       |                                      | Retry after a delay.                                                                        |
 | `INVALID_ARGUMENT`    | `MISSING_FEE`, `INVALID_FEE_ASSET`, `INFLIGHT_FEE_NOTE`           |                                      | Correct the fee note or its asset. Use committed fee notes.                                 |
-| `INVALID_ARGUMENT`    | `INVALID_SEALED_INPUTS`                                           |                                      | Include nonempty sealed transaction inputs.                                                 |
+| `INVALID_ARGUMENT`    | `INVALID_SEALED_INPUTS`                                           | `inputIndex` for invalid key IDs     | Send nonempty ciphertext and copy the key ID from the encryption key.                       |
 | `INVALID_ARGUMENT`    | `INVALID_PROOF`                                                   |                                      | Provide a valid proof for the submission.                                                   |
+
+Key IDs must contain 1 to 64 bytes. The node checks every key ID before checking for empty ciphertext. If any ID is
+invalid, `INVALID_SEALED_INPUTS` includes the zero-based `inputIndex` of the first invalid ID (`0` for a single
+transaction). The node omits `inputIndex` when a single transaction has no sealed inputs or when all IDs are valid and a
+ciphertext is empty.
 
 For `ACCOUNT_COMMITMENT_MISMATCH`, both metadata values are hexadecimal. The commitment can include pending
 transactions. After a submission timeout, compare it with the commitments you expected after your recent transactions.

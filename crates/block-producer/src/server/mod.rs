@@ -11,6 +11,7 @@ use miden_node_utils::formatting::{format_input_notes, format_output_notes};
 use miden_node_utils::shutdown::CancellationToken;
 use miden_node_utils::tasks::Tasks;
 use miden_objects::account_file::AccountFile;
+use miden_protocol::Word;
 use miden_protocol::account::AccountId;
 use miden_protocol::batch::{ProposedBatch, ProvenBatch};
 use miden_protocol::block::BlockNumber;
@@ -106,6 +107,7 @@ pub struct Sequencer {
     /// The store's proof-write capability, handed to the proof scheduler.
     pub proof_writer: ProofWriter,
     /// The addresses of the validator components.
+    pub processor: crate::Processor,
     pub validator_urls: Vec<Url>,
     /// The deadlines for calls to the validator components.
     pub validator_timeouts: ValidatorTimeouts,
@@ -181,6 +183,7 @@ impl Sequencer {
             batch_prover,
             self.builder_account_id,
             fee_collector_account,
+            self.processor,
             validators,
             self.validator_timeouts.transaction_request,
         )?;
@@ -380,6 +383,7 @@ impl BlockProducerApi {
     pub async fn submit_proven_tx(
         &self,
         tx: ProvenTransaction,
+        admission: Word,
     ) -> Result<BlockNumber, MempoolSubmissionError> {
         debug!(
             "Submitting transaction",
@@ -399,24 +403,18 @@ impl BlockProducerApi {
         let tx = TransactionCandidate::new_unchecked(tx.into(), inputs)
             .map_err(StateConflict::from)
             .map_err(MempoolSubmissionError::AuthenticationFailed)?;
-        self.submit_authenticated_tx(tx).await
+        self.submit_authenticated_tx(tx, admission).await
     }
 
     /// Adds a transaction that has already been authenticated.
     #[instrument(name = "submit_authenticated_tx")]
-    #[expect(clippy::let_and_return, reason = "required to lengthen arc lifetime")]
     pub async fn submit_authenticated_tx(
         &self,
         tx: TransactionCandidate,
+        admission: Word,
     ) -> Result<BlockNumber, MempoolSubmissionError> {
         validate_transaction_code(tx.raw_proven_transaction())?;
-        let shared_mempool = self.mempool.lock().await;
-        // We need the let binding here to avoid E0597 `shared_mempool` does not live long enough
-        let result = shared_mempool
-            .lock()
-            .map_err(MempoolSubmissionError::MempoolPoisoned)?
-            .add_transaction(tx.into());
-        result
+        self.admit(admission, |mempool| mempool.add_transaction(tx.into())).await
     }
 
     #[instrument(name = "submit_proven_tx_batch")]
@@ -424,6 +422,7 @@ impl BlockProducerApi {
         &self,
         proof: ProvenBatch,
         batch: ProposedBatch,
+        admission: Word,
     ) -> Result<BlockNumber, MempoolSubmissionError> {
         // We assume that the rpc component has verified everything, including the transaction
         // proofs.
@@ -434,7 +433,7 @@ impl BlockProducerApi {
             inputs.push(get_tx_inputs(&self.state, tx).await?);
         }
 
-        self.submit_authenticated_tx_batch(proof, batch, inputs).await
+        self.submit_authenticated_tx_batch(proof, batch, inputs, admission).await
     }
 
     /// Adds a batch whose transactions have already been authenticated against the store to the
@@ -445,12 +444,12 @@ impl BlockProducerApi {
     /// Panics if the number of transactions in `batch` does not match the number of inputs in
     /// `inputs`.
     #[instrument(name = "submit_authenticated_tx_batch")]
-    #[expect(clippy::let_and_return)]
     pub async fn submit_authenticated_tx_batch(
         &self,
         proof: ProvenBatch,
         batch: ProposedBatch,
         inputs: Vec<TransactionInputs>,
+        admission: Word,
     ) -> Result<BlockNumber, MempoolSubmissionError> {
         assert_eq!(
             batch.transactions().len(),
@@ -473,13 +472,23 @@ impl BlockProducerApi {
             txs.push(tx);
         }
 
-        let shared_mempool = self.mempool.lock().await;
-        // We need the let binding here to avoid E0597 `shared_mempool` does not live long enough
-        let result = shared_mempool
-            .lock()
-            .map_err(MempoolSubmissionError::MempoolPoisoned)?
-            .add_user_batch(&txs, parameters, Arc::new(proof));
-        result
+        self.admit(admission, |mempool| mempool.add_user_batch(&txs, parameters, Arc::new(proof)))
+            .await
+    }
+
+    /// Admission takes effect at the committed snapshot read under the mempool lock. A rotation
+    /// published while waiting for the lock invalidates the earlier quorum.
+    async fn admit(
+        &self,
+        admission: Word,
+        add: impl FnOnce(&mut Mempool) -> Result<BlockNumber, MempoolSubmissionError>,
+    ) -> Result<BlockNumber, MempoolSubmissionError> {
+        let shared = self.mempool.lock().await;
+        let mut mempool = shared.lock().map_err(MempoolSubmissionError::MempoolPoisoned)?;
+        if self.state.validator_config().to_commitment() != admission {
+            return Err(MempoolSubmissionError::ValidatorConfigChanged);
+        }
+        add(&mut mempool)
     }
 
     pub async fn status(&self) -> BlockProducerStatus {

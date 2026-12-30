@@ -61,6 +61,7 @@ impl RpcService {
             field: "submission",
             message: "missing submission".into(),
         })?;
+        super::validate_key_ids(&submission.sealed_transaction_inputs)?;
         if matches!(api, SubmissionApi::V2)
             && submission
                 .sealed_transaction_inputs
@@ -159,16 +160,20 @@ impl RpcService {
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
-                submit_batch_to_validators(
+                let admitted = submit_batch_to_validators(
+                    &self.state,
                     validators,
                     &submission.proposed_batch,
                     &submission.sealed_transaction_inputs,
-                    self.state.validator_quorum(),
+                    &self.encryption_key_cache,
                 )
-                .await
-                .map_err(SubmissionError::Validator)?;
+                .await?;
                 block_producer
-                    .submit_proven_tx_batch(submission.batch, submission.proposed_batch)
+                    .submit_proven_tx_batch(
+                        submission.batch,
+                        submission.proposed_batch,
+                        admitted.to_commitment(),
+                    )
                     .await
                     .map(Into::into)
                     .map_err(SubmissionError::from)
@@ -225,7 +230,7 @@ impl RpcService {
 
     /// Pre-authenticated transaction submission path for a batch.
     ///
-    /// Requires a validator quorum to re-execute every transaction, authenticates each against the
+    /// Requires a validator quorum to accept every transaction, authenticates each against the
     /// local (replica) store, then submits the authenticated batch to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_batch_to_sequencer(
@@ -237,14 +242,15 @@ impl RpcService {
         sealed_transaction_inputs: &[proto::submission::SealedTransactionInputs],
         api: SubmissionApi,
     ) -> Result<proto::blockchain::BlockNumber, SubmissionError> {
-        submit_batch_to_validators(
+        let admitted = submit_batch_to_validators(
+            &self.state,
             validators,
             &proposed_batch,
             sealed_transaction_inputs,
-            self.state.validator_quorum(),
+            &self.encryption_key_cache,
         )
-        .await
-        .map_err(SubmissionError::Validator)?;
+        .await?;
+        let validator_config_commitment = admitted.to_commitment().as_bytes().to_vec();
 
         let mut auth_inputs = Vec::with_capacity(proposed_batch.transactions().len());
         for tx in proposed_batch.transactions() {
@@ -262,7 +268,10 @@ impl RpcService {
             SubmissionApi::V1 => {
                 sequencer
                     .submit_authenticated_tx_batch(
-                        proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest { batch },
+                        proto::miden::sequencer::v1::SubmitAuthenticatedTxBatchRequest {
+                            batch,
+                            validator_config_commitment,
+                        },
                     )
                     .await
                     .map_err(SubmissionError::Forwarded)?
@@ -273,7 +282,10 @@ impl RpcService {
                 sequencer
                     .v2()
                     .submit_authenticated_tx_batch(
-                        proto::miden::sequencer::v2::SubmitAuthenticatedTxBatchRequest { batch },
+                        proto::miden::sequencer::v2::SubmitAuthenticatedTxBatchRequest {
+                            batch,
+                            validator_config_commitment,
+                        },
                     )
                     .await
                     .map_err(SubmissionError::Forwarded)?

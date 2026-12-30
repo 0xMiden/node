@@ -107,6 +107,9 @@ pub enum MempoolSubmissionError {
         "transaction {transaction_id} attempts to upgrade account code, which is not supported"
     )]
     CodeUpgradeUnsupported { transaction_id: TransactionId },
+
+    #[error("Validator configuration changed before mempool admission")]
+    ValidatorConfigChanged,
 }
 
 // Mempool submission conflicts with current state

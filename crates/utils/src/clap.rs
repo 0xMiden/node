@@ -7,7 +7,9 @@ use crate::grpc::DEFAULT_MAX_DECODING_MESSAGE_SIZE;
 
 mod duration;
 pub use duration::HumanDuration;
+#[cfg(feature = "rocksdb")]
 mod rocksdb;
+#[cfg(feature = "rocksdb")]
 pub use rocksdb::*;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -63,6 +65,7 @@ impl GrpcOptions {
     }
 }
 
+#[cfg(feature = "rocksdb")]
 /// Collection of per usage storage backend configurations, plus store write-path tuning.
 #[derive(clap::Args, Clone, Debug, PartialEq, Eq)]
 pub struct StorageOptions {
@@ -84,6 +87,7 @@ pub struct StorageOptions {
     pub apply_block_thread_priority: bool,
 }
 
+#[cfg(feature = "rocksdb")]
 impl Default for StorageOptions {
     fn default() -> Self {
         Self {
@@ -95,6 +99,7 @@ impl Default for StorageOptions {
     }
 }
 
+#[cfg(feature = "rocksdb")]
 impl StorageOptions {
     /// Benchmark setup.
     ///

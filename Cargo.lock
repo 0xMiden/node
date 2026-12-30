@@ -4590,6 +4590,7 @@ dependencies = [
  "itertools 0.14.0",
  "miden-block-prover",
  "miden-node-persistence",
+ "miden-node-private-record",
  "miden-node-proto",
  "miden-node-store",
  "miden-node-tracing",
@@ -4605,6 +4606,7 @@ dependencies = [
  "rand_chacha 0.10.0",
  "rstest",
  "rusqlite",
+ "serde_json",
  "serial_test",
  "tempfile",
  "thiserror 2.0.21",
@@ -4676,6 +4678,40 @@ dependencies = [
  "prost-build",
  "protox",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "miden-node-private-record"
+version = "1.0.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "assert_matches",
+ "chacha20poly1305",
+ "fs-err",
+ "golden-core",
+ "golden-ehtdh1",
+ "golden-halo2curves",
+ "golden-vess",
+ "hex",
+ "miden-node-persistence",
+ "miden-node-proto",
+ "miden-node-tracing",
+ "miden-node-utils",
+ "miden-processor",
+ "miden-protocol",
+ "miden-standards",
+ "miden-testing",
+ "miden-tx",
+ "miden-tx-batch",
+ "rand 0.10.5",
+ "rand_chacha 0.3.1",
+ "rand_core 0.6.4",
+ "rstest",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -5048,6 +5084,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "miden-private-processor"
+version = "1.0.0-alpha.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "fs-err",
+ "hex",
+ "miden-node-persistence",
+ "miden-node-private-record",
+ "miden-node-proto",
+ "miden-node-tracing",
+ "miden-node-utils",
+ "miden-protocol",
+ "miden-testing",
+ "miden-tx",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "zeroize",
+]
+
+[[package]]
 name = "miden-processor"
 version = "1.0.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5397,7 +5457,6 @@ dependencies = [
  "aws-sdk-kms",
  "aws-smithy-http-client",
  "axum",
- "base64 0.22.1",
  "build-rs",
  "chacha20poly1305",
  "clap",
@@ -5414,11 +5473,13 @@ dependencies = [
  "itertools 0.14.0",
  "miden-node-db",
  "miden-node-persistence",
+ "miden-node-private-record",
  "miden-node-proto",
  "miden-node-proto-build",
  "miden-node-store",
  "miden-node-tracing",
  "miden-node-utils",
+ "miden-private-processor",
  "miden-protocol",
  "miden-standards",
  "miden-testing",
@@ -5428,6 +5489,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rstest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -5439,8 +5501,6 @@ dependencies = [
  "tonic-reflection",
  "tower",
  "tower-http",
- "tracing",
- "tracing-subscriber",
  "url",
  "zeroize",
 ]

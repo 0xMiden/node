@@ -18,7 +18,8 @@ macro_rules! impl_submit_authenticated_tx_batch {
             const DECODE_EXECUTION: DecodeExecution = DecodeExecution::Blocking;
 
             type Error = SubmissionError;
-            type Input = (ProvenBatch, ProposedBatch, Vec<TransactionInputs>);
+            type Input =
+                ((ProvenBatch, ProposedBatch, Vec<TransactionInputs>), miden_protocol::Word);
             type Output = proto::blockchain::BlockNumber;
 
             fn decode(
@@ -27,9 +28,12 @@ macro_rules! impl_submit_authenticated_tx_batch {
                 let request = request
                     .decode_fields()
                     .map_err(|err| SubmissionError::Decode { field: "batch", source: err })?;
+                let commitment =
+                    super::decode_admission_config(&request.validator_config_commitment)?;
                 request
                     .batch
                     .verify_submission(MIN_PROOF_SECURITY_LEVEL)
+                    .map(|batch| (batch, commitment))
                     .map_err(|err| match err {
                         BatchSubmissionError::InvalidRequest(source) => {
                             SubmissionError::Decode { field: "batch", source }
@@ -48,7 +52,7 @@ macro_rules! impl_submit_authenticated_tx_batch {
 
             async fn handle(
                 &self,
-                (proof, batch, inputs): Self::Input,
+                ((proof, batch, inputs), commitment): Self::Input,
                 _metadata: &tonic::metadata::MetadataMap,
                 _extensions: &tonic::codegen::http::Extensions,
             ) -> Result<Self::Output, Self::Error> {
@@ -57,7 +61,7 @@ macro_rules! impl_submit_authenticated_tx_batch {
                 }
 
                 self.block_producer
-                    .submit_authenticated_tx_batch(proof, batch, inputs)
+                    .submit_authenticated_tx_batch(proof, batch, inputs, commitment)
                     .await
                     .map(Into::into)
                     .map_err(SubmissionError::from)

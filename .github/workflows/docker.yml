@@ -9,6 +9,9 @@ on:
       - Dockerfile
       - .dockerignore
       - docker-bake.hcl
+      - docker-compose.yml
+      - compose/bootstrap.yml
+      - compose/validator.yml
       - scripts/build-container-binaries.sh
       - .github/actions/build-docker-binaries/**
       - .github/workflows/docker.yml
@@ -137,6 +140,7 @@ jobs:
               [
                 "node",
                 "validator",
+                "private-processor",
                 "ntx-builder",
                 "remote-prover",
                 "network-monitor",
@@ -269,6 +273,48 @@ jobs:
         with:
           cache-binary: false
 
+      - name: Check whether this revision includes the private processor
+        id: probe
+        run: |
+          set -euo pipefail
+          processor_support() {
+            local bake=false compose=false processor=$'\nprivate-processor\n'
+            if [[ $'\n'"$1"$'\n' == *"$processor"* ]]; then bake=true; fi
+            if [[ $'\n'"$2"$'\n' == *"$processor"* ]]; then compose=true; fi
+            if [[ "$bake" != "$compose" ]]; then
+              echo "::error::Inconsistent private-processor support (Bake validate=$bake, Compose=$compose)" >&2
+              return 1
+            fi
+            echo "enabled=$bake"
+          }
+
+          # Older revisions lack both entries. Losing just one must fail the dry run.
+          check_support() {
+            local actual status=0
+            actual=$(processor_support "$1" "$2" 2>&1) || status=$?
+            if [[ "$status" != "$3" || "$actual" != "$4" ]]; then
+              echo "::error::Expected exit $3 and '$4', got exit $status and '$actual'" >&2
+              exit 1
+            fi
+          }
+          with_processor=$'node\nprivate-processor'
+          without_processor=$'other-private-processor\nnode\nprivate-processor-test'
+          for entries in "" node "$without_processor"; do
+            check_support "$entries" "$entries" 0 "enabled=false"
+          done
+          for entries in private-processor $'private-processor\nnode' \
+            $'node\nprivate-processor\nvalidator' "$with_processor"; do
+            check_support "$entries" "$entries" 0 "enabled=true"
+          done
+          check_support "$with_processor" "$without_processor" 1 \
+            "::error::Inconsistent private-processor support (Bake validate=true, Compose=false)"
+          check_support "$without_processor" "$with_processor" 1 \
+            "::error::Inconsistent private-processor support (Bake validate=false, Compose=true)"
+
+          targets=$(docker buildx bake -f docker-bake.hcl --print validate | jq -er '.target | keys[]')
+          services=$(docker compose config --services)
+          processor_support "$targets" "$services" >> "$GITHUB_OUTPUT"
+
       - name: Validate Docker images
         uses: docker/bake-action@v7.5.0
         with:
@@ -283,6 +329,44 @@ jobs:
             *.args.CREATED=${{ needs.preflight.outputs.created }}
             *.args.VERSION=${{ needs.preflight.outputs.tag }}
             *.args.COMMIT=${{ needs.preflight.outputs.commit }}
+            node.output=type=docker
+            node.tags=miden-node:smoke
+            genesis.output=type=docker
+            genesis.tags=miden-genesis:smoke
+            validator.output=type=docker
+            validator.tags=miden-validator:smoke
+            ${{ steps.probe.outputs.enabled == 'true' && 'private-processor.output=type=docker' || '' }}
+            ${{ steps.probe.outputs.enabled == 'true' && 'private-processor.tags=miden-private-processor:smoke' || '' }}
+
+      - name: Deploy the fee collector with the private processor
+        id: processor_smoke
+        if: steps.probe.outputs.enabled == 'true'
+        timeout-minutes: 10
+        env: &processor-smoke
+          COMPOSE_PROJECT_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.architecture }}
+          MIDEN_NODE_IMAGE: miden-node:smoke
+          MIDEN_GENESIS_IMAGE: miden-genesis:smoke
+          MIDEN_VALIDATOR_IMAGE: miden-validator:smoke
+          MIDEN_PRIVATE_PROCESSOR_IMAGE: miden-private-processor:smoke
+          MIDEN_VALIDATOR_USE_STORAGE_KEY_FIXTURE: "true"
+        run: |
+          set -euo pipefail
+          deployment="${COMPOSE_PROJECT_NAME}-deploy"
+          echo "Running fee collector deployment in $deployment"
+          docker compose run --rm -T --name "$deployment" deploy-fee-collector
+          docker compose ps --status running --services | grep -Fx private-processor
+          docker compose run --rm --no-deps -T --entrypoint test deploy-fee-collector \
+            -f /data/node/.fee-collector-deployed
+
+      - name: Show services after a failed deployment
+        if: failure() && steps.processor_smoke.outcome == 'failure'
+        env: *processor-smoke
+        run: docker compose logs --no-color
+
+      - name: Remove the processor smoke test volume and containers
+        if: always() && steps.processor_smoke.outcome != 'skipped'
+        env: *processor-smoke
+        run: docker compose down --volumes
 
   stage-images:
     name: Stage Docker images (${{ matrix.platform }})
@@ -350,6 +434,7 @@ jobs:
             *.args.COMMIT=${{ needs.preflight.outputs.commit }}
             node.tags=${{ env.REGISTRY_PREFIX }}/miden-node:${{ env.IMAGE_TAG }}
             validator.tags=${{ env.REGISTRY_PREFIX }}/miden-validator:${{ env.IMAGE_TAG }}
+            private-processor.tags=${{ env.REGISTRY_PREFIX }}/miden-private-processor:${{ env.IMAGE_TAG }}
             note-transport.tags=${{ env.REGISTRY_PREFIX }}/miden-note-transport:${{ env.IMAGE_TAG }}
             ntx-builder.tags=${{ env.REGISTRY_PREFIX }}/miden-ntx-builder:${{ env.IMAGE_TAG }}
             remote-prover.tags=${{ env.REGISTRY_PREFIX }}/miden-remote-prover:${{ env.IMAGE_TAG }}
@@ -418,6 +503,8 @@ jobs:
           MIDEN_NOTE_TRANSPORT_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-note-transport:${{ needs.preflight.outputs.tag }}
           MIDEN_NODE_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-node:${{ needs.preflight.outputs.tag }}
           MIDEN_VALIDATOR_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-validator:${{ needs.preflight.outputs.tag }}
+          MIDEN_PRIVATE_PROCESSOR_IMAGE: >-
+            ${{ env.REGISTRY_PREFIX }}/miden-private-processor:${{ needs.preflight.outputs.tag }}
           MIDEN_NTX_BUILDER_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-ntx-builder:${{ needs.preflight.outputs.tag }}
           MIDEN_REMOTE_PROVER_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-remote-prover:${{ needs.preflight.outputs.tag }}
           MIDEN_NETWORK_MONITOR_IMAGE: >-
@@ -517,6 +604,8 @@ jobs:
             ${{ env.REGISTRY_PREFIX }}/miden-note-transport:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_NODE_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-node:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_VALIDATOR_IMAGE: ${{ env.REGISTRY_PREFIX }}/miden-validator:${{ needs.preflight.outputs.immutable_tag }}
+          MIDEN_PRIVATE_PROCESSOR_IMAGE: >-
+            ${{ env.REGISTRY_PREFIX }}/miden-private-processor:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_NTX_BUILDER_IMAGE: >-
             ${{ env.REGISTRY_PREFIX }}/miden-ntx-builder:${{ needs.preflight.outputs.immutable_tag }}
           MIDEN_REMOTE_PROVER_IMAGE: >-

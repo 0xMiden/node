@@ -1,7 +1,7 @@
 mod data_store;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 pub use data_store::TransactionInputsDataStore;
 use miden_node_tracing::spawn::{spawn_blocking_in_current_span, spawn_blocking_in_span};
@@ -51,16 +51,42 @@ pub enum TransactionValidationError {
 // TRANSACTION VALIDATION
 // ================================================================================================
 
+/// A proven transaction paired with the effects of its successful replay.
+pub struct ValidatedTransaction {
+    transaction: ProvenTransaction,
+    effects: TransactionEffects,
+}
+
+impl std::fmt::Debug for ValidatedTransaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatedTransaction")
+            .field("id", &self.transaction.id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ValidatedTransaction {
+    pub(crate) fn transaction(&self) -> &ProvenTransaction {
+        &self.transaction
+    }
+
+    pub fn effects(&self) -> &TransactionEffects {
+        &self.effects
+    }
+}
+
 /// Verifies the proof and re-executes the transaction using only the submitted inputs, the
-/// proven code patch and built-in libraries. Returns the effects if all public commitments match.
+/// proven code patch and built-in libraries. Returns a validated transaction if all public
+/// commitments match.
 ///
-/// The caller must authenticate the reference block and expiration against chain state before
-/// replay. Replay binds the supplied header and executed expiration to the proven transaction.
+/// Replay binds the supplied header and executed expiration to the proven transaction.
+/// After replay, each validator authenticates the reference block and checks expiration against
+/// its own chain state before accepting a new record.
 #[instrument(fields(transaction.id = proven_tx.id()))]
 pub async fn validate_transaction(
     proven_tx: ProvenTransaction,
     tx_inputs: TransactionInputs,
-) -> Result<TransactionEffects, TransactionValidationError> {
+) -> Result<ValidatedTransaction, TransactionValidationError> {
     if tx_inputs.block_header().block_num() != proven_tx.ref_block_num() {
         return Err(TransactionValidationError::ReferenceBlockNumberMismatch {
             proven: proven_tx.ref_block_num(),
@@ -124,7 +150,10 @@ pub async fn validate_transaction(
     let executed_tx_header: TransactionHeader = (&executed_tx).into();
     let proven_tx_header: TransactionHeader = (&proven_tx).into();
     if executed_tx_header == proven_tx_header {
-        Ok(TransactionEffects::from(executed_tx))
+        Ok(ValidatedTransaction {
+            transaction: proven_tx,
+            effects: TransactionEffects::from(executed_tx),
+        })
     } else {
         Err(TransactionValidationError::Mismatch {
             proven_tx_header: proven_tx_header.into(),

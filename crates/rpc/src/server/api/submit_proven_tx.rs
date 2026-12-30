@@ -73,6 +73,7 @@ impl RpcService {
             field: "submission",
             message: "missing submission".into(),
         })?;
+        super::validate_key_ids(request.sealed_transaction_inputs.as_slice())?;
         if matches!(api, SubmissionApi::V2)
             && request
                 .sealed_transaction_inputs
@@ -166,11 +167,15 @@ impl RpcService {
 
         match &self.backend {
             RpcBackend::Sequencer { block_producer, validators, .. } => {
-                submit_tx_to_validators(validators, &request, self.state.validator_quorum())
-                    .await
-                    .map_err(SubmissionError::Validator)?;
+                let admitted = submit_tx_to_validators(
+                    &self.state,
+                    validators,
+                    &request,
+                    &self.encryption_key_cache,
+                )
+                .await?;
                 block_producer
-                    .submit_proven_tx(rebuilt_tx)
+                    .submit_proven_tx(rebuilt_tx, admitted.to_commitment())
                     .await
                     .map(Into::into)
                     .map_err(SubmissionError::from)
@@ -228,7 +233,7 @@ impl RpcService {
 
     /// Pre-authenticated transaction submission path for a single transaction.
     ///
-    /// Requires a validator quorum to re-execute the transaction, authenticates it against the local
+    /// Requires a validator quorum to accept the transaction, authenticates it against the local
     /// (replica) store, then submits the authenticated transaction to the sequencer's
     /// pre-authenticated API.
     async fn submit_authenticated_to_sequencer(
@@ -244,16 +249,20 @@ impl RpcService {
         let authenticated_tx = TransactionCandidate::new_unchecked(rebuilt_tx.into(), tx_inputs)
             .map_err(|err| MempoolSubmissionError::AuthenticationFailed(err.into()))?;
 
-        submit_tx_to_validators(validators, &request, self.state.validator_quorum())
-            .await
-            .map_err(SubmissionError::Validator)?;
+        let admitted =
+            submit_tx_to_validators(&self.state, validators, &request, &self.encryption_key_cache)
+                .await?;
+        let validator_config_commitment = admitted.to_commitment().as_bytes().to_vec();
 
         let transaction = Some(authenticated_tx.into());
         let block_num = match api {
             SubmissionApi::V1 => {
                 sequencer
                     .submit_authenticated_tx(
-                        proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest { transaction },
+                        proto::miden::sequencer::v1::SubmitAuthenticatedTxRequest {
+                            transaction,
+                            validator_config_commitment,
+                        },
                     )
                     .await
                     .map_err(SubmissionError::Forwarded)?
@@ -264,7 +273,10 @@ impl RpcService {
                 sequencer
                     .v2()
                     .submit_authenticated_tx(
-                        proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest { transaction },
+                        proto::miden::sequencer::v2::SubmitAuthenticatedTxRequest {
+                            transaction,
+                            validator_config_commitment,
+                        },
                     )
                     .await
                     .map_err(SubmissionError::Forwarded)?

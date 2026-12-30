@@ -9,9 +9,13 @@ SELECT
     vt.key_epoch,
     vt.setup_context_id,
     bt.block_num,
-    bt.block_tx_index
+    bt.block_tx_index,
+    vt.record_hash
 FROM block_transactions AS bt
-JOIN validated_transactions AS vt ON vt.id = bt.transaction_id
+-- Page by transaction. The oldest retained variant supplies the listing's key and record.
+JOIN validated_transactions AS vt ON vt.insertion_sequence = (
+    SELECT MIN(insertion_sequence) FROM validated_transactions WHERE id = bt.transaction_id
+)
 WHERE (bt.block_num, bt.block_tx_index) >= (?1, ?2)
   AND bt.block_num <= ?3
 ORDER BY bt.block_num, bt.block_tx_index

@@ -5,7 +5,9 @@ sidebar_position: 2
 
 <!-- markdownlint-disable MD033 MD041 -->
 
-import Tabs from "@theme/Tabs"; import TabItem from "@theme/TabItem";
+import Tabs from "@theme/Tabs";
+
+import TabItem from "@theme/TabItem";
 
 # Installation
 
@@ -57,6 +59,7 @@ docker run --rm ghcr.io/0xmiden/<component>:<release-tag> <component> --help
 
 - `miden-node`
 - `miden-validator`
+- `miden-private-processor`
 - `miden-ntx-builder`
 - `miden-remote-prover`
 - `miden-network-monitor`

@@ -222,7 +222,7 @@ impl WriteWorker {
 
         let block_num = header.block_num();
         let block_commitment = header.commitment();
-        let validator_quorum = header.validator_config().quorum();
+        let validator_config = header.validator_config().clone();
         let num_transactions =
             body.transactions().iter().map(|batch| batch.as_slice().len()).sum::<usize>();
 
@@ -334,7 +334,7 @@ impl WriteWorker {
             nullifier_tree_update,
             account_tree_update,
             account_forest_update,
-            validator_quorum,
+            validator_config,
         );
 
         // Publish the new generation while retaining recent predecessors for readers whose SQL
@@ -465,7 +465,7 @@ impl WriteWorker {
         nullifier_tree_update: NullifierMutationSet,
         account_tree_update: AccountMutationSet,
         account_forest_update: PreparedAccountStateForestBlockUpdate<AccountStateForestBackend>,
-        validator_quorum: u16,
+        validator_config: miden_protocol::block::ValidatorConfig,
     ) -> Arc<StateSnapshot> {
         let apply_pool = Arc::clone(&self.apply_pool);
         run_on_pool(&apply_pool, || {
@@ -494,7 +494,7 @@ impl WriteWorker {
                 self.blockchain.clone(),
                 self.account_tree.reader(),
                 self.forest.reader().expect("forest snapshot creation should not fail"),
-                validator_quorum,
+                validator_config,
                 Arc::clone(&self.code_registry),
             ))
         })

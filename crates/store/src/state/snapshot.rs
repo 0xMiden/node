@@ -167,7 +167,7 @@ pub(in crate::state) struct GenerationsStatus {
 /// The writer and lifecycle construct snapshots via [`Self::new`]. Readers borrow the trees and
 /// blockchain through [`crate::read::ReadView`].
 pub(crate) struct StateSnapshot {
-    pub(in crate::state) validator_quorum: u16,
+    pub(in crate::state) validator_config: miden_protocol::block::ValidatorConfig,
     pub(crate) nullifier_tree: NullifierTree<LargeSmt<TreeStorageReader>>,
     pub(crate) blockchain: Blockchain,
     pub(crate) account_tree: AccountTreeWithHistory<TreeStorageReader>,
@@ -182,11 +182,11 @@ impl StateSnapshot {
         blockchain: Blockchain,
         account_tree: AccountTreeWithHistory<TreeStorageReader>,
         forest: AccountStateForest<AccountStateForestBackendReader>,
-        validator_quorum: u16,
+        validator_config: miden_protocol::block::ValidatorConfig,
         code_registry: Arc<CodeRegistry>,
     ) -> Self {
         Self {
-            validator_quorum,
+            validator_config,
             nullifier_tree,
             blockchain,
             account_tree,

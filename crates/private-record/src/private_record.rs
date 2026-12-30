@@ -44,7 +44,7 @@ impl TryFrom<u32> for PrivateRecordFormatVersion {
 }
 
 const CONTEXT_DOMAIN_V1: &[u8] = b"miden-private-record-context-v1";
-pub(crate) const CONTENT_KEY_BYTES: usize = 32;
+const CONTENT_KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 24;
 const TAG_BYTES: usize = 16;
 const VALIDATOR_ID_BYTES: usize = 33;
@@ -99,7 +99,7 @@ impl PrivateRecordId {
         self.transaction_id
     }
 
-    /// Returns the canonical validator signing public key bytes.
+    /// Returns the processor signing public key stored in the validator ID field.
     pub const fn validator_id(&self) -> &[u8; VALIDATOR_ID_BYTES] {
         &self.validator_id
     }
@@ -253,6 +253,7 @@ impl PrivateRecordShareRequest {
 /// Public Golden key used to seal private records for one epoch.
 #[derive(Clone, Debug)]
 pub struct PrivateRecordSealer {
+    output_commitment: crate::DkgOutputCommitment,
     key_epoch: StorageKeyEpoch,
     setup_context_id: [u8; 32],
     sealing_key: SealingKey<StorageGroup>,
@@ -267,6 +268,7 @@ impl PrivateRecordSealer {
     /// Creates a sealer using only the public setup for the storage epoch.
     pub fn from_sealing_key(bundle: &GoldenSealingBundle) -> Self {
         Self {
+            output_commitment: bundle.output_commitment(),
             key_epoch: bundle.key_epoch(),
             setup_context_id: bundle.setup_context_id(),
             sealing_key: bundle.sealing_key().clone(),
@@ -276,6 +278,16 @@ impl PrivateRecordSealer {
     /// Returns the storage-key epoch used to seal records.
     pub fn key_epoch(&self) -> StorageKeyEpoch {
         self.key_epoch
+    }
+
+    /// Returns the commitment to the validated public DKG output.
+    pub fn output_commitment(&self) -> crate::DkgOutputCommitment {
+        self.output_commitment
+    }
+
+    /// Returns the setup context bound to sealed records.
+    pub fn setup_context_id(&self) -> [u8; 32] {
+        self.setup_context_id
     }
 
     /// Encrypts a record and wraps only its fresh content key with Golden.
@@ -392,23 +404,6 @@ impl PrivateRecordCombiner {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn test_private_record_sealer(
-    key_epoch: StorageKeyEpoch,
-    setup_context_id: [u8; 32],
-) -> PrivateRecordSealer {
-    use golden_core::{GoldenGroup, GoldenScalar};
-    use golden_halo2curves::golden_group::Secp256k1Scalar;
-
-    let scalar = Secp256k1Scalar::from_u64(11).expect("test scalar is valid");
-    PrivateRecordSealer {
-        key_epoch,
-        setup_context_id,
-        sealing_key: SealingKey::new(StorageGroup::mul_generator(&scalar))
-            .expect("test sealing key is valid"),
-    }
-}
-
 /// Database fields for one versioned private record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrivateRecordStorageFields {
@@ -438,6 +433,11 @@ pub struct StoredPrivateRecord {
 }
 
 impl StoredPrivateRecord {
+    /// Identifies the exact ciphertext and context in the canonical record file.
+    pub fn record_hash(&self) -> Word {
+        miden_protocol::Hasher::hash(&miden_node_persistence::encode(self))
+    }
+
     /// Rebuilds a record after validating its stored fields.
     pub fn from_storage_fields(
         fields: PrivateRecordStorageFields,
@@ -515,15 +515,7 @@ impl StoredPrivateRecord {
     pub(crate) fn decode_encrypted_record_key(
         &self,
     ) -> Result<Ciphertext<StorageGroup>, PrivateRecordError> {
-        let ciphertext: Ciphertext<StorageGroup> = from_wire_bytes(&self.encrypted_record_key)
-            .map_err(PrivateRecordError::InvalidGoldenEncoding)?;
-        if ciphertext.encrypted_payload.len() != CONTENT_KEY_BYTES {
-            return Err(PrivateRecordError::InvalidEncryptedRecordKey);
-        }
-        ciphertext
-            .verify_with_associated_data(&self.context.to_bytes())
-            .map_err(PrivateRecordError::InvalidGoldenEncoding)?;
-        Ok(ciphertext)
+        decode_record_key(&self.encrypted_record_key, &self.context.to_bytes())
     }
 
     /// Checks the request against the record and its original sealing setup.
@@ -546,6 +538,21 @@ impl StoredPrivateRecord {
         }
         Ok(())
     }
+}
+
+pub(crate) fn decode_record_key(
+    bytes: &[u8],
+    context: &[u8],
+) -> Result<Ciphertext<StorageGroup>, PrivateRecordError> {
+    let ciphertext: Ciphertext<StorageGroup> =
+        from_wire_bytes(bytes).map_err(PrivateRecordError::InvalidGoldenEncoding)?;
+    if ciphertext.encrypted_payload.len() != CONTENT_KEY_BYTES {
+        return Err(PrivateRecordError::InvalidEncryptedRecordKey);
+    }
+    ciphertext
+        .verify_with_associated_data(context)
+        .map_err(PrivateRecordError::InvalidGoldenEncoding)?;
+    Ok(ciphertext)
 }
 
 impl ProtobufValue for StoredPrivateRecord {
@@ -712,7 +719,7 @@ mod tests {
     }
 
     fn sealer() -> PrivateRecordSealer {
-        test_private_record_sealer(EPOCH, [8; 32])
+        crate::storage_key::tests::sealer_for_epoch(EPOCH)
     }
 
     fn threshold_record(
@@ -841,7 +848,7 @@ mod tests {
         assert_ne!(first.encrypted_record_key(), second.encrypted_record_key());
         assert_eq!(first.encrypted_record().len(), plaintext.len() + TAG_BYTES);
         assert_eq!(first.context(), context());
-        assert_eq!(first.setup_context_id(), &[8; 32]);
+        assert_eq!(first.setup_context_id(), &sealer().setup_context_id());
 
         let cipher = XChaCha20Poly1305::new_from_slice(expected_content_key.as_ref()).unwrap();
         let opened = cipher
@@ -993,6 +1000,24 @@ mod tests {
     }
 
     #[test]
+    fn share_issuance_distinguishes_a_malformed_context_from_an_unknown_epoch() {
+        let key = operator_keys().remove(0);
+        let mut rng = ChaCha20Rng::from_seed([11; 32]);
+        let record = sealer()
+            .seal(&mut rng, record_id(transaction_id()), context(), b"record")
+            .unwrap();
+        let ciphertext = record.encrypted_record_key();
+        assert!(matches!(
+            key.issue_decryption_share(&mut rng, ciphertext, &[]),
+            Err(PrivateRecordError::MalformedDecryptionContext)
+        ));
+        assert!(matches!(
+            key.issue_decryption_share(&mut rng, ciphertext, &record.context().to_bytes()),
+            Err(PrivateRecordError::KeyEpochMismatch)
+        ));
+    }
+
+    #[test]
     fn seal_rejects_a_different_epoch() {
         let mut rng = ChaCha20Rng::from_seed([11; 32]);
         let wrong_context =
@@ -1038,24 +1063,16 @@ mod tests {
 
     #[test]
     fn two_of_three_canonical_shares_open_a_record_sealed_with_the_public_bundle() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/testdata/insecure-storage-key");
-        let operator_keys = [1, 2, 3].map(|index| {
-            let bytes = Zeroizing::new(
-                fs_err::read(dir.join(format!("validator-{index}/storage-key.bundle"))).unwrap(),
-            );
-            crate::EncodedGoldenOperatorKey::from_bytes(&bytes).unwrap().decode().unwrap()
-        });
+        let operator_keys = operator_keys();
         let inputs = transaction_inputs();
         let plaintext = miden_node_persistence::encode(&inputs);
-        let bytes = fs_err::read(dir.join("sealing-key-v1.bundle")).unwrap();
         let (exported, expected) = operator_keys[0].export_sealing_bundle();
+        let bytes = exported.to_bytes();
         let bundle = crate::EncodedGoldenSealingBundle::from_bytes(&bytes)
             .unwrap()
             .decode(expected)
             .unwrap();
         assert_eq!(bundle.encode().to_bytes(), bytes);
-        assert_eq!(exported.to_bytes(), bytes);
         let context = PrivateRecordContext::new(CHAIN_ID, bundle.key_epoch(), transaction_id());
         let mut rng = ChaCha20Rng::from_seed([20; 32]);
         let original = PrivateRecordSealer::from_sealing_key(&bundle)

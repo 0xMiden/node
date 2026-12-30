@@ -41,6 +41,7 @@ pub struct ListedTransaction {
     pub block_num: BlockNumber,
     /// Index of this transaction within its block.
     pub block_tx_index: u32,
+    pub record_hash: miden_protocol::Word,
     pub record: Option<StoredPrivateRecord>,
 }
 
@@ -79,6 +80,7 @@ pub fn list_validated_transactions(
                 setup_context_id,
                 block_num,
                 block_tx_index,
+                record_hash: row.get(5)?,
                 record: None,
             })
         })?;
@@ -88,12 +90,13 @@ pub fn list_validated_transactions(
     if params.include_records {
         for item in &mut transactions {
             // The block link's foreign key requires a stored record for every listed transaction.
-            let record = load_private_record(tx, item.transaction_id)?.ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("listed transaction {} has no stored record", item.transaction_id),
-                )
-            })?;
+            let record = load_private_record(tx, item.transaction_id, item.record_hash)?
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("listed transaction {} has no stored record", item.transaction_id),
+                    )
+                })?;
             item.record = Some(record);
         }
     }
