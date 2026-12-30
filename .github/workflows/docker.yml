@@ -274,7 +274,7 @@ jobs:
           cache-binary: false
 
       - name: Check whether this revision includes the private processor
-        id: processor_support
+        id: probe
         run: |
           set -euo pipefail
           processor_support() {
@@ -335,12 +335,12 @@ jobs:
             genesis.tags=miden-genesis:smoke
             validator.output=type=docker
             validator.tags=miden-validator:smoke
-            ${{ steps.processor_support.outputs.enabled == 'true' && 'private-processor.output=type=docker' || '' }}
-            ${{ steps.processor_support.outputs.enabled == 'true' && 'private-processor.tags=miden-private-processor:smoke' || '' }}
+            ${{ steps.probe.outputs.enabled == 'true' && 'private-processor.output=type=docker' || '' }}
+            ${{ steps.probe.outputs.enabled == 'true' && 'private-processor.tags=miden-private-processor:smoke' || '' }}
 
       - name: Deploy the fee collector with the private processor
         id: processor_smoke
-        if: steps.processor_support.outputs.enabled == 'true'
+        if: steps.probe.outputs.enabled == 'true'
         timeout-minutes: 10
         env: &processor-smoke
           COMPOSE_PROJECT_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.architecture }}
