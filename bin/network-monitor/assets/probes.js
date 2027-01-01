@@ -59,7 +59,9 @@ async function probeGrpcWeb(baseUrl, grpcPath) {
         }
 
         const responseBytes = new Uint8Array(await response.arrayBuffer());
-        const grpcStatus = parseGrpcWebTrailers(responseBytes);
+        // Trailers-only responses carry grpc-status in the response headers.
+        const grpcStatus =
+            parseGrpcWebTrailers(responseBytes) ?? response.headers.get("grpc-status");
         if (grpcStatus === "0" || grpcStatus === null) {
             return { ok: true, latencyMs, error: null };
         }
